@@ -1,0 +1,547 @@
+//! Async API over nostr-sdk: relays, listings, private messages, profiles and follows.
+//!
+//! Everything returns owned `Send + 'static` values, and the streams subscribe lazily on
+//! first poll, so they can run in UI tasks and back long-lived UI subscriptions.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use futures::{Stream, StreamExt};
+use nostr::prelude::{
+    Event, EventBuilder, EventId, Filter, FinalizeEvent, Keys, Kind, Metadata, PublicKey,
+    RelayMessage, RelayUrl, SubscriptionId, Tag, Timestamp,
+};
+use nostr_sdk::authenticator::SignerAuthenticator;
+use nostr_sdk::client::{Client, ClientNotification, ReqTarget};
+
+use crate::error::{Error, Result};
+use crate::identity::Identity;
+use crate::protocol::{
+    Incoming, LISTING_REPUBLISH, LISTING_TAG, LISTING_TTL, Listing, ListingContent, ListingState,
+    MESSAGE_TTL, Message, WRAP_BACKDATE_MAX, listing_kind,
+};
+use crate::room::Outgoing;
+use crate::settings::check_relay_url;
+
+const CONNECT_WAIT: Duration = Duration::from_secs(5);
+const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
+const SEEN_MAX: usize = 10_000;
+/// A message written this far ahead of our clock is dropped.
+const CLOCK_SKEW: u64 = 300;
+const AUTH_RETRIES: u32 = 5;
+const AUTH_RETRY_DELAY: Duration = Duration::from_millis(500);
+
+/// A kind 0 profile, the parts the lobby shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile {
+    pub pubkey: PublicKey,
+    pub name: Option<String>,
+    pub picture: Option<String>,
+}
+
+/// Connection state of one relay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayState {
+    pub url: String,
+    pub connected: bool,
+}
+
+/// The lobby's connection to its relays, signing as the player. Cheap to clone.
+#[derive(Clone)]
+pub struct LobbyClient {
+    client: Client,
+    keys: Keys,
+    contacts: Arc<Mutex<Option<Event>>>,
+}
+
+impl std::fmt::Debug for LobbyClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LobbyClient")
+            .field("public_key", &self.keys.public_key())
+            .finish_non_exhaustive()
+    }
+}
+
+impl LobbyClient {
+    /// Adds the relays and connects, waiting a few seconds for them.
+    pub async fn connect(identity: &Identity, relays: &[String]) -> Result<Self> {
+        if relays.is_empty() {
+            return Err(Error::NoRelays);
+        }
+        for url in relays {
+            check_relay_url(url)?;
+        }
+        // Relays like strfry only serve gift wraps (kind 1059) to their authenticated recipient.
+        let client = Client::builder()
+            .authenticator(SignerAuthenticator::new(identity.keys().clone()))
+            .build();
+        for url in relays {
+            client.add_relay(url.as_str()).await?;
+        }
+        client.connect().and_wait(CONNECT_WAIT).await;
+        Ok(Self {
+            client,
+            keys: identity.keys().clone(),
+            contacts: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    pub fn public_key(&self) -> PublicKey {
+        self.keys.public_key()
+    }
+
+    pub async fn relays(&self) -> Vec<RelayState> {
+        let mut relays: Vec<RelayState> = self
+            .client
+            .relays()
+            .await
+            .into_iter()
+            .map(|(url, relay)| RelayState {
+                url: url.to_string(),
+                connected: relay.status().is_connected(),
+            })
+            .collect();
+        relays.sort_by(|a, b| a.url.cmp(&b.url));
+        relays
+    }
+
+    /// Disconnects from every relay; streams end.
+    pub async fn shutdown(&self) {
+        self.client.shutdown().await;
+    }
+
+    /// Publishes one version of a listing.
+    pub async fn publish_listing(&self, game: &str, content: &ListingContent) -> Result<()> {
+        let event = content.to_event(&self.keys, game, Timestamp::now())?;
+        self.publish(&event).await
+    }
+
+    /// Publishes a listing and keeps republishing it every 30 s while it is open.
+    pub async fn host_listing(&self, game: &str, content: ListingContent) -> Result<HostedListing> {
+        self.publish_listing(game, &content).await?;
+        let shared = Arc::new(Mutex::new(content));
+        let task = tokio::spawn(republish(self.clone(), game.to_string(), shared.clone()));
+        Ok(HostedListing {
+            inner: Arc::new(HostedInner {
+                client: self.clone(),
+                game: game.to_string(),
+                content: shared,
+                task,
+            }),
+        })
+    }
+
+    /// Listings on the relays, now and as they change, including closed ones. Feed them
+    /// to a [`ListingBoard`](crate::protocol::ListingBoard).
+    pub fn listings(&self) -> Updates<Listing> {
+        let since = Timestamp::now() - LISTING_TTL;
+        let filter = Filter::new()
+            .kind(listing_kind())
+            .hashtag(LISTING_TAG)
+            .since(since);
+        self.updates(filter, |event| {
+            let listing = Listing::from_event(&event).ok()??;
+            (!listing.is_expired(Timestamp::now().as_secs())).then_some(listing)
+        })
+    }
+
+    /// Messages sent to this player, each with its verified sender.
+    pub fn messages(&self) -> Updates<Incoming> {
+        // Wraps are backdated up to two days, so only that much plus their lifetime is
+        // safe to cut; replays are caught by the age check on the rumor instead.
+        let since = Timestamp::now() - (WRAP_BACKDATE_MAX + MESSAGE_TTL);
+        let filter = Filter::new()
+            .kind(Kind::GiftWrap)
+            .pubkey(self.public_key())
+            .since(since);
+        let keys = self.keys.clone();
+        self.updates(filter, move |event| {
+            let incoming = Incoming::unwrap(&keys, &event).ok()??;
+            let now = Timestamp::now().as_secs();
+            let fresh = incoming.created_at + MESSAGE_TTL.as_secs() >= now
+                && incoming.created_at <= now + CLOCK_SKEW;
+            fresh.then_some(incoming)
+        })
+    }
+
+    /// Sends what a [`Room`](crate::room::Room) or [`GuestView`](crate::room::GuestView) produced.
+    pub async fn send(&self, outgoing: &Outgoing) -> Result<()> {
+        self.send_to(&outgoing.to, &outgoing.message).await
+    }
+
+    /// Sends every outgoing message, in order; the first error is returned after trying all.
+    pub async fn send_all(&self, outgoing: Vec<Outgoing>) -> Result<()> {
+        let mut first_error = None;
+        for out in &outgoing {
+            if let Err(e) = self.send(out).await {
+                first_error.get_or_insert(e);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Gift-wraps `message` to each receiver and publishes the wraps.
+    pub async fn send_to(&self, to: &[PublicKey], message: &Message) -> Result<()> {
+        let wraps = message.wrap(&self.keys, to, Timestamp::now())?;
+        let mut first_error = None;
+        for wrap in &wraps {
+            if let Err(e) = self.publish(wrap).await {
+                first_error.get_or_insert(e);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// The newest kind 0 profile of each key that has one.
+    pub async fn profiles(&self, pubkeys: &[PublicKey]) -> Result<HashMap<PublicKey, Profile>> {
+        if pubkeys.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let filter = Filter::new()
+            .kind(Kind::Metadata)
+            .authors(pubkeys.iter().copied());
+        let events = self.fetch(filter).await?;
+        let mut newest: HashMap<PublicKey, Event> = HashMap::new();
+        for event in events {
+            match newest.get(&event.pubkey) {
+                Some(old) if old.created_at >= event.created_at => {}
+                _ => {
+                    newest.insert(event.pubkey, event);
+                }
+            }
+        }
+        Ok(newest
+            .into_iter()
+            .filter_map(|(pubkey, event)| {
+                let meta = Metadata::from_json(&event.content).ok()?;
+                let name = meta
+                    .display_name
+                    .filter(|n| !n.trim().is_empty())
+                    .or(meta.name)
+                    .filter(|n| !n.trim().is_empty());
+                Some((
+                    pubkey,
+                    Profile {
+                        pubkey,
+                        name,
+                        picture: meta.picture.filter(|p| !p.trim().is_empty()),
+                    },
+                ))
+            })
+            .collect())
+    }
+
+    /// Publishes this player's kind 0 profile.
+    pub async fn set_profile(&self, name: &str, picture: Option<&str>) -> Result<()> {
+        let mut meta = Metadata::new().name(name);
+        meta.picture = picture.map(str::to_string);
+        let event = EventBuilder::new(Kind::Metadata, meta.as_json()).finalize(&self.keys)?;
+        self.publish(&event).await
+    }
+
+    /// The keys this player follows (kind 3).
+    pub async fn follows(&self) -> Result<Vec<PublicKey>> {
+        let list = self.contact_list().await?;
+        let mut seen = HashSet::new();
+        Ok(list
+            .map(|e| e.tags.public_keys().filter(|pk| seen.insert(*pk)).collect())
+            .unwrap_or_default())
+    }
+
+    pub async fn follow(&self, pubkey: PublicKey) -> Result<()> {
+        let list = self.contact_list().await?;
+        if list
+            .as_ref()
+            .is_some_and(|e| e.tags.public_keys().any(|pk| pk == pubkey))
+        {
+            return Ok(());
+        }
+        let (content, mut tags) = match list {
+            Some(e) => (e.content.clone(), e.tags.to_vec()),
+            None => (String::new(), Vec::new()),
+        };
+        tags.push(Tag::public_key(pubkey));
+        self.publish_contacts(content, tags).await
+    }
+
+    pub async fn unfollow(&self, pubkey: PublicKey) -> Result<()> {
+        let Some(list) = self.contact_list().await? else {
+            return Ok(());
+        };
+        let target = pubkey.to_hex();
+        let tags: Vec<Tag> = list
+            .tags
+            .iter()
+            .filter(|t| !(t.kind() == "p" && t.content() == Some(target.as_str())))
+            .cloned()
+            .collect();
+        if tags.len() == list.tags.len() {
+            return Ok(());
+        }
+        self.publish_contacts(list.content.clone(), tags).await
+    }
+
+    async fn publish_contacts(&self, content: String, tags: Vec<Tag>) -> Result<()> {
+        let event = EventBuilder::new(Kind::ContactList, content)
+            .tags(tags)
+            .finalize(&self.keys)?;
+        self.publish(&event).await?;
+        *self.contacts.lock().expect("contacts lock") = Some(event);
+        Ok(())
+    }
+
+    // The relays' newest list, unless the one we last published is newer (relays can lag
+    // or miss it, and publishing from a stale list would drop follows).
+    async fn contact_list(&self) -> Result<Option<Event>> {
+        let filter = Filter::new()
+            .kind(Kind::ContactList)
+            .author(self.public_key());
+        let fetched = self
+            .fetch(filter)
+            .await?
+            .into_iter()
+            .max_by_key(|e| e.created_at);
+        let mut cached = self.contacts.lock().expect("contacts lock");
+        let newest = match (cached.take(), fetched) {
+            (Some(a), Some(b)) => Some(if a.created_at >= b.created_at { a } else { b }),
+            (a, b) => a.or(b),
+        };
+        cached.clone_from(&newest);
+        Ok(newest)
+    }
+
+    async fn fetch(&self, filter: Filter) -> Result<Vec<Event>> {
+        Ok(self
+            .client
+            .fetch_events(filter)
+            .timeout(FETCH_TIMEOUT)
+            .await?
+            .into_iter()
+            .collect())
+    }
+
+    async fn publish(&self, event: &Event) -> Result<()> {
+        let output = self.client.send_event(event).await?;
+        if output.success.is_empty() {
+            let reasons: Vec<String> = output
+                .failed
+                .iter()
+                .map(|(url, why)| format!("{url}: {why}"))
+                .collect();
+            return Err(Error::NotPublished(if reasons.is_empty() {
+                "no relay connected".into()
+            } else {
+                reasons.join("; ")
+            }));
+        }
+        Ok(())
+    }
+
+    fn updates<T, F>(&self, filter: Filter, mut parse: F) -> Updates<T>
+    where
+        T: Send + 'static,
+        F: FnMut(Event) -> Option<T> + Send + 'static,
+    {
+        let id = SubscriptionId::generate();
+        let client = self.client.clone();
+        let sub_id = id.clone();
+        let first_filter = filter.clone();
+        let notifications = futures::stream::once(async move {
+            // Listen before subscribing so nothing sent in between is missed.
+            let notifications = client.notifications();
+            match client.subscribe(first_filter).with_id(sub_id).await {
+                Ok(_) => notifications,
+                Err(_) => Box::pin(futures::stream::empty()),
+            }
+        })
+        .flatten();
+        let mut seen = Seen::default();
+        let mut auth_retries: HashMap<RelayUrl, u32> = HashMap::new();
+        let wanted = id.clone();
+        let client = self.client.clone();
+        // `Message` notifications, not `Event`: the sdk sends `Event` only the first time
+        // the client sees an event, so a second stream would miss stored listings.
+        let stream = notifications.filter_map(move |n| {
+            let item = match n {
+                ClientNotification::Message { relay_url, message } => match *message {
+                    RelayMessage::Event {
+                        subscription_id,
+                        event,
+                    } if *subscription_id == wanted && seen.insert(event.id) => {
+                        parse(event.into_owned())
+                    }
+                    RelayMessage::Closed {
+                        subscription_id,
+                        message,
+                    } if *subscription_id == wanted && message.contains("auth-required") => {
+                        let tries = auth_retries.entry(relay_url.clone()).or_default();
+                        if *tries < AUTH_RETRIES {
+                            *tries += 1;
+                            let delay = AUTH_RETRY_DELAY * *tries;
+                            tokio::spawn(resubscribe(
+                                client.clone(),
+                                relay_url,
+                                filter.clone(),
+                                wanted.clone(),
+                                delay,
+                            ));
+                        }
+                        None
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            futures::future::ready(item)
+        });
+        Updates {
+            inner: Box::pin(stream),
+            _guard: Unsubscribe {
+                client: self.client.clone(),
+                id,
+            },
+        }
+    }
+}
+
+// strfry closes with "ERROR: auth-required: …", which nostr-sdk reads as a final error and
+// drops the subscription instead of resubscribing once it has authenticated.
+async fn resubscribe(
+    client: Client,
+    relay: RelayUrl,
+    filter: Filter,
+    id: SubscriptionId,
+    delay: Duration,
+) {
+    tokio::time::sleep(delay).await;
+    let _ = client
+        .subscribe(ReqTarget::single(relay, [filter]))
+        .with_id(id)
+        .await;
+}
+
+/// A stream of updates from a relay subscription. Ends when the client shuts down;
+/// dropping it closes the subscription. `next()` is cancel-safe.
+pub struct Updates<T> {
+    inner: Pin<Box<dyn Stream<Item = T> + Send>>,
+    _guard: Unsubscribe,
+}
+
+impl<T> Stream for Updates<T> {
+    type Item = T;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
+        self.inner.as_mut().poll_next(cx)
+    }
+}
+
+impl<T> std::fmt::Debug for Updates<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Updates").finish_non_exhaustive()
+    }
+}
+
+struct Unsubscribe {
+    client: Client,
+    id: SubscriptionId,
+}
+
+impl Drop for Unsubscribe {
+    fn drop(&mut self) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let client = self.client.clone();
+            let id = self.id.clone();
+            handle.spawn(async move {
+                let _ = client.unsubscribe(&id).await;
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+struct Seen {
+    set: HashSet<EventId>,
+    order: VecDeque<EventId>,
+}
+
+impl Seen {
+    fn insert(&mut self, id: EventId) -> bool {
+        if !self.set.insert(id) {
+            return false;
+        }
+        self.order.push_back(id);
+        if self.order.len() > SEEN_MAX
+            && let Some(old) = self.order.pop_front()
+        {
+            self.set.remove(&old);
+        }
+        true
+    }
+}
+
+/// A listing being kept alive. Cheap to clone; when the last clone drops, republishing
+/// stops (the listing then expires on its own).
+#[derive(Clone, Debug)]
+pub struct HostedListing {
+    inner: Arc<HostedInner>,
+}
+
+#[derive(Debug)]
+struct HostedInner {
+    client: LobbyClient,
+    game: String,
+    content: Arc<Mutex<ListingContent>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for HostedInner {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl HostedListing {
+    pub fn game(&self) -> &str {
+        &self.inner.game
+    }
+
+    pub fn content(&self) -> ListingContent {
+        self.inner.content.lock().expect("listing lock").clone()
+    }
+
+    /// Replaces the listing and publishes it now.
+    pub async fn update(&self, content: ListingContent) -> Result<()> {
+        *self.inner.content.lock().expect("listing lock") = content.clone();
+        self.inner
+            .client
+            .publish_listing(&self.inner.game, &content)
+            .await
+    }
+
+    /// Stops republishing and publishes the listing as closed.
+    pub async fn close(&self) -> Result<()> {
+        self.inner.task.abort();
+        let mut content = self.content();
+        content.state = ListingState::Closed;
+        *self.inner.content.lock().expect("listing lock") = content.clone();
+        self.inner
+            .client
+            .publish_listing(&self.inner.game, &content)
+            .await
+    }
+}
+
+async fn republish(client: LobbyClient, game: String, content: Arc<Mutex<ListingContent>>) {
+    let mut ticks = tokio::time::interval(LISTING_REPUBLISH);
+    ticks.tick().await;
+    loop {
+        ticks.tick().await;
+        let current = content.lock().expect("listing lock").clone();
+        if current.state == ListingState::Open {
+            let _ = client.publish_listing(&game, &current).await;
+        }
+    }
+}

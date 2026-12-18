@@ -24,7 +24,7 @@ Constants live in `lobby_core::protocol`. All JSON has `"v": 1`; an unknown `v` 
 
 ### 2.2 Private messages: NIP-59 gift wrap, rumor kind 7790
 
-Every message between lobbies is a rumor of kind 7790 (not 14, so room traffic stays out of other clients' DM inboxes), sealed (kind 13) and gift-wrapped (kind 1059) to each recipient with NIP-44, with `["expiration", <now + 1 h>]` on the wrap (from the real send time, not the backdated `created_at`). Content is one JSON object with `"v":1`, `"type"` and `"game"` (the game id):
+Every message between lobbies is a rumor of kind 7790 (not 14, so room traffic stays out of other clients' DM inboxes), sealed (kind 13) and gift-wrapped (kind 1059) to each recipient with NIP-44, with `["expiration", <now + 1 h>]` on the wrap (from the real send time, not the backdated `created_at`). Lobbies answer NIP-42 AUTH, since relays such as strfry serve kind 1059 only to its authenticated recipient. Content is one JSON object with `"v":1`, `"type"` and `"game"` (the game id):
 
 | type | from | fields | meaning |
 | --- | --- | --- | --- |
