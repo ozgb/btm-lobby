@@ -10,7 +10,7 @@ Design: [#1](https://github.com/ozgb/btm-lobby/issues/1) and [docs/DESIGN.md](do
 | --- | --- |
 | `crates/lobby-core` | identity and settings, the Nostr protocol, the room |
 | `crates/lobby-net` | STUN, port mapping, the hole punch, the invite code, launching btm |
-| `crates/btm-lobby` | the Dioxus desktop app |
+| `crates/btm-lobby` | the desktop app (iced) |
 
 ## Development
 

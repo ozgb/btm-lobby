@@ -114,4 +114,4 @@ The lobby compares `build` between host and guests (the listing's `build`, the `
 
 ## 5. The app (btm-lobby)
 
-Dioxus desktop. Screens: first run (name, btm path, game directory), games (friends' first, then others; host a game), room (seats, map, options, chat, start), match running, outcome. Friends: follow and unfollow by npub; show names and pictures from profiles.
+iced (0.14). Background work maps onto iced: Nostr streams become `Subscription`s, lobby-net calls and launching btm become `Task`s. Screens: first run (name, btm path, game directory), games (friends' first, then others; host a game), room (seats, map, options, chat, start), match running, outcome. Friends: follow and unfollow by npub; show names and pictures from profiles.
