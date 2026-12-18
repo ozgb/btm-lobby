@@ -1,0 +1,111 @@
+use crate::endpoint::Outside;
+use btm_net::invite::{Invite, SECRET};
+
+/// The session secret: 5 random bytes, in the invite code and on the host's stdin (`--secret -`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret([u8; SECRET]);
+
+impl Secret {
+    pub fn random() -> Secret {
+        Secret(crate::stun::random())
+    }
+
+    pub fn from_bytes(b: [u8; SECRET]) -> Secret {
+        Secret(b)
+    }
+
+    pub fn bytes(&self) -> [u8; SECRET] {
+        self.0
+    }
+
+    /// 10 lowercase hex digits, the first line of the host's stdin.
+    pub fn hex(&self) -> String {
+        self.0.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Reads 10 hex digits, either case.
+    pub fn from_hex(s: &str) -> Option<Secret> {
+        if s.len() != 2 * SECRET || !s.is_ascii() {
+            return None;
+        }
+        let mut b = [0u8; SECRET];
+        for (i, x) in b.iter_mut().enumerate() {
+            *x = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+        }
+        Some(Secret(b))
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
+/// The btm invite code (`BTM-XXXX-…`) of a host at `outside` with `secret`.
+pub fn invite_code(outside: &Outside, secret: &Secret) -> String {
+    Invite {
+        addr: *outside.addr.ip(),
+        port: outside.addr.port(),
+        secret: secret.0,
+        symmetric: outside.symmetric,
+        mapped: outside.forwarded,
+    }
+    .encode()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddrV4;
+
+    #[test]
+    fn the_code_decodes_to_what_was_put_in() {
+        for (addr, symmetric, forwarded) in [
+            ("203.0.113.5:4711", false, false),
+            ("198.51.100.9:65535", true, false),
+            ("127.0.0.1:1", false, true),
+            ("192.0.2.1:50123", true, true),
+        ] {
+            let outside = Outside {
+                addr: addr.parse::<SocketAddrV4>().unwrap(),
+                symmetric,
+                forwarded,
+            };
+            let secret = Secret::random();
+            let code = invite_code(&outside, &secret);
+            let inv = Invite::decode(&code).unwrap();
+            assert_eq!(
+                (inv.addr, inv.port),
+                (*outside.addr.ip(), outside.addr.port())
+            );
+            assert_eq!(inv.secret, secret.bytes());
+            assert_eq!((inv.symmetric, inv.mapped), (symmetric, forwarded));
+        }
+    }
+
+    #[test]
+    fn the_secret_in_hex() {
+        let s = Secret::from_bytes([0x01, 0xab, 0x00, 0xff, 0x5a]);
+        assert_eq!(s.hex(), "01ab00ff5a");
+        assert_eq!(Secret::from_hex("01AB00FF5A"), Some(s.clone()));
+        assert_eq!(Secret::from_hex(&s.hex()), Some(s.clone()));
+        for bad in [
+            "",
+            "01ab00ff5",
+            "01ab00ff5a0",
+            "01ab00ff5g",
+            "01ab00ff5\u{e9}",
+        ] {
+            assert_eq!(Secret::from_hex(bad), None, "{bad:?}");
+        }
+        let r = Secret::random();
+        assert_eq!(r.hex().len(), 10);
+        assert!(
+            r.hex()
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+        assert_eq!(format!("{s:?}"), "Secret(..)");
+    }
+}

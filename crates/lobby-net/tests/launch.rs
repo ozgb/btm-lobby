@@ -1,0 +1,245 @@
+//! The launch handles end to end, against a fake btm: this test binary, started with btm's arguments, records its argv and the
+//! first line of its stdin in the `--net-out` directory and exits with the code in `<net-out>/fake-exit`.
+use lobby_net::{
+    Error, GuestLaunch, HostLaunch, LOCKSTEP_FILE, Outcome, Seat, Secret, Side, btm_version,
+};
+use std::io::{BufRead, Read};
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const DIGEST: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["--version"] {
+        print!("btm-playtest 0.1.0\ncommit 39c157258569+dirty\nbuild {DIGEST}\njoin 3\n");
+        return;
+    }
+    if let Some(at) = args.iter().position(|a| a == "--net-out") {
+        fake_btm(&args, Path::new(&args[at + 1]));
+    }
+    let tests: [(&str, fn()); 5] = [
+        (
+            "a_host_gets_its_arguments_and_the_secret",
+            a_host_gets_its_arguments_and_the_secret,
+        ),
+        (
+            "the_host_keeps_btms_stdin_open_until_it_is_killed",
+            the_host_keeps_btms_stdin_open_until_it_is_killed,
+        ),
+        (
+            "a_guest_gets_the_code_and_then_the_end_of_stdin",
+            a_guest_gets_the_code_and_then_the_end_of_stdin,
+        ),
+        (
+            "an_old_lockstep_file_is_not_shown",
+            an_old_lockstep_file_is_not_shown,
+        ),
+        ("the_version_is_read_from_btm", the_version_is_read_from_btm),
+    ];
+    let mut failed = 0;
+    for (name, t) in tests {
+        let ok = std::panic::catch_unwind(t).is_ok();
+        println!("test {name} ... {}", if ok { "ok" } else { "FAILED" });
+        failed += !ok as u32;
+    }
+    let _ = std::fs::remove_dir_all(root());
+    println!(
+        "\ntest result: {}. {} passed; {failed} failed",
+        if failed == 0 { "ok" } else { "FAILED" },
+        tests.len() as u32 - failed
+    );
+    std::process::exit(failed.min(1) as i32);
+}
+
+fn fake_btm(args: &[String], out: &Path) -> ! {
+    std::fs::write(out.join("argv.txt"), args.join("\n")).unwrap();
+    let stdin = std::io::stdin();
+    let mut lock = stdin.lock();
+    let mut first = String::new();
+    lock.read_line(&mut first).unwrap();
+    std::fs::write(out.join("stdin.txt"), &first).unwrap();
+    if out.join("fake-wait-stdin").exists() {
+        let mut rest = String::new();
+        let _ = lock.read_to_string(&mut rest);
+    }
+    if let Ok(t) = std::fs::read_to_string(out.join("fake-lockstep")) {
+        std::fs::write(out.join(LOCKSTEP_FILE), t).unwrap();
+    }
+    let code = std::fs::read_to_string(out.join("fake-exit"))
+        .ok()
+        .and_then(|c| c.trim().parse().ok())
+        .unwrap_or(0);
+    std::process::exit(code);
+}
+
+fn me() -> PathBuf {
+    std::env::current_exe().unwrap()
+}
+
+fn root() -> PathBuf {
+    std::env::temp_dir().join(format!("lobby-net-launch-{}", std::process::id()))
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let d = root().join(name);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn host(net_out: PathBuf) -> HostLaunch {
+    HostLaunch {
+        btm: me(),
+        game_dir: "/games/ta".into(),
+        port: 40000,
+        advertise: Ipv4Addr::LOCALHOST,
+        secret: Secret::from_bytes([0xde, 0xad, 0xbe, 0xef, 0x01]),
+        map: "Lava Run".into(),
+        seats: vec![
+            Seat {
+                side: Side::Arm,
+                team: 1,
+                color: 0,
+                ai: false,
+            },
+            Seat {
+                side: Side::Core,
+                team: 2,
+                color: 1,
+                ai: true,
+            },
+        ],
+        commander_death: false,
+        name: "host".into(),
+        net_out,
+    }
+}
+
+fn guest(net_out: PathBuf) -> GuestLaunch {
+    GuestLaunch {
+        btm: me(),
+        game_dir: "/games/ta".into(),
+        port: 41000,
+        slot: 1,
+        name: "guest".into(),
+        net_out,
+        invite: " BTM-AAAA-BBBB \n".into(),
+    }
+}
+
+fn argv(out: &Path) -> Vec<String> {
+    std::fs::read_to_string(out.join("argv.txt"))
+        .unwrap()
+        .split('\n')
+        .map(str::to_string)
+        .collect()
+}
+
+fn a_host_gets_its_arguments_and_the_secret() {
+    let out = scratch("host").join("run");
+    let h = host(out.clone());
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("fake-exit"), "3").unwrap();
+    std::fs::write(
+        out.join("fake-lockstep"),
+        "the connection to the host was lost at tick 812\n",
+    )
+    .unwrap();
+    let mut r = h.spawn().unwrap();
+    let e = r.wait().unwrap();
+    assert_eq!(e.outcome, Outcome::ConnectionLost);
+    assert_eq!(e.code, Some(3));
+    assert_eq!(
+        e.lockstep.as_deref(),
+        Some("the connection to the host was lost at tick 812\n")
+    );
+    let want: Vec<String> = h
+        .args()
+        .unwrap()
+        .into_iter()
+        .map(|a| a.into_string().unwrap())
+        .collect();
+    assert_eq!(argv(&out), want);
+    assert_eq!(
+        std::fs::read_to_string(out.join("stdin.txt")).unwrap(),
+        "deadbeef01\n"
+    );
+    // asked again, the same answer
+    assert_eq!(r.try_wait().unwrap(), Some(e.clone()));
+    assert_eq!(r.kill().unwrap(), e);
+}
+
+fn the_host_keeps_btms_stdin_open_until_it_is_killed() {
+    let out = scratch("host-open");
+    std::fs::write(out.join("fake-wait-stdin"), "").unwrap();
+    let mut r = host(out.clone()).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(r.try_wait().unwrap(), None);
+    assert_eq!(
+        std::fs::read_to_string(out.join("stdin.txt")).unwrap(),
+        "deadbeef01\n"
+    );
+    let e = r.kill().unwrap();
+    assert_eq!(e.outcome, Outcome::Stopped);
+    assert_eq!(e.lockstep, None);
+}
+
+fn a_guest_gets_the_code_and_then_the_end_of_stdin() {
+    let out = scratch("guest");
+    std::fs::write(out.join("fake-wait-stdin"), "").unwrap();
+    std::fs::write(out.join("fake-exit"), "2").unwrap();
+    let g = guest(out.clone());
+    let mut r = g.spawn().unwrap();
+    let e = r.wait().unwrap();
+    assert_eq!((e.outcome, e.code), (Outcome::NeverStarted, Some(2)));
+    assert_eq!(
+        std::fs::read_to_string(out.join("stdin.txt")).unwrap(),
+        "BTM-AAAA-BBBB\n"
+    );
+    let want: Vec<String> = g
+        .args()
+        .unwrap()
+        .into_iter()
+        .map(|a| a.into_string().unwrap())
+        .collect();
+    assert_eq!(argv(&out), want);
+    for (code, o) in [
+        (0, Outcome::Finished),
+        (1, Outcome::Error),
+        (4, Outcome::Desync),
+        (7, Outcome::Other(7)),
+    ] {
+        std::fs::write(out.join("fake-exit"), code.to_string()).unwrap();
+        assert_eq!(g.spawn().unwrap().wait().unwrap().outcome, o);
+    }
+}
+
+fn an_old_lockstep_file_is_not_shown() {
+    let out = scratch("stale");
+    std::fs::write(out.join(LOCKSTEP_FILE), "an earlier match\n").unwrap();
+    let e = guest(out).spawn().unwrap().wait().unwrap();
+    assert_eq!((e.outcome, e.lockstep), (Outcome::Finished, None));
+}
+
+fn the_version_is_read_from_btm() {
+    let v = btm_version(&me()).unwrap();
+    assert_eq!(
+        (
+            v.version.as_str(),
+            v.commit.as_str(),
+            v.dirty,
+            v.build.as_str(),
+            v.join
+        ),
+        ("0.1.0", "39c157258569", true, DIGEST, 3)
+    );
+    assert!(matches!(
+        btm_version(Path::new("/nonexistent/btm-playtest")),
+        Err(Error::Io(_))
+    ));
+    let mut h = host(scratch("missing"));
+    h.btm = "/nonexistent/btm-playtest".into();
+    assert!(matches!(h.spawn(), Err(Error::Io(_))));
+}

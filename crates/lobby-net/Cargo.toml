@@ -6,3 +6,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+btm-net = { git = "https://github.com/ozgb/btm", rev = "39c157258569fe5b974dd5556291ba57b320582a" }
+getrandom = "0.4"
+log = "0.4"
+
+[[test]]
+name = "launch"
+# the test binary is also the fake btm it starts
+harness = false
