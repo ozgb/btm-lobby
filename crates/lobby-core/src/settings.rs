@@ -1,0 +1,215 @@
+//! The config directory and `settings.toml` (DESIGN section 1).
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, Result};
+
+/// Replaces the config directory, so two lobbies can run on one machine.
+pub const CONFIG_DIR_ENV: &str = "BTM_LOBBY_CONFIG_DIR";
+/// Comma-separated relay URLs that replace `Settings::relays`.
+pub const RELAYS_ENV: &str = "BTM_LOBBY_RELAYS";
+pub const SETTINGS_FILE: &str = "settings.toml";
+pub const RUNS_DIR: &str = "runs";
+/// The longest name btm shows, in characters.
+pub const NAME_MAX: usize = 12;
+
+/// Relays a new install starts with; players can change them in `settings.toml`.
+pub const DEFAULT_RELAYS: &[&str] = &[
+    "wss://relay.damus.io",
+    "wss://nos.lol",
+    "wss://relay.primal.net",
+];
+
+/// The lobby's config directory: `BTM_LOBBY_CONFIG_DIR`, else `<platform config dir>/btm-lobby`.
+pub fn config_dir() -> Result<PathBuf> {
+    match std::env::var_os(CONFIG_DIR_ENV) {
+        Some(dir) if !dir.is_empty() => Ok(PathBuf::from(dir)),
+        _ => dirs::config_dir()
+            .map(|d| d.join("btm-lobby"))
+            .ok_or(Error::NoConfigDir),
+    }
+}
+
+/// The `--net-out` directory of one match.
+pub fn run_dir(config_dir: &Path, game: &str) -> PathBuf {
+    config_dir.join(RUNS_DIR).join(game)
+}
+
+/// The contents of `settings.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Shown in btm; at most [`NAME_MAX`] characters.
+    pub name: String,
+    /// Path of `btm-playtest`.
+    pub btm: Option<PathBuf>,
+    pub game_dir: Option<PathBuf>,
+    pub relays: Vec<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            btm: None,
+            game_dir: None,
+            relays: DEFAULT_RELAYS.iter().map(|r| r.to_string()).collect(),
+        }
+    }
+}
+
+impl Settings {
+    /// Reads `settings.toml` from `dir`; defaults when the file doesn't exist.
+    pub fn load(dir: &Path) -> Result<Self> {
+        let path = dir.join(SETTINGS_FILE);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(Error::io(path, e)),
+        };
+        toml::from_str(&text).map_err(|e| Error::Config {
+            path,
+            message: e.to_string(),
+        })
+    }
+
+    /// Writes `settings.toml` into `dir`, creating the directory.
+    pub fn save(&self, dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+        let path = dir.join(SETTINGS_FILE);
+        let text = toml::to_string_pretty(self).map_err(|e| Error::Config {
+            path: path.clone(),
+            message: e.to_string(),
+        })?;
+        let tmp = dir.join(format!("{SETTINGS_FILE}.tmp"));
+        std::fs::write(&tmp, text).map_err(|e| Error::io(&tmp, e))?;
+        std::fs::rename(&tmp, &path).map_err(|e| Error::io(path, e))
+    }
+
+    /// Whether first-run setup is done: a name, btm and a game directory.
+    pub fn is_complete(&self) -> bool {
+        !self.name.trim().is_empty() && self.btm.is_some() && self.game_dir.is_some()
+    }
+
+    /// Sets the name, trimmed and cut to [`NAME_MAX`] characters.
+    pub fn set_name(&mut self, name: &str) {
+        self.name = clean_name(name);
+    }
+
+    /// The relays to use: `BTM_LOBBY_RELAYS` when set, else `relays`; each checked.
+    pub fn effective_relays(&self) -> Result<Vec<String>> {
+        let from_env = std::env::var(RELAYS_ENV)
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let relays: Vec<String> = match from_env {
+            Some(list) => list.split(',').map(|r| r.trim().to_string()).collect(),
+            None => self.relays.clone(),
+        };
+        let relays: Vec<String> = relays.into_iter().filter(|r| !r.is_empty()).collect();
+        for relay in &relays {
+            check_relay_url(relay)?;
+        }
+        if relays.is_empty() {
+            return Err(Error::NoRelays);
+        }
+        Ok(relays)
+    }
+}
+
+/// A name trimmed and cut to [`NAME_MAX`] characters.
+pub fn clean_name(name: &str) -> String {
+    name.trim()
+        .chars()
+        .take(NAME_MAX)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+pub(crate) fn check_relay_url(url: &str) -> Result<()> {
+    let ok = (url.starts_with("ws://") || url.starts_with("wss://"))
+        && nostr::prelude::RelayUrl::parse(url).is_ok();
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::RelayUrl(url.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_file_gives_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Settings::load(dir.path()).unwrap();
+        assert_eq!(s, Settings::default());
+        assert!(!s.relays.is_empty());
+        assert!(!s.is_complete());
+    }
+
+    #[test]
+    fn save_and_load_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("nested");
+        let mut s = Settings::default();
+        s.set_name("  Commander Longname  ");
+        s.btm = Some("/opt/btm/btm-playtest".into());
+        s.game_dir = Some("/games/ta".into());
+        s.relays = vec!["ws://127.0.0.1:7777".into()];
+        s.save(&sub).unwrap();
+        let loaded = Settings::load(&sub).unwrap();
+        assert_eq!(loaded, s);
+        assert_eq!(loaded.name, "Commander Lo");
+        assert!(loaded.is_complete());
+    }
+
+    #[test]
+    fn partial_file_fills_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(SETTINGS_FILE), "name = \"x\"\n").unwrap();
+        let s = Settings::load(dir.path()).unwrap();
+        assert_eq!(s.name, "x");
+        assert_eq!(s.relays, Settings::default().relays);
+    }
+
+    #[test]
+    fn bad_toml_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(SETTINGS_FILE), "name = [").unwrap();
+        assert!(matches!(
+            Settings::load(dir.path()),
+            Err(Error::Config { .. })
+        ));
+    }
+
+    #[test]
+    fn relay_urls_are_checked() {
+        assert!(check_relay_url("wss://relay.damus.io").is_ok());
+        assert!(check_relay_url("ws://127.0.0.1:7777").is_ok());
+        assert!(check_relay_url("https://relay.damus.io").is_err());
+        assert!(check_relay_url("relay.damus.io").is_err());
+        let s = Settings {
+            relays: vec!["http://x".into()],
+            ..Settings::default()
+        };
+        if std::env::var_os(RELAYS_ENV).is_none() {
+            assert!(s.effective_relays().is_err());
+            let empty = Settings {
+                relays: vec![],
+                ..Settings::default()
+            };
+            assert!(matches!(empty.effective_relays(), Err(Error::NoRelays)));
+        }
+    }
+
+    #[test]
+    fn names_are_cut_by_characters() {
+        assert_eq!(clean_name("ÄÖÜäöüßéèêëç-extra"), "ÄÖÜäöüßéèêëç");
+        assert_eq!(clean_name("  bob  "), "bob");
+        assert_eq!(clean_name("abcdefghijk lmn"), "abcdefghijk");
+    }
+}
