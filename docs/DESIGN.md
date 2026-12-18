@@ -1,0 +1,117 @@
+# btm-lobby design
+
+The decisions are in [#1](https://github.com/ozgb/btm-lobby/issues/1). This file is the contract between the crates, and between the lobby and btm ([ozgb/btm#237](https://github.com/ozgb/btm/issues/237)). Change it in the same commit as the code that changes it.
+
+MVP: internet play, friends, room chat. Not in the MVP: mods, logging in with an existing Nostr account, skill matchmaking, a UDP relay.
+
+## 1. Files
+
+- Config directory: `dirs::config_dir()/btm-lobby` (`~/.config/btm-lobby` on Linux). `BTM_LOBBY_CONFIG_DIR` replaces it, so two lobbies can run on one machine for tests.
+- `identity.nsec`: the player's Nostr secret key, bech32 `nsec1…`, one line. Made on first run; mode 0600 on Unix. Never logged.
+- `settings.toml`: `name` (shown in btm, at most 12 characters), `btm` (path of `btm-playtest`), `game_dir`, `relays` (list of `ws://` or `wss://` URLs). `BTM_LOBBY_RELAYS` (comma-separated) replaces `relays`.
+- `runs/<game id>/`: the `--net-out` directory of each match.
+
+## 2. Nostr protocol (lobby-core)
+
+Constants live in `lobby_core::protocol`. All JSON has `"v": 1`; an unknown `v` or `type` is ignored.
+
+### 2.1 Game listing: kind 30777 (addressable), signed by the host
+
+- Tags: `["d", <game id: 16 random hex>]`, `["t", "btm-lobby"]`, `["expiration", <now + 120 s>]` (NIP-40).
+- Content: `{"v":1, "title", "map", "commander_death": 0|1, "build": <btm build digest hex>, "seats": [{"slot", "kind": "open"|"human"|"ai", "name"?, "pubkey"?, "side": "ARM"|"CORE", "color": 0-9, "team": 0-4}], "state": "open"|"started"|"closed"}`.
+- **No IP address or port, ever.**
+- Republished every 30 s while open, and once on every change. Closing publishes `"state": "closed"` with a short expiration.
+
+### 2.2 Private messages: NIP-59 gift wrap, rumor kind 7790
+
+Every message between lobbies is a rumor of kind 7790 (not 14, so room traffic stays out of other clients' DM inboxes), sealed (kind 13) and gift-wrapped (kind 1059) to each recipient with NIP-44, with `["expiration", <now + 1 h>]` on the wrap. Content is one JSON object with `"v":1`, `"type"` and `"game"` (the game id):
+
+| type | from | fields | meaning |
+| --- | --- | --- | --- |
+| `join` | guest | `name`, `build`, `addr` ("ip:port", the guest's outside UDP address) | ask for a seat |
+| `accept` | host | `slot`, `invite` (btm invite code) | seat given |
+| `refuse` | host | `reason` | not let in (full, started, other build, kicked) |
+| `room` | host | `seats` (as in 2.1), `map`, `commander_death` | the room changed; sent to every seated guest |
+| `seat` | guest | `side`?, `color`?, `team`? | change my own seat |
+| `addr` | guest | `addr` | my outside address changed |
+| `leave` | guest | | I left |
+| `kick` | host | | you were removed |
+| `chat` | anyone | `text` (at most 500 chars) | room chat; the host relays a guest's chat to the other guests (`from` field: the original pubkey) |
+| `launch` | host | | start btm now (2.4) |
+| `closed` | host | | the host closed the room |
+
+A message from a pubkey that isn't the host (for guests) or a seated or joining guest (for the host) is dropped.
+
+### 2.3 Profiles and friends
+
+Names and pictures: kind 0. Friends: the follow list, kind 3 (NIP-02). The games list shows friends' games first.
+
+### 2.4 Room and launch
+
+The host's room is a pure state machine (`lobby_core::room`): seats, joins, seat changes, kicks, start checks (at least two seats taken; not everyone on one team), and the `LaunchPlan` it produces for lobby-net. Start sequence:
+
+1. Host lobby: punches from its port to every guest's `addr` (lobby-net), releases the port, starts btm as host (3), then sends `launch` to every guest.
+2. Guest lobby, on `launch`: releases its port and starts btm as guest (3).
+3. Each lobby waits for btm to exit and shows the outcome (exit code, 3.3). A guest whose btm fails to join tells the host with `leave`.
+
+## 3. btm launch contract (ozgb/btm#237)
+
+btm only takes input. The lobby has done STUN, port mapping and the punch, and built the invite code; btm returns an exit code.
+
+### 3.1 Host
+
+```
+btm-playtest --game DIR --host --port P --advertise IP --no-stun --secret - \
+    --map NAME --players N --sides ARM,CORE,... --teams 1,2,... --colors 0,1,... [--ai 2,3] \
+    --commander-death 0|1 --auto-start --name NAME --net-out DIR
+```
+
+- `--secret -`: the first line of stdin is the session secret, 10 hex digits.
+- `--players N`: every seat, people and computers (2 to 10). Slot 0 is the host.
+- `--sides`, `--teams` (0 = no team, 1 to 4), `--colors` (0 to 9, all different): one value per slot, in slot order.
+- `--ai`: the slots of computer players. `--auto-start` begins the match when every seat that isn't a computer has a person.
+
+### 3.2 Guest
+
+```
+btm-playtest --game DIR --join --port Q --no-stun --slot S --name NAME --net-out DIR
+```
+
+The invite code is the first line of stdin (`--join` with no value reads it). `--no-stun`: no reply code is made; the lobby has done the punch.
+
+### 3.3 Exit codes
+
+| code | meaning |
+| --- | --- |
+| 0 | the match ended normally (decided, or a player or the host left) |
+| 1 | an error before or outside a match (arguments, game directory, …) |
+| 2 | the match never started: the join was refused or got no answer, or the players never all arrived |
+| 3 | the connection was lost during the match |
+| 4 | desync |
+
+`<net-out>/lockstep.txt` holds a line saying why; the lobby may show it as it is but doesn't parse it.
+
+### 3.4 Version
+
+`btm-playtest --version` prints exactly these lines and exits 0:
+
+```
+btm-playtest <crate version>
+commit <short hash>[+dirty]
+build <build digest, 64 hex>
+join <join protocol number>
+```
+
+The lobby compares `build` between host and guests (the listing's `build`, the `join` message's `build`) and warns on a difference.
+
+## 4. Network setup (lobby-net)
+
+- Built on `btm-net` (git dependency on ozgb/btm, `net/`) for the STUN, NAT-PMP/UPnP and invite code formats. Socket code may be ported from btm's `netplay/src` (MIT, same project).
+- `Endpoint`: binds a UDP port and keeps it while the player is in a room. `discover()` asks STUN servers (default `stun.l.google.com:19302`, `stun.cloudflare.com:3478`) and, on the host, the router (NAT-PMP, then UPnP) → `Outside { addr, symmetric, forwarded }`. Re-asks STUN every 5 s to keep the router's mapping alive. `punch(targets, duration)` sends small datagrams from the port. `release()` closes the socket and returns the port and any `PortMapping` handle, which keeps renewing the router's lease until dropped (the lobby keeps it until btm exits).
+- Loopback mode (`BTM_LOBBY_NET=loopback`): no STUN, no router; the outside address is `127.0.0.1:<port>`, so two lobbies and two btms can play on one machine.
+- Invite: `btm_net::invite::Invite` with the host's outside address, a random 5-byte secret, and the `symmetric` and `forwarded` bits.
+- Launch: builders for 3.1 and 3.2 that write the secret or the code to stdin, a `wait` that maps the exit code to an `Outcome` (3.3), and `btm_version(path)` (3.4).
+
+## 5. The app (btm-lobby)
+
+Dioxus desktop. Screens: first run (name, btm path, game directory), games (friends' first, then others; host a game), room (seats, map, options, chat, start), match running, outcome. Friends: follow and unfollow by npub; show names and pictures from profiles.

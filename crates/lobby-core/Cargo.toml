@@ -1,0 +1,8 @@
+[package]
+name = "lobby-core"
+description = "Identity, settings, the Nostr protocol and the room of btm-lobby"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

@@ -1,0 +1,8 @@
+[package]
+name = "btm-lobby"
+description = "The lobby program for btm: internet play, friends and chat over Nostr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

@@ -1,0 +1,8 @@
+[package]
+name = "lobby-net"
+description = "STUN, port mapping, the hole punch, the invite code and launching btm, for btm-lobby"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
