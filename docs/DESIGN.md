@@ -18,20 +18,20 @@ Constants live in `lobby_core::protocol`. All JSON has `"v": 1`; an unknown `v` 
 ### 2.1 Game listing: kind 30777 (addressable), signed by the host
 
 - Tags: `["d", <game id: 16 random hex>]`, `["t", "btm-lobby"]`, `["expiration", <now + 120 s>]` (NIP-40).
-- Content: `{"v":1, "title", "map", "commander_death": 0|1, "build": <btm build digest hex>, "seats": [{"slot", "kind": "open"|"human"|"ai", "name"?, "pubkey"?, "side": "ARM"|"CORE", "color": 0-9, "team": 0-4}], "state": "open"|"started"|"closed"}`.
+- Content: `{"v":1, "title", "map", "commander_death": 0|1, "build": <btm build digest hex>, "seats": [{"slot", "kind": "open"|"human"|"ai", "name"?, "pubkey"? (hex), "side": "ARM"|"CORE", "color": 0-9, "team": 0-4}], "state": "open"|"started"|"closed"}`.
 - **No IP address or port, ever.**
 - Republished every 30 s while open, and once on every change. Closing publishes `"state": "closed"` with a short expiration.
 
 ### 2.2 Private messages: NIP-59 gift wrap, rumor kind 7790
 
-Every message between lobbies is a rumor of kind 7790 (not 14, so room traffic stays out of other clients' DM inboxes), sealed (kind 13) and gift-wrapped (kind 1059) to each recipient with NIP-44, with `["expiration", <now + 1 h>]` on the wrap. Content is one JSON object with `"v":1`, `"type"` and `"game"` (the game id):
+Every message between lobbies is a rumor of kind 7790 (not 14, so room traffic stays out of other clients' DM inboxes), sealed (kind 13) and gift-wrapped (kind 1059) to each recipient with NIP-44, with `["expiration", <now + 1 h>]` on the wrap (from the real send time, not the backdated `created_at`). Lobbies answer NIP-42 AUTH, since relays such as strfry serve kind 1059 only to its authenticated recipient. Content is one JSON object with `"v":1`, `"type"` and `"game"` (the game id):
 
 | type | from | fields | meaning |
 | --- | --- | --- | --- |
 | `join` | guest | `name`, `build`, `addr` ("ip:port", the guest's outside UDP address) | ask for a seat |
 | `accept` | host | `slot`, `invite` (btm invite code) | seat given |
-| `refuse` | host | `reason` | not let in (full, started, other build, kicked) |
-| `room` | host | `seats` (as in 2.1), `map`, `commander_death` | the room changed; sent to every seated guest |
+| `refuse` | host | `reason`: `full`, `started`, `build` or `kicked` | not let in |
+| `room` | host | `seats` (as in 2.1), `map`, `commander_death`, `seq` | the room changed; sent to every seated guest. `seq` counts up per room; a guest ignores a `room` whose `seq` isn't above the last |
 | `seat` | guest | `side`?, `color`?, `team`? | change my own seat |
 | `addr` | guest | `addr` | my outside address changed |
 | `leave` | guest | | I left |
@@ -48,7 +48,7 @@ Names and pictures: kind 0. Friends: the follow list, kind 3 (NIP-02). The games
 
 ### 2.4 Room and launch
 
-The host's room is a pure state machine (`lobby_core::room`): seats, joins, seat changes, kicks, start checks (at least two seats taken; not everyone on one team), and the `LaunchPlan` it produces for lobby-net. Start sequence:
+The host's room is a pure state machine (`lobby_core::room`): seats, joins, seat changes, kicks, start checks (at least two seats taken; not everyone on one team), and the `LaunchPlan` it produces for lobby-net (map, commander_death, and per btm slot: kind host/guest/ai, name, pubkey, the guest's `addr`, side, color, team). On start the host drops open seats, numbers the rest from 0 and sends a last `room`; a guest's btm `--slot` is its seat's `slot` in that `room`. Start sequence:
 
 1. Host lobby: punches from its port to every guest's `addr` (lobby-net), releases the port, starts btm as host (3), then sends `launch` to every guest.
 2. Guest lobby, on `launch`: releases its port and starts btm as guest (3).

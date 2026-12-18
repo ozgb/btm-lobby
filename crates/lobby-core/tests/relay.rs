@@ -1,0 +1,349 @@
+//! Against a real relay: set BTM_LOBBY_TEST_RELAY=ws://127.0.0.1:7777 (dev/relay.sh start).
+
+use std::collections::HashSet;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use futures::{Stream, StreamExt};
+use lobby_core::client::Updates;
+use lobby_core::protocol::{
+    Body, Incoming, ListingBoard, ListingState, Message, RefuseReason, new_game_id,
+};
+use lobby_core::room::{GuestEvent, GuestStatus, GuestView, Room, RoomSetup};
+use lobby_core::{Identity, LobbyClient, Settings, settings};
+
+const WAIT: Duration = Duration::from_secs(10);
+static ENV: Mutex<()> = Mutex::new(());
+
+fn relay() -> Option<String> {
+    let relay = std::env::var("BTM_LOBBY_TEST_RELAY")
+        .ok()
+        .filter(|r| !r.is_empty());
+    if relay.is_none() {
+        eprintln!("skipped: set BTM_LOBBY_TEST_RELAY=ws://127.0.0.1:7777 to run relay tests");
+    }
+    relay
+}
+
+/// A player with its own config directory, found through BTM_LOBBY_CONFIG_DIR.
+struct Player {
+    _dir: tempfile::TempDir,
+    identity: Identity,
+    client: LobbyClient,
+}
+
+async fn player(relay: &str) -> Player {
+    let dir = tempfile::tempdir().unwrap();
+    let (identity, relays) = {
+        let _env = ENV.lock().unwrap();
+        // SAFETY: every env change in this test binary happens under ENV.
+        unsafe {
+            std::env::set_var(settings::CONFIG_DIR_ENV, dir.path());
+            std::env::set_var(settings::RELAYS_ENV, relay);
+        }
+        let config = settings::config_dir().unwrap();
+        assert_eq!(config, dir.path());
+        let identity = Identity::load_or_create(&config).unwrap();
+        let relays = Settings::load(&config).unwrap().effective_relays().unwrap();
+        (identity, relays)
+    };
+    assert_eq!(relays, vec![relay.to_string()]);
+    assert!(dir.path().join("identity.nsec").exists());
+    let client = LobbyClient::connect(&identity, &relays).await.unwrap();
+    Player {
+        _dir: dir,
+        identity,
+        client,
+    }
+}
+
+async fn next_where<T, S, F>(stream: &mut S, mut pred: F) -> T
+where
+    S: Stream<Item = T> + Unpin,
+    F: FnMut(&T) -> bool,
+{
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let item = stream.next().await.expect("stream ended");
+            if pred(&item) {
+                return item;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting on the relay")
+}
+
+#[tokio::test]
+async fn listing_published_by_one_is_seen_by_the_other() {
+    let Some(relay) = relay() else { return };
+    let host = player(&relay).await;
+    let guest = player(&relay).await;
+    let game = new_game_id();
+    let room = Room::new(
+        host.identity.public_key(),
+        "host",
+        RoomSetup {
+            game: game.clone(),
+            title: "integration".into(),
+            map: "Lava Run".into(),
+            commander_death: true,
+            build: "b".into(),
+            seats: 4,
+            invite: "INVITE".into(),
+        },
+    )
+    .unwrap();
+
+    let mut listings = guest.client.listings();
+    let hosted = host
+        .client
+        .host_listing(&game, room.listing())
+        .await
+        .unwrap();
+    let seen = next_where(&mut listings, |l| l.game == game).await;
+    assert_eq!(seen.host, host.identity.public_key());
+    assert_eq!(seen.content, room.listing());
+    assert_eq!(seen.open_seats(), 3);
+
+    let mut changed = room.listing();
+    changed.title = "renamed".into();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    hosted.update(changed).await.unwrap();
+    let seen = next_where(&mut listings, |l| {
+        l.game == game && l.content.title == "renamed"
+    })
+    .await;
+    let mut board = ListingBoard::new();
+    board.apply(seen);
+
+    // A second, later stream still gets the stored listing.
+    let mut again = guest.client.listings();
+    let stored = next_where(&mut again, |l| l.game == game).await;
+    assert_eq!(stored.content.title, "renamed");
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    hosted.close().await.unwrap();
+    let closed = next_where(&mut listings, |l| {
+        l.game == game && l.content.state == ListingState::Closed
+    })
+    .await;
+    board.apply(closed);
+    assert!(board.games(0, &HashSet::new()).is_empty());
+}
+
+#[tokio::test]
+async fn join_accept_and_chat_as_gift_wraps_unreadable_by_a_third_key() {
+    let Some(relay) = relay() else { return };
+    let host = player(&relay).await;
+    let guest = player(&relay).await;
+    let eve = player(&relay).await;
+    let hk = host.identity.public_key();
+    let gk = guest.identity.public_key();
+    let game = new_game_id();
+    let mut room = Room::new(
+        hk,
+        "host",
+        RoomSetup {
+            game: game.clone(),
+            title: "t".into(),
+            map: "Lava Run".into(),
+            commander_death: false,
+            build: "b".into(),
+            seats: 2,
+            invite: "INVITE-CODE".into(),
+        },
+    )
+    .unwrap();
+    let mut view = GuestView::new(game.clone(), hk, gk);
+
+    let mut host_in: Updates<Incoming> = host.client.messages();
+    let mut guest_in = guest.client.messages();
+    let mut eve_in = eve.client.messages();
+
+    guest
+        .client
+        .send(&view.join("guest", "b", "203.0.113.7:4000"))
+        .await
+        .unwrap();
+    let join = next_where(&mut host_in, |m| m.message.game == game).await;
+    assert_eq!(join.sender, gk);
+    assert!(matches!(join.message.body, Body::Join { .. }));
+    let replies = room.handle(join.sender, &join.message);
+    host.client.send_all(replies).await.unwrap();
+
+    let mut events = Vec::new();
+    while view.status() == GuestStatus::Joining || view.seats().is_empty() {
+        let m = next_where(&mut guest_in, |m| m.message.game == game).await;
+        assert_eq!(m.sender, hk);
+        events.extend(view.handle(m.sender, &m.message));
+    }
+    assert!(events.contains(&GuestEvent::Accepted { slot: 1 }));
+    assert_eq!(view.invite(), Some("INVITE-CODE"));
+    assert_eq!(room.guest(&gk).unwrap().addr, "203.0.113.7:4000");
+
+    guest
+        .client
+        .send(&view.say("hello host").unwrap())
+        .await
+        .unwrap();
+    let line = next_where(&mut host_in, |m| {
+        matches!(&m.message.body, Body::Chat { .. })
+    })
+    .await;
+    assert_eq!(line.sender, gk);
+    room.handle(line.sender, &line.message);
+    assert_eq!(room.chat().last().unwrap().text, "hello host");
+
+    host.client.send_all(room.say("hello guest")).await.unwrap();
+    let line = next_where(&mut guest_in, |m| {
+        matches!(&m.message.body, Body::Chat { .. })
+    })
+    .await;
+    let event = view.handle(line.sender, &line.message);
+    assert!(
+        matches!(event, Some(GuestEvent::Chat(ref l)) if l.text == "hello guest" && l.from == hk)
+    );
+
+    // A late joiner is refused, end to end.
+    let late = Message::new(
+        game.clone(),
+        Body::Join {
+            name: "eve".into(),
+            build: "b".into(),
+            addr: "x:1".into(),
+        },
+    );
+    eve.client.send_to(&[hk], &late).await.unwrap();
+    let ask = next_where(&mut host_in, |m| m.sender == eve.identity.public_key()).await;
+    host.client
+        .send_all(room.handle(ask.sender, &ask.message))
+        .await
+        .unwrap();
+    let answer = next_where(&mut eve_in, |m| m.message.game == game).await;
+    assert_eq!(
+        answer.message.body,
+        Body::Refuse {
+            reason: RefuseReason::Full
+        }
+    );
+
+    // Eve sees only what was sent to her, and can't open the wraps sent to the others.
+    let quiet = tokio::time::timeout(Duration::from_secs(2), eve_in.next()).await;
+    assert!(quiet.is_err(), "eve got {quiet:?}");
+    let mut wraps = fetch_wraps(&relay, host.identity.keys()).await;
+    wraps.extend(fetch_wraps(&relay, guest.identity.keys()).await);
+    assert!(wraps.len() >= 4, "only {} wraps", wraps.len());
+    for wrap in &wraps {
+        assert!(Incoming::unwrap(eve.identity.keys(), wrap).is_err());
+        assert!(!wrap.content.contains("hello"));
+    }
+}
+
+/// The wraps a recipient can fetch, authenticated as that recipient.
+async fn fetch_wraps(
+    relay: &str,
+    recipient: &nostr_sdk::prelude::Keys,
+) -> Vec<nostr_sdk::prelude::Event> {
+    use nostr_sdk::prelude::*;
+    let client = Client::builder()
+        .authenticator(SignerAuthenticator::new(recipient.clone()))
+        .build();
+    client.add_relay(relay).await.unwrap();
+    client.connect().and_wait(Duration::from_secs(5)).await;
+    let filter = Filter::new()
+        .kind(Kind::GiftWrap)
+        .pubkey(recipient.public_key());
+    // The first REQ may only trigger NIP-42 AUTH and be closed.
+    let _ = client
+        .fetch_events(filter.clone())
+        .timeout(Duration::from_secs(2))
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let events = client
+        .fetch_events(filter)
+        .timeout(Duration::from_secs(5))
+        .await
+        .unwrap();
+    client.shutdown().await;
+    events.into_iter().collect()
+}
+
+#[tokio::test]
+async fn profiles_and_follows() {
+    let Some(relay) = relay() else { return };
+    let a = player(&relay).await;
+    let b = player(&relay).await;
+    let bk = b.identity.public_key();
+
+    b.client
+        .set_profile("bobby", Some("https://example.com/b.png"))
+        .await
+        .unwrap();
+    let profiles = a.client.profiles(&[bk]).await.unwrap();
+    let p = &profiles[&bk];
+    assert_eq!(p.name.as_deref(), Some("bobby"));
+    assert_eq!(p.picture.as_deref(), Some("https://example.com/b.png"));
+
+    assert!(a.client.follows().await.unwrap().is_empty());
+    let npub = b.identity.npub();
+    a.client
+        .follow(lobby_core::identity::parse_public_key(&npub).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(a.client.follows().await.unwrap(), vec![bk]);
+    a.client.follow(bk).await.unwrap();
+    assert_eq!(a.client.follows().await.unwrap(), vec![bk]);
+
+    // A fresh client on the same key reads the list back from the relay.
+    let again = LobbyClient::connect(&a.identity, std::slice::from_ref(&relay))
+        .await
+        .unwrap();
+    assert_eq!(again.follows().await.unwrap(), vec![bk]);
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    a.client.unfollow(bk).await.unwrap();
+    assert!(a.client.follows().await.unwrap().is_empty());
+    let relays = a.client.relays().await;
+    assert_eq!(relays.len(), 1);
+    assert!(relays[0].connected);
+}
+
+#[allow(dead_code)]
+fn futures_and_streams_are_send_and_static(client: LobbyClient, identity: Identity) {
+    fn check<T: Send + 'static>(_: T) {}
+    fn check_stream<T: Stream + Send + Unpin + 'static>(_: T) {}
+    let c = client.clone();
+    check(async move { LobbyClient::connect(&identity, &[]).await });
+    check(async move { c.follows().await });
+    let c = client.clone();
+    check(async move { c.profiles(&[]).await });
+    let c = client.clone();
+    check(async move {
+        let hosted = c
+            .host_listing(
+                "g",
+                Room::new(
+                    c.public_key(),
+                    "h",
+                    RoomSetup {
+                        game: "g".into(),
+                        title: String::new(),
+                        map: String::new(),
+                        commander_death: false,
+                        build: String::new(),
+                        seats: 2,
+                        invite: String::new(),
+                    },
+                )
+                .unwrap()
+                .listing(),
+            )
+            .await?;
+        hosted.close().await
+    });
+    let c = client.clone();
+    check(async move { c.send_all(Vec::new()).await });
+    check_stream(client.listings());
+    check_stream(client.messages());
+}
