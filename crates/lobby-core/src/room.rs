@@ -21,6 +21,8 @@ pub const CHAT_LOG_MAX: usize = 200;
 pub const SENDER_BURST: u32 = 10;
 /// Keys the room keeps a bucket for before it forgets those whose buckets are full.
 const SENDERS_MAX: usize = 256;
+/// Join requests a room keeps; past this the oldest goes, unanswered.
+pub const REQUESTS_MAX: usize = 20;
 const DEFAULT_NAME: &str = "Player";
 const AI_NAME: &str = "AI";
 
@@ -65,6 +67,10 @@ pub enum RoomError {
     BadTeam,
     #[error("no such guest")]
     NoSuchGuest,
+    #[error("no such request")]
+    NoSuchRequest,
+    #[error("no seat is open")]
+    Full,
     #[error("the room has already started or closed")]
     NotOpen,
     #[error("the room hasn't started")]
@@ -75,6 +81,8 @@ pub enum RoomError {
     OneTeam,
     #[error("two seats have the same colour")]
     SameColor,
+    #[error("waiting for a guest's network address")]
+    NoAddress,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,8 +99,34 @@ pub struct Guest {
     pub name: String,
     /// The guest's btm version label.
     pub btm: String,
-    /// Outside UDP address, `ip:port`.
-    pub addr: String,
+    /// Outside UDP address, `ip:port`, from the guest's first usable `addr` after its `accept`.
+    pub addr: Option<String>,
+}
+
+/// Who the room seats on `join` without asking the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Admit {
+    Everyone,
+    /// Only these keys; a `join` from any other goes on the request list.
+    Keys(HashSet<PublicKey>),
+}
+
+impl Admit {
+    fn lets_in(&self, pubkey: &PublicKey) -> bool {
+        match self {
+            Admit::Everyone => true,
+            Admit::Keys(keys) => keys.contains(pubkey),
+        }
+    }
+}
+
+/// A `join` waiting for the host to accept or decline it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub pubkey: PublicKey,
+    pub name: String,
+    /// The requester's btm version label.
+    pub btm: String,
 }
 
 /// How a room starts.
@@ -108,6 +142,7 @@ pub struct RoomSetup {
     pub seats: usize,
     /// The btm invite code guests get in `accept`.
     pub invite: String,
+    pub admit: Admit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -172,7 +207,10 @@ pub struct Room {
     invite: String,
     seats: Vec<Seat>,
     guests: HashMap<PublicKey, Guest>,
-    kicked: HashSet<PublicKey>,
+    /// Kicked and declined keys, with the reason a later `join` is refused.
+    kicked: HashMap<PublicKey, RefuseReason>,
+    admit: Admit,
+    requests: VecDeque<Request>,
     state: RoomState,
     seq: u64,
     chat: VecDeque<ChatLine>,
@@ -216,7 +254,9 @@ impl Room {
             invite: setup.invite,
             seats,
             guests: HashMap::new(),
-            kicked: HashSet::new(),
+            kicked: HashMap::new(),
+            admit: setup.admit,
+            requests: VecDeque::new(),
             state: RoomState::Open,
             seq: 0,
             chat: VecDeque::new(),
@@ -268,8 +308,36 @@ impl Room {
             .collect()
     }
 
+    /// Kicked or declined.
     pub fn is_kicked(&self, pubkey: &PublicKey) -> bool {
-        self.kicked.contains(pubkey)
+        self.kicked.contains_key(pubkey)
+    }
+
+    pub fn admit(&self) -> &Admit {
+        &self.admit
+    }
+
+    /// Changes who joins without asking. Requests already on the list stay there.
+    pub fn set_admit(&mut self, admit: Admit) {
+        self.admit = admit;
+    }
+
+    /// Join requests, oldest first.
+    pub fn requests(&self) -> impl Iterator<Item = &Request> {
+        self.requests.iter()
+    }
+
+    pub fn is_requesting(&self, pubkey: &PublicKey) -> bool {
+        self.requests.iter().any(|r| r.pubkey == *pubkey)
+    }
+
+    /// Seated guests that haven't sent a usable address yet, in slot order.
+    pub fn guests_without_addr(&self) -> Vec<PublicKey> {
+        self.guests()
+            .into_iter()
+            .filter(|g| g.addr.is_none())
+            .map(|g| g.pubkey)
+            .collect()
     }
 
     /// Seated guests whose btm version label differs from the host's, to warn about.
@@ -291,6 +359,7 @@ impl Room {
             title: self.title.clone(),
             map: self.map.clone(),
             commander_death: self.commander_death,
+            ask: self.admit != Admit::Everyone,
             btm: self.btm.clone(),
             seats: self.seats.clone(),
             state: match self.state {
@@ -397,7 +466,7 @@ impl Room {
         invite: Option<String>,
     ) -> Result<Vec<Outgoing>, RoomError> {
         let i = self.seat_of(pubkey).ok_or(RoomError::NoSuchGuest)?;
-        self.kicked.insert(*pubkey);
+        self.kicked.insert(*pubkey, RefuseReason::Kicked);
         self.guests.remove(pubkey);
         self.clear_seat(i);
         if let Some(invite) = invite {
@@ -440,13 +509,50 @@ impl Room {
         if !taken.iter().all(|s| colors.insert(s.color)) {
             return Err(RoomError::SameColor);
         }
+        // the host can't punch to a guest, or give btm a slot for it, without its address
+        if !self.guests_without_addr().is_empty() {
+            return Err(RoomError::NoAddress);
+        }
         Ok(())
+    }
+
+    /// Seats a requester exactly as a `join` that passes [`Admit`] would.
+    pub fn accept_request(&mut self, pubkey: &PublicKey) -> Result<Vec<Outgoing>, RoomError> {
+        self.require_open()?;
+        let at = self
+            .requests
+            .iter()
+            .position(|r| r.pubkey == *pubkey)
+            .ok_or(RoomError::NoSuchRequest)?;
+        let i = self.open_seat().ok_or(RoomError::Full)?;
+        let Some(r) = self.requests.remove(at) else {
+            return Err(RoomError::NoSuchRequest);
+        };
+        Ok(self.seat_guest(r.pubkey, i, r.name, r.btm))
+    }
+
+    /// Refuses a requester with `declined`, now and on any later `join`.
+    pub fn decline_request(&mut self, pubkey: &PublicKey) -> Result<Vec<Outgoing>, RoomError> {
+        let at = self
+            .requests
+            .iter()
+            .position(|r| r.pubkey == *pubkey)
+            .ok_or(RoomError::NoSuchRequest)?;
+        self.requests.remove(at);
+        self.kicked.insert(*pubkey, RefuseReason::Declined);
+        Ok(vec![self.to(
+            vec![*pubkey],
+            Body::Refuse {
+                reason: RefuseReason::Declined,
+            },
+        )])
     }
 
     /// Starts the room: drops open seats, numbers the rest from 0, and returns the plan
     /// with the final `room` for the guests. Send `launch` later with [`Room::launch`].
     pub fn start(&mut self) -> Result<(LaunchPlan, Vec<Outgoing>), RoomError> {
         self.check_start()?;
+        let requesters = self.take_requesters();
         self.seats.retain(|s| s.kind != SeatKind::Open);
         for (i, seat) in self.seats.iter_mut().enumerate() {
             seat.slot = i as u8;
@@ -469,7 +575,7 @@ impl Room {
                     addr: s
                         .pubkey
                         .and_then(|pk| self.guests.get(&pk))
-                        .map(|g| g.addr.clone()),
+                        .and_then(|g| g.addr.clone()),
                     side: s.side,
                     color: s.color,
                     team: s.team,
@@ -482,7 +588,16 @@ impl Room {
             commander_death: self.commander_death,
             players,
         };
-        Ok((plan, self.room_to_all()))
+        let mut out = self.room_to_all();
+        if !requesters.is_empty() {
+            out.push(self.to(
+                requesters,
+                Body::Refuse {
+                    reason: RefuseReason::Started,
+                },
+            ));
+        }
+        Ok((plan, out))
     }
 
     /// `launch` to every guest, once the host's btm is running.
@@ -493,13 +608,19 @@ impl Room {
         Ok(self.to_all(Body::Launch))
     }
 
-    /// Closes the room, telling every guest.
+    /// Closes the room, telling every guest and requester.
     pub fn close(&mut self) -> Vec<Outgoing> {
         if self.state == RoomState::Closed {
             return Vec::new();
         }
         self.state = RoomState::Closed;
-        self.to_all(Body::Closed)
+        let mut to = self.guest_keys();
+        to.extend(self.take_requesters());
+        if to.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.to(to, Body::Closed)]
+        }
     }
 
     /// Takes in a message from `from` at `now` (Unix seconds) and returns the replies: at most
@@ -508,13 +629,16 @@ impl Room {
         if message.game != self.game || from == self.host {
             return Vec::new();
         }
-        if let Body::Join { name, btm, addr } = &message.body {
+        if let Body::Join { name, btm } = &message.body {
             if !self.allow(from, now) {
                 return Vec::new();
             }
-            return self.join(from, name, btm, addr);
+            return self.join(from, name, btm);
         }
         let Some(i) = self.seat_of(&from) else {
+            if message.body == Body::Leave {
+                self.requests.retain(|r| r.pubkey != from);
+            }
             return Vec::new();
         };
         let limited = matches!(
@@ -546,7 +670,7 @@ impl Room {
                 if is_punch_addr(addr)
                     && let Some(g) = self.guests.get_mut(&from)
                 {
-                    g.addr = addr.clone();
+                    g.addr = Some(addr.clone());
                 }
                 Vec::new()
             }
@@ -580,42 +704,70 @@ impl Room {
         }
     }
 
-    fn join(&mut self, from: PublicKey, name: &str, btm: &str, addr: &str) -> Vec<Outgoing> {
+    fn join(&mut self, from: PublicKey, name: &str, btm: &str) -> Vec<Outgoing> {
         let refuse = |room: &Self, reason| vec![room.to(vec![from], Body::Refuse { reason })];
-        if self.kicked.contains(&from) {
-            return refuse(self, RefuseReason::Kicked);
+        if let Some(reason) = self.kicked.get(&from) {
+            return refuse(self, *reason);
         }
         match self.state {
             RoomState::Open => {}
             RoomState::Started => return refuse(self, RefuseReason::Started),
             RoomState::Closed => return vec![self.to(vec![from], Body::Closed)],
         }
-        if !is_punch_addr(addr) {
-            return refuse(self, RefuseReason::Addr);
-        }
         let name = name_or_default(name);
-        let i = match self.seat_of(&from) {
-            Some(i) => i,
-            None => {
-                let Some(i) = self.seats.iter().position(|s| s.kind == SeatKind::Open) else {
-                    return refuse(self, RefuseReason::Full);
-                };
-                self.seats[i].color = self.free_color(i, self.seats[i].color);
-                self.seats[i].kind = SeatKind::Human;
-                self.seats[i].pubkey = Some(from);
-                i
-            }
+        let btm = btm.to_string();
+        if let Some(i) = self.seat_of(&from) {
+            return self.seat_guest(from, i, name, btm);
+        }
+        let Some(i) = self.open_seat() else {
+            self.requests.retain(|r| r.pubkey != from);
+            return refuse(self, RefuseReason::Full);
         };
+        if self.admit.lets_in(&from) {
+            return self.seat_guest(from, i, name, btm);
+        }
+        if let Some(r) = self.requests.iter_mut().find(|r| r.pubkey == from) {
+            r.name = name;
+            r.btm = btm;
+        } else {
+            if self.requests.len() == REQUESTS_MAX {
+                self.requests.pop_front();
+            }
+            self.requests.push_back(Request {
+                pubkey: from,
+                name,
+                btm,
+            });
+        }
+        vec![self.to(vec![from], Body::Waiting)]
+    }
+
+    /// Puts `from` in seat `i` (its own, or an open one) and answers with `accept`. The
+    /// address stays unknown until the guest sends `addr`.
+    fn seat_guest(
+        &mut self,
+        from: PublicKey,
+        i: usize,
+        name: String,
+        btm: String,
+    ) -> Vec<Outgoing> {
+        if self.seats[i].kind == SeatKind::Open {
+            self.seats[i].color = self.free_color(i, self.seats[i].color);
+            self.seats[i].kind = SeatKind::Human;
+            self.seats[i].pubkey = Some(from);
+        }
         self.seats[i].name = Some(name.clone());
+        let addr = self.guests.get(&from).and_then(|g| g.addr.clone());
         self.guests.insert(
             from,
             Guest {
                 pubkey: from,
                 name,
-                btm: btm.to_string(),
-                addr: addr.to_string(),
+                btm,
+                addr,
             },
         );
+        self.requests.retain(|r| r.pubkey != from);
         let accept = Body::Accept {
             slot: self.seats[i].slot,
             invite: self.invite.clone(),
@@ -623,6 +775,14 @@ impl Room {
         let mut out = vec![self.to(vec![from], accept)];
         out.extend(self.room_to_all());
         out
+    }
+
+    fn open_seat(&self) -> Option<usize> {
+        self.seats.iter().position(|s| s.kind == SeatKind::Open)
+    }
+
+    fn take_requesters(&mut self) -> Vec<PublicKey> {
+        self.requests.drain(..).map(|r| r.pubkey).collect()
     }
 
     /// Takes a token from `from`'s bucket, if it has one.
@@ -816,6 +976,8 @@ fn clean_chat(text: &str) -> Option<String> {
 pub enum GuestStatus {
     /// `join` sent, no answer yet.
     Joining,
+    /// On the host's request list.
+    Waiting,
     Seated,
     Refused(RefuseReason),
     Kicked,
@@ -827,6 +989,8 @@ pub enum GuestStatus {
 /// What a message from the host meant, for the guest's UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuestEvent {
+    /// The host put the `join` on its request list.
+    Waiting,
     Accepted {
         slot: u8,
     },
@@ -931,12 +1095,11 @@ impl GuestView {
     }
 
     /// The `join` to send; (re)sending it is safe.
-    pub fn join(&mut self, name: &str, btm: &str, addr: &str) -> Outgoing {
+    pub fn join(&mut self, name: &str, btm: &str) -> Outgoing {
         self.status = GuestStatus::Joining;
         self.to_host(Body::Join {
             name: clean_name(name),
             btm: btm.to_string(),
-            addr: addr.to_string(),
         })
     }
 
@@ -950,8 +1113,9 @@ impl GuestView {
         })
     }
 
+    /// My outside address, which the host gets only once it has seated me.
     pub fn set_addr(&self, addr: &str) -> Option<Outgoing> {
-        matches!(self.status, GuestStatus::Joining | GuestStatus::Seated).then(|| {
+        (self.status == GuestStatus::Seated).then(|| {
             self.to_host(Body::Addr {
                 addr: addr.to_string(),
             })
@@ -984,9 +1148,17 @@ impl GuestView {
         ) {
             return None;
         }
+        let asking = matches!(self.status, GuestStatus::Joining | GuestStatus::Waiting);
         match &message.body {
-            Body::Accept { slot, invite } => {
+            Body::Waiting => {
                 if self.status != GuestStatus::Joining {
+                    return None;
+                }
+                self.status = GuestStatus::Waiting;
+                Some(GuestEvent::Waiting)
+            }
+            Body::Accept { slot, invite } => {
+                if !asking {
                     return None;
                 }
                 self.status = GuestStatus::Seated;
@@ -996,7 +1168,7 @@ impl GuestView {
                 Some(GuestEvent::Accepted { slot: *slot })
             }
             Body::Refuse { reason } => {
-                if self.status != GuestStatus::Joining {
+                if !asking {
                     return None;
                 }
                 self.status = GuestStatus::Refused(*reason);

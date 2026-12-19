@@ -8,7 +8,7 @@ use lobby_core::client::Updates;
 use lobby_core::protocol::{
     Body, Incoming, ListingBoard, ListingState, Message, RefuseReason, new_game_id,
 };
-use lobby_core::room::{GuestEvent, GuestStatus, GuestView, Room, RoomSetup};
+use lobby_core::room::{Admit, GuestEvent, GuestStatus, GuestView, Room, RoomSetup};
 use lobby_core::{Identity, LobbyClient, PublicKey, Settings, settings};
 use nostr::prelude::{Event, EventBuilder, Filter, FinalizeEvent, Kind, Tag};
 
@@ -91,6 +91,7 @@ async fn listing_published_by_one_is_seen_by_the_other() {
             btm: "b".into(),
             seats: 4,
             invite: "INVITE".into(),
+            admit: Admit::Everyone,
         },
     )
     .unwrap();
@@ -152,6 +153,7 @@ async fn join_accept_and_chat_as_gift_wraps_unreadable_by_a_third_key() {
             btm: "b".into(),
             seats: 2,
             invite: "INVITE-CODE".into(),
+            admit: Admit::Everyone,
         },
     )
     .unwrap();
@@ -161,11 +163,7 @@ async fn join_accept_and_chat_as_gift_wraps_unreadable_by_a_third_key() {
     let mut guest_in = guest.client.messages();
     let mut eve_in = eve.client.messages();
 
-    guest
-        .client
-        .send(&view.join("guest", "b", "203.0.113.7:4000"))
-        .await
-        .unwrap();
+    guest.client.send(&view.join("guest", "b")).await.unwrap();
     let join = next_where(&mut host_in, |m| m.message.game == game).await;
     assert_eq!(join.sender, gk);
     assert!(matches!(join.message.body, Body::Join { .. }));
@@ -180,7 +178,20 @@ async fn join_accept_and_chat_as_gift_wraps_unreadable_by_a_third_key() {
     }
     assert!(events.contains(&GuestEvent::Accepted { slot: 1 }));
     assert_eq!(view.invite(), Some("INVITE-CODE"));
-    assert_eq!(room.guest(&gk).unwrap().addr, "203.0.113.7:4000");
+    guest
+        .client
+        .send(&view.set_addr("203.0.113.7:4000").unwrap())
+        .await
+        .unwrap();
+    let addr = next_where(&mut host_in, |m| {
+        matches!(&m.message.body, Body::Addr { .. })
+    })
+    .await;
+    room.handle(addr.sender, &addr.message, 0);
+    assert_eq!(
+        room.guest(&gk).unwrap().addr.as_deref(),
+        Some("203.0.113.7:4000")
+    );
 
     guest
         .client
@@ -211,7 +222,6 @@ async fn join_accept_and_chat_as_gift_wraps_unreadable_by_a_third_key() {
         Body::Join {
             name: "eve".into(),
             btm: "b".into(),
-            addr: "203.0.113.8:1".into(),
         },
     );
     eve.client.send_to(&[hk], &late).await.unwrap();
@@ -420,6 +430,7 @@ fn futures_and_streams_are_send_and_static(client: LobbyClient, identity: Identi
                         btm: String::new(),
                         seats: 2,
                         invite: String::new(),
+                        admit: Admit::Everyone,
                     },
                 )
                 .unwrap()

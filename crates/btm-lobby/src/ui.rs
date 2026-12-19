@@ -3,8 +3,8 @@
 use std::fmt;
 
 use btm_lobby::lobby::{
-    BtmState, Connection, GuestPhase, HostForm, Lobby, Msg, Page, SeatRow, Session, Tab, Trust,
-    VersionCheck, short_npub,
+    BtmState, Connection, GuestPhase, HostForm, JoinRule, Lobby, Msg, Page, RequestRow, SeatRow,
+    Session, Tab, Trust, VersionCheck, short_npub,
 };
 use iced::widget::{
     button, checkbox, column, container, pick_list, row, rule, scrollable, text, text_input,
@@ -41,6 +41,34 @@ impl fmt::Display for TeamOpt {
 }
 
 const SIDES: [SideOpt; 2] = [SideOpt(Side::Arm), SideOpt(Side::Core)];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RuleOpt(JoinRule);
+
+impl fmt::Display for RuleOpt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self.0 {
+            JoinRule::Friends => "Friends",
+            JoinRule::Following => "People I follow",
+            JoinRule::Everyone => "Everyone",
+            JoinRule::Nobody => "Nobody",
+        })
+    }
+}
+
+fn join_rule_picker(rule: JoinRule, on: fn(JoinRule) -> Msg) -> Element<'static, Msg> {
+    row![
+        text("Join without asking:"),
+        pick_list(
+            JoinRule::ALL.map(RuleOpt).to_vec(),
+            Some(RuleOpt(rule)),
+            move |r| on(r.0)
+        ),
+    ]
+    .spacing(GAP)
+    .align_y(Alignment::Center)
+    .into()
+}
 
 pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
     let body: Element<'_, Msg> = match lobby.page() {
@@ -217,6 +245,8 @@ fn host_form<'a>(lobby: &'a Lobby, form: &'a HostForm) -> Element<'a, Msg> {
             checkbox(form.commander_death)
                 .label("Commander death ends the game for that player")
                 .on_toggle(Msg::HostCommanderDeath),
+            join_rule_picker(form.join_rule, Msg::HostJoinRule),
+            text("Anyone else asks, and you accept or decline them in the room.").size(13),
             row![
                 button("Open the room").on_press_maybe(can.then_some(Msg::CreateRoom)),
                 button("Cancel")
@@ -271,6 +301,9 @@ fn game_row(lobby: &Lobby, l: Listing) -> Element<'_, Msg> {
     ]
     .spacing(2.0)
     .width(Fill);
+    if l.content.ask {
+        info = info.push(text("Ask to join").size(13).style(text::secondary));
+    }
     if lobby.btm_label().is_some_and(|b| b != l.content.btm) {
         info = info.push(text(format!("Different btm version: {}", l.content.btm)).size(13));
     }
@@ -322,6 +355,7 @@ fn room(lobby: &Lobby) -> Element<'_, Msg> {
                 .label("Commander death")
                 .on_toggle(Msg::CommanderDeath),
         );
+        col = col.push(join_rule_picker(h.join_rule, Msg::JoinRule));
     } else {
         col = col.push(text(format!(
             "Map: {} · commander death {}",
@@ -350,6 +384,15 @@ fn room(lobby: &Lobby) -> Element<'_, Msg> {
         );
     }
     col = col.push(seats);
+
+    let requests = lobby.request_rows();
+    if !requests.is_empty() {
+        let mut list = column![text("Asking to join").size(18)].spacing(GAP);
+        for r in requests {
+            list = list.push(request_row(r));
+        }
+        col = col.push(list);
+    }
 
     let mut chat = column![text("Chat").size(18)].spacing(4.0);
     let lines = lobby.chat();
@@ -381,11 +424,15 @@ fn room(lobby: &Lobby) -> Element<'_, Msg> {
             actions = actions.push(text(why).size(14));
         }
     }
-    actions = actions.push(
-        button(if host { "Close the room" } else { "Leave" })
-            .style(button::danger)
-            .on_press(Msg::Leave),
-    );
+    let waiting = matches!(lobby.session(), Session::Guest(g) if matches!(g.phase, GuestPhase::Waiting { .. }));
+    let leave = if host {
+        "Close the room"
+    } else if waiting {
+        "Cancel"
+    } else {
+        "Leave"
+    };
+    actions = actions.push(button(leave).style(button::danger).on_press(Msg::Leave));
     col = col.push(actions.wrap());
     col.into()
 }
@@ -444,6 +491,38 @@ fn seat_row(r: SeatRow) -> Element<'static, Msg> {
         line = line.push(button("Kick").style(button::danger).on_press(Msg::Kick(pk)));
     }
     line.wrap().into()
+}
+
+fn request_row(r: RequestRow) -> Element<'static, Msg> {
+    let mut who = row![text(r.label.clone()).width(Length::Fixed(160.0))]
+        .spacing(GAP / 2.0)
+        .align_y(Alignment::Center);
+    // Its own widget, like trust_badge, so the requester's chosen name can't pass for it.
+    if r.follows_me {
+        who = who.push(
+            container(text("follows you").size(12).style(text::success))
+                .padding([0, 6])
+                .style(container::rounded_box),
+        );
+    }
+    if r.name != r.label {
+        who = who.push(
+            text(format!("(name: {})", r.name))
+                .size(12)
+                .style(text::secondary),
+        );
+    }
+    row![
+        who.width(Fill),
+        button("Accept").on_press(Msg::AcceptRequest(r.pubkey)),
+        button("Decline")
+            .style(button::danger)
+            .on_press(Msg::DeclineRequest(r.pubkey)),
+    ]
+    .spacing(GAP)
+    .align_y(Alignment::Center)
+    .wrap()
+    .into()
 }
 
 fn running(lobby: &Lobby) -> Element<'_, Msg> {

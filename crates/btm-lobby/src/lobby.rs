@@ -1,6 +1,6 @@
 //! The lobby's state machine: messages in, state and effects out. No I/O, no window, no clock.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 
@@ -12,7 +12,7 @@ use lobby_core::protocol::{
     SeatKind, Side, new_game_id,
 };
 use lobby_core::room::{
-    ChatLine, GuestEvent, GuestStatus, GuestView, LaunchPlan, Outgoing, PlayerKind, Room,
+    Admit, ChatLine, GuestEvent, GuestStatus, GuestView, LaunchPlan, Outgoing, PlayerKind, Room,
     RoomError, RoomSetup, SeatChange,
 };
 use lobby_core::settings::{Settings, check_relay_url, clean_name, run_dir};
@@ -24,6 +24,8 @@ use lobby_net::{
 pub const JOIN_RESEND: u64 = 5;
 /// `join`s sent before giving up on a host.
 pub const JOIN_TRIES: u32 = 6;
+/// Seconds a guest waits on the host's request list before it gives up and leaves.
+pub const WAIT_MAX: u64 = 600;
 /// Ticks between relay status and outside address checks.
 pub const SLOW_TICKS: u64 = 5;
 pub const DEFAULT_MAP: &str = "Painted Desert";
@@ -46,6 +48,27 @@ pub enum Page {
 pub enum Trust {
     Friend,
     Following,
+}
+
+/// Who joins a hosted room without the host accepting them first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum JoinRule {
+    /// Keys followed both ways.
+    #[default]
+    Friends,
+    /// Keys the host follows, friends included.
+    Following,
+    Everyone,
+    Nobody,
+}
+
+impl JoinRule {
+    pub const ALL: [JoinRule; 4] = [
+        JoinRule::Friends,
+        JoinRule::Following,
+        JoinRule::Everyone,
+        JoinRule::Nobody,
+    ];
 }
 
 /// The pages reachable from the tab bar outside a room.
@@ -156,6 +179,7 @@ pub enum Msg {
     HostMap(String),
     HostSeats(usize),
     HostCommanderDeath(bool),
+    HostJoinRule(JoinRule),
     CreateRoom,
     Join {
         game: String,
@@ -170,6 +194,9 @@ pub enum Msg {
     AddComputer(u8),
     RemoveComputer(u8),
     Kick(PublicKey),
+    JoinRule(JoinRule),
+    AcceptRequest(PublicKey),
+    DeclineRequest(PublicKey),
     AddSeat,
     RemoveSeat,
     MapDraft(String),
@@ -300,6 +327,7 @@ pub struct HostForm {
     pub map: String,
     pub seats: usize,
     pub commander_death: bool,
+    pub join_rule: JoinRule,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,12 +349,20 @@ pub struct HostSession {
     secret: Secret,
     pub room: Option<Room>,
     pub map_draft: String,
+    pub join_rule: JoinRule,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuestPhase {
     Discovering,
-    Joining { sent_at: u64, tries: u32 },
+    Joining {
+        sent_at: u64,
+        tries: u32,
+    },
+    /// On the host's request list since `since`.
+    Waiting {
+        since: u64,
+    },
     Seated,
     Launched,
 }
@@ -376,6 +412,17 @@ pub struct SeatRow {
     pub can_add_computer: bool,
     pub can_remove_computer: bool,
     pub can_kick: bool,
+}
+
+/// A join request as the host's room screen shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestRow {
+    pub pubkey: PublicKey,
+    /// The key's profile name, else its short npub.
+    pub label: String,
+    /// The name the requester put in its `join`, which it chose itself.
+    pub name: String,
+    pub follows_me: bool,
 }
 
 /// The lobby.
@@ -708,6 +755,7 @@ impl Lobby {
             Session::Guest(g) => match g.phase {
                 GuestPhase::Discovering => Some("Setting up the network…".into()),
                 GuestPhase::Joining { .. } => Some("Asking the host for a seat…".into()),
+                GuestPhase::Waiting { .. } => Some("Waiting for the host to accept you…".into()),
                 _ => None,
             },
             _ => None,
@@ -749,10 +797,58 @@ impl Lobby {
     pub fn check_start(&self) -> Result<(), String> {
         match &self.session {
             Session::Host(h) => match (&h.room, h.phase) {
-                (Some(r), HostPhase::Open) => r.check_start().map_err(|e| e.to_string()),
+                (Some(r), HostPhase::Open) => r.check_start().map_err(|e| match e {
+                    RoomError::NoAddress => {
+                        let names: Vec<String> = r
+                            .guests_without_addr()
+                            .iter()
+                            .map(|pk| self.name_of(pk))
+                            .collect();
+                        format!("Waiting for the network address of {}.", names.join(", "))
+                    }
+                    e => e.to_string(),
+                }),
                 _ => Err("The room isn't open.".into()),
             },
             _ => Err("Only the host starts.".into()),
+        }
+    }
+
+    /// The hosted room's join requests, oldest first.
+    pub fn request_rows(&self) -> Vec<RequestRow> {
+        let Session::Host(h) = &self.session else {
+            return Vec::new();
+        };
+        let Some(room) = &h.room else {
+            return Vec::new();
+        };
+        room.requests()
+            .map(|r| RequestRow {
+                pubkey: r.pubkey,
+                label: self
+                    .profile_name(&r.pubkey)
+                    .map_or_else(|| short_npub(&r.pubkey), str::to_string),
+                name: r.name.clone(),
+                follows_me: self.follows_me(&r.pubkey),
+            })
+            .collect()
+    }
+
+    /// The join rule of the hosted room, or of the host form.
+    pub fn join_rule(&self) -> Option<JoinRule> {
+        match &self.session {
+            Session::Host(h) => Some(h.join_rule),
+            _ => self.host_form.as_ref().map(|f| f.join_rule),
+        }
+    }
+
+    /// The keys `rule` lets in without asking, from the follow lists as they are now.
+    fn admit(&self, rule: JoinRule) -> Admit {
+        match rule {
+            JoinRule::Everyone => Admit::Everyone,
+            JoinRule::Friends => Admit::Keys(self.friends().into_iter().collect()),
+            JoinRule::Following => Admit::Keys(self.follows.iter().copied().collect()),
+            JoinRule::Nobody => Admit::Keys(HashSet::new()),
         }
     }
 
@@ -828,6 +924,7 @@ impl Lobby {
                         map: DEFAULT_MAP.into(),
                         seats: DEFAULT_SEATS,
                         commander_death: true,
+                        join_rule: JoinRule::default(),
                     });
                 }
             }
@@ -838,6 +935,7 @@ impl Lobby {
                 self.edit_host_form(|f| f.seats = n.clamp(MIN_SEATS, MAX_SEATS));
             }
             Msg::HostCommanderDeath(on) => self.edit_host_form(|f| f.commander_death = on),
+            Msg::HostJoinRule(rule) => self.edit_host_form(|f| f.join_rule = rule),
             Msg::CreateRoom => return self.create_room(),
             Msg::Join { game, host } => return self.join(&game, host),
 
@@ -873,6 +971,14 @@ impl Lobby {
             Msg::AddComputer(slot) => return self.with_room(|r| r.add_ai(slot)),
             Msg::RemoveComputer(slot) => return self.with_room(|r| r.remove_ai(slot)),
             Msg::Kick(pk) => return self.kick(pk),
+            Msg::JoinRule(rule) => {
+                if let Session::Host(h) = &mut self.session {
+                    h.join_rule = rule;
+                }
+                return self.refresh_admit();
+            }
+            Msg::AcceptRequest(pk) => return self.with_room(|r| r.accept_request(&pk)),
+            Msg::DeclineRequest(pk) => return self.with_room(|r| r.decline_request(&pk)),
             Msg::AddSeat => {
                 let n = self.seats().len() + 1;
                 return self.with_room(|r| r.set_seat_count(n));
@@ -952,14 +1058,17 @@ impl Lobby {
             Msg::BtmEnded(result) => return self.btm_ended(result),
             Msg::Follows(Ok(keys)) => {
                 self.follows = keys;
+                let mut fx = self.refresh_admit();
                 if !self.follows.is_empty() {
-                    return vec![Effect::FetchProfiles(self.follows.clone())];
+                    fx.push(Effect::FetchProfiles(self.follows.clone()));
                 }
+                return fx;
             }
             Msg::Follows(Err(e)) => return self.fail(&format!("Could not read your follows: {e}")),
             Msg::Followers(Ok(mut keys)) => {
                 keys.retain(|pk| *pk != self.me);
                 self.followers = keys;
+                let mut fx = self.refresh_admit();
                 let unknown: Vec<PublicKey> = self
                     .followers
                     .iter()
@@ -967,8 +1076,9 @@ impl Lobby {
                     .copied()
                     .collect();
                 if !unknown.is_empty() {
-                    return vec![Effect::FetchProfiles(unknown)];
+                    fx.push(Effect::FetchProfiles(unknown));
                 }
+                return fx;
             }
             Msg::Followers(Err(e)) => {
                 return self.fail(&format!("Could not read your followers: {e}"));
@@ -1070,6 +1180,18 @@ impl Lobby {
         }
     }
 
+    /// Gives the hosted room the keys its join rule lets in, as the follow lists are now.
+    fn refresh_admit(&mut self) -> Vec<Effect> {
+        let Session::Host(h) = &self.session else {
+            return Vec::new();
+        };
+        let admit = self.admit(h.join_rule);
+        self.with_room(|r| {
+            r.set_admit(admit);
+            Ok(Vec::new())
+        })
+    }
+
     fn next_token(&mut self) -> u64 {
         self.token += 1;
         self.token
@@ -1089,6 +1211,7 @@ impl Lobby {
         self.session = Session::Host(Box::new(HostSession {
             phase: HostPhase::Preparing,
             map_draft: form.map.trim().to_string(),
+            join_rule: form.join_rule,
             form,
             token,
             net: None,
@@ -1137,6 +1260,10 @@ impl Lobby {
         let btm = self.btm_label().unwrap_or_default();
         let me = self.me;
         let now = self.now;
+        let admit = match &self.session {
+            Session::Host(h) => self.admit(h.join_rule),
+            _ => Admit::Keys(HashSet::new()),
+        };
         let ok = match (&mut self.session, result) {
             (Session::Host(h), Ok(net)) if h.token == token && h.phase == HostPhase::Preparing => {
                 let setup = RoomSetup {
@@ -1147,6 +1274,7 @@ impl Lobby {
                     btm,
                     seats: h.form.seats,
                     invite: invite_code(&net.outside, &h.secret),
+                    admit,
                 };
                 match Room::new(me, &name, setup) {
                     Ok(room) => {
@@ -1163,9 +1291,16 @@ impl Lobby {
                 }
             }
             (Session::Guest(g), Ok(net))
+                if g.token == token
+                    && g.phase == GuestPhase::Discovering
+                    && net.outside.addr.port() == 0 =>
+            {
+                Err(format!("no usable network address ({})", net.outside.addr))
+            }
+            (Session::Guest(g), Ok(net))
                 if g.token == token && g.phase == GuestPhase::Discovering =>
             {
-                let out = g.view.join(&name, &btm, &net.outside.addr.to_string());
+                let out = g.view.join(&name, &btm);
                 g.net = Some(net);
                 g.phase = GuestPhase::Joining {
                     sent_at: now,
@@ -1284,6 +1419,13 @@ impl Lobby {
         if self.btm != BtmState::Idle {
             return Vec::new();
         }
+        if let Session::Host(h) = &self.session
+            && h.phase == HostPhase::Open
+            && h.room.is_some()
+            && let Err(why) = self.check_start()
+        {
+            return self.fail(&why);
+        }
         let name = self.settings.name.clone();
         let config_dir = self.config_dir.clone();
         let Session::Host(h) = &mut self.session else {
@@ -1352,12 +1494,17 @@ impl Lobby {
                 let guest_left = matches!(m.message.body, lobby_core::protocol::Body::Leave)
                     && m.message.game == room.game()
                     && room.guest(&m.sender).is_some();
+                let was_requesting = room.is_requesting(&m.sender);
                 let before = room.listing();
                 let out = room.handle(m.sender, &m.message, now);
+                let new_request = !was_requesting && room.is_requesting(&m.sender);
                 let mut fx = host_changes(h.room.as_ref(), before, out);
                 if guest_left && btm_busy {
                     self.kill_requested = true;
                     fx.push(Effect::KillBtm);
+                }
+                if new_request && !self.profiles.contains_key(&m.sender) {
+                    fx.push(Effect::FetchProfiles(vec![m.sender]));
                 }
                 fx
             }
@@ -1377,13 +1524,23 @@ impl Lobby {
         let btm = self.settings.btm.clone();
         let game_dir = self.settings.game_dir.clone();
         let config_dir = self.config_dir.clone();
+        let now = self.now;
         let Session::Guest(g) = &mut self.session else {
             return Vec::new();
         };
         match event {
+            GuestEvent::Waiting => {
+                if matches!(g.phase, GuestPhase::Joining { .. }) {
+                    g.phase = GuestPhase::Waiting { since: now };
+                }
+                Vec::new()
+            }
             GuestEvent::Accepted { .. } => {
                 g.phase = GuestPhase::Seated;
-                Vec::new()
+                let addr = g
+                    .net
+                    .and_then(|net| g.view.set_addr(&net.outside.addr.to_string()));
+                send(addr.into_iter().collect())
             }
             GuestEvent::Refused(reason) => {
                 let why = match reason {
@@ -1392,6 +1549,7 @@ impl Lobby {
                     RefuseReason::Build => "your btm version differs from the host's",
                     RefuseReason::Kicked => "you were removed from this room",
                     RefuseReason::Addr => "it could not use your network address",
+                    RefuseReason::Declined => "it declined your request",
                     RefuseReason::Other => "no reason given",
                 };
                 let fx = self.end_session();
@@ -1450,28 +1608,29 @@ impl Lobby {
         let mut fx = Vec::new();
         let name = self.settings.name.clone();
         let btm = self.btm_label().unwrap_or_default();
-        let mut gave_up = false;
-        if let Session::Guest(g) = &mut self.session
-            && let GuestPhase::Joining { sent_at, tries } = g.phase
-            && now >= sent_at + JOIN_RESEND
-        {
-            if tries >= JOIN_TRIES {
-                gave_up = true;
-            } else if let Some(net) = g.net {
-                fx.push(Effect::Send(vec![g.view.join(
-                    &name,
-                    &btm,
-                    &net.outside.addr.to_string(),
-                )]));
-                g.phase = GuestPhase::Joining {
-                    sent_at: now,
-                    tries: tries + 1,
-                };
+        let mut gave_up = None;
+        if let Session::Guest(g) = &mut self.session {
+            match g.phase {
+                GuestPhase::Joining { sent_at, tries } if now >= sent_at + JOIN_RESEND => {
+                    if tries >= JOIN_TRIES {
+                        gave_up = Some("The host didn't answer.");
+                    } else {
+                        fx.push(Effect::Send(vec![g.view.join(&name, &btm)]));
+                        g.phase = GuestPhase::Joining {
+                            sent_at: now,
+                            tries: tries + 1,
+                        };
+                    }
+                }
+                GuestPhase::Waiting { since } if now >= since + WAIT_MAX => {
+                    gave_up = Some("The host didn't accept you in time.");
+                }
+                _ => {}
             }
         }
-        if gave_up {
+        if let Some(why) = gave_up {
             fx.extend(self.leave());
-            self.notice = Some("The host didn't answer.".into());
+            self.notice = Some(why.into());
         }
         if self.ticks.is_multiple_of(SLOW_TICKS) {
             if matches!(self.connection, Connection::Online(_)) {
@@ -1489,7 +1648,10 @@ impl Lobby {
         match &self.session {
             Session::Host(h) if h.phase == HostPhase::Open => Some(h.token),
             Session::Guest(g)
-                if matches!(g.phase, GuestPhase::Joining { .. } | GuestPhase::Seated) =>
+                if matches!(
+                    g.phase,
+                    GuestPhase::Joining { .. } | GuestPhase::Waiting { .. } | GuestPhase::Seated
+                ) =>
             {
                 Some(g.token)
             }

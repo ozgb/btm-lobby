@@ -5,8 +5,8 @@ use std::net::SocketAddrV4;
 use std::path::PathBuf;
 
 use btm_lobby::lobby::{
-    BtmState, Connection, Effect, GuestPhase, HostPhase, JOIN_TRIES, Lobby, Msg, NetInfo, Page,
-    Session, Sub, Tab, Trust, VersionCheck, short_npub,
+    BtmState, Connection, Effect, GuestPhase, HostPhase, JOIN_TRIES, JoinRule, Lobby, Msg, NetInfo,
+    Page, Session, Sub, Tab, Trust, VersionCheck, WAIT_MAX, short_npub,
 };
 use lobby_core::protocol::{Incoming, Listing, ListingState, SeatKind, Side};
 use lobby_core::{Identity, PublicKey, Settings};
@@ -276,9 +276,18 @@ fn seated_on(host_net: NetInfo, guest_net: NetInfo) -> (World, PublicKey, Public
         },
     );
     match w.get(&gk).session() {
+        Session::Guest(g) => assert_eq!(g.phase, GuestPhase::Waiting { since: NOW }),
+        s => panic!("{s:?}"),
+    }
+    let requests = w.get(&hk).request_rows();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].pubkey, gk);
+    w.send(hk, Msg::AcceptRequest(gk));
+    match w.get(&gk).session() {
         Session::Guest(g) => assert_eq!(g.phase, GuestPhase::Seated),
         s => panic!("{s:?}"),
     }
+    assert!(w.get(&hk).request_rows().is_empty());
     w.take(&hk);
     w.take(&gk);
     (w, hk, gk)
@@ -373,7 +382,7 @@ fn on_the_internet_the_host_punches_only_to_public_addresses() {
 }
 
 #[test]
-fn a_join_with_a_bad_address_is_refused() {
+fn a_guest_without_a_usable_address_does_not_ask() {
     let (host, hk) = ready("Hostess", 'a');
     let (guest, gk) = ready("Guest", 'a');
     let mut w = World::new(vec![(host, hk), (guest, gk)]);
@@ -415,16 +424,16 @@ fn the_host_drops_a_guest_past_its_burst_until_time_passes() {
     let heard = |w: &World| w.get(&hk).chat().len() as u32;
     assert_eq!(
         heard(&w),
-        lobby_core::room::SENDER_BURST - 1,
-        "the join took one"
+        lobby_core::room::SENDER_BURST - 2,
+        "the join and the addr took one each"
     );
     say(&mut w, 20);
-    assert_eq!(heard(&w), lobby_core::room::SENDER_BURST - 1);
+    assert_eq!(heard(&w), lobby_core::room::SENDER_BURST - 2);
     w.send(hk, Msg::Tick(NOW + 3));
     for n in 21..30 {
         say(&mut w, n);
     }
-    assert_eq!(heard(&w), lobby_core::room::SENDER_BURST + 2);
+    assert_eq!(heard(&w), lobby_core::room::SENDER_BURST + 1);
 }
 
 fn invite_of(w: &World, pk: &PublicKey) -> Option<String> {
@@ -456,6 +465,7 @@ fn a_kick_gives_the_guests_left_a_new_invite() {
             result: Ok(net(50001)),
         },
     );
+    w.send(hk, Msg::AcceptRequest(ok));
     let old = invite_of(&w, &ok).expect("seated");
     assert_eq!(invite_of(&w, &gk).as_deref(), Some(old.as_str()));
 
@@ -788,6 +798,7 @@ fn btm_versions_that_differ_are_warned_about_on_both_sides() {
         matches!(w.get(&gk).session(), Session::Guest(_)),
         "a warning, not a refusal"
     );
+    w.send(hk, Msg::AcceptRequest(gk));
     assert_eq!(
         w.get(&hk).btm_warnings(),
         ["Guest has btm 0.1.0 (bbbbbbb), not 0.1.0 (aaaaaaa): the match may not start."]
@@ -898,7 +909,10 @@ fn outside_address_changes_reach_the_host() {
     match w.get(&hk).session() {
         Session::Host(h) => {
             let room = h.room.as_ref().unwrap();
-            assert_eq!(room.guest(&gk).unwrap().addr, "127.0.0.1:50999");
+            assert_eq!(
+                room.guest(&gk).unwrap().addr.as_deref(),
+                Some("127.0.0.1:50999")
+            );
             assert_eq!(h.phase, HostPhase::Open);
         }
         _ => unreachable!(),
@@ -994,6 +1008,7 @@ fn friends_following_and_followers() {
             title: "t".into(),
             map: "m".into(),
             commander_death: true,
+            ask: false,
             btm: "0.1.0 (aaaaaaa)".into(),
             seats: vec![],
             state: ListingState::Open,
@@ -1047,6 +1062,7 @@ fn a_listing_whose_game_id_is_not_16_hex_digits_is_dropped() {
                 title: "t".into(),
                 map: "m".into(),
                 commander_death: true,
+                ask: false,
                 btm: "0.1.0 (aaaaaaa)".into(),
                 seats: vec![],
                 state: ListingState::Open,
@@ -1082,4 +1098,303 @@ fn saving_settings_checks_btm_again_and_reconnects_when_needed() {
     l.update(Msg::Connected(Ok(2)));
     l.update(Msg::FormName("Third".into()));
     assert_eq!(kinds(&l.update(Msg::SaveSettings)), ["save", "profile"]);
+}
+
+/// A host whose follow lists are as given, with a room open under `rule`, and a guest that
+/// has asked to join it.
+fn ask_under(
+    rule: JoinRule,
+    host_follows: bool,
+    follows_host: bool,
+) -> (World, PublicKey, PublicKey) {
+    let (host, hk) = ready("Hostess", 'a');
+    let (guest, gk) = ready("Guest", 'a');
+    let mut w = World::new(vec![(host, hk), (guest, gk)]);
+    if host_follows {
+        w.send(hk, Msg::Follows(Ok(vec![gk])));
+    }
+    if follows_host {
+        w.send(hk, Msg::Followers(Ok(vec![gk])));
+    }
+    w.send(hk, Msg::OpenHostForm);
+    assert_eq!(
+        w.get(&hk).join_rule(),
+        Some(JoinRule::Friends),
+        "the default"
+    );
+    w.send(hk, Msg::HostJoinRule(rule));
+    w.send(hk, Msg::CreateRoom);
+    let token = token_of(&w.take(&hk));
+    w.send(
+        hk,
+        Msg::Discovered {
+            token,
+            result: Ok(net(40000)),
+        },
+    );
+    assert_eq!(w.get(&hk).join_rule(), Some(rule));
+    let game = w.get(&gk).games()[0].game.clone();
+    w.send(gk, Msg::Join { game, host: hk });
+    let token = token_of(&w.take(&gk));
+    w.send(
+        gk,
+        Msg::Discovered {
+            token,
+            result: Ok(net(50000)),
+        },
+    );
+    (w, hk, gk)
+}
+
+fn guest_phase(w: &World, gk: &PublicKey) -> Option<GuestPhase> {
+    match w.get(gk).session() {
+        Session::Guest(g) => Some(g.phase),
+        _ => None,
+    }
+}
+
+const WAITING: Option<GuestPhase> = Some(GuestPhase::Waiting { since: NOW });
+
+#[test]
+fn the_join_rule_decides_who_asks() {
+    use JoinRule::*;
+    for (rule, host_follows, follows_host, asks) in [
+        (Friends, true, true, false),
+        (Friends, true, false, true),
+        (Friends, false, true, true),
+        (Friends, false, false, true),
+        (Following, true, false, false),
+        (Following, true, true, false),
+        (Following, false, true, true),
+        (Everyone, false, false, false),
+        (Nobody, true, true, true),
+    ] {
+        let case = format!("{rule:?} {host_follows} {follows_host}");
+        let (w, hk, gk) = ask_under(rule, host_follows, follows_host);
+        assert_eq!(
+            w.get(&gk).games()[0].content.ask,
+            rule != Everyone,
+            "{case}"
+        );
+        if asks {
+            assert_eq!(guest_phase(&w, &gk), WAITING, "{case}");
+            assert_eq!(w.get(&hk).request_rows().len(), 1, "{case}");
+        } else {
+            assert_eq!(guest_phase(&w, &gk), Some(GuestPhase::Seated), "{case}");
+            assert!(w.get(&hk).request_rows().is_empty(), "{case}");
+        }
+    }
+}
+
+#[test]
+fn the_host_changes_the_rule_in_the_room() {
+    let (mut w, hk, gk) = ask_under(JoinRule::Nobody, false, false);
+    assert_eq!(guest_phase(&w, &gk), WAITING);
+    w.take(&hk);
+    w.send(hk, Msg::JoinRule(JoinRule::Everyone));
+    assert_eq!(kinds(&w.take(&hk)), ["update-listing"]);
+    assert!(!w.get(&gk).games()[0].content.ask);
+    assert_eq!(
+        guest_phase(&w, &gk),
+        WAITING,
+        "a request already made still waits for the host"
+    );
+    w.send(gk, Msg::Leave);
+    let (other, ok) = ready("Other", 'a');
+    w.add(other, ok);
+    let listing = w.get(&gk).games()[0].clone();
+    w.send(ok, Msg::Listing(listing.clone()));
+    w.send(
+        ok,
+        Msg::Join {
+            game: listing.game,
+            host: hk,
+        },
+    );
+    let token = token_of(&w.take(&ok));
+    w.send(
+        ok,
+        Msg::Discovered {
+            token,
+            result: Ok(net(50001)),
+        },
+    );
+    assert_eq!(guest_phase(&w, &ok), Some(GuestPhase::Seated));
+    w.send(hk, Msg::JoinRule(JoinRule::Friends));
+    assert!(w.get(&gk).games()[0].content.ask);
+}
+
+#[test]
+fn new_follows_reach_an_open_room() {
+    let (mut w, hk, gk) = ask_under(JoinRule::Friends, false, false);
+    assert_eq!(guest_phase(&w, &gk), WAITING);
+    w.send(gk, Msg::Leave);
+    w.send(hk, Msg::Follows(Ok(vec![gk])));
+    w.send(hk, Msg::Followers(Ok(vec![gk])));
+    let game = w.get(&gk).games()[0].game.clone();
+    w.send(gk, Msg::Join { game, host: hk });
+    let token = token_of(&w.take(&gk));
+    w.send(
+        gk,
+        Msg::Discovered {
+            token,
+            result: Ok(net(50000)),
+        },
+    );
+    assert_eq!(guest_phase(&w, &gk), Some(GuestPhase::Seated));
+}
+
+#[test]
+fn the_host_sees_who_asks_and_the_guest_waits_and_can_cancel() {
+    let (mut w, hk, gk) = ask_under(JoinRule::Friends, false, false);
+    assert!(
+        kinds(&w.take(&hk)).contains(&"profiles"),
+        "the host looks up a new requester's profile"
+    );
+    let rows = w.get(&hk).request_rows();
+    assert_eq!(rows[0].label, short_npub(&gk));
+    assert_eq!(rows[0].name, "Guest");
+    assert!(!rows[0].follows_me);
+    assert_eq!(
+        w.get(&gk).room_status().as_deref(),
+        Some("Waiting for the host to accept you…")
+    );
+    w.send(hk, Msg::Followers(Ok(vec![gk])));
+    w.send(
+        hk,
+        Msg::Profiles(HashMap::from([(
+            gk,
+            lobby_core::client::Profile {
+                pubkey: gk,
+                name: Some("Gina".into()),
+                picture: None,
+            },
+        )])),
+    );
+    let rows = w.get(&hk).request_rows();
+    assert_eq!(rows[0].label, "Gina");
+    assert!(rows[0].follows_me);
+
+    w.take(&gk);
+    let mut t = NOW;
+    for _ in 0..(JOIN_RESEND_SECS * u64::from(JOIN_TRIES) * 3) {
+        t += 1;
+        w.send(gk, Msg::Tick(t));
+    }
+    assert!(
+        !kinds(&w.take(&gk)).contains(&"send"),
+        "no join again, and the join timeout doesn't fire"
+    );
+    assert_eq!(guest_phase(&w, &gk), WAITING);
+
+    w.send(gk, Msg::Leave);
+    assert!(matches!(w.get(&gk).session(), Session::None));
+    assert!(
+        w.get(&hk).request_rows().is_empty(),
+        "the leave took the request"
+    );
+}
+
+const JOIN_RESEND_SECS: u64 = btm_lobby::lobby::JOIN_RESEND;
+
+#[test]
+fn a_guest_gives_up_after_waiting_too_long() {
+    let (mut w, hk, gk) = ask_under(JoinRule::Friends, false, false);
+    w.send(gk, Msg::Tick(NOW + WAIT_MAX - 1));
+    assert_eq!(guest_phase(&w, &gk), WAITING);
+    w.send(gk, Msg::Tick(NOW + WAIT_MAX));
+    assert!(matches!(w.get(&gk).session(), Session::None));
+    assert_eq!(
+        w.get(&gk).notice(),
+        Some("The host didn't accept you in time.")
+    );
+    assert!(w.get(&hk).request_rows().is_empty());
+}
+
+#[test]
+fn a_declined_guest_is_told_and_refused_after() {
+    let (mut w, hk, gk) = ask_under(JoinRule::Friends, false, false);
+    w.send(hk, Msg::DeclineRequest(gk));
+    assert!(matches!(w.get(&gk).session(), Session::None));
+    assert!(w.get(&gk).notice().unwrap().contains("declined"));
+    assert!(w.get(&hk).request_rows().is_empty());
+    w.send(hk, Msg::JoinRule(JoinRule::Everyone));
+    let game = w.get(&gk).games()[0].game.clone();
+    w.send(gk, Msg::Join { game, host: hk });
+    let token = token_of(&w.take(&gk));
+    w.send(
+        gk,
+        Msg::Discovered {
+            token,
+            result: Ok(net(50000)),
+        },
+    );
+    assert!(matches!(w.get(&gk).session(), Session::None));
+    assert!(w.get(&gk).notice().unwrap().contains("declined"));
+    assert_eq!(w.get(&hk).seats()[1].kind, SeatKind::Open);
+}
+
+#[test]
+fn the_start_waits_for_the_guests_address() {
+    let (mut host, hk) = ready("Hostess", 'a');
+    host.update(Msg::OpenHostForm);
+    let token = token_of(&host.update(Msg::CreateRoom));
+    let fx = host.update(Msg::Discovered {
+        token,
+        result: Ok(net(40000)),
+    });
+    let game = match &fx[..] {
+        [Effect::HostListing { game, .. }] => game.clone(),
+        other => panic!("{other:?}"),
+    };
+    let gk = Identity::generate().public_key();
+    let from_guest = |body| {
+        Msg::Incoming(Incoming {
+            sender: gk,
+            created_at: NOW,
+            message: lobby_core::protocol::Message::new(game.clone(), body),
+        })
+    };
+    let sent = |fx: &[Effect]| -> Vec<lobby_core::protocol::Body> {
+        fx.iter()
+            .filter_map(|e| match e {
+                Effect::Send(out) => Some(out.iter().map(|o| o.message.body.clone())),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    };
+    let fx = host.update(from_guest(lobby_core::protocol::Body::Join {
+        name: "Guest".into(),
+        btm: "0.1.0 (aaaaaaa)".into(),
+    }));
+    assert_eq!(sent(&fx), [lobby_core::protocol::Body::Waiting]);
+    let fx = host.update(Msg::AcceptRequest(gk));
+    assert!(matches!(
+        sent(&fx)[0],
+        lobby_core::protocol::Body::Accept { slot: 1, .. }
+    ));
+    assert_eq!(
+        host.check_start(),
+        Err("Waiting for the network address of Guest.".into())
+    );
+    let fx = host.update(Msg::Start);
+    assert!(!kinds(&fx).contains(&"start-host"));
+    assert_eq!(
+        host.notice(),
+        Some("Waiting for the network address of Guest.")
+    );
+    host.update(from_guest(lobby_core::protocol::Body::Addr {
+        addr: "127.0.0.1:0".into(),
+    }));
+    assert!(
+        host.check_start().is_err(),
+        "an unusable address doesn't count"
+    );
+    host.update(from_guest(lobby_core::protocol::Body::Addr {
+        addr: "127.0.0.1:50000".into(),
+    }));
+    assert_eq!(host.check_start(), Ok(()));
+    assert!(kinds(&host.update(Msg::Start)).contains(&"start-host"));
+    let _ = hk;
 }

@@ -166,10 +166,29 @@ fn two_lobbies_host_join_chat_and_play_a_match() {
             .into_iter()
             .find(|l| l.host == hk)
             .unwrap();
+        assert!(listing.content.ask, "the default rule asks strangers");
         guest.send(Msg::Join {
             game: listing.game.clone(),
             host: hk,
         });
+        // two fresh keys aren't friends, so the guest goes on the host's request list
+        until(
+            &clock,
+            &mut host,
+            &mut guest,
+            60,
+            "the guest waits for the host",
+            |h, g| {
+                matches!(g.session(), Session::Guest(s) if matches!(s.phase, GuestPhase::Waiting { .. }))
+                    && h.request_rows().iter().any(|r| r.pubkey == gk)
+            },
+        )
+        .await;
+        assert!(
+            !host.lobby().seats().iter().any(|s| s.pubkey == Some(gk)),
+            "not seated before the host accepts"
+        );
+        host.send(Msg::AcceptRequest(gk));
         until(
             &clock,
             &mut host,
@@ -215,9 +234,17 @@ fn two_lobbies_host_join_chat_and_play_a_match() {
             },
         )
         .await;
+        until(
+            &clock,
+            &mut host,
+            &mut guest,
+            30,
+            "the host has the guest's address",
+            |h, _| h.check_start().is_ok(),
+        )
+        .await;
         assert!(host.lobby().btm_warnings().is_empty());
         assert!(guest.lobby().btm_warnings().is_empty());
-        assert_eq!(host.lobby().check_start(), Ok(()));
 
         host.send(Msg::Start);
         until(

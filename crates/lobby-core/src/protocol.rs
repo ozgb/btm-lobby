@@ -113,6 +113,9 @@ pub struct ListingContent {
     pub map: String,
     #[serde(with = "bool01")]
     pub commander_death: bool,
+    /// Some keys must ask the host before they get a seat.
+    #[serde(default, with = "bool01")]
+    pub ask: bool,
     /// The host's btm version label, for example `0.1.3 (a7e3c43)`.
     pub btm: String,
     pub seats: Vec<Seat>,
@@ -221,8 +224,10 @@ pub enum RefuseReason {
     /// The guest's btm differs from the host's. Never sent: a difference is only warned about.
     Build,
     Kicked,
-    /// The guest's `addr` isn't an IPv4 `ip:port` with a non-zero port.
+    /// Reserved: an older host's answer to a `join` whose `addr` it couldn't use.
     Addr,
+    /// The host turned the request down.
+    Declined,
     #[serde(other)]
     Other,
 }
@@ -235,9 +240,9 @@ pub enum Body {
         name: String,
         /// The guest's btm version label.
         btm: String,
-        /// The guest's outside UDP address, `ip:port`.
-        addr: String,
     },
+    /// The host has the `join` on its request list and hasn't decided yet.
+    Waiting,
     Accept {
         slot: u8,
         invite: String,
@@ -296,7 +301,8 @@ impl Body {
 }
 
 const TYPES: &[&str] = &[
-    "join", "accept", "refuse", "room", "seat", "addr", "leave", "kick", "chat", "launch", "closed",
+    "join", "waiting", "accept", "refuse", "room", "seat", "addr", "leave", "kick", "chat",
+    "launch", "closed",
 ];
 
 /// One message between lobbies.
@@ -638,6 +644,7 @@ mod tests {
             title: "Friday 1v1".into(),
             map: "Lava Run".into(),
             commander_death: true,
+            ask: true,
             btm: "0.1.3 (a7e3c43)".into(),
             seats: vec![
                 Seat {
@@ -718,6 +725,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&c.to_json()).unwrap();
         assert_eq!(v["v"], 1);
         assert_eq!(v["commander_death"], 1);
+        assert_eq!(v["ask"], 1);
         assert_eq!(v["state"], "open");
         assert_eq!(v["btm"], "0.1.3 (a7e3c43)");
         assert!(v.get("build").is_none());
@@ -796,14 +804,17 @@ mod tests {
             Body::Join {
                 name: "bob".into(),
                 btm: "0.1.3 (a7e3c43+dirty)".into(),
-                addr: "203.0.113.5:40000".into(),
             },
+            Body::Waiting,
             Body::Accept {
                 slot: 3,
                 invite: "INVITE-CODE".into(),
             },
             Body::Refuse {
                 reason: RefuseReason::Full,
+            },
+            Body::Refuse {
+                reason: RefuseReason::Declined,
             },
             Body::Room {
                 seats: content().seats,
@@ -880,6 +891,62 @@ mod tests {
             json,
             r#"{"v":1,"game":"0123456789abcdef","type":"seat","color":4}"#
         );
+    }
+
+    #[test]
+    fn join_carries_no_address_and_waiting_and_declined_have_wire_names() {
+        let json = Message::new(
+            G,
+            Body::Join {
+                name: "bob".into(),
+                btm: "b".into(),
+            },
+        )
+        .to_json();
+        assert!(!json.contains("addr"), "{json}");
+        assert_eq!(
+            Message::new(G, Body::Waiting).to_json(),
+            r#"{"v":1,"game":"0123456789abcdef","type":"waiting"}"#
+        );
+        let json = Message::new(
+            G,
+            Body::Refuse {
+                reason: RefuseReason::Declined,
+            },
+        )
+        .to_json();
+        assert!(json.contains(r#""reason":"declined""#), "{json}");
+        let old = r#"{"v":1,"game":"0123456789abcdef","type":"join","name":"bob","btm":"b","addr":"203.0.113.5:1"}"#;
+        assert_eq!(
+            Message::from_json(old).unwrap().unwrap().body,
+            Body::Join {
+                name: "bob".into(),
+                btm: "b".into(),
+            },
+            "an older guest's addr is ignored"
+        );
+    }
+
+    #[test]
+    fn a_listing_without_ask_lets_everyone_in() {
+        let mut c = content();
+        c.ask = false;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&c.to_json()).unwrap()["ask"],
+            0
+        );
+        let old = c.to_json().replace(r#""ask":0,"#, "");
+        assert!(!old.contains("ask"));
+        let keys = Keys::generate();
+        let event = EventBuilder::new(listing_kind(), old)
+            .tag(Tag::identifier(G))
+            .tag(Tag::hashtag(LISTING_TAG))
+            .tag(Tag::expiration(Timestamp::from_secs(NOW + 60)))
+            .custom_created_at(Timestamp::from_secs(NOW))
+            .finalize(&keys)
+            .unwrap();
+        let l = Listing::from_event(&event, NOW).unwrap().unwrap();
+        assert!(!l.content.ask);
     }
 
     #[test]
@@ -973,7 +1040,6 @@ mod tests {
                 Body::Join {
                     name: "bob".into(),
                     btm: btm.into(),
-                    addr: "203.0.113.5:40000".into(),
                 },
             )
         };
@@ -1117,7 +1183,6 @@ mod tests {
         match parse(Body::Join {
             name: "\u{2067}bob\u{2069}".into(),
             btm: "b".into(),
-            addr: "203.0.113.5:40000".into(),
         }) {
             Body::Join { name, .. } => assert_eq!(name, "bob"),
             other => panic!("{other:?}"),
