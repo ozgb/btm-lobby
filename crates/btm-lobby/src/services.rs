@@ -281,6 +281,7 @@ impl Services {
                             let net = NetInfo {
                                 port: ep.port(),
                                 outside,
+                                loopback: ep.is_loopback(),
                             };
                             let unwanted = s.inner.endpoint.lock().unwrap().offer(token, ep);
                             if let Some(ep) = unwanted {

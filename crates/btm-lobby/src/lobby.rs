@@ -1,7 +1,7 @@
 //! The lobby's state machine: messages in, state and effects out. No I/O, no window, no clock.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 
 use lobby_core::PublicKey;
@@ -54,6 +54,8 @@ pub enum Tab {
 pub struct NetInfo {
     pub port: u16,
     pub outside: Outside,
+    /// Loopback mode (`BTM_LOBBY_NET=loopback`): every peer is on this machine.
+    pub loopback: bool,
 }
 
 /// A long-lived stream the lobby wants to receive from.
@@ -1252,11 +1254,7 @@ impl Lobby {
             Err(e) => return self.fail(&e.to_string()),
         };
         h.phase = HostPhase::Started;
-        let punch: Vec<SocketAddr> = plan
-            .guest_addrs()
-            .iter()
-            .filter_map(|(_, a)| a.parse().ok())
-            .collect();
+        let punch = punch_targets(&plan, net.loopback);
         let launch = host_launch(&plan, btm, game_dir, net, h.secret.clone(), name, net_out);
         let token = h.token;
         let mut fx = host_changes(h.room.as_ref(), before, out);
@@ -1344,6 +1342,7 @@ impl Lobby {
                     RefuseReason::Started => "the match has started",
                     RefuseReason::Build => "your btm version differs from the host's",
                     RefuseReason::Kicked => "you were removed from this room",
+                    RefuseReason::Addr => "it could not use your network address",
                     RefuseReason::Other => "no reason given",
                 };
                 let fx = self.end_session();
@@ -1575,6 +1574,18 @@ fn host_changes(room: Option<&Room>, before: ListingContent, out: Vec<Outgoing>)
         }
     }
     fx
+}
+
+/// Where the host punches to: each guest's address, if it is a public unicast one. A guest
+/// picks its own address, so anything else would let it aim the host's packets at the host's
+/// own machine or network.
+fn punch_targets(plan: &LaunchPlan, loopback: bool) -> Vec<SocketAddr> {
+    plan.guest_addrs()
+        .iter()
+        .filter_map(|(_, a)| a.parse::<SocketAddrV4>().ok())
+        .filter(|a| a.port() != 0 && (loopback || lobby_net::is_public(*a.ip())))
+        .map(SocketAddr::V4)
+        .collect()
 }
 
 fn host_launch(

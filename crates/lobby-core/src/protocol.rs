@@ -190,6 +190,8 @@ pub enum RefuseReason {
     /// The guest's btm differs from the host's. Never sent: a difference is only warned about.
     Build,
     Kicked,
+    /// The guest's `addr` isn't an IPv4 `ip:port` with a non-zero port.
+    Addr,
     #[serde(other)]
     Other,
 }

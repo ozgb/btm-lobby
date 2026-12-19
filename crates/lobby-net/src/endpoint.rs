@@ -312,6 +312,24 @@ impl Keepalive {
     }
 }
 
+/// Whether `ip` is a public (global unicast) address: not loopback, private, link-local,
+/// shared (100.64/10), documentation, benchmarking, multicast, reserved, broadcast or unspecified.
+pub fn is_public(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(a == 0
+        || a == 10
+        || a == 127
+        || a >= 224
+        || (a == 100 && (64..128).contains(&b))
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..32).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 192 && b == 0 && (c == 0 || c == 2))
+        || (a == 198 && (b == 18 || b == 19))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113))
+}
+
 fn update(outside: &Mutex<Option<Outside>>, seen: SocketAddrV4) {
     let mut o = outside.lock().unwrap();
     let Some(cur) = o.as_mut() else { return };
@@ -349,6 +367,46 @@ mod tests {
             Mode::from_var(Some("internet")),
             Mode::Internet(Config::default())
         );
+    }
+
+    #[test]
+    fn only_global_unicast_addresses_are_public() {
+        for ip in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "93.184.216.34",
+            "100.63.0.1",
+            "100.128.0.1",
+            "172.32.0.1",
+            "223.255.255.254",
+        ] {
+            assert!(is_public(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "10.0.0.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "127.0.0.1",
+            "127.1.2.3",
+            "169.254.1.1",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.0.0.8",
+            "192.0.2.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.19.255.255",
+            "198.51.100.1",
+            "203.0.113.5",
+            "224.0.0.1",
+            "239.255.255.250",
+            "240.0.0.1",
+            "255.255.255.255",
+        ] {
+            assert!(!is_public(ip.parse().unwrap()), "{ip}");
+        }
     }
 
     #[test]

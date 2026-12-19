@@ -29,12 +29,12 @@ Every message between lobbies is a rumor of kind 7790 (not 14, so room traffic s
 
 | type | from | fields | meaning |
 | --- | --- | --- | --- |
-| `join` | guest | `name`, `btm` (the guest's btm version label, 3.4), `addr` ("ip:port", the guest's outside UDP address) | ask for a seat |
+| `join` | guest | `name`, `btm` (the guest's btm version label, 3.4), `addr` ("ip:port", the guest's outside UDP address: IPv4, port not 0) | ask for a seat; refused with `addr` when `addr` is anything else |
 | `accept` | host | `slot`, `invite` (btm invite code) | seat given |
-| `refuse` | host | `reason`: `full`, `started`, `build` (reserved; never sent) or `kicked` | not let in |
+| `refuse` | host | `reason`: `full`, `started`, `build` (reserved; never sent), `kicked` or `addr` (the `join` had no usable `addr`) | not let in |
 | `room` | host | `seats` (as in 2.1), `map`, `commander_death`, `seq` | the room changed; sent to every seated guest. `seq` counts up per room; a guest ignores a `room` whose `seq` isn't above the last |
 | `seat` | guest | `side`?, `color`?, `team`? | change my own seat |
-| `addr` | guest | `addr` | my outside address changed |
+| `addr` | guest | `addr` | my outside address changed; ignored unless it is an IPv4 `ip:port` with a port that isn't 0 |
 | `leave` | guest | | I left |
 | `kick` | host | | you were removed |
 | `chat` | anyone | `text` (at most 500 chars) | room chat; the host relays a guest's chat to the other guests (`from` field: the original pubkey) |
@@ -51,7 +51,7 @@ Names and pictures: kind 0. Following: the player's own follow list, kind 3 (NIP
 
 The host's room is a pure state machine (`lobby_core::room`): seats, joins, seat changes, kicks, start checks (at least two seats taken; not everyone on one team), and the `LaunchPlan` it produces for lobby-net (map, commander_death, and per btm slot: kind host/guest/ai, name, pubkey, the guest's `addr`, side, color, team). On start the host drops open seats, numbers the rest from 0 and sends a last `room`; a guest's btm `--slot` is its seat's `slot` in that `room`. Start sequence:
 
-1. Host lobby: punches from its port to every guest's `addr` (lobby-net), releases the port, starts btm as host (3), then sends `launch` to every guest.
+1. Host lobby: punches from its port to every guest's `addr` (lobby-net), releases the port, starts btm as host (3), then sends `launch` to every guest. A guest picks its own `addr`, so the host punches only to public unicast addresses: not loopback, private, link-local, shared (100.64/10), documentation, benchmarking, multicast, reserved, broadcast or unspecified ones. In loopback mode (4) every address is punched to. The guest's lobby sends nothing to the host's address; its btm connects to the address in the invite.
 2. Guest lobby, on `launch`: releases its port and starts btm as guest (3).
 3. Each lobby waits for btm to exit and shows the outcome (exit code, 3.3). A guest whose btm never played (it didn't start, or exited with 1 or 2) tells the host with `leave`; a guest that played sends nothing.
 4. btm has no timeout while waiting for players, so the host lobby stops its btm when a seated guest sends `leave` while that btm runs, and when the host cancels. When the host's btm exits, the host sends `closed` and closes the listing.

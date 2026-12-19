@@ -41,6 +41,21 @@ fn net(port: u16) -> NetInfo {
             symmetric: false,
             forwarded: false,
         },
+        loopback: true,
+    }
+}
+
+/// An endpoint on the internet, seen from outside at `addr`.
+fn internet(addr: &str) -> NetInfo {
+    let addr: SocketAddrV4 = addr.parse().unwrap();
+    NetInfo {
+        port: addr.port(),
+        outside: Outside {
+            addr,
+            symmetric: false,
+            forwarded: false,
+        },
+        loopback: false,
     }
 }
 
@@ -199,6 +214,10 @@ impl World {
 
 /// A host with an open room and a seated guest.
 fn seated() -> (World, PublicKey, PublicKey) {
+    seated_on(net(40000), net(50000))
+}
+
+fn seated_on(host_net: NetInfo, guest_net: NetInfo) -> (World, PublicKey, PublicKey) {
     let (host, hk) = ready("Hostess", 'a');
     let (guest, gk) = ready("Guest", 'a');
     let mut w = World::new(vec![(host, hk), (guest, gk)]);
@@ -219,7 +238,7 @@ fn seated() -> (World, PublicKey, PublicKey) {
         hk,
         Msg::Discovered {
             token,
-            result: Ok(net(40000)),
+            result: Ok(host_net),
         },
     );
     assert_eq!(kinds(&w.take(&hk)), ["host-listing"]);
@@ -248,7 +267,7 @@ fn seated() -> (World, PublicKey, PublicKey) {
         gk,
         Msg::Discovered {
             token: token_of(&fx),
-            result: Ok(net(50000)),
+            result: Ok(guest_net),
         },
     );
     match w.get(&gk).session() {
@@ -312,6 +331,70 @@ fn first_run_needs_a_name_a_checked_btm_and_a_game_directory() {
         [Sub::Tick, Sub::Listings(7), Sub::Messages(7)]
     );
     assert_eq!(l.btm_label().as_deref(), Some("0.1.0 (aaaaaaa)"));
+}
+
+fn punch_list(host_net: NetInfo, guest_net: NetInfo) -> Vec<std::net::SocketAddr> {
+    let (mut w, hk, _) = seated_on(host_net, guest_net);
+    w.send(hk, Msg::Start);
+    w.take(&hk)
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::StartHost { punch, .. } => Some(punch),
+            _ => None,
+        })
+        .expect("a StartHost")
+}
+
+#[test]
+fn on_the_internet_the_host_punches_only_to_public_addresses() {
+    let host = || internet("93.184.216.34:40000");
+    assert_eq!(
+        punch_list(host(), internet("8.8.4.4:50000")),
+        ["8.8.4.4:50000".parse().unwrap()]
+    );
+    for private in [
+        "127.0.0.1:50000",
+        "192.168.1.20:50000",
+        "10.1.2.3:50000",
+        "169.254.0.9:50000",
+        "100.64.1.1:50000",
+        "203.0.113.9:50000",
+    ] {
+        assert!(
+            punch_list(host(), internet(private)).is_empty(),
+            "{private}"
+        );
+    }
+}
+
+#[test]
+fn a_join_with_a_bad_address_is_refused() {
+    let (host, hk) = ready("Hostess", 'a');
+    let (guest, gk) = ready("Guest", 'a');
+    let mut w = World::new(vec![(host, hk), (guest, gk)]);
+    w.send(hk, Msg::OpenHostForm);
+    w.send(hk, Msg::CreateRoom);
+    let token = token_of(&w.take(&hk));
+    w.send(
+        hk,
+        Msg::Discovered {
+            token,
+            result: Ok(net(40000)),
+        },
+    );
+    let game = w.get(&gk).games()[0].game.clone();
+    w.send(gk, Msg::Join { game, host: hk });
+    let token = token_of(&w.take(&gk));
+    w.send(
+        gk,
+        Msg::Discovered {
+            token,
+            result: Ok(net(0)),
+        },
+    );
+    assert!(matches!(w.get(&gk).session(), Session::None));
+    assert!(w.get(&gk).notice().unwrap().contains("network address"));
+    assert_eq!(w.get(&hk).seats()[1].kind, SeatKind::Open);
 }
 
 #[test]

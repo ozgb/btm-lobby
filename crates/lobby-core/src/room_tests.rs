@@ -553,6 +553,52 @@ fn addr_updates_the_guest() {
 }
 
 #[test]
+fn a_join_without_an_ipv4_address_and_port_is_refused() {
+    let (mut r, _) = room(3);
+    for bad in [
+        "",
+        "x",
+        "203.0.113.9",
+        "203.0.113.9:0",
+        "203.0.113.9:70000",
+        "[::1]:4000",
+        "[2001:db8::1]:4000",
+        "localhost:4000",
+        "203.0.113.9:4000 ",
+    ] {
+        let pk = key();
+        let out = r.handle(
+            pk,
+            &msg(Body::Join {
+                name: "eve".into(),
+                btm: BTM.into(),
+                addr: bad.into(),
+            }),
+        );
+        assert_eq!(
+            bodies_to(&out, &pk),
+            [Body::Refuse {
+                reason: RefuseReason::Addr
+            }],
+            "{bad:?}"
+        );
+        assert!(r.guest(&pk).is_none(), "{bad:?}");
+    }
+    assert_eq!(taken(&r), 1);
+}
+
+#[test]
+fn an_addr_without_an_ipv4_address_and_port_is_ignored() {
+    let (mut r, _) = room(3);
+    let (a, _) = join(&mut r, "alice");
+    for bad in ["x", "203.0.113.9:0", "[::1]:4000", "203.0.113.9"] {
+        let out = r.handle(a, &msg(Body::Addr { addr: bad.into() }));
+        assert!(out.is_empty());
+        assert_eq!(r.guest(&a).unwrap().addr, "203.0.113.9:4000", "{bad:?}");
+    }
+}
+
+#[test]
 fn btm_mismatches_are_reported() {
     let (mut r, _) = room(3);
     let (_, _) = join(&mut r, "alice");
@@ -562,7 +608,7 @@ fn btm_mismatches_are_reported() {
         &msg(Body::Join {
             name: "bob".into(),
             btm: "0.1.3 (a7e3c43+dirty)".into(),
-            addr: "x".into(),
+            addr: "203.0.113.10:4000".into(),
         }),
     );
     assert_eq!(r.btm_mismatches(), vec![b]);
@@ -859,7 +905,7 @@ fn guest_slot_follows_compaction() {
     let mut ga = GuestView::new(GAME, host, a);
     r.add_ai(1).unwrap();
     r.add_ai(2).unwrap();
-    let j = ga.join("alice", BTM, "x");
+    let j = ga.join("alice", BTM, "203.0.113.9:4000");
     deliver(&mut r, a, &mut [&mut ga], vec![j]);
     assert_eq!(ga.my_slot(), Some(3));
     r.remove_ai(1).unwrap();
@@ -915,7 +961,7 @@ fn guest_refused_kicked_and_closed() {
     let host = key();
     let me = key();
     let mut g = GuestView::new(GAME, host, me);
-    g.join("me", BTM, "x");
+    g.join("me", BTM, "203.0.113.9:4000");
     let refuse = msg(Body::Refuse {
         reason: RefuseReason::Full,
     });

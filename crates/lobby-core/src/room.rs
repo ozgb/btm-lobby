@@ -3,6 +3,7 @@
 //! Both are pure: they take messages in and hand back the messages to send, with no I/O.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::SocketAddrV4;
 
 use nostr::prelude::PublicKey;
 
@@ -489,7 +490,9 @@ impl Room {
                 }
             }
             Body::Addr { addr } => {
-                if let Some(g) = self.guests.get_mut(&from) {
+                if is_punch_addr(addr)
+                    && let Some(g) = self.guests.get_mut(&from)
+                {
                     g.addr = addr.clone();
                 }
                 Vec::new()
@@ -533,6 +536,9 @@ impl Room {
             RoomState::Open => {}
             RoomState::Started => return refuse(self, RefuseReason::Started),
             RoomState::Closed => return vec![self.to(vec![from], Body::Closed)],
+        }
+        if !is_punch_addr(addr) {
+            return refuse(self, RefuseReason::Addr);
         }
         let name = name_or_default(name);
         let i = match self.seat_of(&from) {
@@ -719,6 +725,12 @@ fn name_or_default(name: &str) -> String {
     } else {
         name
     }
+}
+
+// The host's lobby punches to this address, so the guest must not get to pick anything
+// but a plain IPv4 endpoint; which ranges are fine depends on the network mode, decided there.
+fn is_punch_addr(addr: &str) -> bool {
+    addr.parse::<SocketAddrV4>().is_ok_and(|a| a.port() != 0)
 }
 
 fn clean_chat(text: &str) -> Option<String> {
