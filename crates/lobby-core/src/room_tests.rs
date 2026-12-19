@@ -1407,31 +1407,50 @@ fn a_full_room_refuses_rather_than_lists() {
 }
 
 #[test]
-fn decline_refuses_now_and_later() {
+fn a_declined_key_may_ask_again_until_the_last_decline() {
     let (mut r, _) = asking_room(3);
     let (s, _) = ask(&mut r, "sam");
+    let declined = vec![Body::Refuse {
+        reason: RefuseReason::Declined,
+    }];
     let out = r.decline_request(&s).unwrap();
     assert_eq!(
         out,
         vec![Outgoing {
             to: vec![s],
-            message: msg(Body::Refuse {
-                reason: RefuseReason::Declined
-            })
+            message: msg(declined[0].clone())
         }]
     );
     assert_eq!(r.requests().count(), 0);
-    assert!(r.is_kicked(&s));
+    assert!(!r.is_kicked(&s));
     assert_eq!(r.decline_request(&s).unwrap_err(), RoomError::NoSuchRequest);
     r.set_admit(Admit::Everyone);
-    let out = r.handle(s, &join_body("sam"), 5);
-    assert_eq!(
-        bodies_to(&out, &s),
-        vec![Body::Refuse {
-            reason: RefuseReason::Declined
-        }]
-    );
+    for n in 1..DECLINES_MAX {
+        let out = r.handle(s, &join_body("sam"), u64::from(n));
+        assert_eq!(
+            bodies_to(&out, &s),
+            vec![Body::Waiting],
+            "asks, rule or not"
+        );
+        assert_eq!(r.requests().next().unwrap().declined, n);
+        assert_eq!(bodies_to(&r.decline_request(&s).unwrap(), &s), declined);
+    }
+    assert!(r.is_kicked(&s));
+    let out = r.handle(s, &join_body("sam"), 10);
+    assert_eq!(bodies_to(&out, &s), declined);
+    assert_eq!(r.requests().count(), 0);
     assert_eq!(taken(&r), 1);
+}
+
+#[test]
+fn a_key_declined_before_can_still_be_accepted() {
+    let (mut r, _) = asking_room(3);
+    let (s, _) = ask(&mut r, "sam");
+    r.decline_request(&s).unwrap();
+    r.handle(s, &join_body("sam"), 1);
+    let out = r.accept_request(&s).unwrap();
+    assert!(matches!(bodies_to(&out, &s)[..], [Body::Accept { .. }, ..]));
+    assert_eq!(r.seats()[1].pubkey, Some(s));
 }
 
 #[test]

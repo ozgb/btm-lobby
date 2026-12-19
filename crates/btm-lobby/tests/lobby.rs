@@ -9,6 +9,7 @@ use btm_lobby::lobby::{
     Page, Session, Sub, Tab, Trust, VersionCheck, WAIT_MAX, short_npub,
 };
 use lobby_core::protocol::{Incoming, Listing, ListingState, SeatKind, Side};
+use lobby_core::room::DECLINES_MAX;
 use lobby_core::{Identity, PublicKey, Settings};
 use lobby_net::{BtmVersion, Ended, Outcome, Outside, Role};
 
@@ -1311,14 +1312,7 @@ fn a_guest_gives_up_after_waiting_too_long() {
     assert!(w.get(&hk).request_rows().is_empty());
 }
 
-#[test]
-fn a_declined_guest_is_told_and_refused_after() {
-    let (mut w, hk, gk) = ask_under(JoinRule::Friends, false, false);
-    w.send(hk, Msg::DeclineRequest(gk));
-    assert!(matches!(w.get(&gk).session(), Session::None));
-    assert!(w.get(&gk).notice().unwrap().contains("declined"));
-    assert!(w.get(&hk).request_rows().is_empty());
-    w.send(hk, Msg::JoinRule(JoinRule::Everyone));
+fn ask_again(w: &mut World, hk: PublicKey, gk: PublicKey) {
     let game = w.get(&gk).games()[0].game.clone();
     w.send(gk, Msg::Join { game, host: hk });
     let token = token_of(&w.take(&gk));
@@ -1329,8 +1323,27 @@ fn a_declined_guest_is_told_and_refused_after() {
             result: Ok(net(50000)),
         },
     );
+}
+
+#[test]
+fn a_declined_guest_may_ask_again_until_the_last_decline() {
+    let (mut w, hk, gk) = ask_under(JoinRule::Friends, false, false);
+    w.send(hk, Msg::DeclineRequest(gk));
     assert!(matches!(w.get(&gk).session(), Session::None));
     assert!(w.get(&gk).notice().unwrap().contains("declined"));
+    assert!(w.get(&hk).request_rows().is_empty());
+    w.send(hk, Msg::JoinRule(JoinRule::Everyone));
+    for n in 1..DECLINES_MAX {
+        ask_again(&mut w, hk, gk);
+        assert_eq!(guest_phase(&w, &gk), WAITING, "asks, rule or not");
+        assert_eq!(w.get(&hk).request_rows()[0].declined, n);
+        w.send(hk, Msg::DeclineRequest(gk));
+        assert!(matches!(w.get(&gk).session(), Session::None));
+    }
+    ask_again(&mut w, hk, gk);
+    assert!(matches!(w.get(&gk).session(), Session::None));
+    assert!(w.get(&gk).notice().unwrap().contains("declined"));
+    assert!(w.get(&hk).request_rows().is_empty());
     assert_eq!(w.get(&hk).seats()[1].kind, SeatKind::Open);
 }
 

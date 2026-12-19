@@ -11,6 +11,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Fill, Length};
 use lobby_core::protocol::{Listing, MAX_COLOR, MAX_TEAM, SeatKind, Side};
+use lobby_core::room::DECLINES_MAX;
 
 const GAP: f32 = 8.0;
 const PAD: f32 = 12.0;
@@ -511,6 +512,17 @@ fn request_row(r: RequestRow) -> Element<'static, Msg> {
                 .size(12)
                 .style(text::secondary),
         );
+    }
+    let declined = match r.declined {
+        0 => None,
+        n if n + 1 >= DECLINES_MAX => Some(format!(
+            "declined {n} times before; declining again refuses them for this room"
+        )),
+        1 => Some("declined once before".to_string()),
+        n => Some(format!("declined {n} times before")),
+    };
+    if let Some(declined) = declined {
+        who = who.push(text(declined).size(12).style(text::warning));
     }
     row![
         who.width(Fill),

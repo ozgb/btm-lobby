@@ -23,6 +23,9 @@ pub const SENDER_BURST: u32 = 10;
 const SENDERS_MAX: usize = 256;
 /// Join requests a room keeps; past this the oldest goes, unanswered.
 pub const REQUESTS_MAX: usize = 20;
+/// Declines that refuse a key for the rest of the room; before that it may ask again, so
+/// one misclick doesn't shut a player out.
+pub const DECLINES_MAX: u8 = 3;
 const DEFAULT_NAME: &str = "Player";
 const AI_NAME: &str = "AI";
 
@@ -127,6 +130,8 @@ pub struct Request {
     pub name: String,
     /// The requester's btm version label.
     pub btm: String,
+    /// Times the host has declined this key in this room.
+    pub declined: u8,
 }
 
 /// How a room starts.
@@ -209,6 +214,7 @@ pub struct Room {
     guests: HashMap<PublicKey, Guest>,
     /// Kicked and declined keys, with the reason a later `join` is refused.
     kicked: HashMap<PublicKey, RefuseReason>,
+    declines: HashMap<PublicKey, u8>,
     admit: Admit,
     requests: VecDeque<Request>,
     state: RoomState,
@@ -255,6 +261,7 @@ impl Room {
             seats,
             guests: HashMap::new(),
             kicked: HashMap::new(),
+            declines: HashMap::new(),
             admit: setup.admit,
             requests: VecDeque::new(),
             state: RoomState::Open,
@@ -308,7 +315,7 @@ impl Room {
             .collect()
     }
 
-    /// Kicked or declined.
+    /// Kicked, or declined [`DECLINES_MAX`] times.
     pub fn is_kicked(&self, pubkey: &PublicKey) -> bool {
         self.kicked.contains_key(pubkey)
     }
@@ -531,7 +538,8 @@ impl Room {
         Ok(self.seat_guest(r.pubkey, i, r.name, r.btm))
     }
 
-    /// Refuses a requester with `declined`, now and on any later `join`.
+    /// Refuses a requester with `declined`. It may ask again until it has been declined
+    /// [`DECLINES_MAX`] times; after that any later `join` gets `declined` too.
     pub fn decline_request(&mut self, pubkey: &PublicKey) -> Result<Vec<Outgoing>, RoomError> {
         let at = self
             .requests
@@ -539,7 +547,11 @@ impl Room {
             .position(|r| r.pubkey == *pubkey)
             .ok_or(RoomError::NoSuchRequest)?;
         self.requests.remove(at);
-        self.kicked.insert(*pubkey, RefuseReason::Declined);
+        let declined = self.declines.entry(*pubkey).or_default();
+        *declined = declined.saturating_add(1);
+        if *declined >= DECLINES_MAX {
+            self.kicked.insert(*pubkey, RefuseReason::Declined);
+        }
         Ok(vec![self.to(
             vec![*pubkey],
             Body::Refuse {
@@ -723,7 +735,9 @@ impl Room {
             self.requests.retain(|r| r.pubkey != from);
             return refuse(self, RefuseReason::Full);
         };
-        if self.admit.lets_in(&from) {
+        let declined = self.declines.get(&from).copied().unwrap_or(0);
+        // The host said no to this key once, so a looser rule doesn't seat it unasked.
+        if declined == 0 && self.admit.lets_in(&from) {
             return self.seat_guest(from, i, name, btm);
         }
         if let Some(r) = self.requests.iter_mut().find(|r| r.pubkey == from) {
@@ -737,6 +751,7 @@ impl Room {
                 pubkey: from,
                 name,
                 btm,
+                declined,
             });
         }
         vec![self.to(vec![from], Body::Waiting)]

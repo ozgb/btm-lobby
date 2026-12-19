@@ -72,9 +72,11 @@ The host picks who joins without asking when it opens a room, and can change it 
 A `join` from a key the rule lets in is answered as before: `accept`, or a `refuse`. A `join` from any other key, when the room is open and has a free seat, goes on the room's request list and is answered with `waiting`; a key asking again keeps one place, with its new name. The list keeps at most 20 requests; past that the oldest is dropped without an answer, and its guest gives up when its wait runs out. The `join` rate limit applies as before. The host's room page shows each request with the key's profile name (cleaned, 2) if known, else its short npub, a "follows you" marker when the key follows the host, and the name from the `join` as secondary text; with Accept and Decline:
 
 - Accept seats the guest exactly as a `join` the rule lets in would (`accept`, then `room` to everyone). With no seat open the request stays and the host is told.
-- Decline sends `refuse` with `declined` and adds the key to the room's kicked set, so a later `join` from it gets `declined` again.
+- Decline sends `refuse` with `declined`. The key may ask again, and goes back on the list even if the rule would now let it in; the host's row shows how often it was declined. The third decline adds the key to the room's kicked set, so a later `join` from it gets `declined` straight away.
 
 A `leave` from a requester takes its request off the list. Changing the rule leaves requests already made on the list. When the room closes the requesters get `closed`, and when the match starts they get `refuse` with `started`; the list is emptied either way.
+
+Why three: a host can misclick Decline, and a guest who was declined by mistake shouldn't need a new room; three also caps how often one key can ask the host.
 
 Why: the invite code carries the host's IP address and `addr` the guest's. Neither goes to the other side until the host has accepted (the host's `accept` carries the invite) and the guest has chosen to join (it sends `addr` only after `accept`), so a stranger can't learn a host's address by sending `join`, and a guest's address goes only to a host it is seated with.
 

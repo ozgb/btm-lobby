@@ -424,6 +424,8 @@ pub struct RequestRow {
     /// The name the requester put in its `join`, which it chose itself.
     pub name: String,
     pub follows_me: bool,
+    /// Times the host has declined this key in this room.
+    pub declined: u8,
 }
 
 /// The lobby.
@@ -831,6 +833,7 @@ impl Lobby {
                     .map_or_else(|| short_npub(&r.pubkey), str::to_string),
                 name: r.name.clone(),
                 follows_me: self.follows_me(&r.pubkey),
+                declined: r.declined,
             })
             .collect()
     }
