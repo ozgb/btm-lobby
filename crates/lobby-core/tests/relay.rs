@@ -9,7 +9,8 @@ use lobby_core::protocol::{
     Body, Incoming, ListingBoard, ListingState, Message, RefuseReason, new_game_id,
 };
 use lobby_core::room::{GuestEvent, GuestStatus, GuestView, Room, RoomSetup};
-use lobby_core::{Identity, LobbyClient, Settings, settings};
+use lobby_core::{Identity, LobbyClient, PublicKey, Settings, settings};
+use nostr::prelude::{Event, EventBuilder, Filter, FinalizeEvent, Kind, Tag};
 
 const WAIT: Duration = Duration::from_secs(10);
 static ENV: Mutex<()> = Mutex::new(());
@@ -324,6 +325,72 @@ async fn followers_see_follows_and_unfollows() {
     tokio::time::sleep(Duration::from_millis(1100)).await;
     b.client.unfollow(ak).await.unwrap();
     assert!(a.client.followers().await.unwrap().is_empty());
+}
+
+async fn newest_contact_list(client: &nostr_sdk::client::Client, author: PublicKey) -> Event {
+    client
+        .fetch_events(Filter::new().kind(Kind::ContactList).author(author))
+        .timeout(WAIT)
+        .await
+        .unwrap()
+        .into_iter()
+        .max_by_key(|e| e.created_at)
+        .expect("a contact list")
+}
+
+#[tokio::test]
+async fn a_follow_keeps_what_other_clients_put_in_the_list() {
+    let Some(relay) = relay() else { return };
+    let a = player(&relay).await;
+    let ak = a.identity.public_key();
+    let x = Identity::generate().public_key();
+    let y = Identity::generate().public_key();
+
+    let other = nostr_sdk::client::Client::default();
+    other.add_relay(relay.as_str()).await.unwrap();
+    other.connect().and_wait(WAIT).await;
+    let content = r#"{"wss://relay.example":{"read":true,"write":true}}"#;
+    let petname = Tag::parse(["p", &x.to_hex(), "wss://relay.example", "xavier"]).unwrap();
+    let topic = Tag::parse(["t", "nostr"]).unwrap();
+    let list = EventBuilder::new(Kind::ContactList, content)
+        .tags([petname.clone(), topic.clone()])
+        .finalize(a.identity.keys())
+        .unwrap();
+    other.send_event(&list).await.unwrap();
+
+    a.client.follow(y).await.unwrap();
+    let newest = newest_contact_list(&other, ak).await;
+    assert_eq!(newest.content, content);
+    assert_eq!(
+        newest.tags.iter().cloned().collect::<Vec<_>>(),
+        [petname.clone(), topic.clone(), Tag::public_key(y)]
+    );
+
+    a.client.unfollow(y).await.unwrap();
+    let newest = newest_contact_list(&other, ak).await;
+    assert_eq!(
+        newest.tags.iter().cloned().collect::<Vec<_>>(),
+        [petname, topic.clone()]
+    );
+    a.client.unfollow(x).await.unwrap();
+    let newest = newest_contact_list(&other, ak).await;
+    assert_eq!(newest.tags.iter().cloned().collect::<Vec<_>>(), [topic]);
+    assert_eq!(newest.content, content);
+}
+
+#[tokio::test]
+async fn follows_are_refused_when_no_relay_answers() {
+    // nothing listens on port 1
+    let offline = vec!["ws://127.0.0.1:1".to_string()];
+    let client = LobbyClient::connect(&Identity::generate(), &offline)
+        .await
+        .unwrap();
+    let someone = Identity::generate().public_key();
+    let unavailable =
+        |r: lobby_core::Result<_>| matches!(r, Err(lobby_core::Error::ContactsUnavailable));
+    assert!(unavailable(client.follow(someone).await));
+    assert!(unavailable(client.unfollow(someone).await));
+    assert!(unavailable(client.follows().await.map(drop)));
 }
 
 #[allow(dead_code)]

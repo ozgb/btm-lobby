@@ -16,6 +16,7 @@ use nostr::prelude::{
 };
 use nostr_sdk::authenticator::SignerAuthenticator;
 use nostr_sdk::client::{Client, ClientNotification, ReqTarget};
+use nostr_sdk::relay::{ReqExitPolicy, SubscribeAutoCloseOptions};
 
 use crate::error::{Error, Result};
 use crate::identity::Identity;
@@ -233,7 +234,8 @@ impl LobbyClient {
         self.publish(&event).await
     }
 
-    /// The keys this player follows (kind 3).
+    /// The keys this player follows (kind 3). An error when no relay answered: an empty list
+    /// would then be a guess.
     pub async fn follows(&self) -> Result<Vec<PublicKey>> {
         let list = self.contact_list().await?;
         let mut seen = HashSet::new();
@@ -265,6 +267,8 @@ impl LobbyClient {
         Ok(followers_in(me, events))
     }
 
+    /// Adds `pubkey` to the follow list, keeping everything else in it (other clients' tags
+    /// and content). Refused when no relay answered, since the list could not be read.
     pub async fn follow(&self, pubkey: PublicKey) -> Result<()> {
         let list = self.contact_list().await?;
         if list
@@ -273,14 +277,16 @@ impl LobbyClient {
         {
             return Ok(());
         }
-        let (content, mut tags) = match list {
-            Some(e) => (e.content.clone(), e.tags.to_vec()),
+        let (content, mut tags) = match &list {
+            Some(e) => (e.content.clone(), e.tags.iter().cloned().collect()),
             None => (String::new(), Vec::new()),
         };
         tags.push(Tag::public_key(pubkey));
-        self.publish_contacts(content, tags).await
+        self.publish_contacts(list.as_ref(), content, tags).await
     }
 
+    /// Removes `pubkey` from the follow list, keeping everything else in it. Refused when no
+    /// relay answered.
     pub async fn unfollow(&self, pubkey: PublicKey) -> Result<()> {
         let Some(list) = self.contact_list().await? else {
             return Ok(());
@@ -295,29 +301,47 @@ impl LobbyClient {
         if tags.len() == list.tags.len() {
             return Ok(());
         }
-        self.publish_contacts(list.content.clone(), tags).await
+        self.publish_contacts(Some(&list), list.content.clone(), tags)
+            .await
     }
 
-    async fn publish_contacts(&self, content: String, tags: Vec<Tag>) -> Result<()> {
+    async fn publish_contacts(
+        &self,
+        previous: Option<&Event>,
+        content: String,
+        tags: Vec<Tag>,
+    ) -> Result<()> {
+        // Relays keep the replaceable event with the later created_at, so two changes within
+        // one second (or a list from a clock ahead of ours) would otherwise lose the new one.
+        let now = Timestamp::now();
+        let at = match previous {
+            Some(p) if p.created_at >= now => p.created_at + 1,
+            _ => now,
+        };
         let event = EventBuilder::new(Kind::ContactList, content)
             .tags(tags)
+            .custom_created_at(at)
             .finalize(&self.keys)?;
         self.publish(&event).await?;
         *self.contacts.lock().expect("contacts lock") = Some(event);
         Ok(())
     }
 
-    // The relays' newest list, unless the one we last published is newer (relays can lag
-    // or miss it, and publishing from a stale list would drop follows).
+    // The relays' newest list, unless the one we last published or saw is newer (relays can
+    // lag or miss it, and publishing from a stale list would drop follows). With no relay
+    // answering, "no list" can't be told from "couldn't ask", so that is an error.
     async fn contact_list(&self) -> Result<Option<Event>> {
-        let filter = Filter::new()
-            .kind(Kind::ContactList)
-            .author(self.public_key());
-        let fetched = self
-            .fetch(filter)
-            .await?
+        let me = self.public_key();
+        let filter = Filter::new().kind(Kind::ContactList).author(me);
+        let answer = self.query(filter).await;
+        let fetched = answer
+            .events
             .into_iter()
+            .filter(|e| e.kind == Kind::ContactList && e.pubkey == me && e.verify().is_ok())
             .max_by_key(|e| e.created_at);
+        if !answer.answered && fetched.is_none() {
+            return Err(Error::ContactsUnavailable);
+        }
         let mut cached = self.contacts.lock().expect("contacts lock");
         let newest = match (cached.take(), fetched) {
             (Some(a), Some(b)) => Some(if a.created_at >= b.created_at { a } else { b }),
@@ -325,6 +349,60 @@ impl LobbyClient {
         };
         cached.clone_from(&newest);
         Ok(newest)
+    }
+
+    /// Asks every connected relay once, waiting for each one's EOSE up to [`FETCH_TIMEOUT`].
+    async fn query(&self, filter: Filter) -> Answer {
+        let id = SubscriptionId::generate();
+        // Listen before subscribing so nothing sent in between is missed.
+        let mut notifications = self.client.notifications();
+        let close = SubscribeAutoCloseOptions::default()
+            .exit_policy(ReqExitPolicy::ExitOnEOSE)
+            .timeout(Some(FETCH_TIMEOUT));
+        let mut waiting: HashSet<RelayUrl> = match self
+            .client
+            .subscribe(filter)
+            .with_id(id.clone())
+            .close_on(close)
+            .await
+        {
+            Ok(output) => output.success.into_keys().collect(),
+            Err(_) => HashSet::new(),
+        };
+        let mut answer = Answer {
+            events: Vec::new(),
+            answered: false,
+        };
+        let _ = tokio::time::timeout(FETCH_TIMEOUT, async {
+            while !waiting.is_empty() {
+                let Some(n) = notifications.next().await else {
+                    break;
+                };
+                let ClientNotification::Message { relay_url, message } = n else {
+                    continue;
+                };
+                match *message {
+                    RelayMessage::Event {
+                        subscription_id,
+                        event,
+                    } if *subscription_id == id => answer.events.push(event.into_owned()),
+                    RelayMessage::EndOfStoredEvents(subscription_id) if *subscription_id == id => {
+                        answer.answered = true;
+                        waiting.remove(&relay_url);
+                    }
+                    // the sdk subscribes again once it has authenticated
+                    RelayMessage::Closed {
+                        subscription_id,
+                        message,
+                    } if *subscription_id == id && !message.contains("auth-required") => {
+                        waiting.remove(&relay_url);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        answer
     }
 
     async fn fetch(&self, filter: Filter) -> Result<Vec<Event>> {
@@ -419,6 +497,13 @@ impl LobbyClient {
             },
         }
     }
+}
+
+/// What one [`LobbyClient::query`] got back.
+struct Answer {
+    events: Vec<Event>,
+    /// At least one relay sent EOSE, so an empty `events` means there was nothing to find.
+    answered: bool,
 }
 
 fn newest_by_author(events: impl IntoIterator<Item = Event>) -> HashMap<PublicKey, Event> {

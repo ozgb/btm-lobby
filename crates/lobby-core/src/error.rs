@@ -24,6 +24,8 @@ pub enum Error {
     Nostr(String),
     #[error("no relay accepted the event: {0}")]
     NotPublished(String),
+    #[error("no relay answered when asked for your follow list, so it was left as it is")]
+    ContactsUnavailable,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

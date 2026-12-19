@@ -45,7 +45,7 @@ A message from a pubkey that isn't the host (for guests) or a seated or joining 
 
 ### 2.3 Profiles and friends
 
-Names and pictures: kind 0. Following: the player's own follow list, kind 3 (NIP-02). Followers: the authors of kind 3 lists that tag the player (a `#p` query, up to 500). Kind 3 is replaceable and a relay can keep a stale copy that still tags the player after an unfollow, so an author counts only while its newest list across all relays still names the player. Friends: keys that are both, followed and following back. The games list shows friends' games first, then those of keys the player follows, then the rest.
+Names and pictures: kind 0. Following: the player's own follow list, kind 3 (NIP-02). A follow or unfollow builds on the newest list the lobby has seen or published and keeps every tag and the content it doesn't manage (other clients' petnames, relay hints); it is refused unless at least one relay answered the query for the list (EOSE, or a list found), since otherwise "no list" can't be told from "couldn't ask" and publishing would wipe the list. Followers: the authors of kind 3 lists that tag the player (a `#p` query, up to 500). Kind 3 is replaceable and a relay can keep a stale copy that still tags the player after an unfollow, so an author counts only while its newest list across all relays still names the player. Friends: keys that are both, followed and following back. The games list shows friends' games first, then those of keys the player follows, then the rest.
 
 ### 2.4 Room and launch
 
