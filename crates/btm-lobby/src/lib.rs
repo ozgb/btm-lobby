@@ -1,0 +1,12 @@
+//! The btm-lobby app's logic (docs/DESIGN.md section 5), apart from its window.
+//!
+//! [`lobby::Lobby`] is the state machine: messages in, state and effects out, with no I/O.
+//! [`services::Services`] runs the effects and subscriptions; [`driver::Driver`] ties the two
+//! together without a window, the way the iced app does with one.
+
+pub mod driver;
+pub mod lobby;
+pub mod services;
+
+pub use lobby::{Effect, Lobby, Msg, Page, Sub};
+pub use services::Services;

@@ -1,0 +1,788 @@
+//! The lobby state machine without a window or a network: two lobbies wired through an in-memory relay.
+
+use std::collections::HashMap;
+use std::net::SocketAddrV4;
+use std::path::PathBuf;
+
+use btm_lobby::lobby::{
+    BtmState, Connection, Effect, GuestPhase, HostPhase, JOIN_TRIES, Lobby, Msg, NetInfo, Page,
+    Session, Sub, Tab, VersionCheck,
+};
+use lobby_core::protocol::{Incoming, Listing, ListingState, SeatKind, Side};
+use lobby_core::{Identity, PublicKey, Settings};
+use lobby_net::{BtmVersion, Ended, Outcome, Outside, Role};
+
+const BTM: &str = "/opt/btm/btm-playtest";
+const NOW: u64 = 1_800_000_000;
+
+fn version(build: char) -> BtmVersion {
+    BtmVersion {
+        version: "0.1.0".into(),
+        commit: "39c157258569".into(),
+        dirty: false,
+        build: build.to_string().repeat(64),
+        join: 5,
+    }
+}
+
+fn settings(name: &str) -> Settings {
+    Settings {
+        name: name.into(),
+        btm: Some(BTM.into()),
+        game_dir: Some("/games/ta".into()),
+        relays: vec!["ws://127.0.0.1:7777".into()],
+    }
+}
+
+fn net(port: u16) -> NetInfo {
+    NetInfo {
+        port,
+        outside: Outside {
+            addr: SocketAddrV4::new([127, 0, 0, 1].into(), port),
+            symmetric: false,
+            forwarded: false,
+        },
+    }
+}
+
+/// A lobby that has checked its btm and is online.
+fn ready(name: &str, build: char) -> (Lobby, PublicKey) {
+    let pk = Identity::generate().public_key();
+    let (mut l, fx) = Lobby::new(PathBuf::from("/cfg").join(name), settings(name), pk, NOW);
+    assert!(matches!(fx[0], Effect::CheckBtm(ref p) if p == &PathBuf::from(BTM)));
+    l.update(Msg::VersionChecked {
+        path: BTM.into(),
+        result: Ok(version(build)),
+    });
+    l.update(Msg::Connected(Ok(1)));
+    assert_eq!(l.page(), Page::Games);
+    (l, pk)
+}
+
+fn kinds(fx: &[Effect]) -> Vec<&'static str> {
+    fx.iter()
+        .map(|e| match e {
+            Effect::SaveSettings(_) => "save",
+            Effect::CheckBtm(_) => "check",
+            Effect::Connect(_) => "connect",
+            Effect::SetProfile(_) => "profile",
+            Effect::FetchFollows => "follows",
+            Effect::FetchProfiles(_) => "profiles",
+            Effect::Follow(_) => "follow",
+            Effect::Unfollow(_) => "unfollow",
+            Effect::RelayStatus => "relays",
+            Effect::OpenEndpoint { .. } => "open",
+            Effect::QueryOutside { .. } => "outside",
+            Effect::CloseEndpoint { .. } => "close",
+            Effect::Send(_) => "send",
+            Effect::HostListing { .. } => "host-listing",
+            Effect::UpdateListing(_) => "update-listing",
+            Effect::CloseListing => "close-listing",
+            Effect::StartHost { .. } => "start-host",
+            Effect::StartGuest { .. } => "start-guest",
+            Effect::WaitBtm => "wait",
+            Effect::KillBtm => "kill",
+            Effect::Copy(_) => "copy",
+        })
+        .collect()
+}
+
+fn token_of(fx: &[Effect]) -> u64 {
+    fx.iter()
+        .find_map(|e| match e {
+            Effect::OpenEndpoint { token, .. } => Some(*token),
+            _ => None,
+        })
+        .expect("an OpenEndpoint")
+}
+
+/// Two lobbies and a relay that delivers every `Send` and listing at once.
+struct World {
+    lobbies: HashMap<PublicKey, Lobby>,
+    /// Effects other than relay writes, per lobby, oldest first.
+    effects: HashMap<PublicKey, Vec<Effect>>,
+    listing: Option<(String, PublicKey, u64)>,
+    clock: u64,
+}
+
+impl World {
+    fn new(lobbies: Vec<(Lobby, PublicKey)>) -> Self {
+        Self {
+            effects: lobbies.iter().map(|(_, pk)| (*pk, Vec::new())).collect(),
+            lobbies: lobbies.into_iter().map(|(l, pk)| (pk, l)).collect(),
+            listing: None,
+            clock: NOW,
+        }
+    }
+
+    fn get(&self, pk: &PublicKey) -> &Lobby {
+        &self.lobbies[pk]
+    }
+
+    /// Gives one lobby a message and delivers everything that follows from it.
+    fn send(&mut self, to: PublicKey, msg: Msg) {
+        let mut queue = vec![(to, msg)];
+        while let Some((pk, msg)) = queue.pop() {
+            let fx = self.lobbies.get_mut(&pk).unwrap().update(msg);
+            for e in fx {
+                match e {
+                    Effect::Send(out) => {
+                        for o in out {
+                            for r in o.to {
+                                if self.lobbies.contains_key(&r) {
+                                    queue.insert(
+                                        0,
+                                        (
+                                            r,
+                                            Msg::Incoming(Incoming {
+                                                sender: pk,
+                                                created_at: self.clock,
+                                                message: o.message.clone(),
+                                            }),
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        self.effects
+                            .get_mut(&pk)
+                            .unwrap()
+                            .push(Effect::Send(Vec::new()));
+                    }
+                    Effect::HostListing { game, content } => {
+                        self.listing = Some((game.clone(), pk, 0));
+                        self.publish(pk, game.clone(), content.clone(), &mut queue);
+                        self.effects
+                            .get_mut(&pk)
+                            .unwrap()
+                            .push(Effect::HostListing { game, content });
+                    }
+                    Effect::UpdateListing(content) => {
+                        if let Some((game, host, _)) = self.listing.clone() {
+                            self.publish(host, game, content.clone(), &mut queue);
+                        }
+                        self.effects
+                            .get_mut(&pk)
+                            .unwrap()
+                            .push(Effect::UpdateListing(content));
+                    }
+                    other => self.effects.get_mut(&pk).unwrap().push(other),
+                }
+            }
+        }
+    }
+
+    fn publish(
+        &mut self,
+        host: PublicKey,
+        game: String,
+        content: lobby_core::protocol::ListingContent,
+        queue: &mut Vec<(PublicKey, Msg)>,
+    ) {
+        self.clock += 1;
+        let listing = Listing {
+            game,
+            host,
+            created_at: self.clock,
+            expires_at: Some(self.clock + 120),
+            content,
+        };
+        for pk in self.lobbies.keys() {
+            queue.insert(0, (*pk, Msg::Listing(listing.clone())));
+        }
+    }
+
+    fn take(&mut self, pk: &PublicKey) -> Vec<Effect> {
+        std::mem::take(self.effects.get_mut(pk).unwrap())
+    }
+}
+
+/// A host with an open room and a seated guest.
+fn seated() -> (World, PublicKey, PublicKey) {
+    let (host, hk) = ready("Hostess", 'a');
+    let (guest, gk) = ready("Guest", 'a');
+    let mut w = World::new(vec![(host, hk), (guest, gk)]);
+    w.send(hk, Msg::OpenHostForm);
+    w.send(hk, Msg::HostSeats(3));
+    w.send(hk, Msg::CreateRoom);
+    let fx = w.take(&hk);
+    assert!(matches!(
+        fx[..],
+        [Effect::OpenEndpoint {
+            role: Role::Host,
+            ..
+        }]
+    ));
+    let token = token_of(&fx);
+    assert_eq!(w.get(&hk).page(), Page::Room);
+    w.send(
+        hk,
+        Msg::Discovered {
+            token,
+            result: Ok(net(40000)),
+        },
+    );
+    assert_eq!(kinds(&w.take(&hk)), ["host-listing"]);
+
+    let games = w.get(&gk).games();
+    assert_eq!(games.len(), 1);
+    assert_eq!(games[0].host, hk);
+    assert!(w.get(&gk).can_join(&games[0]));
+    assert!(!w.get(&hk).can_join(&games[0]), "not one's own game");
+    w.send(
+        gk,
+        Msg::Join {
+            game: games[0].game.clone(),
+            host: hk,
+        },
+    );
+    let fx = w.take(&gk);
+    assert!(matches!(
+        fx[..],
+        [Effect::OpenEndpoint {
+            role: Role::Guest,
+            ..
+        }]
+    ));
+    w.send(
+        gk,
+        Msg::Discovered {
+            token: token_of(&fx),
+            result: Ok(net(50000)),
+        },
+    );
+    match w.get(&gk).session() {
+        Session::Guest(g) => assert_eq!(g.phase, GuestPhase::Seated),
+        s => panic!("{s:?}"),
+    }
+    w.take(&hk);
+    w.take(&gk);
+    (w, hk, gk)
+}
+
+#[test]
+fn first_run_needs_a_name_a_checked_btm_and_a_game_directory() {
+    let pk = Identity::generate().public_key();
+    let (mut l, fx) = Lobby::new("/cfg".into(), Settings::default(), pk, NOW);
+    assert!(fx.is_empty());
+    assert_eq!(l.page(), Page::Setup);
+    assert!(l.npub().starts_with("npub1"));
+    assert_eq!(kinds(&l.update(Msg::CopyNpub)), ["copy"]);
+
+    l.update(Msg::FormName("  A very long name  ".into()));
+    l.update(Msg::FormBtm(BTM.into()));
+    assert!(l.update(Msg::FinishSetup).is_empty());
+    assert_eq!(l.page(), Page::Setup);
+    assert!(l.notice().is_some());
+
+    l.update(Msg::FormGameDir("/games/ta".into()));
+    assert!(l.update(Msg::FinishSetup).is_empty(), "btm not checked yet");
+    assert_eq!(kinds(&l.update(Msg::CheckBtm)), ["check"]);
+    assert!(matches!(l.version(), VersionCheck::Checking(_)));
+    l.update(Msg::VersionChecked {
+        path: BTM.into(),
+        result: Err("cannot start".into()),
+    });
+    assert!(!l.form_btm_ok());
+    l.update(Msg::VersionChecked {
+        path: BTM.into(),
+        result: Ok(version('a')),
+    });
+    assert!(l.form_btm_ok());
+
+    let fx = l.update(Msg::FinishSetup);
+    assert_eq!(kinds(&fx), ["save", "connect"]);
+    match &fx[0] {
+        Effect::SaveSettings(s) => {
+            assert_eq!(s.name, "A very long");
+            assert!(s.is_complete());
+        }
+        e => panic!("{e:?}"),
+    }
+    assert_eq!(l.page(), Page::Games);
+    assert_eq!(l.connection(), &Connection::Connecting);
+    assert_eq!(l.subscriptions(), [Sub::Tick]);
+
+    assert_eq!(
+        kinds(&l.update(Msg::Connected(Ok(7)))),
+        ["profile", "follows", "relays"]
+    );
+    assert_eq!(
+        l.subscriptions(),
+        [Sub::Tick, Sub::Listings(7), Sub::Messages(7)]
+    );
+    assert_eq!(l.build(), Some("a".repeat(64).as_str()));
+}
+
+#[test]
+fn a_complete_install_checks_btm_and_connects_at_once() {
+    let pk = Identity::generate().public_key();
+    let (l, fx) = Lobby::new("/cfg".into(), settings("x"), pk, NOW);
+    assert_eq!(l.page(), Page::Games);
+    assert_eq!(kinds(&fx), ["check", "connect"]);
+}
+
+#[test]
+fn host_and_guest_chat_change_seats_and_launch_in_order() {
+    let (mut w, hk, gk) = seated();
+    let room_seats = |w: &World| w.get(&hk).seats().to_vec();
+    assert_eq!(room_seats(&w)[1].pubkey, Some(gk));
+    assert_eq!(w.get(&gk).seats(), room_seats(&w).as_slice());
+    assert!(w.get(&hk).build_warnings().is_empty());
+
+    w.send(gk, Msg::ChatInput("hello host".into()));
+    w.send(gk, Msg::SendChat);
+    w.send(hk, Msg::ChatInput("hi guest".into()));
+    w.send(hk, Msg::SendChat);
+    let lines = |l: &Lobby| {
+        l.chat()
+            .into_iter()
+            .map(|c| format!("{}: {}", l.name_of(&c.from), c.text))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        lines(w.get(&hk)),
+        ["Guest: hello host", "Hostess: hi guest"]
+    );
+    assert_eq!(lines(w.get(&gk)), lines(w.get(&hk)));
+
+    w.send(gk, Msg::SeatColor(1, 7));
+    w.send(gk, Msg::SeatTeam(1, 2));
+    w.send(gk, Msg::SeatSide(1, Side::Arm));
+    let s = &room_seats(&w)[1];
+    assert_eq!((s.color, s.team, s.side), (7, 2, Side::Arm));
+    w.send(gk, Msg::SeatColor(0, 5));
+    assert_eq!(
+        room_seats(&w)[0].color,
+        0,
+        "a guest changes only its own seat"
+    );
+
+    w.send(hk, Msg::AddComputer(2));
+    assert_eq!(room_seats(&w)[2].kind, SeatKind::Ai);
+    assert_eq!(w.get(&gk).seats()[2].kind, SeatKind::Ai);
+    w.send(hk, Msg::RemoveComputer(2));
+    w.send(hk, Msg::MapDraft("Lava Run".into()));
+    w.send(hk, Msg::ApplyMap);
+    w.send(hk, Msg::CommanderDeath(false));
+    assert_eq!(w.get(&gk).room_map(), "Lava Run");
+    assert!(!w.get(&gk).room_commander_death());
+    let latest = w.get(&gk).games();
+    assert_eq!(latest[0].content.map, "Lava Run");
+    w.take(&hk);
+    w.take(&gk);
+
+    assert_eq!(w.get(&hk).check_start(), Ok(()));
+    w.send(hk, Msg::Start);
+    let fx = w.take(&hk);
+    assert_eq!(kinds(&fx), ["send", "update-listing", "start-host"]);
+    match &fx[1] {
+        Effect::UpdateListing(c) => assert_eq!(c.state, ListingState::Started),
+        e => panic!("{e:?}"),
+    }
+    let (launch, punch) = match &fx[2] {
+        Effect::StartHost { launch, punch, .. } => (launch.clone(), punch.clone()),
+        e => panic!("{e:?}"),
+    };
+    assert_eq!(punch, ["127.0.0.1:50000".parse().unwrap()]);
+    assert_eq!(launch.port, 40000);
+    assert_eq!(launch.advertise.to_string(), "127.0.0.1");
+    assert_eq!(launch.seats.len(), 2, "open seats are dropped");
+    assert_eq!(launch.seats[1].color, 7);
+    assert_eq!(launch.map, "Lava Run");
+    assert!(!launch.commander_death);
+    assert_eq!(launch.name, "Hostess");
+    assert_eq!(
+        launch.net_out,
+        PathBuf::from("/cfg/Hostess/runs").join(w.get(&gk).games()[0].game.clone())
+    );
+    assert!(launch.args().is_ok());
+    assert_eq!(w.get(&hk).page(), Page::Match);
+    assert_eq!(w.get(&hk).btm(), BtmState::Starting);
+    assert!(
+        w.take(&gk).is_empty(),
+        "no launch before the host's btm runs"
+    );
+
+    w.send(hk, Msg::BtmStarted(Ok(())));
+    assert_eq!(kinds(&w.take(&hk)), ["send", "wait"]);
+    let fx = w.take(&gk);
+    let guest_launch = match &fx[..] {
+        [Effect::StartGuest { launch, .. }] => launch.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(guest_launch.slot, 1);
+    assert_eq!(guest_launch.port, 50000);
+    assert!(guest_launch.invite.starts_with("BTM-"));
+    assert_eq!(w.get(&gk).page(), Page::Match);
+
+    w.send(gk, Msg::BtmStarted(Ok(())));
+    assert_eq!(kinds(&w.take(&gk)), ["wait"]);
+
+    let ended = |outcome, code| Ended {
+        outcome,
+        code,
+        lockstep: Some("lockstep: decided at tick 900\n".into()),
+    };
+    w.send(gk, Msg::BtmEnded(Ok(ended(Outcome::Finished, Some(0)))));
+    assert!(
+        !kinds(&w.take(&gk)).contains(&"send"),
+        "a guest that played tells nobody"
+    );
+    assert!(w.take(&hk).is_empty());
+    let f = w.get(&gk).outcome().unwrap();
+    assert_eq!(f.outcome, Some(Outcome::Finished));
+    assert_eq!(
+        f.lockstep.as_deref(),
+        Some("lockstep: decided at tick 900\n")
+    );
+    assert_eq!(w.get(&gk).page(), Page::Outcome);
+
+    w.send(hk, Msg::BtmEnded(Ok(ended(Outcome::Finished, Some(0)))));
+    assert_eq!(kinds(&w.take(&hk)), ["send", "close-listing", "close"]);
+    assert_eq!(w.get(&hk).page(), Page::Outcome);
+    assert!(matches!(w.get(&hk).session(), Session::None));
+    w.send(hk, Msg::CloseOutcome);
+    assert_eq!(w.get(&hk).page(), Page::Games);
+}
+
+#[test]
+fn a_guest_whose_btm_never_joined_makes_the_host_stop_its_btm() {
+    let (mut w, hk, gk) = seated();
+    w.send(hk, Msg::Start);
+    w.send(hk, Msg::BtmStarted(Ok(())));
+    w.send(gk, Msg::BtmStarted(Ok(())));
+    w.take(&hk);
+    w.take(&gk);
+    w.send(
+        gk,
+        Msg::BtmEnded(Ok(Ended {
+            outcome: Outcome::NeverStarted,
+            code: Some(2),
+            lockstep: None,
+        })),
+    );
+    assert!(kinds(&w.take(&gk)).contains(&"send"));
+    // the only guest gone, no `room` is sent; the listing still shows the empty seat
+    assert_eq!(kinds(&w.take(&hk)), ["update-listing", "kill"]);
+    w.send(
+        hk,
+        Msg::BtmEnded(Ok(Ended {
+            outcome: Outcome::Stopped,
+            code: None,
+            lockstep: None,
+        })),
+    );
+    assert_eq!(
+        w.get(&hk).outcome().unwrap().outcome,
+        Some(Outcome::Stopped)
+    );
+}
+
+#[test]
+fn a_guest_whose_btm_fails_to_start_leaves() {
+    let (mut w, hk, gk) = seated();
+    w.send(hk, Msg::Start);
+    w.send(hk, Msg::BtmStarted(Ok(())));
+    w.take(&hk);
+    w.take(&gk);
+    w.send(gk, Msg::BtmStarted(Err("cannot start btm".into())));
+    assert!(
+        w.get(&gk)
+            .outcome()
+            .unwrap()
+            .text
+            .contains("cannot start btm")
+    );
+    assert_eq!(kinds(&w.take(&hk)), ["update-listing", "kill"]);
+}
+
+#[test]
+fn the_host_cancels_and_a_kill_during_start_is_kept() {
+    let (mut w, hk, _gk) = seated();
+    w.send(hk, Msg::Start);
+    w.take(&hk);
+    w.send(hk, Msg::StopBtm);
+    assert_eq!(kinds(&w.take(&hk)), ["kill"]);
+    w.send(hk, Msg::BtmStarted(Ok(())));
+    assert_eq!(
+        kinds(&w.take(&hk)),
+        ["wait", "kill"],
+        "no launch after a cancel"
+    );
+}
+
+#[test]
+fn leaving_and_closing_a_room() {
+    let (mut w, hk, gk) = seated();
+    w.send(gk, Msg::Leave);
+    assert_eq!(kinds(&w.take(&gk)), ["send", "close"]);
+    assert_eq!(w.get(&gk).page(), Page::Games);
+    assert_eq!(w.get(&hk).seats()[1].kind, SeatKind::Open);
+
+    let (mut w, hk, gk) = seated();
+    w.send(hk, Msg::Leave);
+    assert_eq!(kinds(&w.take(&hk)), ["send", "close-listing", "close"]);
+    assert_eq!(w.get(&gk).page(), Page::Games);
+    assert_eq!(w.get(&gk).notice(), Some("The host closed the room."));
+    assert_eq!(kinds(&w.take(&gk)), ["close"]);
+}
+
+#[test]
+fn a_kicked_guest_is_sent_back_and_refused_after() {
+    let (mut w, hk, gk) = seated();
+    w.send(hk, Msg::Kick(gk));
+    assert_eq!(w.get(&gk).page(), Page::Games);
+    assert!(w.get(&gk).notice().unwrap().contains("removed"));
+    assert_eq!(w.get(&hk).seats()[1].kind, SeatKind::Open);
+    let game = w.get(&gk).games()[0].game.clone();
+    w.take(&gk);
+    w.send(gk, Msg::Join { game, host: hk });
+    let token = token_of(&w.take(&gk));
+    w.send(
+        gk,
+        Msg::Discovered {
+            token,
+            result: Ok(net(50001)),
+        },
+    );
+    assert!(w.get(&gk).notice().unwrap().contains("refused"));
+    assert!(matches!(w.get(&gk).session(), Session::None));
+}
+
+#[test]
+fn builds_that_differ_are_warned_about_on_both_sides() {
+    let (host, hk) = ready("Hostess", 'a');
+    let (guest, gk) = ready("Guest", 'b');
+    let mut w = World::new(vec![(host, hk), (guest, gk)]);
+    w.send(hk, Msg::OpenHostForm);
+    w.send(hk, Msg::CreateRoom);
+    let token = token_of(&w.take(&hk));
+    w.send(
+        hk,
+        Msg::Discovered {
+            token,
+            result: Ok(net(40000)),
+        },
+    );
+    let game = w.get(&gk).games()[0].game.clone();
+    w.send(gk, Msg::Join { game, host: hk });
+    let token = token_of(&w.take(&gk));
+    w.send(
+        gk,
+        Msg::Discovered {
+            token,
+            result: Ok(net(50000)),
+        },
+    );
+    assert_eq!(w.get(&gk).build_warnings().len(), 1);
+    let host_warnings = w.get(&hk).build_warnings();
+    assert_eq!(host_warnings.len(), 1);
+    assert!(host_warnings[0].starts_with("Guest"));
+}
+
+#[test]
+fn a_late_discovery_after_leaving_closes_its_endpoint() {
+    let (mut host, _) = ready("Hostess", 'a');
+    host.update(Msg::OpenHostForm);
+    let token = token_of(&host.update(Msg::CreateRoom));
+    assert_eq!(
+        host.room_status().as_deref(),
+        Some("Setting up the network…")
+    );
+    assert!(matches!(
+        host.update(Msg::Leave)[..],
+        [Effect::CloseEndpoint { token: t }] if t == token
+    ));
+    let fx = host.update(Msg::Discovered {
+        token,
+        result: Ok(net(40000)),
+    });
+    assert!(matches!(fx[..], [Effect::CloseEndpoint { token: t }] if t == token));
+    assert!(matches!(host.session(), Session::None));
+}
+
+#[test]
+fn a_failed_discovery_goes_back_with_a_notice() {
+    let (mut host, _) = ready("Hostess", 'a');
+    host.update(Msg::OpenHostForm);
+    let token = token_of(&host.update(Msg::CreateRoom));
+    let fx = host.update(Msg::Discovered {
+        token,
+        result: Err("no STUN server answered".into()),
+    });
+    assert_eq!(kinds(&fx), ["close"]);
+    assert_eq!(host.page(), Page::Games);
+    assert!(host.notice().unwrap().contains("no STUN server answered"));
+}
+
+#[test]
+fn a_silent_host_gets_the_join_again_then_is_given_up() {
+    let (host, hk) = ready("Hostess", 'a');
+    let (mut guest, _) = ready("Guest", 'a');
+    let mut w = World::new(vec![(host, hk)]);
+    w.send(hk, Msg::OpenHostForm);
+    let token = token_of(&{
+        w.send(hk, Msg::CreateRoom);
+        w.take(&hk)
+    });
+    w.send(
+        hk,
+        Msg::Discovered {
+            token,
+            result: Ok(net(40000)),
+        },
+    );
+    let (game, content) = match &w.take(&hk)[..] {
+        [Effect::HostListing { game, content }] => (game.clone(), content.clone()),
+        other => panic!("{other:?}"),
+    };
+    guest.update(Msg::Listing(Listing {
+        game: game.clone(),
+        host: hk,
+        created_at: NOW,
+        expires_at: Some(NOW + 120),
+        content,
+    }));
+    let token = token_of(&guest.update(Msg::Join { game, host: hk }));
+    assert_eq!(
+        kinds(&guest.update(Msg::Discovered {
+            token,
+            result: Ok(net(50000)),
+        })),
+        ["send"]
+    );
+    let mut joins = 1;
+    let mut t = NOW;
+    while matches!(guest.session(), Session::Guest(_)) {
+        t += 1;
+        let fx = guest.update(Msg::Tick(t));
+        joins += fx
+            .iter()
+            .filter(|e| matches!(e, Effect::Send(o) if matches!(o[0].message.body, lobby_core::protocol::Body::Join { .. })))
+            .count();
+        assert!(t < NOW + 100);
+    }
+    assert_eq!(joins, JOIN_TRIES as usize);
+    assert_eq!(guest.notice(), Some("The host didn't answer."));
+}
+
+#[test]
+fn outside_address_changes_reach_the_host() {
+    let (mut w, hk, gk) = seated();
+    let token = match w.get(&gk).session() {
+        Session::Guest(g) => g.token,
+        _ => unreachable!(),
+    };
+    let moved = net(50999).outside;
+    w.send(
+        gk,
+        Msg::Outside {
+            token,
+            outside: Some(moved),
+        },
+    );
+    match w.get(&hk).session() {
+        Session::Host(h) => {
+            let room = h.room.as_ref().unwrap();
+            assert_eq!(room.guest(&gk).unwrap().addr, "127.0.0.1:50999");
+            assert_eq!(h.phase, HostPhase::Open);
+        }
+        _ => unreachable!(),
+    }
+    let mut t = NOW;
+    let mut asked = false;
+    for _ in 0..10 {
+        t += 1;
+        let fx = w.lobbies.get_mut(&gk).unwrap().update(Msg::Tick(t));
+        asked |= kinds(&fx).contains(&"outside");
+    }
+    assert!(
+        asked,
+        "the guest asks its endpoint for its address now and then"
+    );
+}
+
+#[test]
+fn follows_and_friends_games_first() {
+    let (mut l, me) = ready("Me", 'a');
+    assert_eq!(l.update(Msg::Tab(Tab::Friends)).len(), 0);
+    assert_eq!(l.page(), Page::Friends);
+    l.update(Msg::FriendInput("npub1nope".into()));
+    assert!(l.update(Msg::Follow).is_empty());
+    assert!(l.notice().is_some());
+    l.update(Msg::FriendInput(lobby_core::identity::npub(&me)));
+    assert!(l.update(Msg::Follow).is_empty(), "not oneself");
+
+    let friend = Identity::generate().public_key();
+    let stranger = Identity::generate().public_key();
+    l.update(Msg::FriendInput(format!(
+        " {} ",
+        lobby_core::identity::npub(&friend)
+    )));
+    assert!(matches!(l.update(Msg::Follow)[..], [Effect::Follow(pk)] if pk == friend));
+    assert_eq!(l.friend_input(), "");
+    assert_eq!(kinds(&l.update(Msg::Followed(Ok(())))), ["follows"]);
+    assert_eq!(
+        kinds(&l.update(Msg::Follows(Ok(vec![friend])))),
+        ["profiles"]
+    );
+    l.update(Msg::Profiles(HashMap::from([(
+        friend,
+        lobby_core::client::Profile {
+            pubkey: friend,
+            name: Some("Buddy".into()),
+            picture: None,
+        },
+    )])));
+    assert_eq!(l.profile_name(&friend), Some("Buddy"));
+    assert!(matches!(l.update(Msg::Unfollow(friend))[..], [Effect::Unfollow(pk)] if pk == friend));
+
+    let listing = |host, created_at| Listing {
+        game: format!("{created_at:016x}"),
+        host,
+        created_at,
+        expires_at: Some(NOW + 120),
+        content: lobby_core::protocol::ListingContent {
+            title: "t".into(),
+            map: "m".into(),
+            commander_death: true,
+            build: "a".repeat(64),
+            seats: vec![],
+            state: ListingState::Open,
+        },
+    };
+    l.update(Msg::Listing(listing(stranger, NOW + 5)));
+    l.update(Msg::Listing(listing(friend, NOW)));
+    let hosts: Vec<_> = l.games().iter().map(|g| g.host).collect();
+    assert_eq!(hosts, [friend, stranger]);
+    l.update(Msg::Tick(NOW + 121));
+    assert!(l.games().is_empty(), "expired listings go");
+}
+
+#[test]
+fn saving_settings_checks_btm_again_and_reconnects_when_needed() {
+    let (mut l, _) = ready("Me", 'a');
+    l.update(Msg::Tab(Tab::Settings));
+    assert_eq!(l.form().relays, "ws://127.0.0.1:7777");
+    l.update(Msg::FormRelays("http://nope".into()));
+    assert!(l.update(Msg::SaveSettings).is_empty());
+    l.update(Msg::FormRelays(
+        "ws://127.0.0.1:7777, wss://relay.example".into(),
+    ));
+    l.update(Msg::FormBtm("/elsewhere/btm-playtest".into()));
+    l.update(Msg::FormName("Renamed".into()));
+    let fx = l.update(Msg::SaveSettings);
+    assert_eq!(kinds(&fx), ["save", "check", "connect"]);
+    assert_eq!(
+        l.settings().relays,
+        ["ws://127.0.0.1:7777", "wss://relay.example"]
+    );
+    assert_eq!(l.build(), None, "the new btm isn't checked yet");
+
+    l.update(Msg::FormName("Again".into()));
+    assert_eq!(kinds(&l.update(Msg::SaveSettings)), ["save"]);
+    l.update(Msg::Connected(Ok(2)));
+    l.update(Msg::FormName("Third".into()));
+    assert_eq!(kinds(&l.update(Msg::SaveSettings)), ["save", "profile"]);
+}

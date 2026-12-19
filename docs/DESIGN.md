@@ -52,7 +52,10 @@ The host's room is a pure state machine (`lobby_core::room`): seats, joins, seat
 
 1. Host lobby: punches from its port to every guest's `addr` (lobby-net), releases the port, starts btm as host (3), then sends `launch` to every guest.
 2. Guest lobby, on `launch`: releases its port and starts btm as guest (3).
-3. Each lobby waits for btm to exit and shows the outcome (exit code, 3.3). A guest whose btm fails to join tells the host with `leave`.
+3. Each lobby waits for btm to exit and shows the outcome (exit code, 3.3). A guest whose btm never played (it didn't start, or exited with 1 or 2) tells the host with `leave`; a guest that played sends nothing.
+4. btm has no timeout while waiting for players, so the host lobby stops its btm when a seated guest sends `leave` while that btm runs, and when the host cancels. When the host's btm exits, the host sends `closed` and closes the listing.
+
+A guest sends `join` again every 5 s until the host answers, and gives up after 6 tries.
 
 ## 3. btm launch contract (ozgb/btm#237)
 
@@ -118,4 +121,9 @@ Not part of the contract. `BTM_LOBBY_EXTRA_ARGS` (whitespace-separated) is appen
 
 ## 5. The app (btm-lobby)
 
-iced (0.14). Background work maps onto iced: Nostr streams become `Subscription`s, lobby-net calls and launching btm become `Task`s. Screens: first run (name, btm path, game directory), games (friends' first, then others; host a game), room (seats, map, options, chat, start), match running, outcome. Friends: follow and unfollow by npub; show names and pictures from profiles.
+iced (0.14). Background work maps onto iced: Nostr streams become `Subscription`s, lobby-net calls and launching btm become `Task`s. Screens: first run (name, btm path, game directory), games (friends' first, then others; host a game), room (seats, map, options, chat, start), match running, outcome, friends, settings. Friends: follow and unfollow by npub; show names from profiles. Pictures are not shown: fetching the URL a profile names would tell any server a stranger picks the player's IP address.
+
+- `btm_lobby::lobby`: the state machine. `Lobby::update(Msg) -> Vec<Effect>`, `Lobby::subscriptions() -> Vec<Sub>`; no I/O, no clock (time comes in `Msg::Tick`).
+- `btm_lobby::services`: runs each `Effect` as a future whose result is a `Msg`, and builds each `Sub`'s stream. Blocking lobby-net calls run on blocking threads. Relay writes (messages and the listing) go out in the order the state machine made them.
+- `btm_lobby::driver`: the same loop without a window, for tests. The iced binary maps effects to `Task`s and subs to `Subscription`s.
+- The host holds an `Endpoint` (`Role::Host`) while its room is open; a guest holds one (`Role::Guest`) from joining until `launch`, and sends `addr` when the keepalive sees its outside address move. The `PortMapping` from `release` is kept until btm exits.
