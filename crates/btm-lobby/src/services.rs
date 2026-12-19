@@ -6,7 +6,6 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -40,9 +39,8 @@ struct Inner {
     identity: Identity,
     config_dir: PathBuf,
     mode: Mode,
-    generation: AtomicU64,
-    client: Mutex<Option<(u64, LobbyClient)>>,
-    endpoint: Mutex<EndpointSlot<Endpoint>>,
+    client: Mutex<Newest<LobbyClient>>,
+    endpoint: Mutex<Newest<Endpoint>>,
     hosted: Mutex<Option<HostedListing>>,
     outbox: Mutex<VecDeque<Write>>,
     writing: tokio::sync::Mutex<()>,
@@ -50,16 +48,16 @@ struct Inner {
     mapping: Mutex<Option<PortMapping>>,
 }
 
-/// The one endpoint the lobby holds, for the newest session that asked for one.
+/// Holds one value, and only ever the one for the newest token asked for.
 ///
-/// Discovery takes from about one to several seconds, so a session's endpoint can arrive after a
-/// newer session's; only the newest is kept.
-struct EndpointSlot<T> {
+/// Endpoint discovery and relay connects take seconds, so an older request can finish after a
+/// newer one; its value must not replace the newer one's.
+struct Newest<T> {
     newest: u64,
     held: Option<(u64, T)>,
 }
 
-impl<T> Default for EndpointSlot<T> {
+impl<T> Default for Newest<T> {
     fn default() -> Self {
         Self {
             newest: 0,
@@ -68,9 +66,19 @@ impl<T> Default for EndpointSlot<T> {
     }
 }
 
-impl<T> EndpointSlot<T> {
+impl<T> Newest<T> {
     fn want(&mut self, token: u64) {
         self.newest = self.newest.max(token);
+    }
+
+    /// Asks for the token after the newest and returns it.
+    fn next(&mut self) -> u64 {
+        self.newest += 1;
+        self.newest
+    }
+
+    fn is_newest(&self, token: u64) -> bool {
+        token == self.newest
     }
 
     /// Keeps `value` if `token` is the newest asked for. Returns what the caller must drop.
@@ -79,6 +87,10 @@ impl<T> EndpointSlot<T> {
             return Some(value);
         }
         self.held.replace((token, value)).map(|(_, old)| old)
+    }
+
+    fn current(&self) -> Option<&T> {
+        self.held.as_ref().map(|(_, v)| v)
     }
 
     fn get(&self, token: u64) -> Option<&T> {
@@ -94,6 +106,10 @@ impl<T> EndpointSlot<T> {
         } else {
             None
         }
+    }
+
+    fn take_any(&mut self) -> Option<T> {
+        self.held.take().map(|(_, v)| v)
     }
 }
 
@@ -141,9 +157,8 @@ impl Services {
                 identity,
                 config_dir,
                 mode,
-                generation: AtomicU64::new(0),
-                client: Mutex::new(None),
-                endpoint: Mutex::new(EndpointSlot::default()),
+                client: Mutex::new(Newest::default()),
+                endpoint: Mutex::new(Newest::default()),
                 hosted: Mutex::new(None),
                 outbox: Mutex::new(VecDeque::new()),
                 writing: tokio::sync::Mutex::new(()),
@@ -154,22 +169,11 @@ impl Services {
     }
 
     fn client(&self) -> Option<LobbyClient> {
-        self.inner
-            .client
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|(_, c)| c.clone())
+        self.inner.client.lock().unwrap().current().cloned()
     }
 
     fn client_of(&self, generation: u64) -> Option<LobbyClient> {
-        self.inner
-            .client
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|(g, _)| *g == generation)
-            .map(|(_, c)| c.clone())
+        self.inner.client.lock().unwrap().get(generation).cloned()
     }
 
     /// The stream behind a subscription.
@@ -211,7 +215,19 @@ impl Services {
                     blocking(move || lobby_net::btm_version(&p).map_err(|e| e.to_string())).await;
                 Some(Msg::VersionChecked { path, result })
             }),
-            Effect::Connect(relays) => Box::pin(async move { Some(s.connect(relays).await) }),
+            Effect::Connect(relays) => {
+                let (generation, old) = {
+                    let mut slot = self.inner.client.lock().unwrap();
+                    (slot.next(), slot.take_any())
+                };
+                self.inner.hosted.lock().unwrap().take();
+                Box::pin(async move {
+                    if let Some(c) = old {
+                        c.shutdown().await;
+                    }
+                    s.connect(generation, relays).await
+                })
+            }
             Effect::SetProfile(name) => Box::pin(async move {
                 let c = s.client()?;
                 c.set_profile(&name, None)
@@ -382,20 +398,24 @@ impl Services {
         }
     }
 
-    async fn connect(&self, relays: Vec<String>) -> Msg {
-        let old = self.inner.client.lock().unwrap().take();
-        if let Some((_, c)) = old {
+    /// `None` when a newer connect was asked for meanwhile: its result is the one that counts.
+    async fn connect(&self, generation: u64, relays: Vec<String>) -> Option<Msg> {
+        let result = LobbyClient::connect(&self.inner.identity, &relays).await;
+        let (msg, unwanted) = {
+            let mut slot = self.inner.client.lock().unwrap();
+            let newest = slot.is_newest(generation);
+            match result {
+                Ok(c) => {
+                    let unwanted = slot.offer(generation, c);
+                    (newest.then_some(Msg::Connected(Ok(generation))), unwanted)
+                }
+                Err(e) => (newest.then(|| Msg::Connected(Err(e.to_string()))), None),
+            }
+        };
+        if let Some(c) = unwanted {
             c.shutdown().await;
         }
-        self.inner.hosted.lock().unwrap().take();
-        match LobbyClient::connect(&self.inner.identity, &relays).await {
-            Ok(c) => {
-                let g = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
-                *self.inner.client.lock().unwrap() = Some((g, c));
-                Msg::Connected(Ok(g))
-            }
-            Err(e) => Msg::Connected(Err(e.to_string())),
-        }
+        msg
     }
 
     fn take_endpoint(&self, token: u64) -> Option<Endpoint> {
@@ -452,11 +472,11 @@ impl Services {
 
 #[cfg(test)]
 mod tests {
-    use super::EndpointSlot;
+    use super::Newest;
 
     #[test]
     fn a_late_endpoint_of_an_older_session_is_dropped() {
-        let mut slot = EndpointSlot::default();
+        let mut slot = Newest::default();
         slot.want(1);
         // the room closed before its discovery ended; a join follows
         assert_eq!(slot.take(1), None);
@@ -474,8 +494,32 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_older_connect_never_becomes_the_current_one() {
+        let mut slot = Newest::default();
+        let first = slot.next();
+        assert_eq!(slot.offer(first, "first"), None);
+        let (second, old) = (slot.next(), slot.take_any());
+        assert_eq!(
+            old,
+            Some("first"),
+            "a new connect shuts the current client down"
+        );
+        let third = slot.next();
+        assert!(!slot.is_newest(second));
+        assert_eq!(slot.offer(third, "third"), None);
+        assert_eq!(
+            slot.offer(second, "second"),
+            Some("second"),
+            "rejected, to shut down"
+        );
+        assert_eq!(slot.get(third), Some(&"third"));
+        assert_eq!(slot.current(), Some(&"third"));
+        assert!(slot.is_newest(third));
+    }
+
+    #[test]
     fn a_newer_endpoint_replaces_an_older_one() {
-        let mut slot = EndpointSlot::default();
+        let mut slot = Newest::default();
         slot.want(1);
         assert_eq!(slot.offer(1, "first"), None);
         slot.want(2);
