@@ -26,3 +26,10 @@ BTM_LOBBY_RELAYS=ws://127.0.0.1:7777 BTM_LOBBY_NET=loopback \
 BTM_LOBBY_EXTRA_ARGS="--headless --realtime --frames 900" \
 cargo test -p btm-lobby --test e2e -- --nocapture
 ```
+
+There is no CI, and Windows-only code (`cfg(windows)`) doesn't build on Linux by default. Check it with a Windows target before merging a change that touches it:
+
+```
+rustup target add x86_64-pc-windows-gnu
+cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
+```

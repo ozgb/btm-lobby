@@ -438,7 +438,7 @@ fn default_gateway() -> Option<Ipv4Addr> {
     #[repr(C)]
     struct Row([u32; 14]);
     #[link(name = "iphlpapi")]
-    extern "system" {
+    unsafe extern "system" {
         fn GetBestRoute(dest: u32, source: u32, row: *mut Row) -> u32;
     }
     // the route to an address of the documentation range: nothing is sent
