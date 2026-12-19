@@ -11,7 +11,6 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Fill, Length};
 use lobby_core::protocol::{Listing, MAX_COLOR, MAX_TEAM, SeatKind, Side};
-use lobby_net::BtmVersion;
 
 const GAP: f32 = 8.0;
 const PAD: f32 = 12.0;
@@ -119,22 +118,11 @@ fn field<'a>(label: &'a str, value: &'a str, on: fn(String) -> Msg) -> Element<'
         .into()
 }
 
-fn version_text(v: &BtmVersion) -> String {
-    format!(
-        "btm-playtest {}, commit {}{}, build {}…, join {}",
-        v.version,
-        v.commit,
-        if v.dirty { "+dirty" } else { "" },
-        &v.build[..12.min(v.build.len())],
-        v.join
-    )
-}
-
 fn version_line(lobby: &Lobby) -> Element<'_, Msg> {
     let t = match lobby.version() {
         VersionCheck::NotChecked => "Not checked yet.".to_string(),
         VersionCheck::Checking(_) => "Checking…".to_string(),
-        VersionCheck::Ok(p, v) => format!("{}: {}", p.display(), version_text(v)),
+        VersionCheck::Ok(p, v) => format!("{}: btm-playtest {}", p.display(), v.label()),
         VersionCheck::Failed(p, e) => format!("{}: {e}", p.display()),
     };
     text(t).size(14).into()
@@ -196,7 +184,7 @@ fn games(lobby: &Lobby) -> Element<'_, Msg> {
             ]
             .spacing(GAP)
             .align_y(Alignment::Center);
-            if lobby.build().is_none() {
+            if lobby.btm_label().is_none() {
                 top = top.push(text("Check btm-playtest in Settings to host or join.").size(14));
             }
             col = col.push(top);
@@ -280,8 +268,8 @@ fn game_row(lobby: &Lobby, l: Listing) -> Element<'_, Msg> {
     ]
     .spacing(2.0)
     .width(Fill);
-    if lobby.build().is_some_and(|b| b != l.content.build) {
-        info = info.push(text("Different btm build").size(13));
+    if lobby.btm_label().is_some_and(|b| b != l.content.btm) {
+        info = info.push(text(format!("Different btm version: {}", l.content.btm)).size(13));
     }
     let join = button("Join").on_press_maybe(lobby.can_join(&l).then(|| Msg::Join {
         game: l.game.clone(),
@@ -299,7 +287,7 @@ fn room(lobby: &Lobby) -> Element<'_, Msg> {
     if let Some(s) = lobby.room_status() {
         col = col.push(text(s));
     }
-    for w in lobby.build_warnings() {
+    for w in lobby.btm_warnings() {
         col = col.push(text(w));
     }
     if let Session::Host(h) = lobby.session()

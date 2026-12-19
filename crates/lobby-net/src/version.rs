@@ -5,58 +5,71 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest label; matches the cap on the listing's `btm` field (docs/DESIGN.md 2.1).
+const LABEL_MAX: usize = 64;
+const UNKNOWN: &str = "unknown";
 
 /// What `btm-playtest --version` prints (docs/DESIGN.md 3.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BtmVersion {
-    /// The crate version.
+    /// The release tag without the `v`, or for example `0.1.3-dev`.
     pub version: String,
-    /// The short commit hash, without `+dirty`.
+    /// The short commit hash, 7 lowercase hex digits, without `+dirty`; or `unknown`.
     pub commit: String,
     pub dirty: bool,
-    /// The build digest, 64 lowercase hex digits: compared between host and guests.
-    pub build: String,
-    /// The join protocol number.
-    pub join: u32,
 }
 
 impl BtmVersion {
-    /// Reads the four lines (a CR before each newline and blank lines at the end are allowed).
+    /// Reads the one line, for example `btm-playtest 0.1.3 (a7e3c43+dirty)`; a newline, CR or CRLF may follow.
     pub fn parse(text: &str) -> Result<BtmVersion, Error> {
         let bad = |why: &str| Error::Version(format!("{why} in {text:?}"));
-        let lines: Vec<&str> = text.trim_end().lines().collect();
-        let [l0, l1, l2, l3] = lines[..] else {
-            return Err(bad("not four lines"));
-        };
-        let word = |l: &str, key: &str| {
-            l.strip_prefix(key)
-                .and_then(|v| v.strip_prefix(' '))
-                .filter(|v| !v.is_empty() && !v.contains(char::is_whitespace))
-                .map(str::to_string)
-        };
-        let version =
-            word(l0, "btm-playtest").ok_or_else(|| bad("no \"btm-playtest <version>\" line"))?;
-        let commit = word(l1, "commit").ok_or_else(|| bad("no \"commit <hash>\" line"))?;
-        let (commit, dirty) = match commit.strip_suffix("+dirty") {
-            Some(c) => (c.to_string(), true),
-            None => (commit, false),
-        };
-        if commit.is_empty() {
-            return Err(bad("an empty commit"));
+        let line = text.strip_suffix('\n').unwrap_or(text);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let rest = line
+            .strip_prefix("btm-playtest ")
+            .ok_or_else(|| bad("no \"btm-playtest \" at the start"))?;
+        let (version, paren) = rest
+            .split_once(' ')
+            .ok_or_else(|| bad("no \"(<commit>)\" after the version"))?;
+        if version.is_empty()
+            || !version
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && b != b'(' && b != b')')
+        {
+            return Err(bad("a bad version"));
         }
-        let build = word(l2, "build")
-            .filter(|b| b.len() == 64 && b.chars().all(|c| c.is_ascii_hexdigit()))
-            .ok_or_else(|| bad("no \"build <64 hex>\" line"))?;
-        let join = word(l3, "join")
-            .and_then(|j| j.parse().ok())
-            .ok_or_else(|| bad("no \"join <number>\" line"))?;
-        Ok(BtmVersion {
-            version,
-            commit,
+        let inner = paren
+            .strip_prefix('(')
+            .and_then(|p| p.strip_suffix(')'))
+            .ok_or_else(|| bad("no \"(<commit>)\" after the version"))?;
+        let (commit, dirty) = match inner.strip_suffix("+dirty") {
+            Some(c) => (c, true),
+            None => (inner, false),
+        };
+        let hex = commit.len() == 7
+            && commit
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !(hex || (commit == UNKNOWN && !dirty)) {
+            return Err(bad(
+                "not a 7 hex digit commit, with +dirty or not, nor \"unknown\"",
+            ));
+        }
+        let v = BtmVersion {
+            version: version.to_string(),
+            commit: commit.to_string(),
             dirty,
-            build: build.to_ascii_lowercase(),
-            join,
-        })
+        };
+        if v.label().len() > LABEL_MAX {
+            return Err(bad("a version too long"));
+        }
+        Ok(v)
+    }
+
+    /// The text host and guests compare: `0.1.3 (a7e3c43)`, `0.1.3 (a7e3c43+dirty)` or `0.1.3-dev (unknown)`.
+    pub fn label(&self) -> String {
+        let dirty = if self.dirty { "+dirty" } else { "" };
+        format!("{} ({}{dirty})", self.version, self.commit)
     }
 }
 
@@ -107,59 +120,78 @@ pub fn btm_version(btm: &Path) -> Result<BtmVersion, Error> {
 mod tests {
     use super::*;
 
-    fn digest() -> String {
-        "0123456789abcdef".repeat(4)
+    fn v(version: &str, commit: &str, dirty: bool) -> BtmVersion {
+        BtmVersion {
+            version: version.into(),
+            commit: commit.into(),
+            dirty,
+        }
     }
 
     #[test]
-    fn the_four_lines_are_read() {
-        let v = BtmVersion::parse(&format!(
-            "btm-playtest 0.1.0\ncommit 39c157258569\nbuild {}\njoin 3\n",
-            digest()
-        ))
-        .unwrap();
+    fn a_clean_build_is_read() {
+        let got = BtmVersion::parse("btm-playtest 0.1.3 (a7e3c43)\n").unwrap();
+        assert_eq!(got, v("0.1.3", "a7e3c43", false));
+        assert_eq!(got.label(), "0.1.3 (a7e3c43)");
         assert_eq!(
-            v,
-            BtmVersion {
-                version: "0.1.0".into(),
-                commit: "39c157258569".into(),
-                dirty: false,
-                build: digest(),
-                join: 3
-            }
+            BtmVersion::parse("btm-playtest 0.1.3 (a7e3c43)").unwrap(),
+            got
         );
-        let v = BtmVersion::parse(&format!(
-            "btm-playtest 0.2.0-dev\r\ncommit abc1234+dirty\r\nbuild {}\r\njoin 12\r\n\n",
-            digest().to_uppercase()
-        ))
-        .unwrap();
         assert_eq!(
-            (v.commit.as_str(), v.dirty, v.build, v.join),
-            ("abc1234", true, digest(), 12)
+            BtmVersion::parse("btm-playtest 0.1.3 (a7e3c43)\r\n").unwrap(),
+            got
         );
+        assert_eq!(
+            BtmVersion::parse("btm-playtest 0.1.3 (a7e3c43)\r").unwrap(),
+            got
+        );
+    }
+
+    #[test]
+    fn a_dirty_build_is_read() {
+        let got = BtmVersion::parse("btm-playtest 0.2.0-dev (0123abc+dirty)\n").unwrap();
+        assert_eq!(got, v("0.2.0-dev", "0123abc", true));
+        assert_eq!(got.label(), "0.2.0-dev (0123abc+dirty)");
+    }
+
+    #[test]
+    fn an_unknown_commit_is_read() {
+        let got = BtmVersion::parse("btm-playtest 0.1.3-dev (unknown)\n").unwrap();
+        assert_eq!(got, v("0.1.3-dev", "unknown", false));
+        assert_eq!(got.label(), "0.1.3-dev (unknown)");
     }
 
     #[test]
     fn anything_else_is_refused() {
-        let ok = format!(
-            "btm-playtest 0.1.0\ncommit 39c1572\nbuild {}\njoin 3",
-            digest()
-        );
-        assert!(BtmVersion::parse(&ok).is_ok());
+        let ok = "btm-playtest 0.1.3 (a7e3c43)";
+        let long = format!("btm-playtest {} (a7e3c43)", "1".repeat(LABEL_MAX));
         let bad = [
             String::new(),
-            ok.replace("\njoin 3", ""),
-            format!("{ok}\nextra"),
-            ok.replace("btm-playtest ", "btm "),
-            ok.replace("btm-playtest 0.1.0", "btm-playtest "),
-            ok.replace("btm-playtest 0.1.0", "btm-playtest 0.1 0"),
-            ok.replace("commit 39c1572", "commit +dirty"),
-            ok.replace("commit ", "commit:"),
-            ok.replace(&digest(), &digest()[1..]),
-            ok.replace(&digest(), &format!("{}g", &digest()[1..])),
-            ok.replace("join 3", "join three"),
-            ok.replace("join 3", "join -1"),
+            "\n".into(),
+            format!("{ok}\n\n"),
+            format!("{ok}\njoin 3\n"),
             format!("\n{ok}"),
+            format!(" {ok}"),
+            format!("{ok} "),
+            "btm-playtest 0.1.3\ncommit a7e3c43\nbuild 00\njoin 3\n".into(),
+            ok.replace("btm-playtest ", "btm "),
+            ok.replace("0.1.3 ", ""),
+            ok.replace("0.1.3", ""),
+            ok.replace("0.1.3", "0.1 3"),
+            ok.replace("0.1.3", "0.(1)"),
+            ok.replace("0.1.3", "0.1.3\t"),
+            ok.replace('(', ""),
+            ok.replace(')', ""),
+            ok.replace("a7e3c43", "a7e3c4"),
+            ok.replace("a7e3c43", "a7e3c43a"),
+            ok.replace("a7e3c43", "A7E3C43"),
+            ok.replace("a7e3c43", "a7e3c4g"),
+            ok.replace("a7e3c43", "+dirty"),
+            ok.replace("a7e3c43", "a7e3c43-dirty"),
+            ok.replace("a7e3c43", "a7e3c43+dirty+dirty"),
+            ok.replace("a7e3c43", "unknown+dirty"),
+            ok.replace("(a7e3c43)", "(a7e3c43) (a7e3c43)"),
+            long,
         ];
         for b in bad {
             assert!(

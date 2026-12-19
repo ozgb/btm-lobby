@@ -9,12 +9,10 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const DIGEST: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
-
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args == ["--version"] {
-        print!("btm-playtest 0.1.0\ncommit 39c157258569+dirty\nbuild {DIGEST}\njoin 3\n");
+        println!("btm-playtest 0.1.3 (a7e3c43+dirty)");
         return;
     }
     if let Some(at) = args.iter().position(|a| a == "--net-out") {
@@ -252,15 +250,10 @@ fn the_development_knob_appends_arguments() {
 fn the_version_is_read_from_btm() {
     let v = btm_version(&me()).unwrap();
     assert_eq!(
-        (
-            v.version.as_str(),
-            v.commit.as_str(),
-            v.dirty,
-            v.build.as_str(),
-            v.join
-        ),
-        ("0.1.0", "39c157258569", true, DIGEST, 3)
+        (v.version.as_str(), v.commit.as_str(), v.dirty),
+        ("0.1.3", "a7e3c43", true)
     );
+    assert_eq!(v.label(), "0.1.3 (a7e3c43+dirty)");
     assert!(matches!(
         btm_version(Path::new("/nonexistent/btm-playtest")),
         Err(Error::Io(_))

@@ -18,7 +18,7 @@ Constants live in `lobby_core::protocol`. All JSON has `"v": 1`; an unknown `v` 
 ### 2.1 Game listing: kind 30777 (addressable), signed by the host
 
 - Tags: `["d", <game id: 16 random hex>]`, `["t", "btm-lobby"]`, `["expiration", <now + 120 s>]` (NIP-40).
-- Content: `{"v":1, "title", "map", "commander_death": 0|1, "build": <btm build digest hex>, "seats": [{"slot", "kind": "open"|"human"|"ai", "name"?, "pubkey"? (hex), "side": "ARM"|"CORE", "color": 0-9, "team": 0-4}], "state": "open"|"started"|"closed"}`.
+- Content: `{"v":1, "title", "map", "commander_death": 0|1, "btm": <the host's btm version label, 3.4>, "seats": [{"slot", "kind": "open"|"human"|"ai", "name"?, "pubkey"? (hex), "side": "ARM"|"CORE", "color": 0-9, "team": 0-4}], "state": "open"|"started"|"closed"}`.
 - **No IP address or port, ever.**
 - Republished every 30 s while open, and once on every change. Closing publishes `"state": "closed"` with a short expiration.
 
@@ -28,9 +28,9 @@ Every message between lobbies is a rumor of kind 7790 (not 14, so room traffic s
 
 | type | from | fields | meaning |
 | --- | --- | --- | --- |
-| `join` | guest | `name`, `build`, `addr` ("ip:port", the guest's outside UDP address) | ask for a seat |
+| `join` | guest | `name`, `btm` (the guest's btm version label, 3.4), `addr` ("ip:port", the guest's outside UDP address) | ask for a seat |
 | `accept` | host | `slot`, `invite` (btm invite code) | seat given |
-| `refuse` | host | `reason`: `full`, `started`, `build` or `kicked` | not let in |
+| `refuse` | host | `reason`: `full`, `started`, `build` (reserved; never sent) or `kicked` | not let in |
 | `room` | host | `seats` (as in 2.1), `map`, `commander_death`, `seq` | the room changed; sent to every seated guest. `seq` counts up per room; a guest ignores a `room` whose `seq` isn't above the last |
 | `seat` | guest | `side`?, `color`?, `team`? | change my own seat |
 | `addr` | guest | `addr` | my outside address changed |
@@ -96,16 +96,15 @@ The invite code is the first line of stdin (`--join` with no value reads it). `-
 
 ### 3.4 Version
 
-`btm-playtest --version` prints exactly these lines and exits 0:
+`btm-playtest --version` prints exactly one line and exits 0:
 
 ```
-btm-playtest <crate version>
-commit <short hash>[+dirty]
-build <build digest, 64 hex>
-join <join protocol number>
+btm-playtest <version> (<commit>[+dirty])
 ```
 
-The lobby compares `build` between host and guests (the listing's `build`, the `join` message's `build`) and warns on a difference.
+For example `btm-playtest 0.1.3 (a7e3c43)`. `<version>` is the release tag without the `v`, or for example `0.1.3-dev` for an untagged build: no spaces or parentheses. `<commit>` is the short commit, 7 lowercase hex digits, with `+dirty` when the tree had changes, or `unknown` (never with `+dirty`). A newline, CR or CRLF may follow; nothing else.
+
+The *version label* is the line without `btm-playtest `: `0.1.3 (a7e3c43)`, at most 64 bytes. The lobby compares labels between host and guests (the listing's `btm`, the `join` message's `btm`) and warns on a difference; it never refuses a guest for it. On the wire `btm` is a string of at most 64 bytes of printable ASCII (space to `~`); a listing or message with anything else is an error. btm's own join handshake still compares the full build digests, so a mismatch (including two builds under one label, such as two dirty trees on one commit) is also warned about inside btm.
 
 ### 3.5 Development knob
 

@@ -82,7 +82,8 @@ pub enum RoomState {
 pub struct Guest {
     pub pubkey: PublicKey,
     pub name: String,
-    pub build: String,
+    /// The guest's btm version label.
+    pub btm: String,
     /// Outside UDP address, `ip:port`.
     pub addr: String,
 }
@@ -94,8 +95,8 @@ pub struct RoomSetup {
     pub title: String,
     pub map: String,
     pub commander_death: bool,
-    /// The host's btm build digest.
-    pub build: String,
+    /// The host's btm version label.
+    pub btm: String,
     /// Number of seats, the host's included.
     pub seats: usize,
     /// The btm invite code guests get in `accept`.
@@ -160,7 +161,7 @@ pub struct Room {
     title: String,
     map: String,
     commander_death: bool,
-    build: String,
+    btm: String,
     invite: String,
     seats: Vec<Seat>,
     guests: HashMap<PublicKey, Guest>,
@@ -185,7 +186,7 @@ impl Room {
             title: setup.title,
             map: setup.map,
             commander_death: setup.commander_death,
-            build: setup.build,
+            btm: setup.btm,
             invite: setup.invite,
             seats,
             guests: HashMap::new(),
@@ -216,8 +217,8 @@ impl Room {
         self.commander_death
     }
 
-    pub fn build(&self) -> &str {
-        &self.build
+    pub fn btm(&self) -> &str {
+        &self.btm
     }
 
     pub fn state(&self) -> RoomState {
@@ -244,11 +245,11 @@ impl Room {
         self.kicked.contains(pubkey)
     }
 
-    /// Seated guests whose btm build differs from the host's, to warn about.
-    pub fn build_mismatches(&self) -> Vec<PublicKey> {
+    /// Seated guests whose btm version label differs from the host's, to warn about.
+    pub fn btm_mismatches(&self) -> Vec<PublicKey> {
         self.guests()
             .into_iter()
-            .filter(|g| g.build != self.build)
+            .filter(|g| g.btm != self.btm)
             .map(|g| g.pubkey)
             .collect()
     }
@@ -263,7 +264,7 @@ impl Room {
             title: self.title.clone(),
             map: self.map.clone(),
             commander_death: self.commander_death,
-            build: self.build.clone(),
+            btm: self.btm.clone(),
             seats: self.seats.clone(),
             state: match self.state {
                 RoomState::Open => ListingState::Open,
@@ -463,8 +464,8 @@ impl Room {
         if message.game != self.game || from == self.host {
             return Vec::new();
         }
-        if let Body::Join { name, build, addr } = &message.body {
-            return self.join(from, name, build, addr);
+        if let Body::Join { name, btm, addr } = &message.body {
+            return self.join(from, name, btm, addr);
         }
         let Some(i) = self.seat_of(&from) else {
             return Vec::new();
@@ -523,7 +524,7 @@ impl Room {
         }
     }
 
-    fn join(&mut self, from: PublicKey, name: &str, build: &str, addr: &str) -> Vec<Outgoing> {
+    fn join(&mut self, from: PublicKey, name: &str, btm: &str, addr: &str) -> Vec<Outgoing> {
         let refuse = |room: &Self, reason| vec![room.to(vec![from], Body::Refuse { reason })];
         if self.kicked.contains(&from) {
             return refuse(self, RefuseReason::Kicked);
@@ -552,7 +553,7 @@ impl Room {
             Guest {
                 pubkey: from,
                 name,
-                build: build.to_string(),
+                btm: btm.to_string(),
                 addr: addr.to_string(),
             },
         );
@@ -844,11 +845,11 @@ impl GuestView {
     }
 
     /// The `join` to send; (re)sending it is safe.
-    pub fn join(&mut self, name: &str, build: &str, addr: &str) -> Outgoing {
+    pub fn join(&mut self, name: &str, btm: &str, addr: &str) -> Outgoing {
         self.status = GuestStatus::Joining;
         self.to_host(Body::Join {
             name: clean_name(name),
-            build: build.to_string(),
+            btm: btm.to_string(),
             addr: addr.to_string(),
         })
     }

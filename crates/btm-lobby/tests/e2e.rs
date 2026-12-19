@@ -126,7 +126,7 @@ fn two_lobbies_host_join_chat_and_play_a_match() {
         .await;
         host.send(Msg::FinishSetup);
         guest.send(Msg::FinishSetup);
-        eprintln!("btm build {}", host.lobby().build().unwrap_or("?"));
+        eprintln!("btm {}", host.lobby().btm_label().unwrap_or("?".into()));
         until(&clock, &mut host, &mut guest, 30, "both online", |h, g| {
             online(h) && online(g)
         })
@@ -215,8 +215,8 @@ fn two_lobbies_host_join_chat_and_play_a_match() {
             },
         )
         .await;
-        assert!(host.lobby().build_warnings().is_empty());
-        assert!(guest.lobby().build_warnings().is_empty());
+        assert!(host.lobby().btm_warnings().is_empty());
+        assert!(guest.lobby().btm_warnings().is_empty());
         assert_eq!(host.lobby().check_start(), Ok(()));
 
         host.send(Msg::Start);

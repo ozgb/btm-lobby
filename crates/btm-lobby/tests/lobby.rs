@@ -15,13 +15,12 @@ use lobby_net::{BtmVersion, Ended, Outcome, Outside, Role};
 const BTM: &str = "/opt/btm/btm-playtest";
 const NOW: u64 = 1_800_000_000;
 
-fn version(build: char) -> BtmVersion {
+/// A btm whose commit is `commit` seven times.
+fn version(commit: char) -> BtmVersion {
     BtmVersion {
         version: "0.1.0".into(),
-        commit: "39c157258569".into(),
+        commit: commit.to_string().repeat(7),
         dirty: false,
-        build: build.to_string().repeat(64),
-        join: 5,
     }
 }
 
@@ -46,13 +45,13 @@ fn net(port: u16) -> NetInfo {
 }
 
 /// A lobby that has checked its btm and is online.
-fn ready(name: &str, build: char) -> (Lobby, PublicKey) {
+fn ready(name: &str, commit: char) -> (Lobby, PublicKey) {
     let pk = Identity::generate().public_key();
     let (mut l, fx) = Lobby::new(PathBuf::from("/cfg").join(name), settings(name), pk, NOW);
     assert!(matches!(fx[0], Effect::CheckBtm(ref p) if p == &PathBuf::from(BTM)));
     l.update(Msg::VersionChecked {
         path: BTM.into(),
-        result: Ok(version(build)),
+        result: Ok(version(commit)),
     });
     l.update(Msg::Connected(Ok(1)));
     assert_eq!(l.page(), Page::Games);
@@ -312,7 +311,7 @@ fn first_run_needs_a_name_a_checked_btm_and_a_game_directory() {
         l.subscriptions(),
         [Sub::Tick, Sub::Listings(7), Sub::Messages(7)]
     );
-    assert_eq!(l.build(), Some("a".repeat(64).as_str()));
+    assert_eq!(l.btm_label().as_deref(), Some("0.1.0 (aaaaaaa)"));
 }
 
 #[test]
@@ -329,7 +328,7 @@ fn host_and_guest_chat_change_seats_and_launch_in_order() {
     let room_seats = |w: &World| w.get(&hk).seats().to_vec();
     assert_eq!(room_seats(&w)[1].pubkey, Some(gk));
     assert_eq!(w.get(&gk).seats(), room_seats(&w).as_slice());
-    assert!(w.get(&hk).build_warnings().is_empty());
+    assert!(w.get(&hk).btm_warnings().is_empty());
 
     w.send(gk, Msg::ChatInput("hello host".into()));
     w.send(gk, Msg::SendChat);
@@ -552,7 +551,7 @@ fn a_kicked_guest_is_sent_back_and_refused_after() {
 }
 
 #[test]
-fn builds_that_differ_are_warned_about_on_both_sides() {
+fn btm_versions_that_differ_are_warned_about_on_both_sides() {
     let (host, hk) = ready("Hostess", 'a');
     let (guest, gk) = ready("Guest", 'b');
     let mut w = World::new(vec![(host, hk), (guest, gk)]);
@@ -576,10 +575,18 @@ fn builds_that_differ_are_warned_about_on_both_sides() {
             result: Ok(net(50000)),
         },
     );
-    assert_eq!(w.get(&gk).build_warnings().len(), 1);
-    let host_warnings = w.get(&hk).build_warnings();
-    assert_eq!(host_warnings.len(), 1);
-    assert!(host_warnings[0].starts_with("Guest"));
+    assert_eq!(
+        w.get(&gk).btm_warnings(),
+        ["The host has btm 0.1.0 (aaaaaaa), not 0.1.0 (bbbbbbb): the match may not start."]
+    );
+    assert!(
+        matches!(w.get(&gk).session(), Session::Guest(_)),
+        "a warning, not a refusal"
+    );
+    assert_eq!(
+        w.get(&hk).btm_warnings(),
+        ["Guest has btm 0.1.0 (bbbbbbb), not 0.1.0 (aaaaaaa): the match may not start."]
+    );
 }
 
 #[test]
@@ -782,7 +789,7 @@ fn friends_following_and_followers() {
             title: "t".into(),
             map: "m".into(),
             commander_death: true,
-            build: "a".repeat(64),
+            btm: "0.1.0 (aaaaaaa)".into(),
             seats: vec![],
             state: ListingState::Open,
         },
@@ -815,7 +822,7 @@ fn saving_settings_checks_btm_again_and_reconnects_when_needed() {
         l.settings().relays,
         ["ws://127.0.0.1:7777", "wss://relay.example"]
     );
-    assert_eq!(l.build(), None, "the new btm isn't checked yet");
+    assert_eq!(l.btm_label(), None, "the new btm isn't checked yet");
 
     l.update(Msg::FormName("Again".into()));
     assert_eq!(kinds(&l.update(Msg::SaveSettings)), ["save"]);

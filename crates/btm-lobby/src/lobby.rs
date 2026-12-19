@@ -557,10 +557,12 @@ impl Lobby {
         self.notice.as_deref()
     }
 
-    /// The btm build of the configured btm, once checked.
-    pub fn build(&self) -> Option<&str> {
+    /// The version label of the configured btm, once checked.
+    pub fn btm_label(&self) -> Option<String> {
         match &self.version {
-            VersionCheck::Ok(path, v) if Some(path) == self.settings.btm.as_ref() => Some(&v.build),
+            VersionCheck::Ok(path, v) if Some(path) == self.settings.btm.as_ref() => {
+                Some(v.label())
+            }
             _ => None,
         }
     }
@@ -589,14 +591,14 @@ impl Lobby {
             && listing.open_seats() > 0
             && listing.content.state == lobby_core::protocol::ListingState::Open
             && matches!(self.session, Session::None)
-            && self.build().is_some()
+            && self.btm_label().is_some()
             && matches!(self.connection, Connection::Online(_))
     }
 
     /// Whether this player can host now.
     pub fn can_host(&self) -> bool {
         matches!(self.session, Session::None)
-            && self.build().is_some()
+            && self.btm_label().is_some()
             && matches!(self.connection, Connection::Online(_))
     }
 
@@ -689,28 +691,31 @@ impl Lobby {
         }
     }
 
-    /// Warnings about btm builds that differ.
-    pub fn build_warnings(&self) -> Vec<String> {
+    /// Warnings about btm version labels that differ.
+    pub fn btm_warnings(&self) -> Vec<String> {
         match &self.session {
             Session::Host(h) => h
                 .room
                 .as_ref()
                 .map(|r| {
-                    r.build_mismatches()
+                    r.btm_mismatches()
                         .iter()
                         .map(|pk| {
+                            let theirs = r.guest(pk).map_or("", |g| g.btm.as_str());
                             format!(
-                                "{} has a different btm build: the match may not start.",
-                                self.name_of(pk)
+                                "{} has btm {theirs}, not {}: the match may not start.",
+                                self.name_of(pk),
+                                r.btm()
                             )
                         })
                         .collect()
                 })
                 .unwrap_or_default(),
-            Session::Guest(g) => match self.build() {
-                Some(b) if b != g.listing.content.build => {
-                    vec!["The host has a different btm build: the match may not start.".into()]
-                }
+            Session::Guest(g) => match self.btm_label() {
+                Some(b) if b != g.listing.content.btm => vec![format!(
+                    "The host has btm {}, not {b}: the match may not start.",
+                    g.listing.content.btm
+                )],
                 _ => Vec::new(),
             },
             Session::None => Vec::new(),
@@ -1106,7 +1111,7 @@ impl Lobby {
 
     fn discovered(&mut self, token: u64, result: Result<NetInfo, String>) -> Vec<Effect> {
         let name = self.settings.name.clone();
-        let build = self.build().unwrap_or_default().to_string();
+        let btm = self.btm_label().unwrap_or_default();
         let me = self.me;
         let now = self.now;
         let ok = match (&mut self.session, result) {
@@ -1116,7 +1121,7 @@ impl Lobby {
                     title: h.form.title.trim().to_string(),
                     map: h.form.map.trim().to_string(),
                     commander_death: h.form.commander_death,
-                    build,
+                    btm,
                     seats: h.form.seats,
                     invite: invite_code(&net.outside, &h.secret),
                 };
@@ -1137,7 +1142,7 @@ impl Lobby {
             (Session::Guest(g), Ok(net))
                 if g.token == token && g.phase == GuestPhase::Discovering =>
             {
-                let out = g.view.join(&name, &build, &net.outside.addr.to_string());
+                let out = g.view.join(&name, &btm, &net.outside.addr.to_string());
                 g.net = Some(net);
                 g.phase = GuestPhase::Joining {
                     sent_at: now,
@@ -1341,7 +1346,7 @@ impl Lobby {
                 let why = match reason {
                     RefuseReason::Full => "the room is full",
                     RefuseReason::Started => "the match has started",
-                    RefuseReason::Build => "your btm build differs from the host's",
+                    RefuseReason::Build => "your btm version differs from the host's",
                     RefuseReason::Kicked => "you were removed from this room",
                     RefuseReason::Other => "no reason given",
                 };
@@ -1392,7 +1397,7 @@ impl Lobby {
         self.board.prune(now);
         let mut fx = Vec::new();
         let name = self.settings.name.clone();
-        let build = self.build().unwrap_or_default().to_string();
+        let btm = self.btm_label().unwrap_or_default();
         let mut gave_up = false;
         if let Session::Guest(g) = &mut self.session
             && let GuestPhase::Joining { sent_at, tries } = g.phase
@@ -1403,7 +1408,7 @@ impl Lobby {
             } else if let Some(net) = g.net {
                 fx.push(Effect::Send(vec![g.view.join(
                     &name,
-                    &build,
+                    &btm,
                     &net.outside.addr.to_string(),
                 )]));
                 g.phase = GuestPhase::Joining {

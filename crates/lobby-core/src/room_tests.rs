@@ -3,7 +3,7 @@ use nostr::prelude::Keys;
 use super::*;
 
 const GAME: &str = "0123456789abcdef";
-const BUILD: &str = "build-a";
+const BTM: &str = "0.1.3 (a7e3c43)";
 
 fn key() -> PublicKey {
     Keys::generate().public_key()
@@ -15,7 +15,7 @@ fn setup(seats: usize) -> RoomSetup {
         title: "test".into(),
         map: "Lava Run".into(),
         commander_death: true,
-        build: BUILD.into(),
+        btm: BTM.into(),
         seats,
         invite: "INVITE".into(),
     }
@@ -33,7 +33,7 @@ fn msg(body: Body) -> Message {
 fn join_body(name: &str) -> Message {
     msg(Body::Join {
         name: name.into(),
-        build: BUILD.into(),
+        btm: BTM.into(),
         addr: "203.0.113.9:4000".into(),
     })
 }
@@ -156,7 +156,7 @@ fn join_again_is_idempotent_and_updates_the_address() {
         a,
         &msg(Body::Join {
             name: "alice2".into(),
-            build: BUILD.into(),
+            btm: BTM.into(),
             addr: "198.51.100.1:5000".into(),
         }),
     );
@@ -274,7 +274,7 @@ fn strangers_and_other_games_are_dropped() {
         "ffffffffffffffff",
         Body::Join {
             name: "x".into(),
-            build: BUILD.into(),
+            btm: BTM.into(),
             addr: "x".into(),
         },
     );
@@ -553,7 +553,7 @@ fn addr_updates_the_guest() {
 }
 
 #[test]
-fn build_mismatches_are_reported() {
+fn btm_mismatches_are_reported() {
     let (mut r, _) = room(3);
     let (_, _) = join(&mut r, "alice");
     let b = key();
@@ -561,11 +561,11 @@ fn build_mismatches_are_reported() {
         b,
         &msg(Body::Join {
             name: "bob".into(),
-            build: "build-b".into(),
+            btm: "0.1.3 (a7e3c43+dirty)".into(),
             addr: "x".into(),
         }),
     );
-    assert_eq!(r.build_mismatches(), vec![b]);
+    assert_eq!(r.btm_mismatches(), vec![b]);
 }
 
 #[test]
@@ -796,8 +796,8 @@ fn guest_view_follows_the_host() {
     assert_eq!(ga.seats().len(), 4);
     let mut gb = GuestView::new(GAME, host, b);
 
-    let join_a = ga.join("alice", BUILD, "203.0.113.1:1");
-    let join_b = gb.join("bob", BUILD, "203.0.113.2:2");
+    let join_a = ga.join("alice", BTM, "203.0.113.1:1");
+    let join_b = gb.join("bob", BTM, "203.0.113.2:2");
     deliver(&mut r, a, &mut [&mut ga, &mut gb], vec![join_a]);
     deliver(&mut r, b, &mut [&mut ga, &mut gb], vec![join_b]);
     assert_eq!(ga.status(), GuestStatus::Seated);
@@ -859,7 +859,7 @@ fn guest_slot_follows_compaction() {
     let mut ga = GuestView::new(GAME, host, a);
     r.add_ai(1).unwrap();
     r.add_ai(2).unwrap();
-    let j = ga.join("alice", BUILD, "x");
+    let j = ga.join("alice", BTM, "x");
     deliver(&mut r, a, &mut [&mut ga], vec![j]);
     assert_eq!(ga.my_slot(), Some(3));
     r.remove_ai(1).unwrap();
@@ -915,7 +915,7 @@ fn guest_refused_kicked_and_closed() {
     let host = key();
     let me = key();
     let mut g = GuestView::new(GAME, host, me);
-    g.join("me", BUILD, "x");
+    g.join("me", BTM, "x");
     let refuse = msg(Body::Refuse {
         reason: RefuseReason::Full,
     });
@@ -957,7 +957,7 @@ fn guest_messages_are_addressed_to_the_host() {
         j.message,
         msg(Body::Join {
             name: "a name that".into(),
-            build: "b".into(),
+            btm: "b".into(),
             addr: "1.2.3.4:5".into()
         })
     );

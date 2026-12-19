@@ -37,6 +37,8 @@ pub const MAX_COLOR: u8 = 9;
 /// Teams are 1 to `MAX_TEAM`; 0 is no team.
 pub const MAX_TEAM: u8 = 4;
 const GAME_ID_MAX: usize = 64;
+/// The longest btm version label, in bytes.
+pub const BTM_MAX: usize = 64;
 
 pub fn listing_kind() -> Kind {
     Kind::from_u16(LISTING_KIND)
@@ -98,8 +100,8 @@ pub struct ListingContent {
     pub map: String,
     #[serde(with = "bool01")]
     pub commander_death: bool,
-    /// btm build digest, hex.
-    pub build: String,
+    /// The host's btm version label, for example `0.1.3 (a7e3c43)`.
+    pub btm: String,
     pub seats: Vec<Seat>,
     pub state: ListingState,
 }
@@ -143,6 +145,7 @@ impl Listing {
         let content: ListingContent =
             serde_json::from_value(value).map_err(|e| Error::Protocol(e.to_string()))?;
         check_seats(&content.seats)?;
+        check_btm(&content.btm)?;
         Ok(Some(Listing {
             game: game.to_string(),
             host: event.pubkey,
@@ -165,6 +168,7 @@ impl ListingContent {
     /// The signed listing event; a closed listing gets [`CLOSED_TTL`], others [`LISTING_TTL`].
     pub fn to_event(&self, keys: &Keys, game: &str, now: Timestamp) -> Result<Event> {
         check_game_id(game)?;
+        check_btm(&self.btm)?;
         let ttl = if self.state == ListingState::Closed {
             CLOSED_TTL
         } else {
@@ -184,7 +188,7 @@ impl ListingContent {
 pub enum RefuseReason {
     Full,
     Started,
-    /// The guest's btm build differs from the host's.
+    /// The guest's btm differs from the host's. Never sent: a difference is only warned about.
     Build,
     Kicked,
     #[serde(other)]
@@ -197,7 +201,8 @@ pub enum RefuseReason {
 pub enum Body {
     Join {
         name: String,
-        build: String,
+        /// The guest's btm version label.
+        btm: String,
         /// The guest's outside UDP address, `ip:port`.
         addr: String,
     },
@@ -309,6 +314,7 @@ impl Message {
                 Err(Error::Protocol("chat line too long".into()))
             }
             Body::Room { seats, .. } => check_seats(seats),
+            Body::Join { btm, .. } => check_btm(btm),
             Body::Accept { slot, .. } if usize::from(*slot) >= MAX_SEATS => {
                 Err(Error::Protocol("slot out of range".into()))
             }
@@ -403,6 +409,13 @@ fn versioned(json: &str) -> Result<Option<serde_json::Value>> {
 fn check_game_id(game: &str) -> Result<()> {
     if game.is_empty() || game.len() > GAME_ID_MAX {
         return Err(Error::Protocol("bad game id".into()));
+    }
+    Ok(())
+}
+
+fn check_btm(btm: &str) -> Result<()> {
+    if btm.len() > BTM_MAX || !btm.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
+        return Err(Error::Protocol("bad btm version label".into()));
     }
     Ok(())
 }
@@ -513,7 +526,7 @@ mod tests {
             title: "Friday 1v1".into(),
             map: "Lava Run".into(),
             commander_death: true,
-            build: "ab".repeat(32),
+            btm: "0.1.3 (a7e3c43)".into(),
             seats: vec![
                 Seat {
                     name: Some("host".into()),
@@ -553,6 +566,8 @@ mod tests {
         assert_eq!(v["v"], 1);
         assert_eq!(v["commander_death"], 1);
         assert_eq!(v["state"], "open");
+        assert_eq!(v["btm"], "0.1.3 (a7e3c43)");
+        assert!(v.get("build").is_none());
         assert_eq!(v["seats"][0]["kind"], "human");
         assert_eq!(v["seats"][0]["side"], "ARM");
         assert_eq!(v["seats"][1]["side"], "CORE");
@@ -627,7 +642,7 @@ mod tests {
         vec![
             Body::Join {
                 name: "bob".into(),
-                build: "cd".repeat(32),
+                btm: "0.1.3 (a7e3c43+dirty)".into(),
                 addr: "203.0.113.5:40000".into(),
             },
             Body::Accept {
@@ -776,6 +791,64 @@ mod tests {
         )
         .to_json();
         assert!(Message::from_json(&json).unwrap().is_some());
+    }
+
+    #[test]
+    fn btm_labels_are_capped_printable_ascii() {
+        let keys = Keys::generate();
+        let now = Timestamp::from_secs(1_800_000_000);
+        let join = |btm: &str| {
+            Message::new(
+                "g",
+                Body::Join {
+                    name: "bob".into(),
+                    btm: btm.into(),
+                    addr: "203.0.113.5:40000".into(),
+                },
+            )
+        };
+        for good in ["", "0.1.3-dev (unknown)", &"x".repeat(BTM_MAX)] {
+            let mut c = content();
+            c.btm = good.into();
+            let event = c.to_event(&keys, "g", now).unwrap();
+            assert_eq!(
+                Listing::from_event(&event).unwrap().unwrap().content.btm,
+                good
+            );
+            assert!(Message::from_json(&join(good).to_json()).unwrap().is_some());
+        }
+        for bad in [
+            &"x".repeat(BTM_MAX + 1),
+            "0.1.3\n(a7e3c43)",
+            "0.1.3\t",
+            "0.1.3 (é)",
+            "\u{7f}",
+        ] {
+            let mut c = content();
+            c.btm = bad.into();
+            assert!(c.to_event(&keys, "g", now).is_err(), "{bad:?}");
+            let event = EventBuilder::new(listing_kind(), c.to_json())
+                .tag(Tag::identifier("g"))
+                .tag(Tag::hashtag(LISTING_TAG))
+                .finalize(&keys)
+                .unwrap();
+            assert!(Listing::from_event(&event).is_err(), "{bad:?}");
+            assert!(Message::from_json(&join(bad).to_json()).is_err(), "{bad:?}");
+            assert!(
+                join(bad).wrap(&keys, &[keys.public_key()], now).is_err(),
+                "{bad:?}"
+            );
+        }
+        let old = content().to_json().replace(r#""btm":"#, r#""build":"#);
+        let event = EventBuilder::new(listing_kind(), old)
+            .tag(Tag::identifier("g"))
+            .tag(Tag::hashtag(LISTING_TAG))
+            .finalize(&keys)
+            .unwrap();
+        assert!(
+            Listing::from_event(&event).is_err(),
+            "a listing with only a build digest"
+        );
     }
 
     #[test]
