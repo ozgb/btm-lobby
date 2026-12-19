@@ -104,6 +104,10 @@ join <join protocol number>
 
 The lobby compares `build` between host and guests (the listing's `build`, the `join` message's `build`) and warns on a difference.
 
+### 3.5 Development knob
+
+Not part of the contract. `BTM_LOBBY_EXTRA_ARGS` (whitespace-separated) is appended to btm's command line by both launch builders, so automated runs can play a match that ends by itself, for example `--headless --realtime --frames 900`.
+
 ## 4. Network setup (lobby-net)
 
 - Built on `btm-net` (git dependency on ozgb/btm, `net/`) for the STUN, NAT-PMP/UPnP and invite code formats. Socket code may be ported from btm's `netplay/src` (MIT, same project).
