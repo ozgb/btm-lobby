@@ -1398,3 +1398,66 @@ fn the_start_waits_for_the_guests_address() {
     assert!(kinds(&host.update(Msg::Start)).contains(&"start-host"));
     let _ = hk;
 }
+
+fn launch_from_host_at(host_net: NetInfo, guest_net: NetInfo) -> (World, PublicKey, PublicKey) {
+    let (mut w, hk, gk) = seated_on(host_net, guest_net);
+    w.send(hk, Msg::Start);
+    w.send(hk, Msg::BtmStarted(Ok(())));
+    (w, hk, gk)
+}
+
+#[test]
+fn a_guest_starts_btm_only_for_a_public_host_address() {
+    let (mut w, _, gk) =
+        launch_from_host_at(internet("93.184.216.34:40000"), internet("8.8.4.4:50000"));
+    assert_eq!(kinds(&w.take(&gk)), ["start-guest"]);
+
+    for private in ["192.168.1.5:40000", "127.0.0.1:40000", "10.0.0.1:40000"] {
+        let (mut w, hk, gk) = launch_from_host_at(internet(private), internet("8.8.4.4:50000"));
+        assert!(!kinds(&w.take(&gk)).contains(&"start-guest"), "{private}");
+        assert!(matches!(w.get(&gk).session(), Session::None));
+        let notice = w.get(&gk).notice().unwrap();
+        assert!(notice.contains("isn't a public one"), "{notice}");
+        assert!(
+            kinds(&w.take(&hk)).contains(&"kill"),
+            "the guest's leave stops the host's btm"
+        );
+    }
+
+    let (mut w, _, gk) = launch_from_host_at(net(40000), net(50000));
+    assert_eq!(
+        kinds(&w.take(&gk)),
+        ["start-guest"],
+        "in loopback mode the host is on this machine"
+    );
+}
+
+#[test]
+fn a_guest_does_not_start_btm_with_an_invite_it_cannot_read() {
+    let (mut w, hk, gk) = seated();
+    let (game, seats) = match w.get(&gk).session() {
+        Session::Guest(g) => (g.view.game().to_string(), g.view.seats().to_vec()),
+        s => panic!("{s:?}"),
+    };
+    let from_host = |body| {
+        Msg::Incoming(Incoming {
+            sender: hk,
+            created_at: NOW,
+            message: lobby_core::protocol::Message::new(game.clone(), body),
+        })
+    };
+    w.send(
+        gk,
+        from_host(lobby_core::protocol::Body::Room {
+            seats,
+            map: "m".into(),
+            commander_death: false,
+            seq: 1000,
+            invite: Some("not an invite".into()),
+        }),
+    );
+    w.take(&gk);
+    w.send(gk, from_host(lobby_core::protocol::Body::Launch));
+    assert!(!kinds(&w.take(&gk)).contains(&"start-guest"));
+    assert!(w.get(&gk).notice().unwrap().contains("can't be read"));
+}

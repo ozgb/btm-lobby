@@ -14,7 +14,7 @@ mod version;
 
 pub use endpoint::{Config, DEFAULT_STUN, Endpoint, Mode, Outside, Released, Role, is_public};
 pub use error::Error;
-pub use invite::{Secret, invite_code};
+pub use invite::{Secret, invite_addr, invite_code};
 pub use launch::{
     EXTRA_ARGS_ENV, Ended, GuestLaunch, HostLaunch, LOCKSTEP_FILE, Outcome, Running, Seat, Side,
 };

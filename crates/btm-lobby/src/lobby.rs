@@ -17,7 +17,8 @@ use lobby_core::room::{
 };
 use lobby_core::settings::{Settings, check_relay_url, clean_name, run_dir};
 use lobby_net::{
-    BtmVersion, Ended, GuestLaunch, HostLaunch, Outcome, Outside, Role, Secret, invite_code,
+    BtmVersion, Ended, GuestLaunch, HostLaunch, Outcome, Outside, Role, Secret, invite_addr,
+    invite_code,
 };
 
 /// Seconds between `join`s while the host hasn't answered.
@@ -1573,6 +1574,19 @@ impl Lobby {
                 let (Some(net), Some(btm), Some(game_dir)) = (g.net, btm, game_dir) else {
                     return Vec::new();
                 };
+                // btm would connect wherever the invite points, so a host could aim it at the
+                // guest's own network
+                let host_addr = invite_addr(&invite);
+                if !host_addr.is_some_and(|a| usable_peer(a, net.loopback)) {
+                    let why = match host_addr {
+                        Some(a) => format!("its address {a} isn't a public one"),
+                        None => "its invite code can't be read".into(),
+                    };
+                    let mut fx = vec![Effect::Send(vec![g.view.leave()])];
+                    fx.extend(self.end_session());
+                    self.notice = Some(format!("Not starting btm with this host: {why}."));
+                    return fx;
+                }
                 let net_out = match run_dir(&config_dir, g.view.game()) {
                     Ok(dir) => dir,
                     Err(e) => {
@@ -1787,14 +1801,19 @@ fn host_changes(room: Option<&Room>, before: ListingContent, out: Vec<Outgoing>)
     fx
 }
 
-/// Where the host punches to: each guest's address, if it is a public unicast one. A guest
-/// picks its own address, so anything else would let it aim the host's packets at the host's
-/// own machine or network.
+/// Whether this lobby, or its btm, may send to an address a peer gave: outside loopback mode
+/// only a public unicast one with a port, since anything else would let the peer aim the
+/// packets at this player's own machine or network.
+fn usable_peer(addr: SocketAddrV4, loopback: bool) -> bool {
+    addr.port() != 0 && (loopback || lobby_net::is_public(*addr.ip()))
+}
+
+/// Where the host punches to: each guest's address, if [`usable_peer`].
 fn punch_targets(plan: &LaunchPlan, loopback: bool) -> Vec<SocketAddr> {
     plan.guest_addrs()
         .iter()
         .filter_map(|(_, a)| a.parse::<SocketAddrV4>().ok())
-        .filter(|a| a.port() != 0 && (loopback || lobby_net::is_public(*a.ip())))
+        .filter(|a| usable_peer(*a, loopback))
         .map(SocketAddr::V4)
         .collect()
 }

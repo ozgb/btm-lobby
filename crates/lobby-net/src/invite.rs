@@ -1,3 +1,5 @@
+use std::net::SocketAddrV4;
+
 use crate::endpoint::Outside;
 use btm_net::invite::{Invite, SECRET};
 
@@ -54,10 +56,15 @@ pub fn invite_code(outside: &Outside, secret: &Secret) -> String {
     .encode()
 }
 
+/// The host address an invite code names, or `None` when the code can't be read.
+pub fn invite_addr(code: &str) -> Option<SocketAddrV4> {
+    let invite = Invite::decode(code).ok()?;
+    Some(SocketAddrV4::new(invite.addr, invite.port))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::SocketAddrV4;
 
     #[test]
     fn the_code_decodes_to_what_was_put_in() {
@@ -81,6 +88,10 @@ mod tests {
             );
             assert_eq!(inv.secret, secret.bytes());
             assert_eq!((inv.symmetric, inv.mapped), (symmetric, forwarded));
+            assert_eq!(invite_addr(&code), Some(outside.addr));
+        }
+        for bad in ["", "BTM-", "not a code", "BTM-ZZZZ-ZZZZ"] {
+            assert_eq!(invite_addr(bad), None, "{bad:?}");
         }
     }
 
