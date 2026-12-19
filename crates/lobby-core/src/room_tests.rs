@@ -206,7 +206,7 @@ fn kick_frees_the_seat_and_refuses_rejoin() {
     let (mut r, _) = room(3);
     let (a, _) = join(&mut r, "alice");
     let (b, _) = join(&mut r, "bob");
-    let out = r.kick(&a).unwrap();
+    let out = r.kick(&a, None).unwrap();
     assert_eq!(bodies_to(&out, &a), vec![Body::Kick]);
     assert!(matches!(bodies_to(&out, &b)[..], [Body::Room { .. }]));
     assert_eq!(r.seats()[1].kind, SeatKind::Open);
@@ -220,13 +220,13 @@ fn kick_frees_the_seat_and_refuses_rejoin() {
             reason: RefuseReason::Kicked
         }]
     );
-    assert_eq!(r.kick(&a).unwrap_err(), RoomError::NoSuchGuest);
+    assert_eq!(r.kick(&a, None).unwrap_err(), RoomError::NoSuchGuest);
 }
 
 #[test]
 fn host_cannot_be_kicked_or_join() {
     let (mut r, host) = room(3);
-    assert_eq!(r.kick(&host).unwrap_err(), RoomError::NoSuchGuest);
+    assert_eq!(r.kick(&host, None).unwrap_err(), RoomError::NoSuchGuest);
     assert!(r.handle(host, &join_body("me"), 0).is_empty());
     assert_eq!(taken(&r), 1);
 }
@@ -300,6 +300,7 @@ fn host_only_messages_from_guests_are_dropped() {
             map: "x".into(),
             commander_death: false,
             seq: 99,
+            invite: None,
         },
     ] {
         assert!(r.handle(a, &msg(body), 0).is_empty());
@@ -952,6 +953,7 @@ fn guest_ignores_strangers_and_stale_rooms() {
             map: map.into(),
             commander_death: false,
             seq,
+            invite: None,
         })
     };
     assert_eq!(
@@ -1149,4 +1151,101 @@ fn one_message_makes_at_most_one_room_per_guest() {
     for pk in [a, b] {
         assert_eq!(rooms(&out, &pk), 1);
     }
+}
+
+fn invite_in(body: &Body) -> Option<&str> {
+    match body {
+        Body::Room { invite, .. } => invite.as_deref(),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_kick_gives_only_the_guests_left_the_new_invite() {
+    let (mut r, host) = room(4);
+    let a = key();
+    let b = key();
+    let mut ga = GuestView::new(GAME, host, a);
+    let mut gb = GuestView::new(GAME, host, b);
+    let ja = ga.join("alice", BTM, "203.0.113.1:1");
+    deliver(&mut r, a, &mut [&mut ga, &mut gb], vec![ja]);
+    let jb = gb.join("bob", BTM, "203.0.113.2:2");
+    deliver(&mut r, b, &mut [&mut ga, &mut gb], vec![jb]);
+    assert_eq!(ga.invite(), Some("INVITE"));
+    assert_eq!(gb.invite(), Some("INVITE"));
+
+    let out = r.kick(&b, Some("NEW".into())).unwrap();
+    assert_eq!(bodies_to(&out, &b), [Body::Kick]);
+    let to_a = bodies_to(&out, &a);
+    assert_eq!(to_a.len(), 1, "one room for the guests left");
+    assert_eq!(invite_in(&to_a[0]), Some("NEW"));
+    deliver(&mut r, host, &mut [&mut ga, &mut gb], out);
+    assert_eq!(ga.invite(), Some("NEW"));
+    assert_eq!(gb.invite(), Some("INVITE"));
+
+    let (c, out) = join(&mut r, "carol");
+    assert!(matches!(&bodies_to(&out, &c)[0], Body::Accept { invite, .. } if invite == "NEW"));
+
+    let (_, out) = r.start().unwrap();
+    deliver(&mut r, host, &mut [&mut ga, &mut gb], out);
+    let launch = r.launch().unwrap();
+    let got = launch.iter().find_map(|o| ga.handle(host, &o.message));
+    assert!(matches!(got, Some(GuestEvent::Launch { invite, .. }) if invite == "NEW"));
+}
+
+#[test]
+fn a_new_invite_reaches_every_seated_guest() {
+    let (mut r, host) = room(3);
+    assert!(r.set_invite("SECOND".into()).is_empty(), "nobody to tell");
+    let (a, _) = join(&mut r, "alice");
+    let (b, _) = join(&mut r, "bob");
+    assert!(r.set_invite("SECOND".into()).is_empty(), "unchanged");
+    let out = r.set_invite("THIRD".into());
+    for pk in [a, b] {
+        let to = bodies_to(&out, &pk);
+        assert_eq!(to.len(), 1);
+        assert_eq!(invite_in(&to[0]), Some("THIRD"));
+    }
+    let mut g = GuestView::new(GAME, host, a);
+    g.join("alice", BTM, "203.0.113.9:4000");
+    g.handle(
+        host,
+        &msg(Body::Accept {
+            slot: 1,
+            invite: "SECOND".into(),
+        }),
+    );
+    g.handle(host, &out[0].message);
+    assert_eq!(g.invite(), Some("THIRD"));
+    r.add_ai(2).ok();
+    r.start().unwrap();
+    assert!(
+        r.set_invite("FOURTH".into()).is_empty(),
+        "too late once started"
+    );
+}
+
+#[test]
+fn an_accept_that_a_room_overtook_keeps_the_newer_invite() {
+    let host = key();
+    let me = key();
+    let mut g = GuestView::new(GAME, host, me);
+    g.join("me", BTM, "203.0.113.9:4000");
+    let room = msg(Body::Room {
+        seats: vec![],
+        map: "m".into(),
+        commander_death: false,
+        seq: 3,
+        invite: Some("NEWER".into()),
+    });
+    assert_eq!(g.handle(host, &room), Some(GuestEvent::RoomChanged));
+    let accept = msg(Body::Accept {
+        slot: 1,
+        invite: "OLDER".into(),
+    });
+    assert_eq!(
+        g.handle(host, &accept),
+        Some(GuestEvent::Accepted { slot: 1 })
+    );
+    assert_eq!(g.invite(), Some("NEWER"));
 }

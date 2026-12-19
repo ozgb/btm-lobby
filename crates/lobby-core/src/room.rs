@@ -307,8 +307,16 @@ impl Room {
         Ok(())
     }
 
-    pub fn set_invite(&mut self, invite: String) {
+    /// Replaces the invite code; an open room sends it to every seated guest in a `room`.
+    pub fn set_invite(&mut self, invite: String) -> Vec<Outgoing> {
+        if invite == self.invite {
+            return Vec::new();
+        }
         self.invite = invite;
+        if self.state != RoomState::Open {
+            return Vec::new();
+        }
+        self.room_to_all()
     }
 
     pub fn set_map(&mut self, map: &str) -> Result<Vec<Outgoing>, RoomError> {
@@ -381,12 +389,20 @@ impl Room {
         Ok(self.room_to_all())
     }
 
-    /// Removes a guest and refuses it from now on.
-    pub fn kick(&mut self, pubkey: &PublicKey) -> Result<Vec<Outgoing>, RoomError> {
+    /// Removes a guest and refuses it from now on. `invite`, when given, replaces the invite
+    /// code, and only the guests left get it.
+    pub fn kick(
+        &mut self,
+        pubkey: &PublicKey,
+        invite: Option<String>,
+    ) -> Result<Vec<Outgoing>, RoomError> {
         let i = self.seat_of(pubkey).ok_or(RoomError::NoSuchGuest)?;
         self.kicked.insert(*pubkey);
         self.guests.remove(pubkey);
         self.clear_seat(i);
+        if let Some(invite) = invite {
+            self.invite = invite;
+        }
         let mut out = vec![self.to(vec![*pubkey], Body::Kick)];
         out.extend(self.room_to_all());
         Ok(out)
@@ -750,6 +766,7 @@ impl Room {
             map: self.map.clone(),
             commander_death: self.commander_death,
             seq: self.seq,
+            invite: Some(self.invite.clone()),
         };
         vec![self.to(to, body)]
     }
@@ -974,7 +991,8 @@ impl GuestView {
                 }
                 self.status = GuestStatus::Seated;
                 self.accepted_slot = Some(*slot);
-                self.invite = Some(invite.clone());
+                // a `room` that overtook this `accept` has the newer code
+                self.invite.get_or_insert_with(|| invite.clone());
                 Some(GuestEvent::Accepted { slot: *slot })
             }
             Body::Refuse { reason } => {
@@ -989,6 +1007,7 @@ impl GuestView {
                 map,
                 commander_death,
                 seq,
+                invite,
             } => {
                 if *seq != 0 && *seq <= self.seq {
                     return None;
@@ -997,6 +1016,9 @@ impl GuestView {
                 self.seats = seats.clone();
                 self.map = map.clone();
                 self.commander_death = *commander_death;
+                if let Some(invite) = invite {
+                    self.invite = Some(invite.clone());
+                }
                 Some(GuestEvent::RoomChanged)
             }
             Body::Kick => {

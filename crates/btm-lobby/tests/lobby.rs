@@ -130,6 +130,11 @@ impl World {
         }
     }
 
+    fn add(&mut self, lobby: Lobby, pk: PublicKey) {
+        self.lobbies.insert(pk, lobby);
+        self.effects.insert(pk, Vec::new());
+    }
+
     fn get(&self, pk: &PublicKey) -> &Lobby {
         &self.lobbies[pk]
     }
@@ -420,6 +425,98 @@ fn the_host_drops_a_guest_past_its_burst_until_time_passes() {
         say(&mut w, n);
     }
     assert_eq!(heard(&w), lobby_core::room::SENDER_BURST + 2);
+}
+
+fn invite_of(w: &World, pk: &PublicKey) -> Option<String> {
+    match w.get(pk).session() {
+        Session::Guest(g) => g.view.invite().map(str::to_string),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_kick_gives_the_guests_left_a_new_invite() {
+    let (mut w, hk, gk) = seated();
+    let (other, ok) = ready("Other", 'a');
+    w.add(other, ok);
+    let listing = w.get(&gk).games()[0].clone();
+    w.send(ok, Msg::Listing(listing.clone()));
+    w.send(
+        ok,
+        Msg::Join {
+            game: listing.game.clone(),
+            host: hk,
+        },
+    );
+    let token = token_of(&w.take(&ok));
+    w.send(
+        ok,
+        Msg::Discovered {
+            token,
+            result: Ok(net(50001)),
+        },
+    );
+    let old = invite_of(&w, &ok).expect("seated");
+    assert_eq!(invite_of(&w, &gk).as_deref(), Some(old.as_str()));
+
+    w.send(hk, Msg::Kick(gk));
+    assert!(matches!(w.get(&gk).session(), Session::None));
+    let new = invite_of(&w, &ok).unwrap();
+    assert_ne!(new, old);
+    w.take(&hk);
+    w.take(&ok);
+
+    w.send(hk, Msg::Start);
+    let launch = w
+        .take(&hk)
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::StartHost { launch, .. } => Some(launch),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        lobby_net::invite_code(&net(40000).outside, &launch.secret),
+        new,
+        "the host's btm gets the new secret"
+    );
+    w.send(hk, Msg::BtmStarted(Ok(())));
+    match &w.take(&ok)[..] {
+        [Effect::StartGuest { launch, .. }] => assert_eq!(launch.invite, new),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_seated_guest_gets_the_invite_for_the_hosts_new_address() {
+    let (mut w, hk, gk) = seated();
+    let old = invite_of(&w, &gk).unwrap();
+    let token = match w.get(&hk).session() {
+        Session::Host(h) => h.token,
+        s => panic!("{s:?}"),
+    };
+    let moved = Outside {
+        addr: SocketAddrV4::new([127, 0, 0, 1].into(), 40001),
+        symmetric: false,
+        forwarded: false,
+    };
+    w.send(
+        hk,
+        Msg::Outside {
+            token,
+            outside: Some(moved),
+        },
+    );
+    assert_ne!(invite_of(&w, &gk).unwrap(), old);
+    assert_eq!(kinds(&w.take(&hk)), ["send"]);
+    w.send(
+        hk,
+        Msg::Outside {
+            token,
+            outside: Some(moved),
+        },
+    );
+    assert!(w.take(&hk).is_empty(), "the same address sends nothing");
 }
 
 #[test]

@@ -253,6 +253,9 @@ pub enum Body {
         /// Counts up with every `room` the host sends, so a late older one is ignored.
         #[serde(default)]
         seq: u64,
+        /// The btm invite code as it is now; it changes when a guest is kicked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        invite: Option<String>,
     },
     Seat {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -807,6 +810,14 @@ mod tests {
                 map: "Lava Run".into(),
                 commander_death: false,
                 seq: 7,
+                invite: Some("INVITE-CODE".into()),
+            },
+            Body::Room {
+                seats: vec![],
+                map: "Lava Run".into(),
+                commander_death: true,
+                seq: 8,
+                invite: None,
             },
             Body::Seat {
                 side: Some(Side::Core),
@@ -1118,6 +1129,7 @@ mod tests {
             map: "Lava\u{00AD} Run".into(),
             commander_death: false,
             seq: 1,
+            invite: None,
         }) {
             Body::Room { seats, map, .. } => {
                 assert_eq!(seats[1].name.as_deref(), Some("xy"));
@@ -1136,6 +1148,7 @@ mod tests {
             map: "m".into(),
             commander_death: false,
             seq: 1,
+            invite: None,
         };
         assert!(Message::from_json(&Message::new(G, body).to_json()).is_err());
         let mut c = content();

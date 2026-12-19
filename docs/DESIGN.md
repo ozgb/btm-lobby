@@ -35,7 +35,7 @@ Every message between lobbies is a rumor of kind 7790 (not 14, so room traffic s
 | `join` | guest | `name`, `btm` (the guest's btm version label, 3.4), `addr` ("ip:port", the guest's outside UDP address: IPv4, port not 0) | ask for a seat; refused with `addr` when `addr` is anything else |
 | `accept` | host | `slot`, `invite` (btm invite code) | seat given |
 | `refuse` | host | `reason`: `full`, `started`, `build` (reserved; never sent), `kicked` or `addr` (the `join` had no usable `addr`) | not let in |
-| `room` | host | `seats` (as in 2.1), `map`, `commander_death`, `seq` | the room changed; sent to every seated guest. `seq` counts up per room; a guest ignores a `room` whose `seq` isn't above the last |
+| `room` | host | `seats` (as in 2.1), `map`, `commander_death`, `seq`, `invite` | the room changed; sent to every seated guest. `seq` counts up per room; a guest ignores a `room` whose `seq` isn't above the last. `invite` is the btm invite code as it is now, which replaces the one from `accept` |
 | `seat` | guest | `side`?, `color`?, `team`? | change my own seat |
 | `addr` | guest | `addr` | my outside address changed; ignored unless it is an IPv4 `ip:port` with a port that isn't 0 |
 | `leave` | guest | | I left |
@@ -60,6 +60,8 @@ The host's room is a pure state machine (`lobby_core::room`): seats, joins, seat
 4. btm has no timeout while waiting for players, so the host lobby stops its btm when a seated guest sends `leave` while that btm runs, and when the host cancels. When the host's btm exits, the host sends `closed` and closes the listing.
 
 A guest sends `join` again every 5 s until the host answers, and gives up after 6 tries.
+
+btm's host seats any peer that presents the session secret, so when the host kicks a guest from an open room it makes a new secret, and the `room` that tells the guests left carries the new invite code; the kicked guest gets only `kick`. When the host's outside address moves, the new code goes out in a `room` too. A guest that leaves on its own was never denied a seat, so the secret stays.
 
 ## 3. btm launch contract (ozgb/btm#237)
 
@@ -119,7 +121,7 @@ Not part of the contract. `BTM_LOBBY_EXTRA_ARGS` (whitespace-separated) is appen
 - Built on `btm-net` (git dependency on ozgb/btm, `net/`) for the STUN, NAT-PMP/UPnP and invite code formats. Socket code may be ported from btm's `netplay/src` (MIT, same project).
 - `Endpoint`: binds a UDP port and keeps it while the player is in a room. `discover()` asks STUN servers (default `stun.l.google.com:19302`, `stun.cloudflare.com:3478`) and, on the host, the router (NAT-PMP, then UPnP) → `Outside { addr, symmetric, forwarded }`. Re-asks STUN every 5 s to keep the router's mapping alive. `punch(targets, duration)` sends small datagrams from the port. `release()` closes the socket and returns the port and any `PortMapping` handle, which keeps renewing the router's lease until dropped (the lobby keeps it until btm exits).
 - Loopback mode (`BTM_LOBBY_NET=loopback`): no STUN, no router; the outside address is `127.0.0.1:<port>`, so two lobbies and two btms can play on one machine.
-- Invite: `btm_net::invite::Invite` with the host's outside address, a random 5-byte secret, and the `symmetric` and `forwarded` bits.
+- Invite: `btm_net::invite::Invite` with the host's outside address, a random 5-byte secret (made anew when the host kicks a guest, 2.4), and the `symmetric` and `forwarded` bits.
 - Launch: builders for 3.1 and 3.2 that write the secret or the code to stdin, a `wait` that maps the exit code to an `Outcome` (3.3), and `btm_version(path)` (3.4).
 
 ## 5. The app (btm-lobby)

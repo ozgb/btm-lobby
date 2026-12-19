@@ -872,7 +872,7 @@ impl Lobby {
             }
             Msg::AddComputer(slot) => return self.with_room(|r| r.add_ai(slot)),
             Msg::RemoveComputer(slot) => return self.with_room(|r| r.remove_ai(slot)),
-            Msg::Kick(pk) => return self.with_room(|r| r.kick(&pk)),
+            Msg::Kick(pk) => return self.kick(pk),
             Msg::AddSeat => {
                 let n = self.seats().len() + 1;
                 return self.with_room(|r| r.set_seat_count(n));
@@ -1247,6 +1247,33 @@ impl Lobby {
         }
     }
 
+    fn kick(&mut self, pk: PublicKey) -> Vec<Effect> {
+        let Session::Host(h) = &mut self.session else {
+            return Vec::new();
+        };
+        let h = &mut **h;
+        let Some(room) = h.room.as_mut() else {
+            return Vec::new();
+        };
+        let before = room.listing();
+        // btm's host seats anyone who has the secret, so the kicked guest's copy must stop
+        // working before the match starts.
+        let secret = Secret::random();
+        let invite = match (h.phase, h.net) {
+            (HostPhase::Open, Some(net)) => Some(invite_code(&net.outside, &secret)),
+            _ => None,
+        };
+        let rotated = invite.is_some();
+        let out = match room.kick(&pk, invite) {
+            Ok(out) => out,
+            Err(e) => return self.fail(&e.to_string()),
+        };
+        if rotated {
+            h.secret = secret;
+        }
+        host_changes(h.room.as_ref(), before, out)
+    }
+
     fn start(&mut self) -> Vec<Effect> {
         let Some(btm) = self.settings.btm.clone() else {
             return self.fail("Set the path of btm-playtest first.");
@@ -1480,7 +1507,7 @@ impl Lobby {
                     && net.outside != outside
                 {
                     net.outside = outside;
-                    room.set_invite(invite_code(&outside, &h.secret));
+                    return send(room.set_invite(invite_code(&outside, &h.secret)));
                 }
                 Vec::new()
             }
