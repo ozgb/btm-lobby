@@ -4,6 +4,7 @@ description = "STUN, port mapping, the hole punch, the invite code and launching
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 btm-net = { git = "https://github.com/ozgb/btm", rev = "39c157258569fe5b974dd5556291ba57b320582a" }

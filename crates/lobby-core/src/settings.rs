@@ -128,7 +128,8 @@ pub fn clean_name(name: &str) -> String {
         .to_string()
 }
 
-pub(crate) fn check_relay_url(url: &str) -> Result<()> {
+/// Checks that `url` is a `ws://` or `wss://` relay URL.
+pub fn check_relay_url(url: &str) -> Result<()> {
     let ok = (url.starts_with("ws://") || url.starts_with("wss://"))
         && nostr::prelude::RelayUrl::parse(url).is_ok();
     if ok {

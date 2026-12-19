@@ -1,7 +1,8 @@
 //! The launch handles end to end, against a fake btm: this test binary, started with btm's arguments, records its argv and the
 //! first line of its stdin in the `--net-out` directory and exits with the code in `<net-out>/fake-exit`.
 use lobby_net::{
-    Error, GuestLaunch, HostLaunch, LOCKSTEP_FILE, Outcome, Seat, Secret, Side, btm_version,
+    EXTRA_ARGS_ENV, Error, GuestLaunch, HostLaunch, LOCKSTEP_FILE, Outcome, Seat, Secret, Side,
+    btm_version,
 };
 use std::io::{BufRead, Read};
 use std::net::Ipv4Addr;
@@ -19,7 +20,10 @@ fn main() {
     if let Some(at) = args.iter().position(|a| a == "--net-out") {
         fake_btm(&args, Path::new(&args[at + 1]));
     }
-    let tests: [(&str, fn()); 5] = [
+    // the argv checks below compare against the contract alone
+    // SAFETY: no other thread runs yet.
+    unsafe { std::env::remove_var(EXTRA_ARGS_ENV) };
+    let tests: [(&str, fn()); 6] = [
         (
             "a_host_gets_its_arguments_and_the_secret",
             a_host_gets_its_arguments_and_the_secret,
@@ -37,6 +41,10 @@ fn main() {
             an_old_lockstep_file_is_not_shown,
         ),
         ("the_version_is_read_from_btm", the_version_is_read_from_btm),
+        (
+            "the_development_knob_appends_arguments",
+            the_development_knob_appends_arguments,
+        ),
     ];
     let mut failed = 0;
     for (name, t) in tests {
@@ -221,6 +229,24 @@ fn an_old_lockstep_file_is_not_shown() {
     std::fs::write(out.join(LOCKSTEP_FILE), "an earlier match\n").unwrap();
     let e = guest(out).spawn().unwrap().wait().unwrap();
     assert_eq!((e.outcome, e.lockstep), (Outcome::Finished, None));
+}
+
+fn the_development_knob_appends_arguments() {
+    let out = scratch("extra");
+    let g = guest(out.clone());
+    // SAFETY: the tests run one after another on this thread.
+    unsafe { std::env::set_var(EXTRA_ARGS_ENV, " --headless --frames 9 ") };
+    let e = g.spawn().map(|mut r| r.wait());
+    unsafe { std::env::remove_var(EXTRA_ARGS_ENV) };
+    assert_eq!(e.unwrap().unwrap().outcome, Outcome::Finished);
+    let mut want: Vec<String> = g
+        .args()
+        .unwrap()
+        .into_iter()
+        .map(|a| a.into_string().unwrap())
+        .collect();
+    want.extend(["--headless", "--frames", "9"].map(String::from));
+    assert_eq!(argv(&out), want);
 }
 
 fn the_version_is_read_from_btm() {

@@ -4,5 +4,14 @@ description = "The lobby program for btm: internet play, friends and chat over N
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
+futures = "0.3"
+iced = { version = "0.14", features = ["tokio"] }
+lobby-core = { path = "../lobby-core" }
+lobby-net = { path = "../lobby-net" }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
+
+[dev-dependencies]
+tempfile = "3"

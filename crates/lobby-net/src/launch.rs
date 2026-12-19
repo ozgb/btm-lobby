@@ -8,6 +8,13 @@ use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 
 /// The file in the `--net-out` directory that says why btm ended (shown as it is, not parsed).
 pub const LOCKSTEP_FILE: &str = "lockstep.txt";
+/// Development knob, not part of the contract: whitespace-separated arguments appended to btm's command line.
+pub const EXTRA_ARGS_ENV: &str = "BTM_LOBBY_EXTRA_ARGS";
+
+fn extra_args(v: Option<&str>) -> Vec<OsString> {
+    v.map(|s| s.split_whitespace().map(OsString::from).collect())
+        .unwrap_or_default()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -228,6 +235,7 @@ fn start(
     }
     let mut child = Command::new(btm)
         .args(&args)
+        .args(extra_args(std::env::var(EXTRA_ARGS_ENV).ok().as_deref()))
         .stdin(Stdio::piped())
         .spawn()
         .map_err(|e| io(format_args!("cannot start {}", btm.display()), e))?;
@@ -521,6 +529,16 @@ mod tests {
             .map(|i| seat(Side::Core, (i % 5) as u8, i as u8, i > 0))
             .collect();
         assert!(with(&|h| h.seats = ten.clone()).is_ok());
+    }
+
+    #[test]
+    fn extra_arguments_are_split_on_whitespace() {
+        assert!(extra_args(None).is_empty());
+        assert!(extra_args(Some("  ")).is_empty());
+        assert_eq!(
+            extra_args(Some(" --headless  --frames 300\n")),
+            ["--headless", "--frames", "300"].map(OsString::from)
+        );
     }
 
     #[test]
