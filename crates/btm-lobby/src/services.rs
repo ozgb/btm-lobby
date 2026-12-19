@@ -42,12 +42,59 @@ struct Inner {
     mode: Mode,
     generation: AtomicU64,
     client: Mutex<Option<(u64, LobbyClient)>>,
-    endpoint: Mutex<Option<(u64, Endpoint)>>,
+    endpoint: Mutex<EndpointSlot<Endpoint>>,
     hosted: Mutex<Option<HostedListing>>,
     outbox: Mutex<VecDeque<Write>>,
     writing: tokio::sync::Mutex<()>,
     btm: Mutex<Option<Arc<Mutex<Running>>>>,
     mapping: Mutex<Option<PortMapping>>,
+}
+
+/// The one endpoint the lobby holds, for the newest session that asked for one.
+///
+/// Discovery takes from about one to several seconds, so a session's endpoint can arrive after a
+/// newer session's; only the newest is kept.
+struct EndpointSlot<T> {
+    newest: u64,
+    held: Option<(u64, T)>,
+}
+
+impl<T> Default for EndpointSlot<T> {
+    fn default() -> Self {
+        Self {
+            newest: 0,
+            held: None,
+        }
+    }
+}
+
+impl<T> EndpointSlot<T> {
+    fn want(&mut self, token: u64) {
+        self.newest = self.newest.max(token);
+    }
+
+    /// Keeps `value` if `token` is the newest asked for. Returns what the caller must drop.
+    fn offer(&mut self, token: u64, value: T) -> Option<T> {
+        if token < self.newest {
+            return Some(value);
+        }
+        self.held.replace((token, value)).map(|(_, old)| old)
+    }
+
+    fn get(&self, token: u64) -> Option<&T> {
+        self.held
+            .as_ref()
+            .filter(|(t, _)| *t == token)
+            .map(|(_, v)| v)
+    }
+
+    fn take(&mut self, token: u64) -> Option<T> {
+        if self.held.as_ref().is_some_and(|(t, _)| *t == token) {
+            self.held.take().map(|(_, v)| v)
+        } else {
+            None
+        }
+    }
 }
 
 /// The lobby's connection to the world. Cheap to clone.
@@ -96,7 +143,7 @@ impl Services {
                 mode,
                 generation: AtomicU64::new(0),
                 client: Mutex::new(None),
-                endpoint: Mutex::new(None),
+                endpoint: Mutex::new(EndpointSlot::default()),
                 hosted: Mutex::new(None),
                 outbox: Mutex::new(VecDeque::new()),
                 writing: tokio::sync::Mutex::new(()),
@@ -203,44 +250,45 @@ impl Services {
                 let c = s.client()?;
                 Some(Msg::Relays(c.relays().await))
             }),
-            Effect::OpenEndpoint { token, role } => Box::pin(async move {
-                let mode = s.inner.mode.clone();
-                let result = blocking(move || {
-                    let mut ep = Endpoint::bind(None, mode).map_err(|e| e.to_string())?;
-                    let outside = ep.discover(role).map_err(|e| e.to_string())?;
-                    Ok((ep, outside))
-                })
-                .await
-                .map(|(ep, outside)| {
-                    let net = NetInfo {
-                        port: ep.port(),
-                        outside,
+            Effect::OpenEndpoint { token, role } => {
+                self.inner.endpoint.lock().unwrap().want(token);
+                Box::pin(async move {
+                    let mode = s.inner.mode.clone();
+                    let result = blocking(move || {
+                        let mut ep = Endpoint::bind(None, mode).map_err(|e| e.to_string())?;
+                        let outside = ep.discover(role).map_err(|e| e.to_string())?;
+                        Ok((ep, outside))
+                    })
+                    .await;
+                    let result = match result {
+                        Ok((ep, outside)) => {
+                            let net = NetInfo {
+                                port: ep.port(),
+                                outside,
+                            };
+                            let unwanted = s.inner.endpoint.lock().unwrap().offer(token, ep);
+                            if let Some(ep) = unwanted {
+                                let _ = tokio::task::spawn_blocking(move || drop(ep)).await;
+                            }
+                            Ok(net)
+                        }
+                        Err(e) => Err(e),
                     };
-                    *s.inner.endpoint.lock().unwrap() = Some((token, ep));
-                    net
-                });
-                Some(Msg::Discovered { token, result })
-            }),
+                    Some(Msg::Discovered { token, result })
+                })
+            }
             Effect::QueryOutside { token } => {
                 let outside = self
                     .inner
                     .endpoint
                     .lock()
                     .unwrap()
-                    .as_ref()
-                    .filter(|(t, _)| *t == token)
-                    .and_then(|(_, ep)| ep.outside());
+                    .get(token)
+                    .and_then(Endpoint::outside);
                 done(Msg::Outside { token, outside })
             }
             Effect::CloseEndpoint { token } => {
-                let taken = {
-                    let mut slot = self.inner.endpoint.lock().unwrap();
-                    if slot.as_ref().is_some_and(|(t, _)| *t == token) {
-                        slot.take()
-                    } else {
-                        None
-                    }
-                };
+                let taken = self.inner.endpoint.lock().unwrap().take(token);
                 match taken {
                     // dropping stops the keepalive thread, which can take a moment
                     Some(ep) => Box::pin(async move {
@@ -351,12 +399,7 @@ impl Services {
     }
 
     fn take_endpoint(&self, token: u64) -> Option<Endpoint> {
-        let mut slot = self.inner.endpoint.lock().unwrap();
-        if slot.as_ref().is_some_and(|(t, _)| *t == token) {
-            slot.take().map(|(_, ep)| ep)
-        } else {
-            None
-        }
+        self.inner.endpoint.lock().unwrap().take(token)
     }
 
     // Writes are queued now, in the order the lobby made them, and drained by one future at a time.
@@ -404,5 +447,41 @@ impl Services {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EndpointSlot;
+
+    #[test]
+    fn a_late_endpoint_of_an_older_session_is_dropped() {
+        let mut slot = EndpointSlot::default();
+        slot.want(1);
+        // the room closed before its discovery ended; a join follows
+        assert_eq!(slot.take(1), None);
+        slot.want(2);
+        assert_eq!(slot.offer(2, "guest"), None);
+        assert_eq!(slot.offer(1, "host"), Some("host"));
+        assert_eq!(
+            slot.take(1),
+            None,
+            "closing the old session leaves the new one"
+        );
+        assert_eq!(slot.get(2), Some(&"guest"));
+        assert_eq!(slot.take(2), Some("guest"));
+        assert_eq!(slot.get(2), None);
+    }
+
+    #[test]
+    fn a_newer_endpoint_replaces_an_older_one() {
+        let mut slot = EndpointSlot::default();
+        slot.want(1);
+        assert_eq!(slot.offer(1, "first"), None);
+        slot.want(2);
+        assert_eq!(slot.get(1), Some(&"first"));
+        assert_eq!(slot.offer(2, "second"), Some("first"));
+        assert_eq!(slot.get(1), None);
+        assert_eq!(slot.get(2), Some(&"second"));
     }
 }
