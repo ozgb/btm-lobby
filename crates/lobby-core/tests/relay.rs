@@ -169,7 +169,7 @@ async fn join_accept_and_chat_as_gift_wraps_unreadable_by_a_third_key() {
     let join = next_where(&mut host_in, |m| m.message.game == game).await;
     assert_eq!(join.sender, gk);
     assert!(matches!(join.message.body, Body::Join { .. }));
-    let replies = room.handle(join.sender, &join.message);
+    let replies = room.handle(join.sender, &join.message, 0);
     host.client.send_all(replies).await.unwrap();
 
     let mut events = Vec::new();
@@ -192,7 +192,7 @@ async fn join_accept_and_chat_as_gift_wraps_unreadable_by_a_third_key() {
     })
     .await;
     assert_eq!(line.sender, gk);
-    room.handle(line.sender, &line.message);
+    room.handle(line.sender, &line.message, 0);
     assert_eq!(room.chat().last().unwrap().text, "hello host");
 
     host.client.send_all(room.say("hello guest")).await.unwrap();
@@ -217,7 +217,7 @@ async fn join_accept_and_chat_as_gift_wraps_unreadable_by_a_third_key() {
     eve.client.send_to(&[hk], &late).await.unwrap();
     let ask = next_where(&mut host_in, |m| m.sender == eve.identity.public_key()).await;
     host.client
-        .send_all(room.handle(ask.sender, &ask.message))
+        .send_all(room.handle(ask.sender, &ask.message, 0))
         .await
         .unwrap();
     let answer = next_where(&mut eve_in, |m| m.message.game == game).await;

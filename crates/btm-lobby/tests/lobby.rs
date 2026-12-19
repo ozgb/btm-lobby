@@ -398,6 +398,31 @@ fn a_join_with_a_bad_address_is_refused() {
 }
 
 #[test]
+fn the_host_drops_a_guest_past_its_burst_until_time_passes() {
+    let (mut w, hk, gk) = seated();
+    let say = |w: &mut World, n: u32| {
+        w.send(gk, Msg::ChatInput(format!("spam {n}")));
+        w.send(gk, Msg::SendChat);
+    };
+    for n in 0..20 {
+        say(&mut w, n);
+    }
+    let heard = |w: &World| w.get(&hk).chat().len() as u32;
+    assert_eq!(
+        heard(&w),
+        lobby_core::room::SENDER_BURST - 1,
+        "the join took one"
+    );
+    say(&mut w, 20);
+    assert_eq!(heard(&w), lobby_core::room::SENDER_BURST - 1);
+    w.send(hk, Msg::Tick(NOW + 3));
+    for n in 21..30 {
+        say(&mut w, n);
+    }
+    assert_eq!(heard(&w), lobby_core::room::SENDER_BURST + 2);
+}
+
+#[test]
 fn a_complete_install_checks_btm_and_connects_at_once() {
     let pk = Identity::generate().public_key();
     let (l, fx) = Lobby::new("/cfg".into(), settings("x"), pk, NOW);

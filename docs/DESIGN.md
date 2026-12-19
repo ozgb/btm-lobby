@@ -44,7 +44,7 @@ Every message between lobbies is a rumor of kind 7790 (not 14, so room traffic s
 | `launch` | host | | start btm now (2.4) |
 | `closed` | host | | the host closed the room |
 
-A message from a pubkey that isn't the host (for guests) or a seated or joining guest (for the host) is dropped.
+A message from a pubkey that isn't the host (for guests) or a seated or joining guest (for the host) is dropped. The host takes `join`, `seat`, `addr` and `chat` messages from one key at most 10 at once, then one a second (a token bucket per key), and drops the rest without an answer; `leave` is never dropped. One message in makes at most one `room` per guest.
 
 ### 2.3 Profiles and friends
 

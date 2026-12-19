@@ -1315,6 +1315,7 @@ impl Lobby {
 
     fn incoming(&mut self, m: Incoming) -> Vec<Effect> {
         let btm_busy = self.btm != BtmState::Idle;
+        let now = self.now;
         match &mut self.session {
             Session::Host(h) => {
                 let Some(room) = h.room.as_mut() else {
@@ -1325,7 +1326,7 @@ impl Lobby {
                     && m.message.game == room.game()
                     && room.guest(&m.sender).is_some();
                 let before = room.listing();
-                let out = room.handle(m.sender, &m.message);
+                let out = room.handle(m.sender, &m.message, now);
                 let mut fx = host_changes(h.room.as_ref(), before, out);
                 if guest_left && btm_busy {
                     self.kill_requested = true;

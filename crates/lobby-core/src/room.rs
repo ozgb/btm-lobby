@@ -16,6 +16,11 @@ use crate::text::clean_text;
 
 /// Chat lines a room keeps.
 pub const CHAT_LOG_MAX: usize = 200;
+/// `join`, `seat`, `addr` and `chat` messages one key may send in a burst; past that, one a
+/// second. The rest are dropped.
+pub const SENDER_BURST: u32 = 10;
+/// Keys the room keeps a bucket for before it forgets those whose buckets are full.
+const SENDERS_MAX: usize = 256;
 const DEFAULT_NAME: &str = "Player";
 const AI_NAME: &str = "AI";
 
@@ -171,6 +176,25 @@ pub struct Room {
     state: RoomState,
     seq: u64,
     chat: VecDeque<ChatLine>,
+    buckets: HashMap<PublicKey, Bucket>,
+}
+
+/// A token bucket: one token a second, up to [`SENDER_BURST`].
+#[derive(Debug, Clone, Copy)]
+struct Bucket {
+    tokens: u32,
+    at: u64,
+}
+
+impl Bucket {
+    fn refill(&mut self, now: u64) {
+        let gained = now.saturating_sub(self.at);
+        if gained > 0 {
+            let gained = u32::try_from(gained).unwrap_or(u32::MAX);
+            self.tokens = self.tokens.saturating_add(gained).min(SENDER_BURST);
+            self.at = now;
+        }
+    }
 }
 
 impl Room {
@@ -196,6 +220,7 @@ impl Room {
             state: RoomState::Open,
             seq: 0,
             chat: VecDeque::new(),
+            buckets: HashMap::new(),
         })
     }
 
@@ -461,17 +486,28 @@ impl Room {
         self.to_all(Body::Closed)
     }
 
-    /// Takes in a message from `from` and returns the replies.
-    pub fn handle(&mut self, from: PublicKey, message: &Message) -> Vec<Outgoing> {
+    /// Takes in a message from `from` at `now` (Unix seconds) and returns the replies: at most
+    /// one `room` per guest. A key past its [`SENDER_BURST`] gets nothing.
+    pub fn handle(&mut self, from: PublicKey, message: &Message, now: u64) -> Vec<Outgoing> {
         if message.game != self.game || from == self.host {
             return Vec::new();
         }
         if let Body::Join { name, btm, addr } = &message.body {
+            if !self.allow(from, now) {
+                return Vec::new();
+            }
             return self.join(from, name, btm, addr);
         }
         let Some(i) = self.seat_of(&from) else {
             return Vec::new();
         };
+        let limited = matches!(
+            message.body,
+            Body::Seat { .. } | Body::Addr { .. } | Body::Chat { .. }
+        );
+        if limited && !self.allow(from, now) {
+            return Vec::new();
+        }
         match &message.body {
             Body::Seat { side, color, team } => {
                 if self.state != RoomState::Open {
@@ -571,6 +607,26 @@ impl Room {
         let mut out = vec![self.to(vec![from], accept)];
         out.extend(self.room_to_all());
         out
+    }
+
+    /// Takes a token from `from`'s bucket, if it has one.
+    fn allow(&mut self, from: PublicKey, now: u64) -> bool {
+        if self.buckets.len() >= SENDERS_MAX && !self.buckets.contains_key(&from) {
+            self.buckets.retain(|_, b| {
+                b.refill(now);
+                b.tokens < SENDER_BURST
+            });
+        }
+        let bucket = self.buckets.entry(from).or_insert(Bucket {
+            tokens: SENDER_BURST,
+            at: now,
+        });
+        bucket.refill(now);
+        if bucket.tokens == 0 {
+            return false;
+        }
+        bucket.tokens -= 1;
+        true
     }
 
     fn apply_change(&mut self, i: usize, change: SeatChange) -> Result<(), RoomError> {

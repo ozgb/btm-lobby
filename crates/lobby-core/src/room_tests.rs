@@ -40,7 +40,7 @@ fn join_body(name: &str) -> Message {
 
 fn join(room: &mut Room, name: &str) -> (PublicKey, Vec<Outgoing>) {
     let pk = key();
-    let out = room.handle(pk, &join_body(name));
+    let out = room.handle(pk, &join_body(name), 0);
     (pk, out)
 }
 
@@ -159,6 +159,7 @@ fn join_again_is_idempotent_and_updates_the_address() {
             btm: BTM.into(),
             addr: "198.51.100.1:5000".into(),
         }),
+        0,
     );
     assert!(matches!(
         bodies_to(&out, &a)[0],
@@ -212,7 +213,7 @@ fn kick_frees_the_seat_and_refuses_rejoin() {
     assert!(r.is_kicked(&a));
     assert!(r.guest(&a).is_none());
 
-    let out = r.handle(a, &join_body("alice"));
+    let out = r.handle(a, &join_body("alice"), 0);
     assert_eq!(
         bodies_to(&out, &a),
         vec![Body::Refuse {
@@ -226,7 +227,7 @@ fn kick_frees_the_seat_and_refuses_rejoin() {
 fn host_cannot_be_kicked_or_join() {
     let (mut r, host) = room(3);
     assert_eq!(r.kick(&host).unwrap_err(), RoomError::NoSuchGuest);
-    assert!(r.handle(host, &join_body("me")).is_empty());
+    assert!(r.handle(host, &join_body("me"), 0).is_empty());
     assert_eq!(taken(&r), 1);
 }
 
@@ -235,7 +236,7 @@ fn leave_frees_the_seat() {
     let (mut r, _) = room(3);
     let (a, _) = join(&mut r, "alice");
     let (b, _) = join(&mut r, "bob");
-    let out = r.handle(a, &msg(Body::Leave));
+    let out = r.handle(a, &msg(Body::Leave), 0);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].to, vec![b]);
     assert_eq!(r.seats()[1].kind, SeatKind::Open);
@@ -265,10 +266,10 @@ fn strangers_and_other_games_are_dropped() {
         },
         Body::Addr { addr: "x".into() },
     ] {
-        assert!(r.handle(stranger, &msg(body)).is_empty());
+        assert!(r.handle(stranger, &msg(body), 0).is_empty());
     }
     let other = Message::new("ffffffffffffffff", Body::Leave);
-    assert!(r.handle(a, &other).is_empty());
+    assert!(r.handle(a, &other, 0).is_empty());
     assert_eq!(r.seats()[1].pubkey, Some(a));
     let other_join = Message::new(
         "ffffffffffffffff",
@@ -278,7 +279,7 @@ fn strangers_and_other_games_are_dropped() {
             addr: "x".into(),
         },
     );
-    assert!(r.handle(stranger, &other_join).is_empty());
+    assert!(r.handle(stranger, &other_join, 0).is_empty());
 }
 
 #[test]
@@ -301,7 +302,7 @@ fn host_only_messages_from_guests_are_dropped() {
             seq: 99,
         },
     ] {
-        assert!(r.handle(a, &msg(body)).is_empty());
+        assert!(r.handle(a, &msg(body), 0).is_empty());
     }
     assert_eq!(r.seats(), &before[..]);
     assert_eq!(r.state(), RoomState::Open);
@@ -319,6 +320,7 @@ fn guest_changes_its_own_seat() {
             color: Some(7),
             team: Some(2),
         }),
+        0,
     );
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].to, vec![a, b]);
@@ -344,6 +346,7 @@ fn bad_seat_change_resyncs_only_the_sender() {
                 color: change.1,
                 team: change.2,
             }),
+            0,
         );
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].to, vec![a]);
@@ -366,6 +369,7 @@ fn a_color_change_that_fails_changes_nothing() {
             color: Some(host_color),
             team: Some(3),
         }),
+        0,
     );
     let s = &r.seats()[1];
     assert_eq!((s.side, s.team), (Side::Core, 0));
@@ -492,6 +496,7 @@ fn chat_is_relayed_to_the_other_guests() {
             text: "  hi all ".into(),
             from: Some(c),
         }),
+        0,
     );
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].to, vec![b, c]);
@@ -520,7 +525,8 @@ fn chat_is_relayed_to_the_other_guests() {
             &msg(Body::Chat {
                 text: " ".into(),
                 from: None
-            })
+            }),
+            0
         )
         .is_empty()
     );
@@ -547,6 +553,7 @@ fn addr_updates_the_guest() {
         &msg(Body::Addr {
             addr: "192.0.2.1:9".into(),
         }),
+        0,
     );
     assert!(out.is_empty());
     assert_eq!(r.guest(&a).unwrap().addr, "192.0.2.1:9");
@@ -574,6 +581,7 @@ fn a_join_without_an_ipv4_address_and_port_is_refused() {
                 btm: BTM.into(),
                 addr: bad.into(),
             }),
+            0,
         );
         assert_eq!(
             bodies_to(&out, &pk),
@@ -592,7 +600,7 @@ fn an_addr_without_an_ipv4_address_and_port_is_ignored() {
     let (mut r, _) = room(3);
     let (a, _) = join(&mut r, "alice");
     for bad in ["x", "203.0.113.9:0", "[::1]:4000", "203.0.113.9"] {
-        let out = r.handle(a, &msg(Body::Addr { addr: bad.into() }));
+        let out = r.handle(a, &msg(Body::Addr { addr: bad.into() }), 0);
         assert!(out.is_empty());
         assert_eq!(r.guest(&a).unwrap().addr, "203.0.113.9:4000", "{bad:?}");
     }
@@ -610,6 +618,7 @@ fn btm_mismatches_are_reported() {
             btm: "0.1.3 (a7e3c43+dirty)".into(),
             addr: "203.0.113.10:4000".into(),
         }),
+        0,
     );
     assert_eq!(r.btm_mismatches(), vec![b]);
 }
@@ -639,6 +648,7 @@ fn start_refuses_one_team() {
             color: None,
             team: Some(1),
         }),
+        0,
     );
     assert_eq!(r.check_start().unwrap_err(), RoomError::OneTeam);
     // An open seat on another team doesn't count.
@@ -675,11 +685,11 @@ fn start_compacts_seats_and_builds_the_plan() {
     )
     .unwrap();
     // seats: 0 host, 1 alice, 2 bob, 3 AI, 4 and 5 open; free slot 1 to leave a gap.
-    r.handle(a, &msg(Body::Leave));
+    r.handle(a, &msg(Body::Leave), 0);
     let (c, _) = join(&mut r, "carol");
-    r.handle(a, &join_body("alice"));
+    r.handle(a, &join_body("alice"), 0);
     assert_eq!(r.seats()[4].pubkey, Some(a));
-    r.handle(c, &msg(Body::Leave));
+    r.handle(c, &msg(Body::Leave), 0);
 
     let (plan, out) = r.start().unwrap();
     assert_eq!(r.state(), RoomState::Started);
@@ -748,13 +758,14 @@ fn started_room_is_frozen() {
                 side: Some(Side::Core),
                 color: None,
                 team: None
-            })
+            }),
+            0
         )
         .is_empty()
     );
     assert_eq!(r.seats(), &before[..]);
     // A guest whose btm failed still says so.
-    r.handle(a, &msg(Body::Leave));
+    r.handle(a, &msg(Body::Leave), 0);
     assert!(r.guest(&a).is_none());
 }
 
@@ -814,7 +825,7 @@ fn deliver(r: &mut Room, from: PublicKey, guests: &mut [&mut GuestView], out: Ve
     while let Some((from, o)) = queue.pop_front() {
         for to in &o.to {
             if *to == host {
-                for reply in r.handle(from, &o.message) {
+                for reply in r.handle(from, &o.message, 0) {
                     queue.push_back((host, reply));
                 }
             } else if let Some(g) = guests.iter_mut().find(|g| g.me == *to) {
@@ -1032,4 +1043,110 @@ fn guest_does_not_echo_its_own_relayed_chat() {
     });
     assert_eq!(g.handle(host, &echoed), None);
     assert_eq!(g.chat().count(), 1);
+}
+
+#[test]
+fn a_guest_past_its_burst_is_dropped_until_its_bucket_refills() {
+    let (mut r, _) = room(3);
+    let (a, _) = join(&mut r, "alice");
+    let (b, _) = join(&mut r, "bob");
+    let chat = |n: u32| {
+        msg(Body::Chat {
+            text: format!("line {n}"),
+            from: None,
+        })
+    };
+    let relayed =
+        |r: &mut Room, n: u32, now: u64| !bodies_to(&r.handle(a, &chat(n), now), &b).is_empty();
+    // the join took one token
+    for n in 1..SENDER_BURST {
+        assert!(relayed(&mut r, n, 0), "{n}");
+    }
+    assert!(!relayed(&mut r, 99, 0));
+    let seat = msg(Body::Seat {
+        side: None,
+        color: Some(8),
+        team: None,
+    });
+    assert!(
+        r.handle(a, &seat, 0).is_empty(),
+        "seat changes share the bucket"
+    );
+    assert_ne!(r.seats()[1].color, 8);
+    assert!(relayed(&mut r, 100, 1));
+    assert!(!relayed(&mut r, 101, 1));
+    for n in 0..3 {
+        assert!(relayed(&mut r, 200 + n, 4), "{n}");
+    }
+    assert!(!relayed(&mut r, 300, 4));
+    assert!(relayed(&mut r, 400, 1000));
+    assert!(
+        !r.handle(b, &chat(1), 4).is_empty(),
+        "each key has its own bucket"
+    );
+
+    let left = r.handle(a, &msg(Body::Leave), 4);
+    assert!(!left.is_empty(), "leave is never dropped");
+    assert!(r.guest(&a).is_none());
+}
+
+#[test]
+fn joins_past_the_burst_get_no_answer() {
+    let (mut r, _) = room(2);
+    join(&mut r, "alice");
+    let eve = key();
+    for _ in 0..SENDER_BURST {
+        assert!(!r.handle(eve, &join_body("eve"), 7).is_empty());
+    }
+    assert!(r.handle(eve, &join_body("eve"), 7).is_empty());
+    assert!(!r.handle(eve, &join_body("eve"), 8).is_empty());
+}
+
+#[test]
+fn the_room_forgets_keys_whose_buckets_are_full() {
+    let (mut r, _) = room(2);
+    join(&mut r, "alice");
+    for _ in 0..SENDERS_MAX {
+        r.handle(key(), &join_body("x"), 0);
+    }
+    assert_eq!(r.buckets.len(), SENDERS_MAX + 1);
+    r.handle(key(), &join_body("x"), 0);
+    assert_eq!(r.buckets.len(), SENDERS_MAX + 2, "none full yet");
+    r.handle(key(), &join_body("x"), 60);
+    assert_eq!(r.buckets.len(), 1);
+}
+
+#[test]
+fn one_message_makes_at_most_one_room_per_guest() {
+    let (mut r, _) = room(4);
+    let (a, _) = join(&mut r, "alice");
+    let (b, _) = join(&mut r, "bob");
+    let rooms = |out: &[Outgoing], pk: &PublicKey| {
+        bodies_to(out, pk)
+            .iter()
+            .filter(|m| matches!(m, Body::Room { .. }))
+            .count()
+    };
+    let c = key();
+    let out = r.handle(c, &join_body("carol"), 0);
+    for pk in [a, b, c] {
+        assert_eq!(rooms(&out, &pk), 1);
+    }
+    let out = r.handle(a, &join_body("alice"), 0);
+    for pk in [a, b, c] {
+        assert_eq!(rooms(&out, &pk), 1);
+    }
+    let seat = msg(Body::Seat {
+        side: Some(Side::Core),
+        color: Some(9),
+        team: Some(3),
+    });
+    let out = r.handle(b, &seat, 0);
+    for pk in [a, b, c] {
+        assert_eq!(rooms(&out, &pk), 1);
+    }
+    let out = r.handle(c, &msg(Body::Leave), 0);
+    for pk in [a, b] {
+        assert_eq!(rooms(&out, &pk), 1);
+    }
 }
