@@ -1,1 +1,22 @@
-//! STUN, port mapping, the hole punch, the invite code and launching btm (docs/DESIGN.md).
+//! STUN, port mapping, the hole punch, the invite code and launching btm (docs/DESIGN.md, sections 3 and 4).
+//!
+//! A lobby binds an [`Endpoint`], learns its address from outside with [`Endpoint::discover`], builds the invite code with
+//! [`invite_code`], punches, releases the port and starts btm with a [`HostLaunch`] or a [`GuestLaunch`]. Calls that wait
+//! (STUN, the router, the punch, btm) block the calling thread and say so; an app runs them on a blocking thread (an iced
+//! `Task`, for example) and gets the value back. Every type is owned, `Send` and `'static`.
+mod endpoint;
+mod error;
+mod invite;
+mod launch;
+mod portmap;
+mod stun;
+mod version;
+
+pub use endpoint::{Config, DEFAULT_STUN, Endpoint, Mode, Outside, Released, Role, is_public};
+pub use error::Error;
+pub use invite::{Secret, invite_addr, invite_code};
+pub use launch::{
+    EXTRA_ARGS_ENV, Ended, GuestLaunch, HostLaunch, LOCKSTEP_FILE, Outcome, Running, Seat, Side,
+};
+pub use portmap::{PortMapping, Router};
+pub use version::{BtmVersion, btm_version};

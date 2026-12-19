@@ -1,0 +1,532 @@
+//! Runs the lobby's effects against the relays, the network and btm, and turns its subscriptions into streams.
+//!
+//! Needs a tokio runtime (iced's, or a test's). Blocking lobby-net calls run on blocking threads.
+
+use std::collections::VecDeque;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures::stream::{self, BoxStream, StreamExt};
+use lobby_core::client::HostedListing;
+use lobby_core::protocol::ListingContent;
+use lobby_core::room::Outgoing;
+use lobby_core::{Identity, LobbyClient};
+use lobby_net::{Endpoint, Mode, PortMapping, Running};
+
+use crate::lobby::{Effect, Msg, NetInfo, Sub};
+
+/// How long the host punches towards its guests before starting btm.
+pub const PUNCH_TIME: Duration = Duration::from_millis(1000);
+const WAIT_POLL: Duration = Duration::from_millis(100);
+
+/// The result of an effect, when it has one.
+pub type Pending = Pin<Box<dyn Future<Output = Option<Msg>> + Send>>;
+
+enum Write {
+    Send(Outgoing),
+    Host {
+        game: String,
+        content: ListingContent,
+    },
+    Update(ListingContent),
+    Close,
+}
+
+struct Inner {
+    identity: Identity,
+    config_dir: PathBuf,
+    mode: Mode,
+    client: Mutex<Newest<LobbyClient>>,
+    endpoint: Mutex<Newest<Endpoint>>,
+    hosted: Mutex<Option<HostedListing>>,
+    outbox: Mutex<VecDeque<Write>>,
+    writing: tokio::sync::Mutex<()>,
+    btm: Mutex<Option<Arc<Mutex<Running>>>>,
+    mapping: Mutex<Option<PortMapping>>,
+}
+
+/// Holds one value, and only ever the one for the newest token asked for.
+///
+/// Endpoint discovery and relay connects take seconds, so an older request can finish after a
+/// newer one; its value must not replace the newer one's.
+struct Newest<T> {
+    newest: u64,
+    held: Option<(u64, T)>,
+}
+
+impl<T> Default for Newest<T> {
+    fn default() -> Self {
+        Self {
+            newest: 0,
+            held: None,
+        }
+    }
+}
+
+impl<T> Newest<T> {
+    fn want(&mut self, token: u64) {
+        self.newest = self.newest.max(token);
+    }
+
+    /// Asks for the token after the newest and returns it.
+    fn next(&mut self) -> u64 {
+        self.newest += 1;
+        self.newest
+    }
+
+    fn is_newest(&self, token: u64) -> bool {
+        token == self.newest
+    }
+
+    /// Keeps `value` if `token` is the newest asked for. Returns what the caller must drop.
+    fn offer(&mut self, token: u64, value: T) -> Option<T> {
+        if token < self.newest {
+            return Some(value);
+        }
+        self.held.replace((token, value)).map(|(_, old)| old)
+    }
+
+    fn current(&self) -> Option<&T> {
+        self.held.as_ref().map(|(_, v)| v)
+    }
+
+    fn get(&self, token: u64) -> Option<&T> {
+        self.held
+            .as_ref()
+            .filter(|(t, _)| *t == token)
+            .map(|(_, v)| v)
+    }
+
+    fn take(&mut self, token: u64) -> Option<T> {
+        if self.held.as_ref().is_some_and(|(t, _)| *t == token) {
+            self.held.take().map(|(_, v)| v)
+        } else {
+            None
+        }
+    }
+
+    fn take_any(&mut self) -> Option<T> {
+        self.held.take().map(|(_, v)| v)
+    }
+}
+
+/// The lobby's connection to the world. Cheap to clone.
+#[derive(Clone)]
+pub struct Services {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for Services {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Services").finish_non_exhaustive()
+    }
+}
+
+/// The time now, in Unix seconds.
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn done(msg: Msg) -> Pending {
+    Box::pin(async move { Some(msg) })
+}
+
+fn nothing() -> Pending {
+    Box::pin(async { None })
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or_else(|e| Err(format!("worker thread failed: {e}")))
+}
+
+impl Services {
+    /// `mode` is how endpoints learn their outside address (`Mode::from_env` in the app).
+    pub fn new(identity: Identity, config_dir: PathBuf, mode: Mode) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                identity,
+                config_dir,
+                mode,
+                client: Mutex::new(Newest::default()),
+                endpoint: Mutex::new(Newest::default()),
+                hosted: Mutex::new(None),
+                outbox: Mutex::new(VecDeque::new()),
+                writing: tokio::sync::Mutex::new(()),
+                btm: Mutex::new(None),
+                mapping: Mutex::new(None),
+            }),
+        }
+    }
+
+    fn client(&self) -> Option<LobbyClient> {
+        self.inner.client.lock().unwrap().current().cloned()
+    }
+
+    fn client_of(&self, generation: u64) -> Option<LobbyClient> {
+        self.inner.client.lock().unwrap().get(generation).cloned()
+    }
+
+    /// The stream behind a subscription.
+    pub fn stream(&self, sub: Sub) -> BoxStream<'static, Msg> {
+        match sub {
+            Sub::Listings(g) => match self.client_of(g) {
+                Some(c) => c.listings().map(Msg::Listing).boxed(),
+                None => stream::pending().boxed(),
+            },
+            Sub::Messages(g) => match self.client_of(g) {
+                Some(c) => c.messages().map(Msg::Incoming).boxed(),
+                None => stream::pending().boxed(),
+            },
+            Sub::Tick => stream::unfold((), |()| async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Some((Msg::Tick(now()), ()))
+            })
+            .boxed(),
+        }
+    }
+
+    /// Starts an effect. The synchronous part (queueing relay writes in order) happens now; the
+    /// returned future does the rest. `Effect::Copy` is the UI's and does nothing here.
+    pub fn run(&self, effect: Effect) -> Pending {
+        let s = self.clone();
+        match effect {
+            Effect::SaveSettings(settings) => {
+                let dir = self.inner.config_dir.clone();
+                Box::pin(async move {
+                    blocking(move || settings.save(&dir).map_err(|e| e.to_string()))
+                        .await
+                        .err()
+                        .map(|e| Msg::Failed(format!("Could not save the settings: {e}")))
+                })
+            }
+            Effect::CheckBtm(path) => Box::pin(async move {
+                let p = path.clone();
+                let result =
+                    blocking(move || lobby_net::btm_version(&p).map_err(|e| e.to_string())).await;
+                Some(Msg::VersionChecked { path, result })
+            }),
+            Effect::Connect(relays) => {
+                let (generation, old) = {
+                    let mut slot = self.inner.client.lock().unwrap();
+                    (slot.next(), slot.take_any())
+                };
+                self.inner.hosted.lock().unwrap().take();
+                Box::pin(async move {
+                    if let Some(c) = old {
+                        c.shutdown().await;
+                    }
+                    s.connect(generation, relays).await
+                })
+            }
+            Effect::SetProfile(name) => Box::pin(async move {
+                let c = s.client()?;
+                c.set_profile(&name, None)
+                    .await
+                    .err()
+                    .map(|e| Msg::Failed(format!("Could not publish your profile: {e}")))
+            }),
+            Effect::FetchFollows => Box::pin(async move {
+                let c = s.client()?;
+                Some(Msg::Follows(c.follows().await.map_err(|e| e.to_string())))
+            }),
+            Effect::FetchFollowers => Box::pin(async move {
+                let c = s.client()?;
+                Some(Msg::Followers(
+                    c.followers().await.map_err(|e| e.to_string()),
+                ))
+            }),
+            Effect::FetchProfiles(keys) => Box::pin(async move {
+                let c = s.client()?;
+                Some(match c.profiles(&keys).await {
+                    Ok(p) => Msg::Profiles(p),
+                    Err(e) => Msg::Failed(format!("Could not read profiles: {e}")),
+                })
+            }),
+            Effect::Follow(pk) => Box::pin(async move {
+                let c = s.client()?;
+                Some(Msg::Followed(c.follow(pk).await.map_err(|e| e.to_string())))
+            }),
+            Effect::Unfollow(pk) => Box::pin(async move {
+                let c = s.client()?;
+                Some(Msg::Followed(
+                    c.unfollow(pk).await.map_err(|e| e.to_string()),
+                ))
+            }),
+            Effect::RelayStatus => Box::pin(async move {
+                let c = s.client()?;
+                Some(Msg::Relays(c.relays().await))
+            }),
+            Effect::OpenEndpoint { token, role } => {
+                self.inner.endpoint.lock().unwrap().want(token);
+                Box::pin(async move {
+                    let mode = s.inner.mode.clone();
+                    let result = blocking(move || {
+                        let mut ep = Endpoint::bind(None, mode).map_err(|e| e.to_string())?;
+                        let outside = ep.discover(role).map_err(|e| e.to_string())?;
+                        Ok((ep, outside))
+                    })
+                    .await;
+                    let result = match result {
+                        Ok((ep, outside)) => {
+                            let net = NetInfo {
+                                port: ep.port(),
+                                outside,
+                                loopback: ep.is_loopback(),
+                            };
+                            let unwanted = s.inner.endpoint.lock().unwrap().offer(token, ep);
+                            if let Some(ep) = unwanted {
+                                let _ = tokio::task::spawn_blocking(move || drop(ep)).await;
+                            }
+                            Ok(net)
+                        }
+                        Err(e) => Err(e),
+                    };
+                    Some(Msg::Discovered { token, result })
+                })
+            }
+            Effect::QueryOutside { token } => {
+                let outside = self
+                    .inner
+                    .endpoint
+                    .lock()
+                    .unwrap()
+                    .get(token)
+                    .and_then(Endpoint::outside);
+                done(Msg::Outside { token, outside })
+            }
+            Effect::CloseEndpoint { token } => {
+                let taken = self.inner.endpoint.lock().unwrap().take(token);
+                match taken {
+                    // dropping stops the keepalive thread, which can take a moment
+                    Some(ep) => Box::pin(async move {
+                        let _ = tokio::task::spawn_blocking(move || drop(ep)).await;
+                        None
+                    }),
+                    None => nothing(),
+                }
+            }
+            Effect::Send(out) => self.write(out.into_iter().map(Write::Send).collect()),
+            Effect::HostListing { game, content } => {
+                self.write(vec![Write::Host { game, content }])
+            }
+            Effect::UpdateListing(content) => self.write(vec![Write::Update(content)]),
+            Effect::CloseListing => self.write(vec![Write::Close]),
+            Effect::StartHost {
+                token,
+                launch,
+                punch,
+            } => Box::pin(async move {
+                let ep = s.take_endpoint(token);
+                let s2 = s.clone();
+                let result = blocking(move || {
+                    let ep = ep.ok_or("the network port is gone")?;
+                    ep.punch(&punch, PUNCH_TIME);
+                    let released = ep.release();
+                    *s2.inner.mapping.lock().unwrap() = released.mapping;
+                    let running = launch.spawn().map_err(|e| e.to_string())?;
+                    *s2.inner.btm.lock().unwrap() = Some(Arc::new(Mutex::new(running)));
+                    Ok(())
+                })
+                .await;
+                if result.is_err() {
+                    s.inner.mapping.lock().unwrap().take();
+                }
+                Some(Msg::BtmStarted(result))
+            }),
+            Effect::StartGuest { token, launch } => Box::pin(async move {
+                let ep = s.take_endpoint(token);
+                let s2 = s.clone();
+                let result = blocking(move || {
+                    let ep = ep.ok_or("the network port is gone")?;
+                    let released = ep.release();
+                    *s2.inner.mapping.lock().unwrap() = released.mapping;
+                    let running = launch.spawn().map_err(|e| e.to_string())?;
+                    *s2.inner.btm.lock().unwrap() = Some(Arc::new(Mutex::new(running)));
+                    Ok(())
+                })
+                .await;
+                Some(Msg::BtmStarted(result))
+            }),
+            Effect::WaitBtm => Box::pin(async move {
+                let running = s.inner.btm.lock().unwrap().clone();
+                let Some(running) = running else {
+                    return Some(Msg::BtmEnded(Err("btm isn't running".into())));
+                };
+                let result = blocking(move || {
+                    loop {
+                        if let Some(ended) = running
+                            .lock()
+                            .unwrap()
+                            .try_wait()
+                            .map_err(|e| e.to_string())?
+                        {
+                            return Ok(ended);
+                        }
+                        std::thread::sleep(WAIT_POLL);
+                    }
+                })
+                .await;
+                s.inner.btm.lock().unwrap().take();
+                let mapping = s.inner.mapping.lock().unwrap().take();
+                let _ = tokio::task::spawn_blocking(move || drop(mapping)).await;
+                Some(Msg::BtmEnded(result))
+            }),
+            Effect::KillBtm => Box::pin(async move {
+                let running = s.inner.btm.lock().unwrap().clone()?;
+                blocking(move || {
+                    running
+                        .lock()
+                        .unwrap()
+                        .kill()
+                        .map(drop)
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .err()
+                .map(|e| Msg::Failed(format!("Could not stop btm: {e}")))
+            }),
+            Effect::Copy(_) => nothing(),
+        }
+    }
+
+    /// `None` when a newer connect was asked for meanwhile: its result is the one that counts.
+    async fn connect(&self, generation: u64, relays: Vec<String>) -> Option<Msg> {
+        let result = LobbyClient::connect(&self.inner.identity, &relays).await;
+        let (msg, unwanted) = {
+            let mut slot = self.inner.client.lock().unwrap();
+            let newest = slot.is_newest(generation);
+            match result {
+                Ok(c) => {
+                    let unwanted = slot.offer(generation, c);
+                    (newest.then_some(Msg::Connected(Ok(generation))), unwanted)
+                }
+                Err(e) => (newest.then(|| Msg::Connected(Err(e.to_string()))), None),
+            }
+        };
+        if let Some(c) = unwanted {
+            c.shutdown().await;
+        }
+        msg
+    }
+
+    fn take_endpoint(&self, token: u64) -> Option<Endpoint> {
+        self.inner.endpoint.lock().unwrap().take(token)
+    }
+
+    // Writes are queued now, in the order the lobby made them, and drained by one future at a time.
+    fn write(&self, writes: Vec<Write>) -> Pending {
+        self.inner.outbox.lock().unwrap().extend(writes);
+        let s = self.clone();
+        Box::pin(async move {
+            let _turn = s.inner.writing.lock().await;
+            let mut first_error = None;
+            loop {
+                let next = s.inner.outbox.lock().unwrap().pop_front();
+                let Some(w) = next else { break };
+                if let Err(e) = s.write_one(w).await {
+                    first_error.get_or_insert(e);
+                }
+            }
+            first_error.map(|e| Msg::Failed(format!("Relay: {e}")))
+        })
+    }
+
+    async fn write_one(&self, w: Write) -> Result<(), String> {
+        let client = self.client().ok_or("not connected to a relay")?;
+        match w {
+            Write::Send(out) => client.send(&out).await.map_err(|e| e.to_string()),
+            Write::Host { game, content } => {
+                let hosted = client
+                    .host_listing(&game, content)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                *self.inner.hosted.lock().unwrap() = Some(hosted);
+                Ok(())
+            }
+            Write::Update(content) => {
+                let hosted = self.inner.hosted.lock().unwrap().clone();
+                match hosted {
+                    Some(h) => h.update(content).await.map_err(|e| e.to_string()),
+                    None => Ok(()),
+                }
+            }
+            Write::Close => {
+                let hosted = self.inner.hosted.lock().unwrap().take();
+                match hosted {
+                    Some(h) => h.close().await.map_err(|e| e.to_string()),
+                    None => Ok(()),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Newest;
+
+    #[test]
+    fn a_late_endpoint_of_an_older_session_is_dropped() {
+        let mut slot = Newest::default();
+        slot.want(1);
+        // the room closed before its discovery ended; a join follows
+        assert_eq!(slot.take(1), None);
+        slot.want(2);
+        assert_eq!(slot.offer(2, "guest"), None);
+        assert_eq!(slot.offer(1, "host"), Some("host"));
+        assert_eq!(
+            slot.take(1),
+            None,
+            "closing the old session leaves the new one"
+        );
+        assert_eq!(slot.get(2), Some(&"guest"));
+        assert_eq!(slot.take(2), Some("guest"));
+        assert_eq!(slot.get(2), None);
+    }
+
+    #[test]
+    fn a_slow_older_connect_never_becomes_the_current_one() {
+        let mut slot = Newest::default();
+        let first = slot.next();
+        assert_eq!(slot.offer(first, "first"), None);
+        let (second, old) = (slot.next(), slot.take_any());
+        assert_eq!(
+            old,
+            Some("first"),
+            "a new connect shuts the current client down"
+        );
+        let third = slot.next();
+        assert!(!slot.is_newest(second));
+        assert_eq!(slot.offer(third, "third"), None);
+        assert_eq!(
+            slot.offer(second, "second"),
+            Some("second"),
+            "rejected, to shut down"
+        );
+        assert_eq!(slot.get(third), Some(&"third"));
+        assert_eq!(slot.current(), Some(&"third"));
+        assert!(slot.is_newest(third));
+    }
+
+    #[test]
+    fn a_newer_endpoint_replaces_an_older_one() {
+        let mut slot = Newest::default();
+        slot.want(1);
+        assert_eq!(slot.offer(1, "first"), None);
+        slot.want(2);
+        assert_eq!(slot.get(1), Some(&"first"));
+        assert_eq!(slot.offer(2, "second"), Some("first"));
+        assert_eq!(slot.get(1), None);
+        assert_eq!(slot.get(2), Some(&"second"));
+    }
+}

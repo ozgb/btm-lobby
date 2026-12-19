@@ -1,0 +1,1256 @@
+//! The room (DESIGN section 2.4): the host's state machine and the guest's view of it.
+//!
+//! Both are pure: they take messages in and hand back the messages to send, with no I/O.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::SocketAddrV4;
+
+use nostr::prelude::PublicKey;
+
+use crate::protocol::{
+    Body, CHAT_MAX, ListingContent, ListingState, MAP_MAX, MAX_COLOR, MAX_SEATS, MAX_TEAM,
+    MIN_SEATS, Message, RefuseReason, Seat, SeatKind, Side, TITLE_MAX,
+};
+use crate::settings::clean_name;
+use crate::text::clean_text;
+
+/// Chat lines a room keeps.
+pub const CHAT_LOG_MAX: usize = 200;
+/// `join`, `seat`, `addr` and `chat` messages one key may send in a burst; past that, one a
+/// second. The rest are dropped.
+pub const SENDER_BURST: u32 = 10;
+/// Keys the room keeps a bucket for before it forgets those whose buckets are full.
+const SENDERS_MAX: usize = 256;
+/// Join requests a room keeps; past this the oldest goes, unanswered.
+pub const REQUESTS_MAX: usize = 20;
+/// Declines that refuse a key for the rest of the room; before that it may ask again, so
+/// one misclick doesn't shut a player out.
+pub const DECLINES_MAX: u8 = 3;
+const DEFAULT_NAME: &str = "Player";
+const AI_NAME: &str = "AI";
+
+/// A message to send to some lobbies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outgoing {
+    pub to: Vec<PublicKey>,
+    pub message: Message,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatLine {
+    pub from: PublicKey,
+    pub text: String,
+}
+
+/// A change to one seat; `None` leaves that field as it is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SeatChange {
+    pub side: Option<Side>,
+    pub color: Option<u8>,
+    pub team: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RoomError {
+    #[error("a room has {MIN_SEATS} to {MAX_SEATS} seats")]
+    SeatCount,
+    #[error("no such seat")]
+    NoSuchSeat,
+    #[error("a person has that seat")]
+    SeatTaken,
+    #[error("the seat isn't open")]
+    SeatNotOpen,
+    #[error("the seat isn't a computer's")]
+    NotComputer,
+    #[error("colour must be 0 to {MAX_COLOR}")]
+    BadColor,
+    #[error("another seat has that colour")]
+    ColorTaken,
+    #[error("team must be 0 to {MAX_TEAM}")]
+    BadTeam,
+    #[error("no such guest")]
+    NoSuchGuest,
+    #[error("no such request")]
+    NoSuchRequest,
+    #[error("no seat is open")]
+    Full,
+    #[error("the room has already started or closed")]
+    NotOpen,
+    #[error("the room hasn't started")]
+    NotStarted,
+    #[error("at least two seats must be taken")]
+    TooFewPlayers,
+    #[error("everyone is on one team")]
+    OneTeam,
+    #[error("two seats have the same colour")]
+    SameColor,
+    #[error("waiting for a guest's network address")]
+    NoAddress,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoomState {
+    Open,
+    Started,
+    Closed,
+}
+
+/// What the host knows about a seated guest from its `join` and `addr` messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Guest {
+    pub pubkey: PublicKey,
+    pub name: String,
+    /// The guest's btm version label.
+    pub btm: String,
+    /// Outside UDP address, `ip:port`, from the guest's first usable `addr` after its `accept`.
+    pub addr: Option<String>,
+}
+
+/// Who the room seats on `join` without asking the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Admit {
+    Everyone,
+    /// Only these keys; a `join` from any other goes on the request list.
+    Keys(HashSet<PublicKey>),
+}
+
+impl Admit {
+    fn lets_in(&self, pubkey: &PublicKey) -> bool {
+        match self {
+            Admit::Everyone => true,
+            Admit::Keys(keys) => keys.contains(pubkey),
+        }
+    }
+}
+
+/// A `join` waiting for the host to accept or decline it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub pubkey: PublicKey,
+    pub name: String,
+    /// The requester's btm version label.
+    pub btm: String,
+    /// Times the host has declined this key in this room.
+    pub declined: u8,
+}
+
+/// How a room starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomSetup {
+    pub game: String,
+    pub title: String,
+    pub map: String,
+    pub commander_death: bool,
+    /// The host's btm version label.
+    pub btm: String,
+    /// Number of seats, the host's included.
+    pub seats: usize,
+    /// The btm invite code guests get in `accept`.
+    pub invite: String,
+    pub admit: Admit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PlayerKind {
+    Host,
+    Guest,
+    Ai,
+}
+
+/// One btm slot of a [`LaunchPlan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanSlot {
+    pub slot: u8,
+    pub kind: PlayerKind,
+    pub name: String,
+    pub pubkey: Option<PublicKey>,
+    /// A guest's outside address, for the punch.
+    pub addr: Option<String>,
+    pub side: Side,
+    pub color: u8,
+    /// 0 = no team, 1 to 4.
+    pub team: u8,
+}
+
+/// Everything the host's btm needs about the match, slot 0 being the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchPlan {
+    pub game: String,
+    pub map: String,
+    pub commander_death: bool,
+    pub players: Vec<PlanSlot>,
+}
+
+impl LaunchPlan {
+    /// Slots of computer players (`--ai`).
+    pub fn ai_slots(&self) -> Vec<u8> {
+        self.players
+            .iter()
+            .filter(|p| p.kind == PlayerKind::Ai)
+            .map(|p| p.slot)
+            .collect()
+    }
+
+    /// Guests' outside addresses, to punch to.
+    pub fn guest_addrs(&self) -> Vec<(PublicKey, String)> {
+        self.players
+            .iter()
+            .filter_map(|p| Some((p.pubkey?, p.addr.clone()?)))
+            .collect()
+    }
+}
+
+/// The host's room.
+#[derive(Debug, Clone)]
+pub struct Room {
+    game: String,
+    host: PublicKey,
+    title: String,
+    map: String,
+    commander_death: bool,
+    btm: String,
+    invite: String,
+    seats: Vec<Seat>,
+    guests: HashMap<PublicKey, Guest>,
+    /// Kicked and declined keys, with the reason a later `join` is refused.
+    kicked: HashMap<PublicKey, RefuseReason>,
+    declines: HashMap<PublicKey, u8>,
+    admit: Admit,
+    requests: VecDeque<Request>,
+    state: RoomState,
+    seq: u64,
+    chat: VecDeque<ChatLine>,
+    buckets: HashMap<PublicKey, Bucket>,
+}
+
+/// A token bucket: one token a second, up to [`SENDER_BURST`].
+#[derive(Debug, Clone, Copy)]
+struct Bucket {
+    tokens: u32,
+    at: u64,
+}
+
+impl Bucket {
+    fn refill(&mut self, now: u64) {
+        let gained = now.saturating_sub(self.at);
+        if gained > 0 {
+            let gained = u32::try_from(gained).unwrap_or(u32::MAX);
+            self.tokens = self.tokens.saturating_add(gained).min(SENDER_BURST);
+            self.at = now;
+        }
+    }
+}
+
+impl Room {
+    pub fn new(host: PublicKey, host_name: &str, setup: RoomSetup) -> Result<Self, RoomError> {
+        if !(MIN_SEATS..=MAX_SEATS).contains(&setup.seats) {
+            return Err(RoomError::SeatCount);
+        }
+        let mut seats: Vec<Seat> = (0..setup.seats).map(open_seat).collect();
+        seats[0].kind = SeatKind::Human;
+        seats[0].name = Some(name_or_default(host_name));
+        seats[0].pubkey = Some(host);
+        Ok(Self {
+            game: setup.game,
+            host,
+            title: clean_text(&setup.title, TITLE_MAX),
+            map: clean_text(&setup.map, MAP_MAX),
+            commander_death: setup.commander_death,
+            btm: setup.btm,
+            invite: setup.invite,
+            seats,
+            guests: HashMap::new(),
+            kicked: HashMap::new(),
+            declines: HashMap::new(),
+            admit: setup.admit,
+            requests: VecDeque::new(),
+            state: RoomState::Open,
+            seq: 0,
+            chat: VecDeque::new(),
+            buckets: HashMap::new(),
+        })
+    }
+
+    pub fn game(&self) -> &str {
+        &self.game
+    }
+
+    pub fn host(&self) -> PublicKey {
+        self.host
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn map(&self) -> &str {
+        &self.map
+    }
+
+    pub fn commander_death(&self) -> bool {
+        self.commander_death
+    }
+
+    pub fn btm(&self) -> &str {
+        &self.btm
+    }
+
+    pub fn state(&self) -> RoomState {
+        self.state
+    }
+
+    pub fn seats(&self) -> &[Seat] {
+        &self.seats
+    }
+
+    pub fn guest(&self, pubkey: &PublicKey) -> Option<&Guest> {
+        self.guests.get(pubkey)
+    }
+
+    /// Seated guests, in slot order.
+    pub fn guests(&self) -> Vec<&Guest> {
+        self.guest_keys()
+            .iter()
+            .filter_map(|k| self.guests.get(k))
+            .collect()
+    }
+
+    /// Kicked, or declined [`DECLINES_MAX`] times.
+    pub fn is_kicked(&self, pubkey: &PublicKey) -> bool {
+        self.kicked.contains_key(pubkey)
+    }
+
+    pub fn admit(&self) -> &Admit {
+        &self.admit
+    }
+
+    /// Changes who joins without asking. Requests already on the list stay there.
+    pub fn set_admit(&mut self, admit: Admit) {
+        self.admit = admit;
+    }
+
+    /// Join requests, oldest first.
+    pub fn requests(&self) -> impl Iterator<Item = &Request> {
+        self.requests.iter()
+    }
+
+    pub fn is_requesting(&self, pubkey: &PublicKey) -> bool {
+        self.requests.iter().any(|r| r.pubkey == *pubkey)
+    }
+
+    /// Seated guests that haven't sent a usable address yet, in slot order.
+    pub fn guests_without_addr(&self) -> Vec<PublicKey> {
+        self.guests()
+            .into_iter()
+            .filter(|g| g.addr.is_none())
+            .map(|g| g.pubkey)
+            .collect()
+    }
+
+    /// Seated guests whose btm version label differs from the host's, to warn about.
+    pub fn btm_mismatches(&self) -> Vec<PublicKey> {
+        self.guests()
+            .into_iter()
+            .filter(|g| g.btm != self.btm)
+            .map(|g| g.pubkey)
+            .collect()
+    }
+
+    pub fn chat(&self) -> impl Iterator<Item = &ChatLine> {
+        self.chat.iter()
+    }
+
+    /// The listing content for this room.
+    pub fn listing(&self) -> ListingContent {
+        ListingContent {
+            title: self.title.clone(),
+            map: self.map.clone(),
+            commander_death: self.commander_death,
+            ask: self.admit != Admit::Everyone,
+            btm: self.btm.clone(),
+            seats: self.seats.clone(),
+            state: match self.state {
+                RoomState::Open => ListingState::Open,
+                RoomState::Started => ListingState::Started,
+                RoomState::Closed => ListingState::Closed,
+            },
+        }
+    }
+
+    pub fn set_title(&mut self, title: &str) -> Result<(), RoomError> {
+        self.require_open()?;
+        self.title = clean_text(title, TITLE_MAX);
+        Ok(())
+    }
+
+    /// Replaces the invite code; an open room sends it to every seated guest in a `room`.
+    pub fn set_invite(&mut self, invite: String) -> Vec<Outgoing> {
+        if invite == self.invite {
+            return Vec::new();
+        }
+        self.invite = invite;
+        if self.state != RoomState::Open {
+            return Vec::new();
+        }
+        self.room_to_all()
+    }
+
+    pub fn set_map(&mut self, map: &str) -> Result<Vec<Outgoing>, RoomError> {
+        self.require_open()?;
+        self.map = clean_text(map, MAP_MAX);
+        Ok(self.room_to_all())
+    }
+
+    pub fn set_commander_death(&mut self, on: bool) -> Result<Vec<Outgoing>, RoomError> {
+        self.require_open()?;
+        self.commander_death = on;
+        Ok(self.room_to_all())
+    }
+
+    /// Adds open seats or removes trailing open or computer seats.
+    pub fn set_seat_count(&mut self, count: usize) -> Result<Vec<Outgoing>, RoomError> {
+        self.require_open()?;
+        if !(MIN_SEATS..=MAX_SEATS).contains(&count) {
+            return Err(RoomError::SeatCount);
+        }
+        if self.seats[count.min(self.seats.len())..]
+            .iter()
+            .any(|s| s.kind == SeatKind::Human)
+        {
+            return Err(RoomError::SeatTaken);
+        }
+        self.seats.truncate(count);
+        while self.seats.len() < count {
+            self.seats.push(open_seat(self.seats.len()));
+        }
+        Ok(self.room_to_all())
+    }
+
+    /// Puts a computer player in an open seat.
+    pub fn add_ai(&mut self, slot: u8) -> Result<Vec<Outgoing>, RoomError> {
+        self.require_open()?;
+        let i = self.index(slot)?;
+        if self.seats[i].kind != SeatKind::Open {
+            return Err(RoomError::SeatNotOpen);
+        }
+        self.seats[i].color = self.free_color(i, self.seats[i].color);
+        self.seats[i].kind = SeatKind::Ai;
+        self.seats[i].name = Some(AI_NAME.to_string());
+        Ok(self.room_to_all())
+    }
+
+    /// Takes a computer player out, leaving the seat open.
+    pub fn remove_ai(&mut self, slot: u8) -> Result<Vec<Outgoing>, RoomError> {
+        self.require_open()?;
+        let i = self.index(slot)?;
+        if self.seats[i].kind != SeatKind::Ai {
+            return Err(RoomError::NotComputer);
+        }
+        self.clear_seat(i);
+        Ok(self.room_to_all())
+    }
+
+    /// The host changes its own seat, a computer's, or an open one; guests change their own.
+    pub fn change_seat(
+        &mut self,
+        slot: u8,
+        change: SeatChange,
+    ) -> Result<Vec<Outgoing>, RoomError> {
+        self.require_open()?;
+        let i = self.index(slot)?;
+        if self.seats[i].kind == SeatKind::Human && i != 0 {
+            return Err(RoomError::SeatTaken);
+        }
+        self.apply_change(i, change)?;
+        Ok(self.room_to_all())
+    }
+
+    /// Removes a guest and refuses it from now on. `invite`, when given, replaces the invite
+    /// code, and only the guests left get it.
+    pub fn kick(
+        &mut self,
+        pubkey: &PublicKey,
+        invite: Option<String>,
+    ) -> Result<Vec<Outgoing>, RoomError> {
+        let i = self.seat_of(pubkey).ok_or(RoomError::NoSuchGuest)?;
+        self.kicked.insert(*pubkey, RefuseReason::Kicked);
+        self.guests.remove(pubkey);
+        self.clear_seat(i);
+        if let Some(invite) = invite {
+            self.invite = invite;
+        }
+        let mut out = vec![self.to(vec![*pubkey], Body::Kick)];
+        out.extend(self.room_to_all());
+        Ok(out)
+    }
+
+    /// The host's own chat line, to every guest.
+    pub fn say(&mut self, text: &str) -> Vec<Outgoing> {
+        let Some(text) = clean_chat(text) else {
+            return Vec::new();
+        };
+        self.log(self.host, text.clone());
+        let to = self.guest_keys();
+        if to.is_empty() {
+            return Vec::new();
+        }
+        vec![self.to(to, Body::Chat { text, from: None })]
+    }
+
+    /// Why the room can't start, if it can't.
+    pub fn check_start(&self) -> Result<(), RoomError> {
+        self.require_open()?;
+        let taken: Vec<&Seat> = self
+            .seats
+            .iter()
+            .filter(|s| s.kind != SeatKind::Open)
+            .collect();
+        if taken.len() < MIN_SEATS {
+            return Err(RoomError::TooFewPlayers);
+        }
+        let team = taken[0].team;
+        if team != 0 && taken.iter().all(|s| s.team == team) {
+            return Err(RoomError::OneTeam);
+        }
+        let mut colors = HashSet::new();
+        if !taken.iter().all(|s| colors.insert(s.color)) {
+            return Err(RoomError::SameColor);
+        }
+        // the host can't punch to a guest, or give btm a slot for it, without its address
+        if !self.guests_without_addr().is_empty() {
+            return Err(RoomError::NoAddress);
+        }
+        Ok(())
+    }
+
+    /// Seats a requester exactly as a `join` that passes [`Admit`] would.
+    pub fn accept_request(&mut self, pubkey: &PublicKey) -> Result<Vec<Outgoing>, RoomError> {
+        self.require_open()?;
+        let at = self
+            .requests
+            .iter()
+            .position(|r| r.pubkey == *pubkey)
+            .ok_or(RoomError::NoSuchRequest)?;
+        let i = self.open_seat().ok_or(RoomError::Full)?;
+        let Some(r) = self.requests.remove(at) else {
+            return Err(RoomError::NoSuchRequest);
+        };
+        Ok(self.seat_guest(r.pubkey, i, r.name, r.btm))
+    }
+
+    /// Refuses a requester with `declined`. It may ask again until it has been declined
+    /// [`DECLINES_MAX`] times; after that any later `join` gets `declined` too.
+    pub fn decline_request(&mut self, pubkey: &PublicKey) -> Result<Vec<Outgoing>, RoomError> {
+        let at = self
+            .requests
+            .iter()
+            .position(|r| r.pubkey == *pubkey)
+            .ok_or(RoomError::NoSuchRequest)?;
+        self.requests.remove(at);
+        let declined = self.declines.entry(*pubkey).or_default();
+        *declined = declined.saturating_add(1);
+        if *declined >= DECLINES_MAX {
+            self.kicked.insert(*pubkey, RefuseReason::Declined);
+        }
+        Ok(vec![self.to(
+            vec![*pubkey],
+            Body::Refuse {
+                reason: RefuseReason::Declined,
+            },
+        )])
+    }
+
+    /// Starts the room: drops open seats, numbers the rest from 0, and returns the plan
+    /// with the final `room` for the guests. Send `launch` later with [`Room::launch`].
+    pub fn start(&mut self) -> Result<(LaunchPlan, Vec<Outgoing>), RoomError> {
+        self.check_start()?;
+        let requesters = self.take_requesters();
+        self.seats.retain(|s| s.kind != SeatKind::Open);
+        for (i, seat) in self.seats.iter_mut().enumerate() {
+            seat.slot = i as u8;
+        }
+        self.state = RoomState::Started;
+        let players = self
+            .seats
+            .iter()
+            .map(|s| {
+                let kind = match (s.kind, s.pubkey) {
+                    (SeatKind::Ai, _) => PlayerKind::Ai,
+                    (_, Some(pk)) if pk == self.host => PlayerKind::Host,
+                    _ => PlayerKind::Guest,
+                };
+                PlanSlot {
+                    slot: s.slot,
+                    kind,
+                    name: s.name.clone().unwrap_or_else(|| DEFAULT_NAME.into()),
+                    pubkey: s.pubkey,
+                    addr: s
+                        .pubkey
+                        .and_then(|pk| self.guests.get(&pk))
+                        .and_then(|g| g.addr.clone()),
+                    side: s.side,
+                    color: s.color,
+                    team: s.team,
+                }
+            })
+            .collect();
+        let plan = LaunchPlan {
+            game: self.game.clone(),
+            map: self.map.clone(),
+            commander_death: self.commander_death,
+            players,
+        };
+        let mut out = self.room_to_all();
+        if !requesters.is_empty() {
+            out.push(self.to(
+                requesters,
+                Body::Refuse {
+                    reason: RefuseReason::Started,
+                },
+            ));
+        }
+        Ok((plan, out))
+    }
+
+    /// `launch` to every guest, once the host's btm is running.
+    pub fn launch(&self) -> Result<Vec<Outgoing>, RoomError> {
+        if self.state != RoomState::Started {
+            return Err(RoomError::NotStarted);
+        }
+        Ok(self.to_all(Body::Launch))
+    }
+
+    /// Closes the room, telling every guest and requester.
+    pub fn close(&mut self) -> Vec<Outgoing> {
+        if self.state == RoomState::Closed {
+            return Vec::new();
+        }
+        self.state = RoomState::Closed;
+        let mut to = self.guest_keys();
+        to.extend(self.take_requesters());
+        if to.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.to(to, Body::Closed)]
+        }
+    }
+
+    /// Takes in a message from `from` at `now` (Unix seconds) and returns the replies: at most
+    /// one `room` per guest. A key past its [`SENDER_BURST`] gets nothing.
+    pub fn handle(&mut self, from: PublicKey, message: &Message, now: u64) -> Vec<Outgoing> {
+        if message.game != self.game || from == self.host {
+            return Vec::new();
+        }
+        if let Body::Join { name, btm } = &message.body {
+            if !self.allow(from, now) {
+                return Vec::new();
+            }
+            return self.join(from, name, btm);
+        }
+        let Some(i) = self.seat_of(&from) else {
+            if message.body == Body::Leave {
+                self.requests.retain(|r| r.pubkey != from);
+            }
+            return Vec::new();
+        };
+        let limited = matches!(
+            message.body,
+            Body::Seat { .. } | Body::Addr { .. } | Body::Chat { .. }
+        );
+        if limited && !self.allow(from, now) {
+            return Vec::new();
+        }
+        match &message.body {
+            Body::Seat { side, color, team } => {
+                if self.state != RoomState::Open {
+                    return Vec::new();
+                }
+                let change = SeatChange {
+                    side: *side,
+                    color: *color,
+                    team: *team,
+                };
+                let before = self.seats[i].clone();
+                let _ = self.apply_change(i, change);
+                if self.seats[i] == before {
+                    self.room_to(vec![from])
+                } else {
+                    self.room_to_all()
+                }
+            }
+            Body::Addr { addr } => {
+                if is_punch_addr(addr)
+                    && let Some(g) = self.guests.get_mut(&from)
+                {
+                    g.addr = Some(addr.clone());
+                }
+                Vec::new()
+            }
+            Body::Leave => {
+                self.guests.remove(&from);
+                self.clear_seat(i);
+                self.room_to_all()
+            }
+            Body::Chat { text, .. } => {
+                let Some(text) = clean_chat(text) else {
+                    return Vec::new();
+                };
+                self.log(from, text.clone());
+                let to: Vec<PublicKey> = self
+                    .guest_keys()
+                    .into_iter()
+                    .filter(|k| *k != from)
+                    .collect();
+                if to.is_empty() {
+                    return Vec::new();
+                }
+                vec![self.to(
+                    to,
+                    Body::Chat {
+                        text,
+                        from: Some(from),
+                    },
+                )]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn join(&mut self, from: PublicKey, name: &str, btm: &str) -> Vec<Outgoing> {
+        let refuse = |room: &Self, reason| vec![room.to(vec![from], Body::Refuse { reason })];
+        if let Some(reason) = self.kicked.get(&from) {
+            return refuse(self, *reason);
+        }
+        match self.state {
+            RoomState::Open => {}
+            RoomState::Started => return refuse(self, RefuseReason::Started),
+            RoomState::Closed => return vec![self.to(vec![from], Body::Closed)],
+        }
+        let name = name_or_default(name);
+        let btm = btm.to_string();
+        if let Some(i) = self.seat_of(&from) {
+            return self.seat_guest(from, i, name, btm);
+        }
+        let Some(i) = self.open_seat() else {
+            self.requests.retain(|r| r.pubkey != from);
+            return refuse(self, RefuseReason::Full);
+        };
+        let declined = self.declines.get(&from).copied().unwrap_or(0);
+        // The host said no to this key once, so a looser rule doesn't seat it unasked.
+        if declined == 0 && self.admit.lets_in(&from) {
+            return self.seat_guest(from, i, name, btm);
+        }
+        if let Some(r) = self.requests.iter_mut().find(|r| r.pubkey == from) {
+            r.name = name;
+            r.btm = btm;
+        } else {
+            if self.requests.len() == REQUESTS_MAX {
+                self.requests.pop_front();
+            }
+            self.requests.push_back(Request {
+                pubkey: from,
+                name,
+                btm,
+                declined,
+            });
+        }
+        vec![self.to(vec![from], Body::Waiting)]
+    }
+
+    /// Puts `from` in seat `i` (its own, or an open one) and answers with `accept`. The
+    /// address stays unknown until the guest sends `addr`.
+    fn seat_guest(
+        &mut self,
+        from: PublicKey,
+        i: usize,
+        name: String,
+        btm: String,
+    ) -> Vec<Outgoing> {
+        if self.seats[i].kind == SeatKind::Open {
+            self.seats[i].color = self.free_color(i, self.seats[i].color);
+            self.seats[i].kind = SeatKind::Human;
+            self.seats[i].pubkey = Some(from);
+        }
+        self.seats[i].name = Some(name.clone());
+        let addr = self.guests.get(&from).and_then(|g| g.addr.clone());
+        self.guests.insert(
+            from,
+            Guest {
+                pubkey: from,
+                name,
+                btm,
+                addr,
+            },
+        );
+        self.requests.retain(|r| r.pubkey != from);
+        let accept = Body::Accept {
+            slot: self.seats[i].slot,
+            invite: self.invite.clone(),
+        };
+        let mut out = vec![self.to(vec![from], accept)];
+        out.extend(self.room_to_all());
+        out
+    }
+
+    fn open_seat(&self) -> Option<usize> {
+        self.seats.iter().position(|s| s.kind == SeatKind::Open)
+    }
+
+    fn take_requesters(&mut self) -> Vec<PublicKey> {
+        self.requests.drain(..).map(|r| r.pubkey).collect()
+    }
+
+    /// Takes a token from `from`'s bucket, if it has one.
+    fn allow(&mut self, from: PublicKey, now: u64) -> bool {
+        if self.buckets.len() >= SENDERS_MAX && !self.buckets.contains_key(&from) {
+            self.buckets.retain(|_, b| {
+                b.refill(now);
+                b.tokens < SENDER_BURST
+            });
+        }
+        let bucket = self.buckets.entry(from).or_insert(Bucket {
+            tokens: SENDER_BURST,
+            at: now,
+        });
+        bucket.refill(now);
+        if bucket.tokens == 0 {
+            return false;
+        }
+        bucket.tokens -= 1;
+        true
+    }
+
+    fn apply_change(&mut self, i: usize, change: SeatChange) -> Result<(), RoomError> {
+        if let Some(color) = change.color {
+            if color > MAX_COLOR {
+                return Err(RoomError::BadColor);
+            }
+            if self.color_used_elsewhere(i, color) {
+                return Err(RoomError::ColorTaken);
+            }
+        }
+        if change.team.is_some_and(|t| t > MAX_TEAM) {
+            return Err(RoomError::BadTeam);
+        }
+        let seat = &mut self.seats[i];
+        if let Some(side) = change.side {
+            seat.side = side;
+        }
+        if let Some(color) = change.color {
+            seat.color = color;
+        }
+        if let Some(team) = change.team {
+            seat.team = team;
+        }
+        Ok(())
+    }
+
+    fn color_used_elsewhere(&self, i: usize, color: u8) -> bool {
+        self.seats
+            .iter()
+            .enumerate()
+            .any(|(j, s)| j != i && s.kind != SeatKind::Open && s.color == color)
+    }
+
+    fn free_color(&self, i: usize, wanted: u8) -> u8 {
+        if !self.color_used_elsewhere(i, wanted) {
+            return wanted;
+        }
+        (0..=MAX_COLOR)
+            .find(|c| !self.color_used_elsewhere(i, *c))
+            .unwrap_or(wanted)
+    }
+
+    fn clear_seat(&mut self, i: usize) {
+        let seat = &mut self.seats[i];
+        seat.kind = SeatKind::Open;
+        seat.name = None;
+        seat.pubkey = None;
+    }
+
+    fn index(&self, slot: u8) -> Result<usize, RoomError> {
+        let i = usize::from(slot);
+        if i < self.seats.len() {
+            Ok(i)
+        } else {
+            Err(RoomError::NoSuchSeat)
+        }
+    }
+
+    fn seat_of(&self, pubkey: &PublicKey) -> Option<usize> {
+        if *pubkey == self.host {
+            return None;
+        }
+        self.seats
+            .iter()
+            .position(|s| s.kind == SeatKind::Human && s.pubkey.as_ref() == Some(pubkey))
+    }
+
+    fn guest_keys(&self) -> Vec<PublicKey> {
+        self.seats
+            .iter()
+            .filter(|s| s.kind == SeatKind::Human)
+            .filter_map(|s| s.pubkey)
+            .filter(|pk| *pk != self.host)
+            .collect()
+    }
+
+    fn require_open(&self) -> Result<(), RoomError> {
+        if self.state == RoomState::Open {
+            Ok(())
+        } else {
+            Err(RoomError::NotOpen)
+        }
+    }
+
+    fn log(&mut self, from: PublicKey, text: String) {
+        if self.chat.len() == CHAT_LOG_MAX {
+            self.chat.pop_front();
+        }
+        self.chat.push_back(ChatLine { from, text });
+    }
+
+    fn to(&self, to: Vec<PublicKey>, body: Body) -> Outgoing {
+        Outgoing {
+            to,
+            message: Message::new(self.game.clone(), body),
+        }
+    }
+
+    fn to_all(&self, body: Body) -> Vec<Outgoing> {
+        let to = self.guest_keys();
+        if to.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.to(to, body)]
+        }
+    }
+
+    fn room_to_all(&mut self) -> Vec<Outgoing> {
+        let to = self.guest_keys();
+        self.room_to(to)
+    }
+
+    fn room_to(&mut self, to: Vec<PublicKey>) -> Vec<Outgoing> {
+        if to.is_empty() {
+            return Vec::new();
+        }
+        self.seq += 1;
+        let body = Body::Room {
+            seats: self.seats.clone(),
+            map: self.map.clone(),
+            commander_death: self.commander_death,
+            seq: self.seq,
+            invite: Some(self.invite.clone()),
+        };
+        vec![self.to(to, body)]
+    }
+}
+
+#[cfg(test)]
+#[path = "room_tests.rs"]
+mod tests;
+
+fn open_seat(slot: usize) -> Seat {
+    Seat {
+        slot: slot as u8,
+        kind: SeatKind::Open,
+        name: None,
+        pubkey: None,
+        side: if slot.is_multiple_of(2) {
+            Side::Arm
+        } else {
+            Side::Core
+        },
+        color: slot as u8,
+        team: 0,
+    }
+}
+
+fn name_or_default(name: &str) -> String {
+    let name = clean_name(name);
+    if name.is_empty() {
+        DEFAULT_NAME.to_string()
+    } else {
+        name
+    }
+}
+
+// The host's lobby punches to this address, so the guest must not get to pick anything
+// but a plain IPv4 endpoint; which ranges are fine depends on the network mode, decided there.
+fn is_punch_addr(addr: &str) -> bool {
+    addr.parse::<SocketAddrV4>().is_ok_and(|a| a.port() != 0)
+}
+
+fn clean_chat(text: &str) -> Option<String> {
+    let text = clean_text(text, CHAT_MAX);
+    (!text.is_empty()).then_some(text)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestStatus {
+    /// `join` sent, no answer yet.
+    Joining,
+    /// On the host's request list.
+    Waiting,
+    Seated,
+    Refused(RefuseReason),
+    Kicked,
+    Closed,
+    Launched,
+    Left,
+}
+
+/// What a message from the host meant, for the guest's UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuestEvent {
+    /// The host put the `join` on its request list.
+    Waiting,
+    Accepted {
+        slot: u8,
+    },
+    Refused(RefuseReason),
+    RoomChanged,
+    Kicked,
+    Chat(ChatLine),
+    /// Start btm now, as guest in `slot` with `invite`.
+    Launch {
+        slot: u8,
+        invite: String,
+    },
+    Closed,
+}
+
+/// A guest's view of a room, built from the host's messages.
+#[derive(Debug, Clone)]
+pub struct GuestView {
+    game: String,
+    host: PublicKey,
+    me: PublicKey,
+    status: GuestStatus,
+    accepted_slot: Option<u8>,
+    invite: Option<String>,
+    seats: Vec<Seat>,
+    map: String,
+    commander_death: bool,
+    seq: u64,
+    chat: VecDeque<ChatLine>,
+}
+
+impl GuestView {
+    pub fn new(game: impl Into<String>, host: PublicKey, me: PublicKey) -> Self {
+        Self {
+            game: game.into(),
+            host,
+            me,
+            status: GuestStatus::Joining,
+            accepted_slot: None,
+            invite: None,
+            seats: Vec::new(),
+            map: String::new(),
+            commander_death: false,
+            seq: 0,
+            chat: VecDeque::new(),
+        }
+    }
+
+    /// A view seeded with a listing's seats and map until the first `room` comes.
+    pub fn from_listing(listing: &crate::protocol::Listing, me: PublicKey) -> Self {
+        let mut view = Self::new(listing.game.clone(), listing.host, me);
+        view.seats = listing.content.seats.clone();
+        view.map = listing.content.map.clone();
+        view.commander_death = listing.content.commander_death;
+        view
+    }
+
+    pub fn game(&self) -> &str {
+        &self.game
+    }
+
+    pub fn host(&self) -> PublicKey {
+        self.host
+    }
+
+    pub fn status(&self) -> GuestStatus {
+        self.status
+    }
+
+    pub fn seats(&self) -> &[Seat] {
+        &self.seats
+    }
+
+    pub fn map(&self) -> &str {
+        &self.map
+    }
+
+    pub fn commander_death(&self) -> bool {
+        self.commander_death
+    }
+
+    pub fn invite(&self) -> Option<&str> {
+        self.invite.as_deref()
+    }
+
+    pub fn chat(&self) -> impl Iterator<Item = &ChatLine> {
+        self.chat.iter()
+    }
+
+    /// My seat: found by my key in the latest `room`, else the slot from `accept`.
+    pub fn my_slot(&self) -> Option<u8> {
+        self.seats
+            .iter()
+            .find(|s| s.kind == SeatKind::Human && s.pubkey == Some(self.me))
+            .map(|s| s.slot)
+            .or(self.accepted_slot)
+    }
+
+    pub fn my_seat(&self) -> Option<&Seat> {
+        let slot = self.my_slot()?;
+        self.seats.iter().find(|s| s.slot == slot)
+    }
+
+    /// The `join` to send; (re)sending it is safe.
+    pub fn join(&mut self, name: &str, btm: &str) -> Outgoing {
+        self.status = GuestStatus::Joining;
+        self.to_host(Body::Join {
+            name: clean_name(name),
+            btm: btm.to_string(),
+        })
+    }
+
+    pub fn change_seat(&self, change: SeatChange) -> Option<Outgoing> {
+        (self.status == GuestStatus::Seated).then(|| {
+            self.to_host(Body::Seat {
+                side: change.side,
+                color: change.color,
+                team: change.team,
+            })
+        })
+    }
+
+    /// My outside address, which the host gets only once it has seated me.
+    pub fn set_addr(&self, addr: &str) -> Option<Outgoing> {
+        (self.status == GuestStatus::Seated).then(|| {
+            self.to_host(Body::Addr {
+                addr: addr.to_string(),
+            })
+        })
+    }
+
+    /// My chat line: logged here and sent to the host, who relays it.
+    pub fn say(&mut self, text: &str) -> Option<Outgoing> {
+        if !matches!(self.status, GuestStatus::Seated | GuestStatus::Launched) {
+            return None;
+        }
+        let text = clean_chat(text)?;
+        self.log(self.me, text.clone());
+        Some(self.to_host(Body::Chat { text, from: None }))
+    }
+
+    pub fn leave(&mut self) -> Outgoing {
+        self.status = GuestStatus::Left;
+        self.to_host(Body::Leave)
+    }
+
+    /// Takes in a message; anything not from the host of this game is dropped.
+    pub fn handle(&mut self, from: PublicKey, message: &Message) -> Option<GuestEvent> {
+        if from != self.host || message.game != self.game {
+            return None;
+        }
+        if matches!(
+            self.status,
+            GuestStatus::Left | GuestStatus::Kicked | GuestStatus::Closed
+        ) {
+            return None;
+        }
+        let asking = matches!(self.status, GuestStatus::Joining | GuestStatus::Waiting);
+        match &message.body {
+            Body::Waiting => {
+                if self.status != GuestStatus::Joining {
+                    return None;
+                }
+                self.status = GuestStatus::Waiting;
+                Some(GuestEvent::Waiting)
+            }
+            Body::Accept { slot, invite } => {
+                if !asking {
+                    return None;
+                }
+                self.status = GuestStatus::Seated;
+                self.accepted_slot = Some(*slot);
+                // a `room` that overtook this `accept` has the newer code
+                self.invite.get_or_insert_with(|| invite.clone());
+                Some(GuestEvent::Accepted { slot: *slot })
+            }
+            Body::Refuse { reason } => {
+                if !asking {
+                    return None;
+                }
+                self.status = GuestStatus::Refused(*reason);
+                Some(GuestEvent::Refused(*reason))
+            }
+            Body::Room {
+                seats,
+                map,
+                commander_death,
+                seq,
+                invite,
+            } => {
+                if *seq != 0 && *seq <= self.seq {
+                    return None;
+                }
+                self.seq = *seq;
+                self.seats = seats.clone();
+                self.map = map.clone();
+                self.commander_death = *commander_death;
+                if let Some(invite) = invite {
+                    self.invite = Some(invite.clone());
+                }
+                Some(GuestEvent::RoomChanged)
+            }
+            Body::Kick => {
+                self.status = GuestStatus::Kicked;
+                Some(GuestEvent::Kicked)
+            }
+            Body::Chat { text, from } => {
+                let line = ChatLine {
+                    from: from.unwrap_or(self.host),
+                    text: clean_chat(text)?,
+                };
+                if line.from == self.me {
+                    return None;
+                }
+                self.log(line.from, line.text.clone());
+                Some(GuestEvent::Chat(line))
+            }
+            Body::Launch => {
+                if self.status != GuestStatus::Seated {
+                    return None;
+                }
+                let slot = self.my_slot()?;
+                let invite = self.invite.clone()?;
+                self.status = GuestStatus::Launched;
+                Some(GuestEvent::Launch { slot, invite })
+            }
+            Body::Closed => {
+                self.status = GuestStatus::Closed;
+                Some(GuestEvent::Closed)
+            }
+            _ => None,
+        }
+    }
+
+    fn log(&mut self, from: PublicKey, text: String) {
+        if self.chat.len() == CHAT_LOG_MAX {
+            self.chat.pop_front();
+        }
+        self.chat.push_back(ChatLine { from, text });
+    }
+
+    fn to_host(&self, body: Body) -> Outgoing {
+        Outgoing {
+            to: vec![self.host],
+            message: Message::new(self.game.clone(), body),
+        }
+    }
+}

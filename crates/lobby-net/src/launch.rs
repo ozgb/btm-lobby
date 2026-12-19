@@ -1,0 +1,563 @@
+use crate::error::{Error, io};
+use crate::invite::Secret;
+use std::ffi::OsString;
+use std::io::Write;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+
+/// The file in the `--net-out` directory that says why btm ended (shown as it is, not parsed).
+pub const LOCKSTEP_FILE: &str = "lockstep.txt";
+/// Development knob, not part of the contract: whitespace-separated arguments appended to btm's command line.
+pub const EXTRA_ARGS_ENV: &str = "BTM_LOBBY_EXTRA_ARGS";
+
+fn extra_args(v: Option<&str>) -> Vec<OsString> {
+    v.map(|s| s.split_whitespace().map(OsString::from).collect())
+        .unwrap_or_default()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Arm,
+    Core,
+}
+
+impl Side {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Side::Arm => "ARM",
+            Side::Core => "CORE",
+        }
+    }
+}
+
+/// One slot of the match. Slot 0 is the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seat {
+    pub side: Side,
+    /// 0 is no team, 1 to 4 a team.
+    pub team: u8,
+    /// 0 to 9, different for every seat.
+    pub color: u8,
+    /// A computer player.
+    pub ai: bool,
+}
+
+/// A host's btm (docs/DESIGN.md 3.1). The secret goes to btm's stdin, which stays open while btm runs.
+#[derive(Clone, Debug)]
+pub struct HostLaunch {
+    /// `btm-playtest`.
+    pub btm: PathBuf,
+    pub game_dir: PathBuf,
+    pub port: u16,
+    /// The IP of the invite code.
+    pub advertise: Ipv4Addr,
+    pub secret: Secret,
+    pub map: String,
+    /// Every slot, people and computers, in slot order: 2 to 10.
+    pub seats: Vec<Seat>,
+    pub commander_death: bool,
+    pub name: String,
+    pub net_out: PathBuf,
+}
+
+/// A guest's btm (docs/DESIGN.md 3.2). The invite code goes to btm's stdin, which is closed after it.
+#[derive(Clone, Debug)]
+pub struct GuestLaunch {
+    /// `btm-playtest`.
+    pub btm: PathBuf,
+    pub game_dir: PathBuf,
+    pub port: u16,
+    pub slot: u8,
+    pub name: String,
+    pub net_out: PathBuf,
+    pub invite: String,
+}
+
+fn bad(why: impl Into<String>) -> Error {
+    Error::Launch(why.into())
+}
+
+fn check_line(what: &str, v: &str) -> Result<(), Error> {
+    if v.is_empty() || v.chars().any(char::is_control) {
+        return Err(bad(format!(
+            "the {what} is empty or has a control character"
+        )));
+    }
+    Ok(())
+}
+
+fn check_seats(seats: &[Seat]) -> Result<(), Error> {
+    if !(2..=10).contains(&seats.len()) {
+        return Err(bad(format!(
+            "a match has 2 to 10 seats, not {}",
+            seats.len()
+        )));
+    }
+    if seats[0].ai {
+        return Err(bad("slot 0 is the host, not a computer player"));
+    }
+    for (i, s) in seats.iter().enumerate() {
+        if s.team > 4 {
+            return Err(bad(format!("slot {i}: team {} is not 0 to 4", s.team)));
+        }
+        if s.color > 9 {
+            return Err(bad(format!("slot {i}: colour {} is not 0 to 9", s.color)));
+        }
+        if seats[..i].iter().any(|o| o.color == s.color) {
+            return Err(bad(format!("slot {i}: colour {} is taken", s.color)));
+        }
+    }
+    Ok(())
+}
+
+fn list(seats: &[Seat], f: impl Fn(&Seat) -> String) -> OsString {
+    seats.iter().map(f).collect::<Vec<_>>().join(",").into()
+}
+
+impl HostLaunch {
+    /// btm's arguments, after the program name.
+    pub fn args(&self) -> Result<Vec<OsString>, Error> {
+        check_seats(&self.seats)?;
+        check_line("map", &self.map)?;
+        check_line("name", &self.name)?;
+        let mut a: Vec<OsString> = vec![
+            "--game".into(),
+            self.game_dir.clone().into(),
+            "--host".into(),
+            "--port".into(),
+            self.port.to_string().into(),
+            "--advertise".into(),
+            self.advertise.to_string().into(),
+            "--no-stun".into(),
+            "--secret".into(),
+            "-".into(),
+            "--map".into(),
+            self.map.clone().into(),
+            "--players".into(),
+            self.seats.len().to_string().into(),
+            "--sides".into(),
+            list(&self.seats, |s| s.side.as_str().to_string()),
+            "--teams".into(),
+            list(&self.seats, |s| s.team.to_string()),
+            "--colors".into(),
+            list(&self.seats, |s| s.color.to_string()),
+        ];
+        let ai: Vec<String> = self
+            .seats
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.ai)
+            .map(|(i, _)| i.to_string())
+            .collect();
+        if !ai.is_empty() {
+            a.push("--ai".into());
+            a.push(ai.join(",").into());
+        }
+        a.extend([
+            "--commander-death".into(),
+            if self.commander_death { "1" } else { "0" }.into(),
+            "--auto-start".into(),
+            "--name".into(),
+            self.name.clone().into(),
+            "--net-out".into(),
+            self.net_out.clone().into(),
+        ]);
+        Ok(a)
+    }
+
+    /// Starts btm. Returns once it is started and has the secret.
+    pub fn spawn(&self) -> Result<Running, Error> {
+        start(
+            &self.btm,
+            self.args()?,
+            &self.net_out,
+            &self.secret.hex(),
+            true,
+        )
+    }
+}
+
+impl GuestLaunch {
+    /// btm's arguments, after the program name.
+    pub fn args(&self) -> Result<Vec<OsString>, Error> {
+        check_line("name", &self.name)?;
+        if self.slot > 9 {
+            return Err(bad(format!("slot {} is not 0 to 9", self.slot)));
+        }
+        Ok(vec![
+            "--game".into(),
+            self.game_dir.clone().into(),
+            "--join".into(),
+            "--port".into(),
+            self.port.to_string().into(),
+            "--no-stun".into(),
+            "--slot".into(),
+            self.slot.to_string().into(),
+            "--name".into(),
+            self.name.clone().into(),
+            "--net-out".into(),
+            self.net_out.clone().into(),
+        ])
+    }
+
+    /// Starts btm. Returns once it is started and has the invite code.
+    pub fn spawn(&self) -> Result<Running, Error> {
+        check_line("invite code", self.invite.trim())?;
+        start(
+            &self.btm,
+            self.args()?,
+            &self.net_out,
+            self.invite.trim(),
+            false,
+        )
+    }
+}
+
+fn start(
+    btm: &Path,
+    args: Vec<OsString>,
+    net_out: &Path,
+    first_line: &str,
+    keep_stdin: bool,
+) -> Result<Running, Error> {
+    std::fs::create_dir_all(net_out)
+        .map_err(|e| io(format_args!("cannot make {}", net_out.display()), e))?;
+    // a file left by an earlier run would be shown as this one's
+    match std::fs::remove_file(net_out.join(LOCKSTEP_FILE)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(io(
+                format_args!("cannot remove {}", net_out.join(LOCKSTEP_FILE).display()),
+                e,
+            ));
+        }
+        _ => {}
+    }
+    let mut child = Command::new(btm)
+        .args(&args)
+        .args(extra_args(std::env::var(EXTRA_ARGS_ENV).ok().as_deref()))
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| io(format_args!("cannot start {}", btm.display()), e))?;
+    let mut stdin = child.stdin.take();
+    if let Some(s) = stdin.as_mut() {
+        // a btm that already exited shows why through its exit code
+        if let Err(e) = s
+            .write_all(format!("{first_line}\n").as_bytes())
+            .and_then(|_| s.flush())
+        {
+            log::warn!("cannot write btm's stdin: {e}");
+        }
+    }
+    Ok(Running {
+        child,
+        stdin: if keep_stdin { stdin } else { None },
+        net_out: net_out.to_path_buf(),
+        killed: false,
+        ended: None,
+    })
+}
+
+/// How btm ended (docs/DESIGN.md 3.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// 0: the match ended normally (decided, or a player or the host left).
+    Finished,
+    /// 1: an error before or outside a match.
+    Error,
+    /// 2: the match never started.
+    NeverStarted,
+    /// 3: the connection was lost during the match.
+    ConnectionLost,
+    /// 4: desync.
+    Desync,
+    /// Another exit code (a crash, a panic).
+    Other(i32),
+    /// No exit code (ended by a signal), or stopped by `Running::kill`.
+    Stopped,
+}
+
+impl Outcome {
+    pub fn from_code(code: Option<i32>) -> Outcome {
+        match code {
+            Some(0) => Outcome::Finished,
+            Some(1) => Outcome::Error,
+            Some(2) => Outcome::NeverStarted,
+            Some(3) => Outcome::ConnectionLost,
+            Some(4) => Outcome::Desync,
+            Some(c) => Outcome::Other(c),
+            None => Outcome::Stopped,
+        }
+    }
+
+    /// A sentence for the player.
+    pub fn text(self) -> String {
+        match self {
+            Outcome::Finished => "The match ended.".to_string(),
+            Outcome::Error => "btm failed before the match started (its arguments or the game directory).".to_string(),
+            Outcome::NeverStarted => "The match never started: the join was refused or got no answer, or not every player arrived.".to_string(),
+            Outcome::ConnectionLost => "The connection was lost during the match.".to_string(),
+            Outcome::Desync => "The match went out of sync.".to_string(),
+            Outcome::Other(c) => format!("btm ended unexpectedly (exit code {c})."),
+            Outcome::Stopped => "btm was stopped.".to_string(),
+        }
+    }
+}
+
+/// How btm ended, with its `lockstep.txt`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ended {
+    pub outcome: Outcome,
+    pub code: Option<i32>,
+    /// The text of `<net-out>/lockstep.txt`, to show as it is; None when btm wrote none.
+    pub lockstep: Option<String>,
+}
+
+/// A running btm. Dropping it leaves btm running.
+#[derive(Debug)]
+pub struct Running {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    net_out: PathBuf,
+    killed: bool,
+    ended: Option<Ended>,
+}
+
+impl Running {
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn net_out(&self) -> &Path {
+        &self.net_out
+    }
+
+    /// How btm ended, or None while it runs. Does not block.
+    pub fn try_wait(&mut self) -> Result<Option<Ended>, Error> {
+        if let Some(e) = &self.ended {
+            return Ok(Some(e.clone()));
+        }
+        match self
+            .child
+            .try_wait()
+            .map_err(|e| io("cannot ask whether btm ended", e))?
+        {
+            Some(status) => Ok(Some(self.finish(status))),
+            None => Ok(None),
+        }
+    }
+
+    /// Waits for btm to end. Blocks.
+    pub fn wait(&mut self) -> Result<Ended, Error> {
+        if let Some(e) = &self.ended {
+            return Ok(e.clone());
+        }
+        let status = self
+            .child
+            .wait()
+            .map_err(|e| io("cannot wait for btm", e))?;
+        Ok(self.finish(status))
+    }
+
+    /// Stops btm and waits for it. A btm that had already ended keeps its outcome.
+    pub fn kill(&mut self) -> Result<Ended, Error> {
+        if let Some(e) = self.try_wait()? {
+            return Ok(e);
+        }
+        self.killed = true;
+        self.child.kill().map_err(|e| io("cannot stop btm", e))?;
+        self.wait()
+    }
+
+    fn finish(&mut self, status: ExitStatus) -> Ended {
+        self.stdin = None;
+        let code = status.code();
+        let outcome = if self.killed {
+            Outcome::Stopped
+        } else {
+            Outcome::from_code(code)
+        };
+        let lockstep = std::fs::read_to_string(self.net_out.join(LOCKSTEP_FILE)).ok();
+        let e = Ended {
+            outcome,
+            code,
+            lockstep,
+        };
+        self.ended = Some(e.clone());
+        e
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seat(side: Side, team: u8, color: u8, ai: bool) -> Seat {
+        Seat {
+            side,
+            team,
+            color,
+            ai,
+        }
+    }
+
+    fn host() -> HostLaunch {
+        HostLaunch {
+            btm: "btm-playtest".into(),
+            game_dir: "/games/ta".into(),
+            port: 40000,
+            advertise: Ipv4Addr::new(203, 0, 113, 5),
+            secret: Secret::from_bytes([1, 2, 3, 4, 5]),
+            map: "Lava Run".into(),
+            seats: vec![
+                seat(Side::Arm, 1, 0, false),
+                seat(Side::Core, 2, 3, false),
+                seat(Side::Core, 2, 1, true),
+                seat(Side::Arm, 0, 9, true),
+            ],
+            commander_death: true,
+            name: "oscar".into(),
+            net_out: "/runs/abc".into(),
+        }
+    }
+
+    fn strs(v: Vec<OsString>) -> Vec<String> {
+        v.into_iter().map(|a| a.into_string().unwrap()).collect()
+    }
+
+    #[test]
+    fn the_host_arguments_are_the_contract() {
+        let want = [
+            "--game",
+            "/games/ta",
+            "--host",
+            "--port",
+            "40000",
+            "--advertise",
+            "203.0.113.5",
+            "--no-stun",
+            "--secret",
+            "-",
+            "--map",
+            "Lava Run",
+            "--players",
+            "4",
+            "--sides",
+            "ARM,CORE,CORE,ARM",
+            "--teams",
+            "1,2,2,0",
+            "--colors",
+            "0,3,1,9",
+            "--ai",
+            "2,3",
+            "--commander-death",
+            "1",
+            "--auto-start",
+            "--name",
+            "oscar",
+            "--net-out",
+            "/runs/abc",
+        ];
+        assert_eq!(strs(host().args().unwrap()), want);
+        // no computer players: no --ai
+        let mut h = host();
+        h.seats.truncate(2);
+        h.commander_death = false;
+        let a = strs(h.args().unwrap());
+        assert!(!a.contains(&"--ai".to_string()));
+        let at = a.iter().position(|w| w == "--colors").unwrap();
+        assert_eq!(
+            a[at..at + 6],
+            [
+                "--colors",
+                "0,3",
+                "--commander-death",
+                "0",
+                "--auto-start",
+                "--name"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_guest_arguments_are_the_contract() {
+        let g = GuestLaunch {
+            btm: "btm-playtest".into(),
+            game_dir: "/games/ta".into(),
+            port: 51000,
+            slot: 2,
+            name: "guest".into(),
+            net_out: "/runs/x".into(),
+            invite: "BTM-0000".into(),
+        };
+        assert_eq!(strs(g.args().unwrap()), "--game /games/ta --join --port 51000 --no-stun --slot 2 --name guest --net-out /runs/x".split(' ').collect::<Vec<_>>());
+        let mut g2 = g.clone();
+        g2.slot = 10;
+        assert!(g2.args().is_err());
+        let mut g3 = g;
+        g3.name = String::new();
+        assert!(g3.args().is_err());
+    }
+
+    #[test]
+    fn seats_outside_the_contract_are_refused() {
+        let with = |f: &dyn Fn(&mut HostLaunch)| {
+            let mut h = host();
+            f(&mut h);
+            h.args()
+        };
+        assert!(with(&|_| {}).is_ok());
+        assert!(with(&|h| h.seats.truncate(1)).is_err());
+        assert!(
+            with(&|h| h.seats = vec![seat(Side::Arm, 0, 0, false); 11]
+                .into_iter()
+                .enumerate()
+                .map(|(i, mut s)| {
+                    s.color = i as u8;
+                    s
+                })
+                .collect())
+            .is_err()
+        );
+        assert!(with(&|h| h.seats[0].ai = true).is_err());
+        assert!(with(&|h| h.seats[1].team = 5).is_err());
+        assert!(with(&|h| h.seats[1].color = 10).is_err());
+        assert!(with(&|h| h.seats[1].color = 0).is_err());
+        assert!(with(&|h| h.map = String::new()).is_err());
+        assert!(with(&|h| h.name = "a\nb".into()).is_err());
+        let ten: Vec<Seat> = (0..10)
+            .map(|i| seat(Side::Core, (i % 5) as u8, i as u8, i > 0))
+            .collect();
+        assert!(with(&|h| h.seats = ten.clone()).is_ok());
+    }
+
+    #[test]
+    fn extra_arguments_are_split_on_whitespace() {
+        assert!(extra_args(None).is_empty());
+        assert!(extra_args(Some("  ")).is_empty());
+        assert_eq!(
+            extra_args(Some(" --headless  --frames 300\n")),
+            ["--headless", "--frames", "300"].map(OsString::from)
+        );
+    }
+
+    #[test]
+    fn exit_codes_map_to_outcomes() {
+        let want = [
+            (Some(0), Outcome::Finished),
+            (Some(1), Outcome::Error),
+            (Some(2), Outcome::NeverStarted),
+            (Some(3), Outcome::ConnectionLost),
+            (Some(4), Outcome::Desync),
+            (Some(5), Outcome::Other(5)),
+            (Some(101), Outcome::Other(101)),
+            (Some(-1), Outcome::Other(-1)),
+            (None, Outcome::Stopped),
+        ];
+        for (code, o) in want {
+            assert_eq!(Outcome::from_code(code), o, "{code:?}");
+            assert!(!o.text().is_empty());
+        }
+        assert!(Outcome::Other(101).text().contains("101"));
+    }
+}

@@ -1,0 +1,1863 @@
+//! The lobby's state machine: messages in, state and effects out. No I/O, no window, no clock.
+
+use std::collections::{HashMap, HashSet};
+use std::net::{SocketAddr, SocketAddrV4};
+use std::path::{Path, PathBuf};
+
+use lobby_core::PublicKey;
+use lobby_core::client::{Profile, RelayState};
+use lobby_core::identity::{npub, parse_public_key};
+use lobby_core::protocol::{
+    Incoming, Listing, ListingBoard, ListingContent, MAX_SEATS, MIN_SEATS, RefuseReason, Seat,
+    SeatKind, Side, new_game_id,
+};
+use lobby_core::room::{
+    Admit, ChatLine, GuestEvent, GuestStatus, GuestView, LaunchPlan, Outgoing, PlayerKind, Room,
+    RoomError, RoomSetup, SeatChange,
+};
+use lobby_core::settings::{Settings, check_relay_url, clean_name, run_dir};
+use lobby_net::{
+    BtmVersion, Ended, GuestLaunch, HostLaunch, Outcome, Outside, Role, Secret, invite_addr,
+    invite_code,
+};
+
+/// Seconds between `join`s while the host hasn't answered.
+pub const JOIN_RESEND: u64 = 5;
+/// `join`s sent before giving up on a host.
+pub const JOIN_TRIES: u32 = 6;
+/// Seconds a guest waits on the host's request list before it gives up and leaves.
+pub const WAIT_MAX: u64 = 600;
+/// Ticks between relay status and outside address checks.
+pub const SLOW_TICKS: u64 = 5;
+pub const DEFAULT_MAP: &str = "Painted Desert";
+pub const DEFAULT_SEATS: usize = 4;
+
+/// What the screen shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Setup,
+    Games,
+    Friends,
+    Settings,
+    Room,
+    Match,
+    Outcome,
+}
+
+/// How this player knows a key, for the marker next to its games.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trust {
+    Friend,
+    Following,
+}
+
+/// Who joins a hosted room without the host accepting them first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum JoinRule {
+    /// Keys followed both ways.
+    #[default]
+    Friends,
+    /// Keys the host follows, friends included.
+    Following,
+    Everyone,
+    Nobody,
+}
+
+impl JoinRule {
+    pub const ALL: [JoinRule; 4] = [
+        JoinRule::Friends,
+        JoinRule::Following,
+        JoinRule::Everyone,
+        JoinRule::Nobody,
+    ];
+}
+
+/// The pages reachable from the tab bar outside a room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Games,
+    Friends,
+    Settings,
+}
+
+/// The port the lobby holds and its address from outside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetInfo {
+    pub port: u16,
+    pub outside: Outside,
+    /// Loopback mode (`BTM_LOBBY_NET=loopback`): every peer is on this machine.
+    pub loopback: bool,
+}
+
+/// A long-lived stream the lobby wants to receive from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Sub {
+    /// Listings from the relay connection of this generation.
+    Listings(u64),
+    /// Private messages from the relay connection of this generation.
+    Messages(u64),
+    /// `Msg::Tick` every second.
+    Tick,
+}
+
+/// Work for the outside world; its result, if any, comes back as a `Msg`.
+#[derive(Debug)]
+pub enum Effect {
+    SaveSettings(Settings),
+    /// Answered by `Msg::VersionChecked`.
+    CheckBtm(PathBuf),
+    /// Replaces the relay connection; answered by `Msg::Connected`.
+    Connect(Vec<String>),
+    SetProfile(String),
+    /// Answered by `Msg::Follows`.
+    FetchFollows,
+    /// Answered by `Msg::Followers`.
+    FetchFollowers,
+    /// Answered by `Msg::Profiles`.
+    FetchProfiles(Vec<PublicKey>),
+    /// Answered by `Msg::Followed`.
+    Follow(PublicKey),
+    /// Answered by `Msg::Followed`.
+    Unfollow(PublicKey),
+    /// Answered by `Msg::Relays`.
+    RelayStatus,
+    /// Binds a port and discovers its outside address; answered by `Msg::Discovered`.
+    OpenEndpoint {
+        token: u64,
+        role: Role,
+    },
+    /// Answered by `Msg::Outside`.
+    QueryOutside {
+        token: u64,
+    },
+    /// Drops the endpoint if it is still this token's.
+    CloseEndpoint {
+        token: u64,
+    },
+    /// Relay writes (`Send` and the listing effects) go out in the order they were made.
+    Send(Vec<Outgoing>),
+    HostListing {
+        game: String,
+        content: ListingContent,
+    },
+    UpdateListing(ListingContent),
+    CloseListing,
+    /// Punches, releases the port (keeping its mapping until btm exits) and starts btm; answered by `Msg::BtmStarted`.
+    StartHost {
+        token: u64,
+        launch: HostLaunch,
+        punch: Vec<SocketAddr>,
+    },
+    /// Releases the port and starts btm; answered by `Msg::BtmStarted`.
+    StartGuest {
+        token: u64,
+        launch: GuestLaunch,
+    },
+    /// Answered by `Msg::BtmEnded`.
+    WaitBtm,
+    KillBtm,
+    /// Puts text on the clipboard.
+    Copy(String),
+}
+
+/// Everything that can happen to the lobby: the player's input and the results of effects.
+#[derive(Debug, Clone)]
+pub enum Msg {
+    FormName(String),
+    FormBtm(String),
+    FormGameDir(String),
+    FormRelays(String),
+    CheckBtm,
+    FinishSetup,
+    SaveSettings,
+    Tab(Tab),
+    CopyNpub,
+    DismissNotice,
+
+    OpenHostForm,
+    CloseHostForm,
+    HostTitle(String),
+    HostMap(String),
+    HostSeats(usize),
+    HostCommanderDeath(bool),
+    HostJoinRule(JoinRule),
+    CreateRoom,
+    Join {
+        game: String,
+        host: PublicKey,
+    },
+
+    ChatInput(String),
+    SendChat,
+    SeatSide(u8, Side),
+    SeatColor(u8, u8),
+    SeatTeam(u8, u8),
+    AddComputer(u8),
+    RemoveComputer(u8),
+    Kick(PublicKey),
+    JoinRule(JoinRule),
+    AcceptRequest(PublicKey),
+    DeclineRequest(PublicKey),
+    AddSeat,
+    RemoveSeat,
+    MapDraft(String),
+    ApplyMap,
+    CommanderDeath(bool),
+    Start,
+    Leave,
+    StopBtm,
+    CloseOutcome,
+
+    FriendInput(String),
+    Follow,
+    FollowBack(PublicKey),
+    Unfollow(PublicKey),
+
+    VersionChecked {
+        path: PathBuf,
+        result: Result<BtmVersion, String>,
+    },
+    Connected(Result<u64, String>),
+    Relays(Vec<RelayState>),
+    Listing(Listing),
+    Incoming(Incoming),
+    /// The time now, in Unix seconds.
+    Tick(u64),
+    Discovered {
+        token: u64,
+        result: Result<NetInfo, String>,
+    },
+    Outside {
+        token: u64,
+        outside: Option<Outside>,
+    },
+    BtmStarted(Result<(), String>),
+    BtmEnded(Result<Ended, String>),
+    Follows(Result<Vec<PublicKey>, String>),
+    Followers(Result<Vec<PublicKey>, String>),
+    Profiles(HashMap<PublicKey, Profile>),
+    Followed(Result<(), String>),
+    Failed(String),
+}
+
+/// The text fields of the first-run and settings screens.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsForm {
+    pub name: String,
+    pub btm: String,
+    pub game_dir: String,
+    /// Relay URLs, separated by commas or new lines.
+    pub relays: String,
+}
+
+impl SettingsForm {
+    fn from_settings(s: &Settings) -> Self {
+        let path = |p: &Option<PathBuf>| {
+            p.as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        };
+        Self {
+            name: s.name.clone(),
+            btm: path(&s.btm),
+            game_dir: path(&s.game_dir),
+            relays: s.relays.join(", "),
+        }
+    }
+
+    fn btm_path(&self) -> Option<PathBuf> {
+        let t = self.btm.trim();
+        (!t.is_empty()).then(|| PathBuf::from(t))
+    }
+
+    fn relay_list(&self) -> Vec<String> {
+        self.relays
+            .split(['\n', ','])
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The settings this form describes, or why it can't.
+    fn to_settings(&self, base: &Settings) -> Result<Settings, String> {
+        let mut s = base.clone();
+        s.set_name(&self.name);
+        if s.name.is_empty() {
+            return Err("Enter a name.".into());
+        }
+        s.btm = Some(self.btm_path().ok_or("Enter the path of btm-playtest.")?);
+        let dir = self.game_dir.trim();
+        if dir.is_empty() {
+            return Err("Enter the game directory.".into());
+        }
+        s.game_dir = Some(PathBuf::from(dir));
+        let relays = self.relay_list();
+        if relays.is_empty() {
+            return Err("Enter at least one relay.".into());
+        }
+        for r in &relays {
+            check_relay_url(r).map_err(|e| e.to_string())?;
+        }
+        s.relays = relays;
+        Ok(s)
+    }
+}
+
+/// The state of the btm path check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VersionCheck {
+    NotChecked,
+    Checking(PathBuf),
+    Ok(PathBuf, BtmVersion),
+    Failed(PathBuf, String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Connection {
+    Offline,
+    Connecting,
+    Online(u64),
+    Failed(String),
+}
+
+/// The "host a game" form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostForm {
+    pub title: String,
+    pub map: String,
+    pub seats: usize,
+    pub commander_death: bool,
+    pub join_rule: JoinRule,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostPhase {
+    /// Discovering the outside address.
+    Preparing,
+    Open,
+    /// `start` done, btm starting or running.
+    Started,
+}
+
+/// A room this lobby hosts.
+#[derive(Debug)]
+pub struct HostSession {
+    pub phase: HostPhase,
+    pub form: HostForm,
+    pub token: u64,
+    pub net: Option<NetInfo>,
+    secret: Secret,
+    pub room: Option<Room>,
+    pub map_draft: String,
+    pub join_rule: JoinRule,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestPhase {
+    Discovering,
+    Joining {
+        sent_at: u64,
+        tries: u32,
+    },
+    /// On the host's request list since `since`.
+    Waiting {
+        since: u64,
+    },
+    Seated,
+    Launched,
+}
+
+/// A room this lobby has joined.
+#[derive(Debug)]
+pub struct GuestSession {
+    pub phase: GuestPhase,
+    pub listing: Listing,
+    pub view: GuestView,
+    pub token: u64,
+    pub net: Option<NetInfo>,
+}
+
+#[derive(Debug)]
+pub enum Session {
+    None,
+    Host(Box<HostSession>),
+    Guest(Box<GuestSession>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BtmState {
+    Idle,
+    Starting,
+    Running,
+}
+
+/// How the last match ended, for the outcome screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finished {
+    pub outcome: Option<Outcome>,
+    pub text: String,
+    pub code: Option<i32>,
+    /// `lockstep.txt`, as btm wrote it.
+    pub lockstep: Option<String>,
+}
+
+/// A seat as the room screen shows it, with what this player may do to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeatRow {
+    pub seat: Seat,
+    pub label: String,
+    pub mine: bool,
+    /// Side, colour and team can be changed.
+    pub editable: bool,
+    pub can_add_computer: bool,
+    pub can_remove_computer: bool,
+    pub can_kick: bool,
+}
+
+/// A join request as the host's room screen shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestRow {
+    pub pubkey: PublicKey,
+    /// The key's profile name, else its short npub.
+    pub label: String,
+    /// The name the requester put in its `join`, which it chose itself.
+    pub name: String,
+    pub follows_me: bool,
+    /// Times the host has declined this key in this room.
+    pub declined: u8,
+}
+
+/// The lobby.
+#[derive(Debug)]
+pub struct Lobby {
+    config_dir: PathBuf,
+    me: PublicKey,
+    npub: String,
+    settings: Settings,
+    page: Page,
+    form: SettingsForm,
+    version: VersionCheck,
+    connection: Connection,
+    relays: Vec<RelayState>,
+    board: ListingBoard,
+    now: u64,
+    ticks: u64,
+    follows: Vec<PublicKey>,
+    followers: Vec<PublicKey>,
+    profiles: HashMap<PublicKey, Profile>,
+    friend_input: String,
+    host_form: Option<HostForm>,
+    session: Session,
+    token: u64,
+    btm: BtmState,
+    kill_requested: bool,
+    outcome: Option<Finished>,
+    chat_input: String,
+    notice: Option<String>,
+}
+
+impl Lobby {
+    /// The lobby at start-up, with the effects to run first. `now` is the time in Unix seconds.
+    pub fn new(
+        config_dir: PathBuf,
+        settings: Settings,
+        me: PublicKey,
+        now: u64,
+    ) -> (Self, Vec<Effect>) {
+        let complete = settings.is_complete();
+        let mut lobby = Self {
+            config_dir,
+            me,
+            npub: npub(&me),
+            form: SettingsForm::from_settings(&settings),
+            settings,
+            page: if complete { Page::Games } else { Page::Setup },
+            version: VersionCheck::NotChecked,
+            connection: Connection::Offline,
+            relays: Vec::new(),
+            board: ListingBoard::new(),
+            now,
+            ticks: 0,
+            follows: Vec::new(),
+            followers: Vec::new(),
+            profiles: HashMap::new(),
+            friend_input: String::new(),
+            host_form: None,
+            session: Session::None,
+            token: 0,
+            btm: BtmState::Idle,
+            kill_requested: false,
+            outcome: None,
+            chat_input: String::new(),
+            notice: None,
+        };
+        let mut fx = Vec::new();
+        if let Some(path) = lobby.settings.btm.clone() {
+            fx.push(lobby.check_btm(path));
+        }
+        if complete {
+            fx.extend(lobby.connect());
+        }
+        (lobby, fx)
+    }
+
+    pub fn page(&self) -> Page {
+        self.page
+    }
+
+    pub fn me(&self) -> PublicKey {
+        self.me
+    }
+
+    pub fn npub(&self) -> &str {
+        &self.npub
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub fn config_dir(&self) -> &Path {
+        &self.config_dir
+    }
+
+    pub fn form(&self) -> &SettingsForm {
+        &self.form
+    }
+
+    pub fn version(&self) -> &VersionCheck {
+        &self.version
+    }
+
+    pub fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
+    pub fn relays(&self) -> &[RelayState] {
+        &self.relays
+    }
+
+    /// Everyone this player follows.
+    pub fn follows(&self) -> &[PublicKey] {
+        &self.follows
+    }
+
+    /// Everyone who follows this player.
+    pub fn followers(&self) -> &[PublicKey] {
+        &self.followers
+    }
+
+    pub fn is_following(&self, pk: &PublicKey) -> bool {
+        self.follows.contains(pk)
+    }
+
+    pub fn follows_me(&self, pk: &PublicKey) -> bool {
+        self.followers.contains(pk)
+    }
+
+    /// Followed and following back.
+    pub fn is_friend(&self, pk: &PublicKey) -> bool {
+        self.is_following(pk) && self.follows_me(pk)
+    }
+
+    /// Keys followed both ways.
+    pub fn friends(&self) -> Vec<PublicKey> {
+        self.follows
+            .iter()
+            .filter(|pk| self.follows_me(pk))
+            .copied()
+            .collect()
+    }
+
+    /// Keys this player follows that don't follow back.
+    pub fn following_only(&self) -> Vec<PublicKey> {
+        self.follows
+            .iter()
+            .filter(|pk| !self.follows_me(pk))
+            .copied()
+            .collect()
+    }
+
+    /// Keys following this player that it doesn't follow back.
+    pub fn followers_only(&self) -> Vec<PublicKey> {
+        self.followers
+            .iter()
+            .filter(|pk| !self.is_following(pk))
+            .copied()
+            .collect()
+    }
+
+    pub fn friend_input(&self) -> &str {
+        &self.friend_input
+    }
+
+    pub fn host_form(&self) -> Option<&HostForm> {
+        self.host_form.as_ref()
+    }
+
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    pub fn btm(&self) -> BtmState {
+        self.btm
+    }
+
+    pub fn outcome(&self) -> Option<&Finished> {
+        self.outcome.as_ref()
+    }
+
+    pub fn chat_input(&self) -> &str {
+        &self.chat_input
+    }
+
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    /// The version label of the configured btm, once checked.
+    pub fn btm_label(&self) -> Option<String> {
+        match &self.version {
+            VersionCheck::Ok(path, v) if Some(path) == self.settings.btm.as_ref() => {
+                Some(v.label())
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the form's btm path has been checked and works.
+    pub fn form_btm_ok(&self) -> bool {
+        matches!(&self.version, VersionCheck::Ok(p, _) if Some(p) == self.form.btm_path().as_ref())
+    }
+
+    /// Live games: friends' first, then those of keys this player follows, then the rest.
+    pub fn games(&self) -> Vec<Listing> {
+        self.board.games(self.now, |pk| match self.trust(pk) {
+            Some(Trust::Friend) => 0,
+            Some(Trust::Following) => 1,
+            None => 2,
+        })
+    }
+
+    /// Whether this player can join `listing` now.
+    pub fn can_join(&self, listing: &Listing) -> bool {
+        listing.host != self.me
+            && listing.open_seats() > 0
+            && listing.content.state == lobby_core::protocol::ListingState::Open
+            && matches!(self.session, Session::None)
+            && self.btm_label().is_some()
+            && matches!(self.connection, Connection::Online(_))
+    }
+
+    /// Whether this player can host now.
+    pub fn can_host(&self) -> bool {
+        matches!(self.session, Session::None)
+            && self.btm_label().is_some()
+            && matches!(self.connection, Connection::Online(_))
+    }
+
+    /// A name for a key: its seat in the room, its profile, or a short npub.
+    pub fn name_of(&self, pk: &PublicKey) -> String {
+        if *pk == self.me {
+            return self.settings.name.clone();
+        }
+        let seat_name = self
+            .seats()
+            .iter()
+            .find(|s| s.pubkey.as_ref() == Some(pk))
+            .and_then(|s| s.name.clone());
+        seat_name
+            .or_else(|| self.profiles.get(pk).and_then(|p| p.name.clone()))
+            .unwrap_or_else(|| short_npub(pk))
+    }
+
+    /// How this player knows `pk`, if at all.
+    pub fn trust(&self, pk: &PublicKey) -> Option<Trust> {
+        if self.is_friend(pk) {
+            Some(Trust::Friend)
+        } else if self.is_following(pk) {
+            Some(Trust::Following)
+        } else {
+            None
+        }
+    }
+
+    /// Who hosts `listing`: the host key's profile name, else its short npub. The listing's
+    /// own seat names are the host's to choose, so they never stand in for the key.
+    pub fn host_label(&self, listing: &Listing) -> String {
+        self.profile_name(&listing.host)
+            .map_or_else(|| short_npub(&listing.host), str::to_string)
+    }
+
+    /// A key's profile name, if it has one.
+    pub fn profile_name(&self, pk: &PublicKey) -> Option<&str> {
+        self.profiles.get(pk).and_then(|p| p.name.as_deref())
+    }
+
+    /// The room's seats (hosting or joined).
+    pub fn seats(&self) -> &[Seat] {
+        match &self.session {
+            Session::Host(h) => h.room.as_ref().map(|r| r.seats()).unwrap_or(&[]),
+            Session::Guest(g) => g.view.seats(),
+            Session::None => &[],
+        }
+    }
+
+    pub fn room_map(&self) -> &str {
+        match &self.session {
+            Session::Host(h) => h.room.as_ref().map(|r| r.map()).unwrap_or(&h.form.map),
+            Session::Guest(g) => g.view.map(),
+            Session::None => "",
+        }
+    }
+
+    pub fn room_commander_death(&self) -> bool {
+        match &self.session {
+            Session::Host(h) => h
+                .room
+                .as_ref()
+                .map(|r| r.commander_death())
+                .unwrap_or(h.form.commander_death),
+            Session::Guest(g) => g.view.commander_death(),
+            Session::None => false,
+        }
+    }
+
+    pub fn room_title(&self) -> &str {
+        match &self.session {
+            Session::Host(h) => h.room.as_ref().map(|r| r.title()).unwrap_or(&h.form.title),
+            Session::Guest(g) => &g.listing.content.title,
+            Session::None => "",
+        }
+    }
+
+    pub fn is_host(&self) -> bool {
+        matches!(self.session, Session::Host(_))
+    }
+
+    /// The room's chat log, oldest first.
+    pub fn chat(&self) -> Vec<ChatLine> {
+        match &self.session {
+            Session::Host(h) => h
+                .room
+                .as_ref()
+                .map(|r| r.chat().cloned().collect())
+                .unwrap_or_default(),
+            Session::Guest(g) => g.view.chat().cloned().collect(),
+            Session::None => Vec::new(),
+        }
+    }
+
+    /// What the room screen says about the room's state, when anything.
+    pub fn room_status(&self) -> Option<String> {
+        match &self.session {
+            Session::Host(h) if h.phase == HostPhase::Preparing => {
+                Some("Setting up the network…".into())
+            }
+            Session::Guest(g) => match g.phase {
+                GuestPhase::Discovering => Some("Setting up the network…".into()),
+                GuestPhase::Joining { .. } => Some("Asking the host for a seat…".into()),
+                GuestPhase::Waiting { .. } => Some("Waiting for the host to accept you…".into()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Warnings about btm version labels that differ.
+    pub fn btm_warnings(&self) -> Vec<String> {
+        match &self.session {
+            Session::Host(h) => h
+                .room
+                .as_ref()
+                .map(|r| {
+                    r.btm_mismatches()
+                        .iter()
+                        .map(|pk| {
+                            let theirs = r.guest(pk).map_or("", |g| g.btm.as_str());
+                            format!(
+                                "{} has btm {theirs}, not {}: the match may not start.",
+                                self.name_of(pk),
+                                r.btm()
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Session::Guest(g) => match self.btm_label() {
+                Some(b) if b != g.listing.content.btm => vec![format!(
+                    "The host has btm {}, not {b}: the match may not start.",
+                    g.listing.content.btm
+                )],
+                _ => Vec::new(),
+            },
+            Session::None => Vec::new(),
+        }
+    }
+
+    /// Whether the host can start, or why not.
+    pub fn check_start(&self) -> Result<(), String> {
+        match &self.session {
+            Session::Host(h) => match (&h.room, h.phase) {
+                (Some(r), HostPhase::Open) => r.check_start().map_err(|e| match e {
+                    RoomError::NoAddress => {
+                        let names: Vec<String> = r
+                            .guests_without_addr()
+                            .iter()
+                            .map(|pk| self.name_of(pk))
+                            .collect();
+                        format!("Waiting for the network address of {}.", names.join(", "))
+                    }
+                    e => e.to_string(),
+                }),
+                _ => Err("The room isn't open.".into()),
+            },
+            _ => Err("Only the host starts.".into()),
+        }
+    }
+
+    /// The hosted room's join requests, oldest first.
+    pub fn request_rows(&self) -> Vec<RequestRow> {
+        let Session::Host(h) = &self.session else {
+            return Vec::new();
+        };
+        let Some(room) = &h.room else {
+            return Vec::new();
+        };
+        room.requests()
+            .map(|r| RequestRow {
+                pubkey: r.pubkey,
+                label: self
+                    .profile_name(&r.pubkey)
+                    .map_or_else(|| short_npub(&r.pubkey), str::to_string),
+                name: r.name.clone(),
+                follows_me: self.follows_me(&r.pubkey),
+                declined: r.declined,
+            })
+            .collect()
+    }
+
+    /// The join rule of the hosted room, or of the host form.
+    pub fn join_rule(&self) -> Option<JoinRule> {
+        match &self.session {
+            Session::Host(h) => Some(h.join_rule),
+            _ => self.host_form.as_ref().map(|f| f.join_rule),
+        }
+    }
+
+    /// The keys `rule` lets in without asking, from the follow lists as they are now.
+    fn admit(&self, rule: JoinRule) -> Admit {
+        match rule {
+            JoinRule::Everyone => Admit::Everyone,
+            JoinRule::Friends => Admit::Keys(self.friends().into_iter().collect()),
+            JoinRule::Following => Admit::Keys(self.follows.iter().copied().collect()),
+            JoinRule::Nobody => Admit::Keys(HashSet::new()),
+        }
+    }
+
+    /// The seats with what this player may do to each.
+    pub fn seat_rows(&self) -> Vec<SeatRow> {
+        let host = match &self.session {
+            Session::Host(h) => h.phase == HostPhase::Open && h.room.is_some(),
+            _ => false,
+        };
+        let guest_seated = match &self.session {
+            Session::Guest(g) => g.view.status() == GuestStatus::Seated,
+            _ => false,
+        };
+        self.seats()
+            .iter()
+            .map(|s| {
+                let mine = s.kind == SeatKind::Human && s.pubkey == Some(self.me);
+                let label = match s.kind {
+                    SeatKind::Open => "Open".to_string(),
+                    SeatKind::Ai => "Computer".to_string(),
+                    SeatKind::Human => s.name.clone().unwrap_or_else(|| "Player".into()),
+                };
+                SeatRow {
+                    seat: s.clone(),
+                    label,
+                    mine,
+                    editable: if host {
+                        mine || s.kind != SeatKind::Human
+                    } else {
+                        mine && guest_seated
+                    },
+                    can_add_computer: host && s.kind == SeatKind::Open,
+                    can_remove_computer: host && s.kind == SeatKind::Ai,
+                    can_kick: host && s.kind == SeatKind::Human && !mine,
+                }
+            })
+            .collect()
+    }
+
+    /// The streams to listen to now.
+    pub fn subscriptions(&self) -> Vec<Sub> {
+        let mut subs = vec![Sub::Tick];
+        if let Connection::Online(generation) = self.connection {
+            subs.push(Sub::Listings(generation));
+            subs.push(Sub::Messages(generation));
+        }
+        subs
+    }
+
+    /// Takes in one message; returns the effects to run.
+    pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
+        match msg {
+            Msg::FormName(v) => self.form.name = v,
+            Msg::FormBtm(v) => self.form.btm = v,
+            Msg::FormGameDir(v) => self.form.game_dir = v,
+            Msg::FormRelays(v) => self.form.relays = v,
+            Msg::CheckBtm => {
+                return match self.form.btm_path() {
+                    Some(p) => vec![self.check_btm(p)],
+                    None => self.fail("Enter the path of btm-playtest."),
+                };
+            }
+            Msg::FinishSetup => return self.finish_setup(),
+            Msg::SaveSettings => return self.save_settings(),
+            Msg::Tab(tab) => return self.open_tab(tab),
+            Msg::CopyNpub => return vec![Effect::Copy(self.npub.clone())],
+            Msg::DismissNotice => self.notice = None,
+
+            Msg::OpenHostForm => {
+                if self.host_form.is_none() {
+                    self.host_form = Some(HostForm {
+                        title: format!("{}'s game", self.settings.name),
+                        map: DEFAULT_MAP.into(),
+                        seats: DEFAULT_SEATS,
+                        commander_death: true,
+                        join_rule: JoinRule::default(),
+                    });
+                }
+            }
+            Msg::CloseHostForm => self.host_form = None,
+            Msg::HostTitle(v) => self.edit_host_form(|f| f.title = v),
+            Msg::HostMap(v) => self.edit_host_form(|f| f.map = v),
+            Msg::HostSeats(n) => {
+                self.edit_host_form(|f| f.seats = n.clamp(MIN_SEATS, MAX_SEATS));
+            }
+            Msg::HostCommanderDeath(on) => self.edit_host_form(|f| f.commander_death = on),
+            Msg::HostJoinRule(rule) => self.edit_host_form(|f| f.join_rule = rule),
+            Msg::CreateRoom => return self.create_room(),
+            Msg::Join { game, host } => return self.join(&game, host),
+
+            Msg::ChatInput(v) => self.chat_input = v,
+            Msg::SendChat => return self.send_chat(),
+            Msg::SeatSide(slot, side) => {
+                return self.change_seat(
+                    slot,
+                    SeatChange {
+                        side: Some(side),
+                        ..SeatChange::default()
+                    },
+                );
+            }
+            Msg::SeatColor(slot, color) => {
+                return self.change_seat(
+                    slot,
+                    SeatChange {
+                        color: Some(color),
+                        ..SeatChange::default()
+                    },
+                );
+            }
+            Msg::SeatTeam(slot, team) => {
+                return self.change_seat(
+                    slot,
+                    SeatChange {
+                        team: Some(team),
+                        ..SeatChange::default()
+                    },
+                );
+            }
+            Msg::AddComputer(slot) => return self.with_room(|r| r.add_ai(slot)),
+            Msg::RemoveComputer(slot) => return self.with_room(|r| r.remove_ai(slot)),
+            Msg::Kick(pk) => return self.kick(pk),
+            Msg::JoinRule(rule) => {
+                if let Session::Host(h) = &mut self.session {
+                    h.join_rule = rule;
+                }
+                return self.refresh_admit();
+            }
+            Msg::AcceptRequest(pk) => return self.with_room(|r| r.accept_request(&pk)),
+            Msg::DeclineRequest(pk) => return self.with_room(|r| r.decline_request(&pk)),
+            Msg::AddSeat => {
+                let n = self.seats().len() + 1;
+                return self.with_room(|r| r.set_seat_count(n));
+            }
+            Msg::RemoveSeat => {
+                let n = self.seats().len().saturating_sub(1);
+                return self.with_room(|r| r.set_seat_count(n));
+            }
+            Msg::MapDraft(v) => {
+                if let Session::Host(h) = &mut self.session {
+                    h.map_draft = v;
+                }
+            }
+            Msg::ApplyMap => {
+                let map = match &self.session {
+                    Session::Host(h) => h.map_draft.trim().to_string(),
+                    _ => return Vec::new(),
+                };
+                if map.is_empty() {
+                    return self.fail("Enter a map name.");
+                }
+                return self.with_room(|r| r.set_map(&map));
+            }
+            Msg::CommanderDeath(on) => return self.with_room(|r| r.set_commander_death(on)),
+            Msg::Start => return self.start(),
+            Msg::Leave => return self.leave(),
+            Msg::StopBtm => {
+                if self.btm != BtmState::Idle {
+                    self.kill_requested = true;
+                    return vec![Effect::KillBtm];
+                }
+            }
+            Msg::CloseOutcome => {
+                self.outcome = None;
+                if self.page == Page::Outcome {
+                    self.page = Page::Games;
+                }
+            }
+
+            Msg::FriendInput(v) => self.friend_input = v,
+            Msg::Follow => match parse_public_key(&self.friend_input) {
+                Ok(pk) if pk == self.me => return self.fail("That is your own key."),
+                Ok(pk) => {
+                    self.friend_input.clear();
+                    return vec![Effect::Follow(pk)];
+                }
+                Err(e) => return self.fail(&e.to_string()),
+            },
+            Msg::FollowBack(pk) => return vec![Effect::Follow(pk)],
+            Msg::Unfollow(pk) => return vec![Effect::Unfollow(pk)],
+
+            Msg::VersionChecked { path, result } => {
+                self.version = match result {
+                    Ok(v) => VersionCheck::Ok(path, v),
+                    Err(e) => VersionCheck::Failed(path, e),
+                };
+            }
+            Msg::Connected(Ok(generation)) => {
+                self.connection = Connection::Online(generation);
+                return vec![
+                    Effect::SetProfile(self.settings.name.clone()),
+                    Effect::FetchFollows,
+                    Effect::FetchFollowers,
+                    Effect::RelayStatus,
+                ];
+            }
+            Msg::Connected(Err(e)) => self.connection = Connection::Failed(e),
+            Msg::Relays(r) => self.relays = r,
+            Msg::Listing(l) => {
+                self.board.apply(l);
+            }
+            Msg::Incoming(m) => return self.incoming(m),
+            Msg::Tick(now) => return self.tick(now),
+            Msg::Discovered { token, result } => return self.discovered(token, result),
+            Msg::Outside { token, outside } => return self.outside_changed(token, outside),
+            Msg::BtmStarted(result) => return self.btm_started(result),
+            Msg::BtmEnded(result) => return self.btm_ended(result),
+            Msg::Follows(Ok(keys)) => {
+                self.follows = keys;
+                let mut fx = self.refresh_admit();
+                if !self.follows.is_empty() {
+                    fx.push(Effect::FetchProfiles(self.follows.clone()));
+                }
+                return fx;
+            }
+            Msg::Follows(Err(e)) => return self.fail(&format!("Could not read your follows: {e}")),
+            Msg::Followers(Ok(mut keys)) => {
+                keys.retain(|pk| *pk != self.me);
+                self.followers = keys;
+                let mut fx = self.refresh_admit();
+                let unknown: Vec<PublicKey> = self
+                    .followers
+                    .iter()
+                    .filter(|pk| !self.profiles.contains_key(pk))
+                    .copied()
+                    .collect();
+                if !unknown.is_empty() {
+                    fx.push(Effect::FetchProfiles(unknown));
+                }
+                return fx;
+            }
+            Msg::Followers(Err(e)) => {
+                return self.fail(&format!("Could not read your followers: {e}"));
+            }
+            Msg::Profiles(p) => self.profiles.extend(p),
+            Msg::Followed(Ok(())) => return vec![Effect::FetchFollows],
+            Msg::Followed(Err(e)) => {
+                return self.fail(&format!("Could not save your follows: {e}"));
+            }
+            Msg::Failed(e) => self.notice = Some(e),
+        }
+        Vec::new()
+    }
+
+    fn fail(&mut self, why: &str) -> Vec<Effect> {
+        self.notice = Some(why.to_string());
+        Vec::new()
+    }
+
+    fn check_btm(&mut self, path: PathBuf) -> Effect {
+        self.version = VersionCheck::Checking(path.clone());
+        Effect::CheckBtm(path)
+    }
+
+    fn connect(&mut self) -> Vec<Effect> {
+        match self.settings.effective_relays() {
+            Ok(relays) => {
+                self.connection = Connection::Connecting;
+                vec![Effect::Connect(relays)]
+            }
+            Err(e) => {
+                self.connection = Connection::Failed(e.to_string());
+                Vec::new()
+            }
+        }
+    }
+
+    fn finish_setup(&mut self) -> Vec<Effect> {
+        let settings = match self.form.to_settings(&self.settings) {
+            Ok(s) => s,
+            Err(e) => return self.fail(&e),
+        };
+        if !self.form_btm_ok() {
+            return self.fail("Check btm-playtest first.");
+        }
+        self.settings = settings.clone();
+        self.form = SettingsForm::from_settings(&settings);
+        self.page = Page::Games;
+        let mut fx = vec![Effect::SaveSettings(settings)];
+        fx.extend(self.connect());
+        fx
+    }
+
+    fn save_settings(&mut self) -> Vec<Effect> {
+        let settings = match self.form.to_settings(&self.settings) {
+            Ok(s) => s,
+            Err(e) => return self.fail(&e),
+        };
+        let old = std::mem::replace(&mut self.settings, settings.clone());
+        self.form = SettingsForm::from_settings(&settings);
+        let mut fx = vec![Effect::SaveSettings(settings.clone())];
+        if old.btm != settings.btm
+            && let Some(p) = settings.btm.clone()
+        {
+            fx.push(self.check_btm(p));
+        }
+        if old.relays != settings.relays {
+            fx.extend(self.connect());
+        } else if old.name != settings.name && matches!(self.connection, Connection::Online(_)) {
+            fx.push(Effect::SetProfile(settings.name.clone()));
+        }
+        self.notice = Some("Settings saved.".into());
+        fx
+    }
+
+    fn open_tab(&mut self, tab: Tab) -> Vec<Effect> {
+        if !matches!(self.page, Page::Games | Page::Friends | Page::Settings) {
+            return Vec::new();
+        }
+        if tab == Tab::Settings && self.page != Page::Settings {
+            self.form = SettingsForm::from_settings(&self.settings);
+        }
+        self.page = match tab {
+            Tab::Games => Page::Games,
+            Tab::Friends => Page::Friends,
+            Tab::Settings => Page::Settings,
+        };
+        // A subscription would miss unfollows: the new list no longer carries our p tag.
+        if tab == Tab::Friends && matches!(self.connection, Connection::Online(_)) {
+            vec![Effect::FetchFollowers]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn edit_host_form(&mut self, f: impl FnOnce(&mut HostForm)) {
+        if let Some(form) = &mut self.host_form {
+            f(form);
+        }
+    }
+
+    /// Gives the hosted room the keys its join rule lets in, as the follow lists are now.
+    fn refresh_admit(&mut self) -> Vec<Effect> {
+        let Session::Host(h) = &self.session else {
+            return Vec::new();
+        };
+        let admit = self.admit(h.join_rule);
+        self.with_room(|r| {
+            r.set_admit(admit);
+            Ok(Vec::new())
+        })
+    }
+
+    fn next_token(&mut self) -> u64 {
+        self.token += 1;
+        self.token
+    }
+
+    fn create_room(&mut self) -> Vec<Effect> {
+        let Some(form) = self.host_form.clone() else {
+            return Vec::new();
+        };
+        if !self.can_host() {
+            return self.fail("Hosting needs a checked btm and a relay connection.");
+        }
+        if form.map.trim().is_empty() {
+            return self.fail("Enter a map name.");
+        }
+        let token = self.next_token();
+        self.session = Session::Host(Box::new(HostSession {
+            phase: HostPhase::Preparing,
+            map_draft: form.map.trim().to_string(),
+            join_rule: form.join_rule,
+            form,
+            token,
+            net: None,
+            secret: Secret::random(),
+            room: None,
+        }));
+        self.host_form = None;
+        self.chat_input.clear();
+        self.page = Page::Room;
+        vec![Effect::OpenEndpoint {
+            token,
+            role: Role::Host,
+        }]
+    }
+
+    fn join(&mut self, game: &str, host: PublicKey) -> Vec<Effect> {
+        let Some(listing) = self
+            .games()
+            .into_iter()
+            .find(|l| l.game == game && l.host == host)
+        else {
+            return self.fail("That game is gone.");
+        };
+        if !self.can_join(&listing) {
+            return self.fail("You can't join that game now.");
+        }
+        let token = self.next_token();
+        let view = GuestView::from_listing(&listing, self.me);
+        self.session = Session::Guest(Box::new(GuestSession {
+            phase: GuestPhase::Discovering,
+            listing,
+            view,
+            token,
+            net: None,
+        }));
+        self.chat_input.clear();
+        self.page = Page::Room;
+        vec![Effect::OpenEndpoint {
+            token,
+            role: Role::Guest,
+        }]
+    }
+
+    fn discovered(&mut self, token: u64, result: Result<NetInfo, String>) -> Vec<Effect> {
+        let name = self.settings.name.clone();
+        let btm = self.btm_label().unwrap_or_default();
+        let me = self.me;
+        let now = self.now;
+        let admit = match &self.session {
+            Session::Host(h) => self.admit(h.join_rule),
+            _ => Admit::Keys(HashSet::new()),
+        };
+        let ok = match (&mut self.session, result) {
+            (Session::Host(h), Ok(net)) if h.token == token && h.phase == HostPhase::Preparing => {
+                let setup = RoomSetup {
+                    game: new_game_id(),
+                    title: h.form.title.trim().to_string(),
+                    map: h.form.map.trim().to_string(),
+                    commander_death: h.form.commander_death,
+                    btm,
+                    seats: h.form.seats,
+                    invite: invite_code(&net.outside, &h.secret),
+                    admit,
+                };
+                match Room::new(me, &name, setup) {
+                    Ok(room) => {
+                        let fx = vec![Effect::HostListing {
+                            game: room.game().to_string(),
+                            content: room.listing(),
+                        }];
+                        h.room = Some(room);
+                        h.net = Some(net);
+                        h.phase = HostPhase::Open;
+                        Ok(fx)
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            (Session::Guest(g), Ok(net))
+                if g.token == token
+                    && g.phase == GuestPhase::Discovering
+                    && net.outside.addr.port() == 0 =>
+            {
+                Err(format!("no usable network address ({})", net.outside.addr))
+            }
+            (Session::Guest(g), Ok(net))
+                if g.token == token && g.phase == GuestPhase::Discovering =>
+            {
+                let out = g.view.join(&name, &btm);
+                g.net = Some(net);
+                g.phase = GuestPhase::Joining {
+                    sent_at: now,
+                    tries: 1,
+                };
+                Ok(vec![Effect::Send(vec![out])])
+            }
+            (Session::Host(h), Err(e)) if h.token == token => Err(e),
+            (Session::Guest(g), Err(e)) if g.token == token => Err(e),
+            _ => return vec![Effect::CloseEndpoint { token }],
+        };
+        match ok {
+            Ok(fx) => fx,
+            Err(e) => {
+                let fx = self.end_session();
+                self.notice = Some(format!("Network setup failed: {e}"));
+                fx
+            }
+        }
+    }
+
+    /// Back to the games list; the endpoint goes.
+    fn end_session(&mut self) -> Vec<Effect> {
+        let token = match &self.session {
+            Session::Host(h) => Some(h.token),
+            Session::Guest(g) => Some(g.token),
+            Session::None => None,
+        };
+        self.session = Session::None;
+        self.chat_input.clear();
+        if matches!(self.page, Page::Room | Page::Match) {
+            self.page = Page::Games;
+        }
+        token
+            .map(|token| vec![Effect::CloseEndpoint { token }])
+            .unwrap_or_default()
+    }
+
+    fn send_chat(&mut self) -> Vec<Effect> {
+        let text = std::mem::take(&mut self.chat_input);
+        let out = match &mut self.session {
+            Session::Host(h) => h.room.as_mut().map(|r| r.say(&text)).unwrap_or_default(),
+            Session::Guest(g) => g.view.say(&text).into_iter().collect(),
+            Session::None => Vec::new(),
+        };
+        send(out)
+    }
+
+    fn change_seat(&mut self, slot: u8, change: SeatChange) -> Vec<Effect> {
+        if let Session::Guest(g) = &self.session {
+            if g.view.my_slot() != Some(slot) {
+                return Vec::new();
+            }
+            return send(g.view.change_seat(change).into_iter().collect());
+        }
+        self.with_room(|r| r.change_seat(slot, change))
+    }
+
+    /// Runs a change on the hosted room and publishes what it changed.
+    fn with_room(
+        &mut self,
+        f: impl FnOnce(&mut Room) -> Result<Vec<Outgoing>, RoomError>,
+    ) -> Vec<Effect> {
+        let Session::Host(h) = &mut self.session else {
+            return Vec::new();
+        };
+        let Some(room) = h.room.as_mut() else {
+            return Vec::new();
+        };
+        let before = room.listing();
+        match f(room) {
+            Ok(out) => {
+                if let Some(r) = &h.room {
+                    h.map_draft = r.map().to_string();
+                }
+                host_changes(h.room.as_ref(), before, out)
+            }
+            Err(e) => self.fail(&e.to_string()),
+        }
+    }
+
+    fn kick(&mut self, pk: PublicKey) -> Vec<Effect> {
+        let Session::Host(h) = &mut self.session else {
+            return Vec::new();
+        };
+        let h = &mut **h;
+        let Some(room) = h.room.as_mut() else {
+            return Vec::new();
+        };
+        let before = room.listing();
+        // btm's host seats anyone who has the secret, so the kicked guest's copy must stop
+        // working before the match starts.
+        let secret = Secret::random();
+        let invite = match (h.phase, h.net) {
+            (HostPhase::Open, Some(net)) => Some(invite_code(&net.outside, &secret)),
+            _ => None,
+        };
+        let rotated = invite.is_some();
+        let out = match room.kick(&pk, invite) {
+            Ok(out) => out,
+            Err(e) => return self.fail(&e.to_string()),
+        };
+        if rotated {
+            h.secret = secret;
+        }
+        host_changes(h.room.as_ref(), before, out)
+    }
+
+    fn start(&mut self) -> Vec<Effect> {
+        let Some(btm) = self.settings.btm.clone() else {
+            return self.fail("Set the path of btm-playtest first.");
+        };
+        let Some(game_dir) = self.settings.game_dir.clone() else {
+            return self.fail("Set the game directory first.");
+        };
+        if self.btm != BtmState::Idle {
+            return Vec::new();
+        }
+        if let Session::Host(h) = &self.session
+            && h.phase == HostPhase::Open
+            && h.room.is_some()
+            && let Err(why) = self.check_start()
+        {
+            return self.fail(&why);
+        }
+        let name = self.settings.name.clone();
+        let config_dir = self.config_dir.clone();
+        let Session::Host(h) = &mut self.session else {
+            return Vec::new();
+        };
+        let (Some(room), Some(net), HostPhase::Open) = (h.room.as_mut(), h.net, h.phase) else {
+            return Vec::new();
+        };
+        let net_out = match run_dir(&config_dir, room.game()) {
+            Ok(dir) => dir,
+            Err(e) => return self.fail(&e.to_string()),
+        };
+        let before = room.listing();
+        let (plan, out) = match room.start() {
+            Ok(x) => x,
+            Err(e) => return self.fail(&e.to_string()),
+        };
+        h.phase = HostPhase::Started;
+        let punch = punch_targets(&plan, net.loopback);
+        let launch = host_launch(&plan, btm, game_dir, net, h.secret.clone(), name, net_out);
+        let token = h.token;
+        let mut fx = host_changes(h.room.as_ref(), before, out);
+        fx.push(Effect::StartHost {
+            token,
+            launch,
+            punch,
+        });
+        self.btm = BtmState::Starting;
+        self.kill_requested = false;
+        self.page = Page::Match;
+        fx
+    }
+
+    fn leave(&mut self) -> Vec<Effect> {
+        if self.btm != BtmState::Idle {
+            return Vec::new();
+        }
+        let mut fx = Vec::new();
+        match &mut self.session {
+            Session::Host(h) => {
+                if let Some(room) = h.room.as_mut() {
+                    fx.extend(send(room.close()));
+                    fx.push(Effect::CloseListing);
+                }
+            }
+            Session::Guest(g) => {
+                if g.phase != GuestPhase::Discovering {
+                    fx.push(Effect::Send(vec![g.view.leave()]));
+                }
+            }
+            Session::None => return Vec::new(),
+        }
+        fx.extend(self.end_session());
+        fx
+    }
+
+    fn incoming(&mut self, m: Incoming) -> Vec<Effect> {
+        let btm_busy = self.btm != BtmState::Idle;
+        let now = self.now;
+        match &mut self.session {
+            Session::Host(h) => {
+                let Some(room) = h.room.as_mut() else {
+                    return Vec::new();
+                };
+                // btm has no timeout of its own while waiting for players
+                let guest_left = matches!(m.message.body, lobby_core::protocol::Body::Leave)
+                    && m.message.game == room.game()
+                    && room.guest(&m.sender).is_some();
+                let was_requesting = room.is_requesting(&m.sender);
+                let before = room.listing();
+                let out = room.handle(m.sender, &m.message, now);
+                let new_request = !was_requesting && room.is_requesting(&m.sender);
+                let mut fx = host_changes(h.room.as_ref(), before, out);
+                if guest_left && btm_busy {
+                    self.kill_requested = true;
+                    fx.push(Effect::KillBtm);
+                }
+                if new_request && !self.profiles.contains_key(&m.sender) {
+                    fx.push(Effect::FetchProfiles(vec![m.sender]));
+                }
+                fx
+            }
+            Session::Guest(g) => {
+                let Some(event) = g.view.handle(m.sender, &m.message) else {
+                    return Vec::new();
+                };
+                self.guest_event(event)
+            }
+            Session::None => Vec::new(),
+        }
+    }
+
+    fn guest_event(&mut self, event: GuestEvent) -> Vec<Effect> {
+        let btm_busy = self.btm != BtmState::Idle;
+        let name = self.settings.name.clone();
+        let btm = self.settings.btm.clone();
+        let game_dir = self.settings.game_dir.clone();
+        let config_dir = self.config_dir.clone();
+        let now = self.now;
+        let Session::Guest(g) = &mut self.session else {
+            return Vec::new();
+        };
+        match event {
+            GuestEvent::Waiting => {
+                if matches!(g.phase, GuestPhase::Joining { .. }) {
+                    g.phase = GuestPhase::Waiting { since: now };
+                }
+                Vec::new()
+            }
+            GuestEvent::Accepted { .. } => {
+                g.phase = GuestPhase::Seated;
+                let addr = g
+                    .net
+                    .and_then(|net| g.view.set_addr(&net.outside.addr.to_string()));
+                send(addr.into_iter().collect())
+            }
+            GuestEvent::Refused(reason) => {
+                let why = match reason {
+                    RefuseReason::Full => "the room is full",
+                    RefuseReason::Started => "the match has started",
+                    RefuseReason::Build => "your btm version differs from the host's",
+                    RefuseReason::Kicked => "you were removed from this room",
+                    RefuseReason::Addr => "it could not use your network address",
+                    RefuseReason::Declined => "it declined your request",
+                    RefuseReason::Other => "no reason given",
+                };
+                let fx = self.end_session();
+                self.notice = Some(format!("The host refused: {why}."));
+                fx
+            }
+            GuestEvent::Kicked => {
+                let fx = self.end_session();
+                self.notice = Some("The host removed you from the room.".into());
+                fx
+            }
+            GuestEvent::Closed => {
+                if btm_busy || g.phase == GuestPhase::Launched {
+                    return Vec::new();
+                }
+                let fx = self.end_session();
+                self.notice = Some("The host closed the room.".into());
+                fx
+            }
+            GuestEvent::Launch { slot, invite } => {
+                let (Some(net), Some(btm), Some(game_dir)) = (g.net, btm, game_dir) else {
+                    return Vec::new();
+                };
+                // btm would connect wherever the invite points, so a host could aim it at the
+                // guest's own network
+                let host_addr = invite_addr(&invite);
+                if !host_addr.is_some_and(|a| usable_peer(a, net.loopback)) {
+                    let why = match host_addr {
+                        Some(a) => format!("its address {a} isn't a public one"),
+                        None => "its invite code can't be read".into(),
+                    };
+                    let mut fx = vec![Effect::Send(vec![g.view.leave()])];
+                    fx.extend(self.end_session());
+                    self.notice = Some(format!("Not starting btm with this host: {why}."));
+                    return fx;
+                }
+                let net_out = match run_dir(&config_dir, g.view.game()) {
+                    Ok(dir) => dir,
+                    Err(e) => {
+                        let fx = self.end_session();
+                        self.notice = Some(e.to_string());
+                        return fx;
+                    }
+                };
+                g.phase = GuestPhase::Launched;
+                let launch = GuestLaunch {
+                    btm,
+                    game_dir,
+                    port: net.port,
+                    slot,
+                    name,
+                    net_out,
+                    invite,
+                };
+                let token = g.token;
+                self.btm = BtmState::Starting;
+                self.kill_requested = false;
+                self.page = Page::Match;
+                vec![Effect::StartGuest { token, launch }]
+            }
+            GuestEvent::RoomChanged | GuestEvent::Chat(_) => Vec::new(),
+        }
+    }
+
+    fn tick(&mut self, now: u64) -> Vec<Effect> {
+        self.now = now;
+        self.ticks += 1;
+        self.board.prune(now);
+        let mut fx = Vec::new();
+        let name = self.settings.name.clone();
+        let btm = self.btm_label().unwrap_or_default();
+        let mut gave_up = None;
+        if let Session::Guest(g) = &mut self.session {
+            match g.phase {
+                GuestPhase::Joining { sent_at, tries } if now >= sent_at + JOIN_RESEND => {
+                    if tries >= JOIN_TRIES {
+                        gave_up = Some("The host didn't answer.");
+                    } else {
+                        fx.push(Effect::Send(vec![g.view.join(&name, &btm)]));
+                        g.phase = GuestPhase::Joining {
+                            sent_at: now,
+                            tries: tries + 1,
+                        };
+                    }
+                }
+                GuestPhase::Waiting { since } if now >= since + WAIT_MAX => {
+                    gave_up = Some("The host didn't accept you in time.");
+                }
+                _ => {}
+            }
+        }
+        if let Some(why) = gave_up {
+            fx.extend(self.leave());
+            self.notice = Some(why.into());
+        }
+        if self.ticks.is_multiple_of(SLOW_TICKS) {
+            if matches!(self.connection, Connection::Online(_)) {
+                fx.push(Effect::RelayStatus);
+            }
+            if let Some(token) = self.held_endpoint() {
+                fx.push(Effect::QueryOutside { token });
+            }
+        }
+        fx
+    }
+
+    /// The token of the endpoint this lobby holds, when it holds one.
+    fn held_endpoint(&self) -> Option<u64> {
+        match &self.session {
+            Session::Host(h) if h.phase == HostPhase::Open => Some(h.token),
+            Session::Guest(g)
+                if matches!(
+                    g.phase,
+                    GuestPhase::Joining { .. } | GuestPhase::Waiting { .. } | GuestPhase::Seated
+                ) =>
+            {
+                Some(g.token)
+            }
+            _ => None,
+        }
+    }
+
+    fn outside_changed(&mut self, token: u64, outside: Option<Outside>) -> Vec<Effect> {
+        let Some(outside) = outside else {
+            return Vec::new();
+        };
+        match &mut self.session {
+            Session::Host(h) if h.token == token => {
+                if let (Some(net), Some(room)) = (h.net.as_mut(), h.room.as_mut())
+                    && net.outside != outside
+                {
+                    net.outside = outside;
+                    return send(room.set_invite(invite_code(&outside, &h.secret)));
+                }
+                Vec::new()
+            }
+            Session::Guest(g) if g.token == token => match g.net.as_mut() {
+                Some(net) if net.outside.addr != outside.addr => {
+                    net.outside = outside;
+                    send(
+                        g.view
+                            .set_addr(&outside.addr.to_string())
+                            .into_iter()
+                            .collect(),
+                    )
+                }
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    fn btm_started(&mut self, result: Result<(), String>) -> Vec<Effect> {
+        match result {
+            Ok(()) => {
+                self.btm = BtmState::Running;
+                let mut fx = vec![Effect::WaitBtm];
+                if self.kill_requested {
+                    fx.push(Effect::KillBtm);
+                    return fx;
+                }
+                if let Session::Host(h) = &self.session
+                    && let Some(room) = &h.room
+                    && let Ok(out) = room.launch()
+                {
+                    fx.insert(0, Effect::Send(out));
+                }
+                fx
+            }
+            Err(e) => {
+                self.btm = BtmState::Idle;
+                self.finish(Finished {
+                    outcome: None,
+                    text: format!("btm could not start: {e}"),
+                    code: None,
+                    lockstep: None,
+                })
+            }
+        }
+    }
+
+    fn btm_ended(&mut self, result: Result<Ended, String>) -> Vec<Effect> {
+        self.btm = BtmState::Idle;
+        self.kill_requested = false;
+        let finished = match result {
+            Ok(e) => Finished {
+                outcome: Some(e.outcome),
+                text: e.outcome.text(),
+                code: e.code,
+                lockstep: e.lockstep,
+            },
+            Err(e) => Finished {
+                outcome: None,
+                text: format!("Lost track of btm: {e}"),
+                code: None,
+                lockstep: None,
+            },
+        };
+        self.finish(finished)
+    }
+
+    /// Shows the outcome and tells the others what they need to know.
+    fn finish(&mut self, finished: Finished) -> Vec<Effect> {
+        let mut fx = Vec::new();
+        match &mut self.session {
+            Session::Host(h) => {
+                if let Some(room) = h.room.as_mut() {
+                    fx.extend(send(room.close()));
+                    fx.push(Effect::CloseListing);
+                }
+            }
+            Session::Guest(g) => {
+                // the match never began for this guest, so the host's btm would wait forever
+                let never_played = matches!(
+                    finished.outcome,
+                    None | Some(Outcome::Error) | Some(Outcome::NeverStarted)
+                );
+                if never_played {
+                    fx.push(Effect::Send(vec![g.view.leave()]));
+                }
+            }
+            Session::None => {}
+        }
+        fx.extend(self.end_session());
+        self.outcome = Some(finished);
+        self.page = Page::Outcome;
+        fx
+    }
+}
+
+fn send(out: Vec<Outgoing>) -> Vec<Effect> {
+    if out.is_empty() {
+        Vec::new()
+    } else {
+        vec![Effect::Send(out)]
+    }
+}
+
+/// The messages a room change produced, and the listing when it changed.
+fn host_changes(room: Option<&Room>, before: ListingContent, out: Vec<Outgoing>) -> Vec<Effect> {
+    let mut fx = send(out);
+    if let Some(room) = room {
+        let after = room.listing();
+        if after != before {
+            fx.push(Effect::UpdateListing(after));
+        }
+    }
+    fx
+}
+
+/// Whether this lobby, or its btm, may send to an address a peer gave: outside loopback mode
+/// only a public unicast one with a port, since anything else would let the peer aim the
+/// packets at this player's own machine or network.
+fn usable_peer(addr: SocketAddrV4, loopback: bool) -> bool {
+    addr.port() != 0 && (loopback || lobby_net::is_public(*addr.ip()))
+}
+
+/// Where the host punches to: each guest's address, if [`usable_peer`].
+fn punch_targets(plan: &LaunchPlan, loopback: bool) -> Vec<SocketAddr> {
+    plan.guest_addrs()
+        .iter()
+        .filter_map(|(_, a)| a.parse::<SocketAddrV4>().ok())
+        .filter(|a| usable_peer(*a, loopback))
+        .map(SocketAddr::V4)
+        .collect()
+}
+
+fn host_launch(
+    plan: &LaunchPlan,
+    btm: PathBuf,
+    game_dir: PathBuf,
+    net: NetInfo,
+    secret: Secret,
+    name: String,
+    net_out: PathBuf,
+) -> HostLaunch {
+    HostLaunch {
+        btm,
+        game_dir,
+        port: net.port,
+        advertise: *net.outside.addr.ip(),
+        secret,
+        map: plan.map.clone(),
+        seats: plan
+            .players
+            .iter()
+            .map(|p| lobby_net::Seat {
+                side: match p.side {
+                    Side::Arm => lobby_net::Side::Arm,
+                    Side::Core => lobby_net::Side::Core,
+                },
+                team: p.team,
+                color: p.color,
+                ai: p.kind == PlayerKind::Ai,
+            })
+            .collect(),
+        commander_death: plan.commander_death,
+        name: clean_name(&name),
+        net_out,
+    }
+}
+
+/// The start of an npub, for keys with no name.
+pub fn short_npub(pk: &PublicKey) -> String {
+    let n = npub(pk);
+    format!("{}…", n.chars().take(14).collect::<String>())
+}

@@ -10,8 +10,26 @@ Design: [#1](https://github.com/ozgb/btm-lobby/issues/1) and [docs/DESIGN.md](do
 | --- | --- |
 | `crates/lobby-core` | identity and settings, the Nostr protocol, the room |
 | `crates/lobby-net` | STUN, port mapping, the hole punch, the invite code, launching btm |
-| `crates/btm-lobby` | the Dioxus desktop app |
+| `crates/btm-lobby` | the desktop app (iced) |
 
 ## Development
 
 A local relay: `dev/relay.sh start` runs strfry in Docker on `ws://127.0.0.1:7777`; `dev/relay.sh stop` stops it.
+
+Run the app: `cargo run -p btm-lobby`. Two lobbies on one machine: give each its own `BTM_LOBBY_CONFIG_DIR`, and set `BTM_LOBBY_RELAYS=ws://127.0.0.1:7777` and `BTM_LOBBY_NET=loopback`.
+
+The end-to-end test plays a real match between two lobbies (skipped unless `BTM_LOBBY_E2E_BTM` is set):
+
+```
+BTM_LOBBY_E2E_BTM=/path/to/btm-playtest BTM_LOBBY_E2E_GAME=~/.ta \
+BTM_LOBBY_RELAYS=ws://127.0.0.1:7777 BTM_LOBBY_NET=loopback \
+BTM_LOBBY_EXTRA_ARGS="--headless --realtime --frames 900" \
+cargo test -p btm-lobby --test e2e -- --nocapture
+```
+
+CI (`.github/workflows/ci.yml`) runs rustfmt, clippy and the tests on Linux, macOS and Windows; the relay tests run on Linux only, against `dev/relay.sh`. Windows-only code (`cfg(windows)`) doesn't build on Linux by default; to check it locally:
+
+```
+rustup target add x86_64-pc-windows-gnu
+cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
+```

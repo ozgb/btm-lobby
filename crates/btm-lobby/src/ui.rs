@@ -1,0 +1,687 @@
+//! The window: a view of the lobby's state that only turns input into messages.
+
+use std::fmt;
+
+use btm_lobby::lobby::{
+    BtmState, Connection, GuestPhase, HostForm, JoinRule, Lobby, Msg, Page, RequestRow, SeatRow,
+    Session, Tab, Trust, VersionCheck, short_npub,
+};
+use iced::widget::{
+    button, checkbox, column, container, pick_list, row, rule, scrollable, text, text_input,
+};
+use iced::{Alignment, Element, Fill, Length};
+use lobby_core::protocol::{Listing, MAX_COLOR, MAX_TEAM, SeatKind, Side};
+use lobby_core::room::DECLINES_MAX;
+
+const GAP: f32 = 8.0;
+const PAD: f32 = 12.0;
+const CHAT_SHOWN: usize = 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SideOpt(Side);
+
+impl fmt::Display for SideOpt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self.0 {
+            Side::Arm => "ARM",
+            Side::Core => "CORE",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TeamOpt(u8);
+
+impl fmt::Display for TeamOpt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            0 => f.write_str("No team"),
+            n => write!(f, "Team {n}"),
+        }
+    }
+}
+
+const SIDES: [SideOpt; 2] = [SideOpt(Side::Arm), SideOpt(Side::Core)];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RuleOpt(JoinRule);
+
+impl fmt::Display for RuleOpt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self.0 {
+            JoinRule::Friends => "Friends",
+            JoinRule::Following => "People I follow",
+            JoinRule::Everyone => "Everyone",
+            JoinRule::Nobody => "Nobody",
+        })
+    }
+}
+
+fn join_rule_picker(rule: JoinRule, on: fn(JoinRule) -> Msg) -> Element<'static, Msg> {
+    row![
+        text("Join without asking:"),
+        pick_list(
+            JoinRule::ALL.map(RuleOpt).to_vec(),
+            Some(RuleOpt(rule)),
+            move |r| on(r.0)
+        ),
+    ]
+    .spacing(GAP)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
+    let body: Element<'_, Msg> = match lobby.page() {
+        Page::Setup => setup(lobby),
+        Page::Games => games(lobby),
+        Page::Friends => friends(lobby),
+        Page::Settings => settings(lobby),
+        Page::Room => room(lobby),
+        Page::Match => running(lobby),
+        Page::Outcome => outcome(lobby),
+    };
+    let mut page = column![header(lobby)].spacing(GAP);
+    if let Some(n) = lobby.notice() {
+        page = page.push(
+            container(
+                row![
+                    text(n).width(Fill),
+                    button("Dismiss").on_press(Msg::DismissNotice)
+                ]
+                .spacing(GAP)
+                .align_y(Alignment::Center),
+            )
+            .padding(GAP)
+            .style(container::rounded_box),
+        );
+    }
+    page = page.push(rule::horizontal(1));
+    page = page.push(scrollable(container(body).padding(PAD).width(Fill)).height(Fill));
+    container(page).padding(PAD).into()
+}
+
+fn header(lobby: &Lobby) -> Element<'_, Msg> {
+    let status = match lobby.connection() {
+        Connection::Offline => "offline".to_string(),
+        Connection::Connecting => "connecting…".to_string(),
+        Connection::Online(_) => {
+            let up = lobby.relays().iter().filter(|r| r.connected).count();
+            format!("relays {up}/{}", lobby.relays().len())
+        }
+        Connection::Failed(e) => format!("not connected: {e}"),
+    };
+    let mut bar = row![text("btm-lobby").size(20)]
+        .spacing(GAP)
+        .align_y(Alignment::Center);
+    if matches!(lobby.page(), Page::Games | Page::Friends | Page::Settings) {
+        let tab = |label, t: Tab, current: Page| {
+            let here = matches!(
+                (t, current),
+                (Tab::Games, Page::Games)
+                    | (Tab::Friends, Page::Friends)
+                    | (Tab::Settings, Page::Settings)
+            );
+            button(label)
+                .style(if here {
+                    button::primary
+                } else {
+                    button::secondary
+                })
+                .on_press(Msg::Tab(t))
+        };
+        bar = bar
+            .push(tab("Games", Tab::Games, lobby.page()))
+            .push(tab("Friends", Tab::Friends, lobby.page()))
+            .push(tab("Settings", Tab::Settings, lobby.page()));
+    }
+    if lobby.page() != Page::Setup {
+        bar = bar.push(text(status).size(14));
+    }
+    bar.wrap().into()
+}
+
+fn field<'a>(label: &'a str, value: &'a str, on: fn(String) -> Msg) -> Element<'a, Msg> {
+    column![text(label).size(14), text_input(label, value).on_input(on)]
+        .spacing(4.0)
+        .into()
+}
+
+fn version_line(lobby: &Lobby) -> Element<'_, Msg> {
+    let t = match lobby.version() {
+        VersionCheck::NotChecked => "Not checked yet.".to_string(),
+        VersionCheck::Checking(_) => "Checking…".to_string(),
+        VersionCheck::Ok(p, v) => format!("{}: btm-playtest {}", p.display(), v.label()),
+        VersionCheck::Failed(p, e) => format!("{}: {e}", p.display()),
+    };
+    text(t).size(14).into()
+}
+
+fn npub_line(lobby: &Lobby) -> Element<'_, Msg> {
+    column![
+        text("Your key (give it to friends so they can follow you):").size(14),
+        row![
+            text(lobby.npub()).size(13).width(Fill),
+            button("Copy").on_press(Msg::CopyNpub)
+        ]
+        .spacing(GAP)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(4.0)
+    .into()
+}
+
+fn setup(lobby: &Lobby) -> Element<'_, Msg> {
+    let f = lobby.form();
+    let ready = lobby.form_btm_ok() && !f.name.trim().is_empty() && !f.game_dir.trim().is_empty();
+    column![
+        text("Welcome to btm-lobby").size(24),
+        text("Pick a name and tell the lobby where btm is. Your Nostr key was made for you."),
+        field("Name (at most 12 characters)", &f.name, Msg::FormName),
+        column![
+            text("Path of btm-playtest").size(14),
+            row![
+                text_input("/path/to/btm-playtest", &f.btm)
+                    .on_input(Msg::FormBtm)
+                    .on_submit(Msg::CheckBtm),
+                button("Check").on_press(Msg::CheckBtm),
+            ]
+            .spacing(GAP),
+            version_line(lobby),
+        ]
+        .spacing(4.0),
+        field(
+            "Game directory (Total Annihilation 3.1c)",
+            &f.game_dir,
+            Msg::FormGameDir
+        ),
+        npub_line(lobby),
+        button("Continue").on_press_maybe(ready.then_some(Msg::FinishSetup)),
+    ]
+    .spacing(GAP * 2.0)
+    .max_width(720)
+    .into()
+}
+
+fn games(lobby: &Lobby) -> Element<'_, Msg> {
+    let mut col = column![].spacing(GAP * 2.0);
+    match lobby.host_form() {
+        Some(form) => col = col.push(host_form(lobby, form)),
+        None => {
+            let mut top = row![
+                button("Host a game").on_press_maybe(lobby.can_host().then_some(Msg::OpenHostForm))
+            ]
+            .spacing(GAP)
+            .align_y(Alignment::Center);
+            if lobby.btm_label().is_none() {
+                top = top.push(text("Check btm-playtest in Settings to host or join.").size(14));
+            }
+            col = col.push(top);
+        }
+    }
+    let list = lobby.games();
+    if list.is_empty() {
+        col = col.push(text("No games right now."));
+    }
+    for l in list {
+        col = col.push(game_row(lobby, l));
+    }
+    col.into()
+}
+
+fn host_form<'a>(lobby: &'a Lobby, form: &'a HostForm) -> Element<'a, Msg> {
+    let can = lobby.can_host() && !form.map.trim().is_empty();
+    container(
+        column![
+            text("Host a game").size(18),
+            field("Title", &form.title, Msg::HostTitle),
+            field("Map", &form.map, Msg::HostMap),
+            row![
+                text(format!("Seats: {}", form.seats)),
+                button("−").on_press(Msg::HostSeats(form.seats.saturating_sub(1))),
+                button("+").on_press(Msg::HostSeats(form.seats + 1)),
+            ]
+            .spacing(GAP)
+            .align_y(Alignment::Center),
+            checkbox(form.commander_death)
+                .label("Commander death ends the game for that player")
+                .on_toggle(Msg::HostCommanderDeath),
+            join_rule_picker(form.join_rule, Msg::HostJoinRule),
+            text("Anyone else asks, and you accept or decline them in the room.").size(13),
+            row![
+                button("Open the room").on_press_maybe(can.then_some(Msg::CreateRoom)),
+                button("Cancel")
+                    .style(button::secondary)
+                    .on_press(Msg::CloseHostForm),
+            ]
+            .spacing(GAP),
+        ]
+        .spacing(GAP),
+    )
+    .padding(PAD)
+    .style(container::rounded_box)
+    .into()
+}
+
+fn game_row(lobby: &Lobby, l: Listing) -> Element<'_, Msg> {
+    let host = lobby.host_label(&l);
+    let taken = l
+        .content
+        .seats
+        .iter()
+        .filter(|s| s.kind != SeatKind::Open)
+        .count();
+    let mut who = row![].spacing(GAP / 2.0).align_y(Alignment::Center);
+    if let Some(t) = lobby.trust(&l.host) {
+        who = who.push(trust_badge(t));
+    }
+    who = who.push(text(host.clone()).size(13));
+    if let Some(seat) = l.content.seats.first().and_then(|s| s.name.clone())
+        && seat != host
+    {
+        who = who.push(
+            text(format!("(in game: {seat})"))
+                .size(12)
+                .style(text::secondary),
+        );
+    }
+    let mut info = column![
+        text(l.content.title.clone()).size(16),
+        who,
+        text(format!(
+            "{} · {taken}/{} seats{}",
+            l.content.map,
+            l.content.seats.len(),
+            if l.content.commander_death {
+                " · commander death"
+            } else {
+                ""
+            }
+        ))
+        .size(13),
+    ]
+    .spacing(2.0)
+    .width(Fill);
+    if l.content.ask {
+        info = info.push(text("Ask to join").size(13).style(text::secondary));
+    }
+    if lobby.btm_label().is_some_and(|b| b != l.content.btm) {
+        info = info.push(text(format!("Different btm version: {}", l.content.btm)).size(13));
+    }
+    let join = button("Join").on_press_maybe(lobby.can_join(&l).then(|| Msg::Join {
+        game: l.game.clone(),
+        host: l.host,
+    }));
+    container(row![info, join].spacing(GAP).align_y(Alignment::Center))
+        .padding(GAP)
+        .style(container::bordered_box)
+        .into()
+}
+
+// Its own widget, so no text from a listing can sit inside it or pass for it.
+fn trust_badge(t: Trust) -> Element<'static, Msg> {
+    let label = match t {
+        Trust::Friend => "friend",
+        Trust::Following => "following",
+    };
+    container(text(label).size(12).style(text::success))
+        .padding([0, 6])
+        .style(container::rounded_box)
+        .into()
+}
+
+fn room(lobby: &Lobby) -> Element<'_, Msg> {
+    let host = lobby.is_host();
+    let mut col = column![text(lobby.room_title().to_string()).size(22)].spacing(GAP * 2.0);
+    if let Some(s) = lobby.room_status() {
+        col = col.push(text(s));
+    }
+    for w in lobby.btm_warnings() {
+        col = col.push(text(w));
+    }
+    if let Session::Host(h) = lobby.session()
+        && h.room.is_some()
+    {
+        col = col.push(
+            row![
+                text_input("Map", &h.map_draft)
+                    .on_input(Msg::MapDraft)
+                    .on_submit(Msg::ApplyMap),
+                button("Set map").on_press(Msg::ApplyMap),
+            ]
+            .spacing(GAP),
+        );
+        col = col.push(
+            checkbox(lobby.room_commander_death())
+                .label("Commander death")
+                .on_toggle(Msg::CommanderDeath),
+        );
+        col = col.push(join_rule_picker(h.join_rule, Msg::JoinRule));
+    } else {
+        col = col.push(text(format!(
+            "Map: {} · commander death {}",
+            lobby.room_map(),
+            if lobby.room_commander_death() {
+                "on"
+            } else {
+                "off"
+            }
+        )));
+    }
+
+    let mut seats = column![text("Seats").size(18)].spacing(GAP);
+    for r in lobby.seat_rows() {
+        seats = seats.push(seat_row(r));
+    }
+    if host && matches!(lobby.session(), Session::Host(h) if h.room.is_some()) {
+        seats = seats.push(
+            row![
+                button("Add seat").on_press(Msg::AddSeat),
+                button("Remove seat")
+                    .style(button::secondary)
+                    .on_press(Msg::RemoveSeat),
+            ]
+            .spacing(GAP),
+        );
+    }
+    col = col.push(seats);
+
+    let requests = lobby.request_rows();
+    if !requests.is_empty() {
+        let mut list = column![text("Asking to join").size(18)].spacing(GAP);
+        for r in requests {
+            list = list.push(request_row(r));
+        }
+        col = col.push(list);
+    }
+
+    let mut chat = column![text("Chat").size(18)].spacing(4.0);
+    let lines = lobby.chat();
+    let skip = lines.len().saturating_sub(CHAT_SHOWN);
+    for line in lines.into_iter().skip(skip) {
+        chat = chat.push(text(format!("{}: {}", lobby.name_of(&line.from), line.text)).size(14));
+    }
+    let can_chat = match lobby.session() {
+        Session::Host(h) => h.room.is_some(),
+        Session::Guest(g) => g.phase == GuestPhase::Seated,
+        Session::None => false,
+    };
+    chat = chat.push(
+        row![
+            text_input("Say something", lobby.chat_input())
+                .on_input(Msg::ChatInput)
+                .on_submit_maybe(can_chat.then_some(Msg::SendChat)),
+            button("Send").on_press_maybe(can_chat.then_some(Msg::SendChat)),
+        ]
+        .spacing(GAP),
+    );
+    col = col.push(chat);
+
+    let mut actions = row![].spacing(GAP).align_y(Alignment::Center);
+    if host {
+        let check = lobby.check_start();
+        actions = actions.push(button("Start").on_press_maybe(check.is_ok().then_some(Msg::Start)));
+        if let Err(why) = check {
+            actions = actions.push(text(why).size(14));
+        }
+    }
+    let waiting = matches!(lobby.session(), Session::Guest(g) if matches!(g.phase, GuestPhase::Waiting { .. }));
+    let leave = if host {
+        "Close the room"
+    } else if waiting {
+        "Cancel"
+    } else {
+        "Leave"
+    };
+    actions = actions.push(button(leave).style(button::danger).on_press(Msg::Leave));
+    col = col.push(actions.wrap());
+    col.into()
+}
+
+fn seat_row(r: SeatRow) -> Element<'static, Msg> {
+    let slot = r.seat.slot;
+    let mut line = row![
+        text(format!("{}.", slot + 1)).width(Length::Fixed(28.0)),
+        text(if r.mine {
+            format!("{} (you)", r.label)
+        } else {
+            r.label.clone()
+        })
+        .width(Length::Fixed(140.0)),
+    ]
+    .spacing(GAP)
+    .align_y(Alignment::Center);
+    if r.editable {
+        line = line
+            .push(pick_list(
+                &SIDES[..],
+                Some(SideOpt(r.seat.side)),
+                move |s| Msg::SeatSide(slot, s.0),
+            ))
+            .push(pick_list(
+                (0..=MAX_COLOR).collect::<Vec<u8>>(),
+                Some(r.seat.color),
+                move |c| Msg::SeatColor(slot, c),
+            ))
+            .push(pick_list(
+                (0..=MAX_TEAM).map(TeamOpt).collect::<Vec<_>>(),
+                Some(TeamOpt(r.seat.team)),
+                move |t| Msg::SeatTeam(slot, t.0),
+            ));
+    } else if r.seat.kind != SeatKind::Open {
+        line = line.push(text(format!(
+            "{} · colour {} · {}",
+            SideOpt(r.seat.side),
+            r.seat.color,
+            TeamOpt(r.seat.team)
+        )));
+    }
+    if r.can_add_computer {
+        line = line.push(button("Add computer").on_press(Msg::AddComputer(slot)));
+    }
+    if r.can_remove_computer {
+        line = line.push(
+            button("Remove computer")
+                .style(button::secondary)
+                .on_press(Msg::RemoveComputer(slot)),
+        );
+    }
+    if r.can_kick
+        && let Some(pk) = r.seat.pubkey
+    {
+        line = line.push(button("Kick").style(button::danger).on_press(Msg::Kick(pk)));
+    }
+    line.wrap().into()
+}
+
+fn request_row(r: RequestRow) -> Element<'static, Msg> {
+    let mut who = row![text(r.label.clone()).width(Length::Fixed(160.0))]
+        .spacing(GAP / 2.0)
+        .align_y(Alignment::Center);
+    // Its own widget, like trust_badge, so the requester's chosen name can't pass for it.
+    if r.follows_me {
+        who = who.push(
+            container(text("follows you").size(12).style(text::success))
+                .padding([0, 6])
+                .style(container::rounded_box),
+        );
+    }
+    if r.name != r.label {
+        who = who.push(
+            text(format!("(name: {})", r.name))
+                .size(12)
+                .style(text::secondary),
+        );
+    }
+    let declined = match r.declined {
+        0 => None,
+        n if n + 1 >= DECLINES_MAX => Some(format!(
+            "declined {n} times before; declining again refuses them for this room"
+        )),
+        1 => Some("declined once before".to_string()),
+        n => Some(format!("declined {n} times before")),
+    };
+    if let Some(declined) = declined {
+        who = who.push(text(declined).size(12).style(text::warning));
+    }
+    row![
+        who.width(Fill),
+        button("Accept").on_press(Msg::AcceptRequest(r.pubkey)),
+        button("Decline")
+            .style(button::danger)
+            .on_press(Msg::DeclineRequest(r.pubkey)),
+    ]
+    .spacing(GAP)
+    .align_y(Alignment::Center)
+    .wrap()
+    .into()
+}
+
+fn running(lobby: &Lobby) -> Element<'_, Msg> {
+    let state = match lobby.btm() {
+        BtmState::Starting => "Starting btm…",
+        BtmState::Running => "btm is running. The lobby shows how the match ended when btm exits.",
+        BtmState::Idle => "btm has stopped.",
+    };
+    let stop = if lobby.is_host() {
+        "Cancel the match"
+    } else {
+        "Stop btm"
+    };
+    column![
+        text("Match").size(22),
+        text(state),
+        button(stop)
+            .style(button::danger)
+            .on_press_maybe((lobby.btm() != BtmState::Idle).then_some(Msg::StopBtm)),
+    ]
+    .spacing(GAP * 2.0)
+    .into()
+}
+
+fn outcome(lobby: &Lobby) -> Element<'_, Msg> {
+    let mut col = column![text("Match over").size(22)].spacing(GAP * 2.0);
+    if let Some(f) = lobby.outcome() {
+        col = col.push(text(f.text.clone()));
+        if let Some(code) = f.code {
+            col = col.push(text(format!("Exit code {code}")).size(14));
+        }
+        if let Some(l) = &f.lockstep {
+            col = col.push(
+                container(text(l.trim_end().to_string()).size(14))
+                    .padding(GAP)
+                    .style(container::rounded_box),
+            );
+        }
+    }
+    col.push(button("Back to games").on_press(Msg::CloseOutcome))
+        .into()
+}
+
+fn friends(lobby: &Lobby) -> Element<'_, Msg> {
+    let mut col = column![
+        npub_line(lobby),
+        rule::horizontal(1),
+        text("Follow a friend").size(18),
+        row![
+            text_input("npub1…", lobby.friend_input())
+                .on_input(Msg::FriendInput)
+                .on_submit(Msg::Follow),
+            button("Follow").on_press(Msg::Follow),
+        ]
+        .spacing(GAP),
+    ]
+    .spacing(GAP * 2.0);
+    let unfollow = |pk| {
+        button("Unfollow")
+            .style(button::secondary)
+            .on_press(Msg::Unfollow(pk))
+    };
+    let sections = [
+        ("Friends", lobby.friends(), false),
+        ("Following", lobby.following_only(), false),
+        ("Followers", lobby.followers_only(), true),
+    ];
+    for (title, keys, follow_back) in sections {
+        col = col.push(text(title).size(18));
+        if keys.is_empty() {
+            col = col.push(text("Nobody yet."));
+        }
+        for pk in keys {
+            let action = if follow_back {
+                button("Follow back").on_press(Msg::FollowBack(pk))
+            } else {
+                unfollow(pk)
+            };
+            col = col.push(person_row(lobby, pk, action));
+        }
+    }
+    col.into()
+}
+
+fn person_row<'a>(
+    lobby: &Lobby,
+    pk: lobby_core::PublicKey,
+    action: iced::widget::Button<'a, Msg>,
+) -> Element<'a, Msg> {
+    let name = lobby
+        .profile_name(&pk)
+        .map_or_else(|| short_npub(&pk), str::to_string);
+    row![
+        column![text(name), text(lobby_core::identity::npub(&pk)).size(12)].width(Fill),
+        action,
+    ]
+    .spacing(GAP)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn settings(lobby: &Lobby) -> Element<'_, Msg> {
+    let f = lobby.form();
+    let mut relays = column![
+        text("Relays (comma-separated, ws:// or wss://)").size(14),
+        text_input("wss://…", &f.relays).on_input(Msg::FormRelays),
+    ]
+    .spacing(4.0);
+    if std::env::var_os(lobby_core::settings::RELAYS_ENV).is_some() {
+        relays = relays.push(text("BTM_LOBBY_RELAYS is set and replaces this list.").size(13));
+    }
+    for r in lobby.relays() {
+        relays = relays.push(
+            text(format!(
+                "{}: {}",
+                r.url,
+                if r.connected {
+                    "connected"
+                } else {
+                    "not connected"
+                }
+            ))
+            .size(13),
+        );
+    }
+    column![
+        field("Name (at most 12 characters)", &f.name, Msg::FormName),
+        column![
+            text("Path of btm-playtest").size(14),
+            row![
+                text_input("/path/to/btm-playtest", &f.btm).on_input(Msg::FormBtm),
+                button("Check").on_press(Msg::CheckBtm),
+            ]
+            .spacing(GAP),
+            version_line(lobby),
+        ]
+        .spacing(4.0),
+        field("Game directory", &f.game_dir, Msg::FormGameDir),
+        relays,
+        button("Save").on_press(Msg::SaveSettings),
+        text(format!(
+            "Config directory: {}",
+            lobby.config_dir().display()
+        ))
+        .size(13),
+    ]
+    .spacing(GAP * 2.0)
+    .max_width(720)
+    .into()
+}
