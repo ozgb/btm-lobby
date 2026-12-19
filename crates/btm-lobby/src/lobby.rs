@@ -41,6 +41,13 @@ pub enum Page {
     Outcome,
 }
 
+/// How this player knows a key, for the marker next to its games.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trust {
+    Friend,
+    Following,
+}
+
 /// The pages reachable from the tab bar outside a room.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -576,14 +583,10 @@ impl Lobby {
 
     /// Live games: friends' first, then those of keys this player follows, then the rest.
     pub fn games(&self) -> Vec<Listing> {
-        self.board.games(self.now, |pk| {
-            if self.is_friend(pk) {
-                0
-            } else if self.is_following(pk) {
-                1
-            } else {
-                2
-            }
+        self.board.games(self.now, |pk| match self.trust(pk) {
+            Some(Trust::Friend) => 0,
+            Some(Trust::Following) => 1,
+            None => 2,
         })
     }
 
@@ -617,6 +620,24 @@ impl Lobby {
         seat_name
             .or_else(|| self.profiles.get(pk).and_then(|p| p.name.clone()))
             .unwrap_or_else(|| short_npub(pk))
+    }
+
+    /// How this player knows `pk`, if at all.
+    pub fn trust(&self, pk: &PublicKey) -> Option<Trust> {
+        if self.is_friend(pk) {
+            Some(Trust::Friend)
+        } else if self.is_following(pk) {
+            Some(Trust::Following)
+        } else {
+            None
+        }
+    }
+
+    /// Who hosts `listing`: the host key's profile name, else its short npub. The listing's
+    /// own seat names are the host's to choose, so they never stand in for the key.
+    pub fn host_label(&self, listing: &Listing) -> String {
+        self.profile_name(&listing.host)
+            .map_or_else(|| short_npub(&listing.host), str::to_string)
     }
 
     /// A key's profile name, if it has one.

@@ -8,10 +8,11 @@ use std::net::SocketAddrV4;
 use nostr::prelude::PublicKey;
 
 use crate::protocol::{
-    Body, CHAT_MAX, ListingContent, ListingState, MAX_COLOR, MAX_SEATS, MAX_TEAM, MIN_SEATS,
-    Message, RefuseReason, Seat, SeatKind, Side,
+    Body, CHAT_MAX, ListingContent, ListingState, MAP_MAX, MAX_COLOR, MAX_SEATS, MAX_TEAM,
+    MIN_SEATS, Message, RefuseReason, Seat, SeatKind, Side, TITLE_MAX,
 };
 use crate::settings::clean_name;
+use crate::text::clean_text;
 
 /// Chat lines a room keeps.
 pub const CHAT_LOG_MAX: usize = 200;
@@ -184,8 +185,8 @@ impl Room {
         Ok(Self {
             game: setup.game,
             host,
-            title: setup.title,
-            map: setup.map,
+            title: clean_text(&setup.title, TITLE_MAX),
+            map: clean_text(&setup.map, MAP_MAX),
             commander_death: setup.commander_death,
             btm: setup.btm,
             invite: setup.invite,
@@ -277,7 +278,7 @@ impl Room {
 
     pub fn set_title(&mut self, title: &str) -> Result<(), RoomError> {
         self.require_open()?;
-        self.title = title.trim().to_string();
+        self.title = clean_text(title, TITLE_MAX);
         Ok(())
     }
 
@@ -287,7 +288,7 @@ impl Room {
 
     pub fn set_map(&mut self, map: &str) -> Result<Vec<Outgoing>, RoomError> {
         self.require_open()?;
-        self.map = map.to_string();
+        self.map = clean_text(map, MAP_MAX);
         Ok(self.room_to_all())
     }
 
@@ -734,7 +735,7 @@ fn is_punch_addr(addr: &str) -> bool {
 }
 
 fn clean_chat(text: &str) -> Option<String> {
-    let text: String = text.trim().chars().take(CHAT_MAX).collect();
+    let text = clean_text(text, CHAT_MAX);
     (!text.is_empty()).then_some(text)
 }
 

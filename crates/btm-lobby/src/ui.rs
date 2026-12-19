@@ -3,7 +3,7 @@
 use std::fmt;
 
 use btm_lobby::lobby::{
-    BtmState, Connection, GuestPhase, HostForm, Lobby, Msg, Page, SeatRow, Session, Tab,
+    BtmState, Connection, GuestPhase, HostForm, Lobby, Msg, Page, SeatRow, Session, Tab, Trust,
     VersionCheck, short_npub,
 };
 use iced::widget::{
@@ -233,29 +233,32 @@ fn host_form<'a>(lobby: &'a Lobby, form: &'a HostForm) -> Element<'a, Msg> {
 }
 
 fn game_row(lobby: &Lobby, l: Listing) -> Element<'_, Msg> {
-    let host_name = l
-        .content
-        .seats
-        .first()
-        .and_then(|s| s.name.clone())
-        .unwrap_or_else(|| short_npub(&l.host));
+    let host = lobby.host_label(&l);
     let taken = l
         .content
         .seats
         .iter()
         .filter(|s| s.kind != SeatKind::Open)
         .count();
-    let friend = if lobby.is_friend(&l.host) {
-        " · friend"
-    } else if lobby.is_following(&l.host) {
-        " · following"
-    } else {
-        ""
-    };
+    let mut who = row![].spacing(GAP / 2.0).align_y(Alignment::Center);
+    if let Some(t) = lobby.trust(&l.host) {
+        who = who.push(trust_badge(t));
+    }
+    who = who.push(text(host.clone()).size(13));
+    if let Some(seat) = l.content.seats.first().and_then(|s| s.name.clone())
+        && seat != host
+    {
+        who = who.push(
+            text(format!("(in game: {seat})"))
+                .size(12)
+                .style(text::secondary),
+        );
+    }
     let mut info = column![
         text(l.content.title.clone()).size(16),
+        who,
         text(format!(
-            "{host_name}{friend} · {} · {taken}/{} seats{}",
+            "{} · {taken}/{} seats{}",
             l.content.map,
             l.content.seats.len(),
             if l.content.commander_death {
@@ -278,6 +281,18 @@ fn game_row(lobby: &Lobby, l: Listing) -> Element<'_, Msg> {
     container(row![info, join].spacing(GAP).align_y(Alignment::Center))
         .padding(GAP)
         .style(container::bordered_box)
+        .into()
+}
+
+// Its own widget, so no text from a listing can sit inside it or pass for it.
+fn trust_badge(t: Trust) -> Element<'static, Msg> {
+    let label = match t {
+        Trust::Friend => "friend",
+        Trust::Following => "following",
+    };
+    container(text(label).size(12).style(text::success))
+        .padding([0, 6])
+        .style(container::rounded_box)
         .into()
 }
 

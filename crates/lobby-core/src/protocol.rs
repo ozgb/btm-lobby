@@ -12,6 +12,8 @@ use nostr::prelude::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::settings::clean_name;
+use crate::text::clean_text;
 
 /// The `v` of every JSON object this crate writes; other values are ignored.
 pub const VERSION: u64 = 1;
@@ -38,6 +40,10 @@ pub const MAX_COLOR: u8 = 9;
 pub const MAX_TEAM: u8 = 4;
 /// The longest btm version label, in bytes.
 pub const BTM_MAX: usize = 64;
+/// The longest game title, in characters.
+pub const TITLE_MAX: usize = 64;
+/// The longest map name, in characters.
+pub const MAP_MAX: usize = 64;
 
 pub fn listing_kind() -> Kind {
     Kind::from_u16(LISTING_KIND)
@@ -141,10 +147,13 @@ impl Listing {
         let Some(value) = versioned(&event.content)? else {
             return Ok(None);
         };
-        let content: ListingContent =
+        let mut content: ListingContent =
             serde_json::from_value(value).map_err(|e| Error::Protocol(e.to_string()))?;
         check_seats(&content.seats)?;
         check_btm(&content.btm)?;
+        content.title = clean_text(&content.title, TITLE_MAX);
+        content.map = clean_text(&content.map, MAP_MAX);
+        clean_seat_names(&mut content.seats);
         Ok(Some(Listing {
             game: game.to_string(),
             host: event.pubkey,
@@ -246,6 +255,21 @@ pub enum Body {
     Closed,
 }
 
+impl Body {
+    /// Cleans the text a peer wrote, which the lobby shows.
+    fn clean(&mut self) {
+        match self {
+            Body::Join { name, .. } => *name = clean_name(name),
+            Body::Room { seats, map, .. } => {
+                clean_seat_names(seats);
+                *map = clean_text(map, MAP_MAX);
+            }
+            Body::Chat { text, .. } => *text = clean_text(text, CHAT_MAX),
+            _ => {}
+        }
+    }
+}
+
 const TYPES: &[&str] = &[
     "join", "accept", "refuse", "room", "seat", "addr", "leave", "kick", "chat", "launch", "closed",
 ];
@@ -300,11 +324,12 @@ impl Message {
         }
         let wire: MessageIn =
             serde_json::from_value(value).map_err(|e| Error::Protocol(e.to_string()))?;
-        let message = Message {
+        let mut message = Message {
             game: wire.game,
             body: wire.body,
         };
         message.check()?;
+        message.body.clean();
         Ok(Some(message))
     }
 
@@ -425,6 +450,16 @@ fn check_btm(btm: &str) -> Result<()> {
         return Err(Error::Protocol("bad btm version label".into()));
     }
     Ok(())
+}
+
+fn clean_seat_names(seats: &mut [Seat]) {
+    for seat in seats {
+        seat.name = seat
+            .name
+            .as_deref()
+            .map(clean_name)
+            .filter(|n| !n.is_empty());
+    }
 }
 
 fn check_seats(seats: &[Seat]) -> Result<()> {
@@ -911,6 +946,64 @@ mod tests {
             Listing::from_event(&event).is_err(),
             "a listing with only a build digest"
         );
+    }
+
+    #[test]
+    fn listing_text_is_cleaned() {
+        let keys = Keys::generate();
+        let mut c = content();
+        c.title = "Friday\u{202E}1v1\u{200B}".into();
+        c.map = "\u{2066}Lava Run\u{2069}\n".into();
+        c.seats[0].name = Some("Alice\u{200F} · friend, really".into());
+        c.seats[2].name = Some("\u{200B}".into());
+        let event = c.to_event(&keys, G, Timestamp::now()).unwrap();
+        let l = Listing::from_event(&event).unwrap().unwrap();
+        assert_eq!(l.content.title, "Friday1v1");
+        assert_eq!(l.content.map, "Lava Run");
+        assert_eq!(l.content.seats[0].name.as_deref(), Some("Alice · frie"));
+        assert_eq!(l.content.seats[2].name, None);
+    }
+
+    #[test]
+    fn message_text_is_cleaned() {
+        let parse = |body: Body| {
+            Message::from_json(&Message::new(G, body).to_json())
+                .unwrap()
+                .unwrap()
+                .body
+        };
+        assert_eq!(
+            parse(Body::Chat {
+                text: "gl\u{202E} hf\u{7}".into(),
+                from: None
+            }),
+            Body::Chat {
+                text: "gl hf".into(),
+                from: None
+            }
+        );
+        match parse(Body::Join {
+            name: "\u{2067}bob\u{2069}".into(),
+            btm: "b".into(),
+            addr: "203.0.113.5:40000".into(),
+        }) {
+            Body::Join { name, .. } => assert_eq!(name, "bob"),
+            other => panic!("{other:?}"),
+        }
+        let mut seats = content().seats;
+        seats[1].name = Some("x\u{200D}y".into());
+        match parse(Body::Room {
+            seats,
+            map: "Lava\u{00AD} Run".into(),
+            commander_death: false,
+            seq: 1,
+        }) {
+            Body::Room { seats, map, .. } => {
+                assert_eq!(seats[1].name.as_deref(), Some("xy"));
+                assert_eq!(map, "Lava Run");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

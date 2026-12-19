@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::protocol::is_game_id;
+use crate::text::clean_text;
 
 /// Replaces the config directory, so two lobbies can run on one machine.
 pub const CONFIG_DIR_ENV: &str = "BTM_LOBBY_CONFIG_DIR";
@@ -123,14 +124,9 @@ impl Settings {
     }
 }
 
-/// A name trimmed and cut to [`NAME_MAX`] characters.
+/// A name without hidden characters, trimmed and cut to [`NAME_MAX`] characters.
 pub fn clean_name(name: &str) -> String {
-    name.trim()
-        .chars()
-        .take(NAME_MAX)
-        .collect::<String>()
-        .trim_end()
-        .to_string()
+    clean_text(name, NAME_MAX)
 }
 
 /// Checks that `url` is a `ws://` or `wss://` relay URL.
@@ -229,5 +225,6 @@ mod tests {
         assert_eq!(clean_name("ÄÖÜäöüßéèêëç-extra"), "ÄÖÜäöüßéèêëç");
         assert_eq!(clean_name("  bob  "), "bob");
         assert_eq!(clean_name("abcdefghijk lmn"), "abcdefghijk");
+        assert_eq!(clean_name("Bob\u{202E}\u{200B}"), "Bob");
     }
 }

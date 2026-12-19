@@ -26,6 +26,7 @@ use crate::protocol::{
 };
 use crate::room::Outgoing;
 use crate::settings::check_relay_url;
+use crate::text::clean_text;
 
 const CONNECT_WAIT: Duration = Duration::from_secs(5);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
@@ -35,6 +36,8 @@ const CLOCK_SKEW: u64 = 300;
 const AUTH_RETRIES: u32 = 5;
 const AUTH_RETRY_DELAY: Duration = Duration::from_millis(500);
 const FOLLOWERS_MAX: usize = 500;
+/// The longest profile name shown, in characters.
+const PROFILE_NAME_MAX: usize = 32;
 
 /// A kind 0 profile, the parts the lobby shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,11 +212,12 @@ impl LobbyClient {
             .into_iter()
             .filter_map(|(pubkey, event)| {
                 let meta = Metadata::from_json(&event.content).ok()?;
+                let clean =
+                    |n: String| Some(clean_text(&n, PROFILE_NAME_MAX)).filter(|n| !n.is_empty());
                 let name = meta
                     .display_name
-                    .filter(|n| !n.trim().is_empty())
-                    .or(meta.name)
-                    .filter(|n| !n.trim().is_empty());
+                    .and_then(clean)
+                    .or_else(|| meta.name.and_then(clean));
                 Some((
                     pubkey,
                     Profile {

@@ -6,6 +6,7 @@ pub mod identity;
 pub mod protocol;
 pub mod room;
 pub mod settings;
+pub mod text;
 
 pub use client::LobbyClient;
 pub use error::{Error, Result};

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use btm_lobby::lobby::{
     BtmState, Connection, Effect, GuestPhase, HostPhase, JOIN_TRIES, Lobby, Msg, NetInfo, Page,
-    Session, Sub, Tab, VersionCheck,
+    Session, Sub, Tab, Trust, VersionCheck, short_npub,
 };
 use lobby_core::protocol::{Incoming, Listing, ListingState, SeatKind, Side};
 use lobby_core::{Identity, PublicKey, Settings};
@@ -883,6 +883,25 @@ fn friends_following_and_followers() {
     l.update(Msg::Listing(listing(friend, NOW)));
     let hosts: Vec<_> = l.games().iter().map(|g| g.host).collect();
     assert_eq!(hosts, [friend, followed, stranger, follower]);
+
+    assert_eq!(l.trust(&friend), Some(Trust::Friend));
+    assert_eq!(l.trust(&followed), Some(Trust::Following));
+    assert_eq!(l.trust(&stranger), None);
+    assert_eq!(l.trust(&follower), None);
+    let mut posing = listing(stranger, NOW + 6);
+    posing.content.seats = vec![lobby_core::protocol::Seat {
+        slot: 0,
+        kind: SeatKind::Human,
+        name: Some("Buddy".into()),
+        pubkey: Some(stranger),
+        side: Side::Arm,
+        color: 0,
+        team: 0,
+    }];
+    assert_eq!(l.host_label(&posing), short_npub(&stranger));
+    assert_eq!(l.host_label(&listing(friend, NOW)), "Buddy");
+    assert_eq!(l.host_label(&listing(followed, NOW)), short_npub(&followed));
+
     l.update(Msg::Tick(NOW + 121));
     assert!(l.games().is_empty(), "expired listings go");
 }
