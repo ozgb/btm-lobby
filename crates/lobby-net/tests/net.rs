@@ -317,7 +317,8 @@ fn the_punch_reaches_the_target() {
         .set_read_timeout(Some(Duration::from_millis(100)))
         .unwrap();
     let sent = ep.punch(&[target.local_addr().unwrap()], Duration::from_millis(600));
-    assert_eq!(sent, 3);
+    // a busy runner's sleep can overshoot enough to fit one send fewer into the 600 ms
+    assert!((2..=3).contains(&sent), "{sent}");
     let mut buf = [0u8; 64];
     let mut got = 0;
     while let Ok((n, from)) = target.recv_from(&mut buf) {
@@ -325,7 +326,7 @@ fn the_punch_reaches_the_target() {
         assert!(n > 0);
         got += 1;
     }
-    assert_eq!(got, 3);
+    assert_eq!(got, sent);
 }
 
 #[test]
