@@ -12,7 +12,7 @@ use nostr::prelude::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::settings::clean_name;
+use crate::settings::{NAME_MAX, clean_name};
 use crate::text::clean_text;
 
 /// The `v` of every JSON object this crate writes; other values are ignored.
@@ -24,6 +24,14 @@ pub const MESSAGE_KIND: u16 = 7790;
 /// The `t` tag of every listing.
 pub const LISTING_TAG: &str = "btm-lobby";
 pub const LISTING_TTL: Duration = Duration::from_secs(120);
+/// How much later than `created_at` + [`LISTING_TTL`] a listing's expiration may be.
+pub const EXPIRATION_SLACK: Duration = Duration::from_secs(30);
+/// An event dated this far ahead of our clock is dropped.
+pub const CLOCK_SKEW: u64 = 300;
+/// Listings the games board keeps per host, the newest.
+pub const LISTINGS_PER_HOST: usize = 3;
+/// Listings the games board keeps in all, the newest.
+pub const BOARD_MAX: usize = 500;
 pub const LISTING_REPUBLISH: Duration = Duration::from_secs(30);
 /// Expiration of the listing that announces a closed room.
 pub const CLOSED_TTL: Duration = Duration::from_secs(30);
@@ -135,8 +143,9 @@ impl Listing {
             .count()
     }
 
-    /// Parses a listing event. `Ok(None)`: not a btm-lobby listing, or an unknown `v`.
-    pub fn from_event(event: &Event) -> Result<Option<Listing>> {
+    /// Parses a listing event, `now` being the time in Unix seconds. `Ok(None)`: not a
+    /// btm-lobby listing, or an unknown `v`.
+    pub fn from_event(event: &Event, now: u64) -> Result<Option<Listing>> {
         if event.kind != listing_kind() || !event.tags.hashtags().any(|t| t == LISTING_TAG) {
             return Ok(None);
         }
@@ -151,14 +160,27 @@ impl Listing {
             serde_json::from_value(value).map_err(|e| Error::Protocol(e.to_string()))?;
         check_seats(&content.seats)?;
         check_btm(&content.btm)?;
+        check_listing_text(&content)?;
+        let created_at = event.created_at.as_secs();
+        // Without these bounds a listing would stay on every board, and sort first, for as
+        // long as the lobby runs.
+        let Some(expires_at) = event.tags.expiration().map(|t| t.as_secs()) else {
+            return Err(Error::Protocol("listing without an expiration".into()));
+        };
+        if expires_at > created_at + LISTING_TTL.as_secs() + EXPIRATION_SLACK.as_secs() {
+            return Err(Error::Protocol("listing expires too late".into()));
+        }
+        if created_at > now + CLOCK_SKEW {
+            return Err(Error::Protocol("listing from the future".into()));
+        }
         content.title = clean_text(&content.title, TITLE_MAX);
         content.map = clean_text(&content.map, MAP_MAX);
         clean_seat_names(&mut content.seats);
         Ok(Some(Listing {
             game: game.to_string(),
             host: event.pubkey,
-            created_at: event.created_at.as_secs(),
-            expires_at: event.tags.expiration().map(|t| t.as_secs()),
+            created_at,
+            expires_at: Some(expires_at),
             content,
         }))
     }
@@ -452,6 +474,21 @@ fn check_btm(btm: &str) -> Result<()> {
     Ok(())
 }
 
+// Longer text than an honest host writes is spam, so the listing goes rather than a cut copy.
+fn check_listing_text(content: &ListingContent) -> Result<()> {
+    let over = |s: &str, max: usize| s.chars().count() > max;
+    if over(&content.title, TITLE_MAX)
+        || over(&content.map, MAP_MAX)
+        || content
+            .seats
+            .iter()
+            .any(|s| s.name.as_deref().is_some_and(|n| over(n, NAME_MAX)))
+    {
+        return Err(Error::Protocol("listing text too long".into()));
+    }
+    Ok(())
+}
+
 fn clean_seat_names(seats: &mut [Seat]) {
     for seat in seats {
         seat.name = seat
@@ -486,9 +523,11 @@ impl ListingBoard {
         Self::default()
     }
 
-    /// Takes a listing in; returns whether the board changed. A listing with a bad game id is dropped.
+    /// Takes a listing in; returns whether the board changed. A listing with a bad game id or
+    /// no expiration is dropped. Past [`LISTINGS_PER_HOST`] for its host or [`BOARD_MAX`] in
+    /// all, the oldest listings go.
     pub fn apply(&mut self, listing: Listing) -> bool {
-        if !is_game_id(&listing.game) {
+        if !is_game_id(&listing.game) || listing.expires_at.is_none() {
             return false;
         }
         let key = (listing.host, listing.game.clone());
@@ -500,8 +539,30 @@ impl ListingBoard {
         // A closed listing stays until it expires, so an older open copy arriving late
         // from another relay can't bring the game back.
         let changed = self.listings.get(&key) != Some(&listing);
-        self.listings.insert(key, listing);
-        changed
+        self.listings.insert(key.clone(), listing);
+        self.evict(&key.0);
+        changed && self.listings.contains_key(&key)
+    }
+
+    fn evict(&mut self, host: &PublicKey) {
+        while self.listings.values().filter(|l| l.host == *host).count() > LISTINGS_PER_HOST {
+            self.remove_oldest(|l| l.host == *host);
+        }
+        while self.listings.len() > BOARD_MAX {
+            self.remove_oldest(|_| true);
+        }
+    }
+
+    fn remove_oldest(&mut self, of: impl Fn(&Listing) -> bool) {
+        let oldest = self
+            .listings
+            .iter()
+            .filter(|(_, l)| of(l))
+            .min_by_key(|(_, l)| (l.created_at, l.game.clone()))
+            .map(|(k, _)| k.clone());
+        if let Some(k) = oldest {
+            self.listings.remove(&k);
+        }
     }
 
     /// Forgets expired listings; returns whether any went.
@@ -552,6 +613,7 @@ mod tests {
     use super::*;
 
     const G: &str = "0123456789abcdef";
+    const NOW: u64 = 1_800_000_000;
 
     fn seat(slot: u8, kind: SeatKind) -> Seat {
         Seat {
@@ -631,7 +693,7 @@ mod tests {
                 .tag(Tag::hashtag(LISTING_TAG))
                 .finalize(&keys)
                 .unwrap();
-            assert!(Listing::from_event(&event).is_err(), "{bad:?}");
+            assert!(Listing::from_event(&event, NOW).is_err(), "{bad:?}");
             let json = Message::new(bad, Body::Leave).to_json();
             assert!(Message::from_json(&json).is_err(), "{bad:?}");
             assert!(
@@ -680,7 +742,7 @@ mod tests {
         assert!(event.tags.hashtags().any(|t| t == "btm-lobby"));
         assert_eq!(event.tags.expiration(), Some(now + LISTING_TTL));
         assert!(!event.content.contains("addr"));
-        let listing = Listing::from_event(&event).unwrap().unwrap();
+        let listing = Listing::from_event(&event, NOW).unwrap().unwrap();
         assert_eq!(listing.content, c);
         assert_eq!(listing.host, keys.public_key());
         assert_eq!(listing.game, "0123456789abcdef");
@@ -708,7 +770,7 @@ mod tests {
             .tag(Tag::hashtag("other-game"))
             .finalize(&keys)
             .unwrap();
-        assert_eq!(Listing::from_event(&other_tag).unwrap(), None);
+        assert_eq!(Listing::from_event(&other_tag, NOW).unwrap(), None);
 
         let v2 = content().to_json().replacen("\"v\":1", "\"v\":2", 1);
         let event = EventBuilder::new(listing_kind(), v2)
@@ -716,13 +778,13 @@ mod tests {
             .tag(Tag::hashtag(LISTING_TAG))
             .finalize(&keys)
             .unwrap();
-        assert_eq!(Listing::from_event(&event).unwrap(), None);
+        assert_eq!(Listing::from_event(&event, NOW).unwrap(), None);
 
         let no_d = EventBuilder::new(listing_kind(), content().to_json())
             .tag(Tag::hashtag(LISTING_TAG))
             .finalize(&keys)
             .unwrap();
-        assert!(Listing::from_event(&no_d).is_err());
+        assert!(Listing::from_event(&no_d, NOW).is_err());
     }
 
     fn all_bodies() -> Vec<Body> {
@@ -909,7 +971,11 @@ mod tests {
             c.btm = good.into();
             let event = c.to_event(&keys, G, now).unwrap();
             assert_eq!(
-                Listing::from_event(&event).unwrap().unwrap().content.btm,
+                Listing::from_event(&event, NOW)
+                    .unwrap()
+                    .unwrap()
+                    .content
+                    .btm,
                 good
             );
             assert!(Message::from_json(&join(good).to_json()).unwrap().is_some());
@@ -929,7 +995,7 @@ mod tests {
                 .tag(Tag::hashtag(LISTING_TAG))
                 .finalize(&keys)
                 .unwrap();
-            assert!(Listing::from_event(&event).is_err(), "{bad:?}");
+            assert!(Listing::from_event(&event, NOW).is_err(), "{bad:?}");
             assert!(Message::from_json(&join(bad).to_json()).is_err(), "{bad:?}");
             assert!(
                 join(bad).wrap(&keys, &[keys.public_key()], now).is_err(),
@@ -943,9 +1009,64 @@ mod tests {
             .finalize(&keys)
             .unwrap();
         assert!(
-            Listing::from_event(&event).is_err(),
+            Listing::from_event(&event, NOW).is_err(),
             "a listing with only a build digest"
         );
+    }
+
+    fn signed(c: &ListingContent, created_at: u64, expiration: Option<u64>) -> Event {
+        let mut b = EventBuilder::new(listing_kind(), c.to_json())
+            .tag(Tag::identifier(G))
+            .tag(Tag::hashtag(LISTING_TAG))
+            .custom_created_at(Timestamp::from_secs(created_at));
+        if let Some(t) = expiration {
+            b = b.tag(Tag::expiration(Timestamp::from_secs(t)));
+        }
+        b.finalize(&Keys::generate()).unwrap()
+    }
+
+    #[test]
+    fn a_listing_needs_an_expiration_within_its_ttl() {
+        let c = content();
+        let ttl = LISTING_TTL.as_secs() + EXPIRATION_SLACK.as_secs();
+        assert!(Listing::from_event(&signed(&c, NOW, None), NOW).is_err());
+        assert!(Listing::from_event(&signed(&c, NOW, Some(NOW + ttl + 1)), NOW).is_err());
+        assert!(Listing::from_event(&signed(&c, NOW, Some(u64::MAX)), NOW).is_err());
+        let l = Listing::from_event(&signed(&c, NOW, Some(NOW + ttl)), NOW)
+            .unwrap()
+            .unwrap();
+        assert_eq!(l.expires_at, Some(NOW + ttl));
+    }
+
+    #[test]
+    fn a_listing_from_the_future_is_an_error() {
+        let c = content();
+        let at = NOW + CLOCK_SKEW;
+        assert!(Listing::from_event(&signed(&c, at, Some(at + 120)), NOW).is_ok());
+        let at = NOW + CLOCK_SKEW + 1;
+        assert!(Listing::from_event(&signed(&c, at, Some(at + 120)), NOW).is_err());
+    }
+
+    #[test]
+    fn listing_text_over_its_limit_is_an_error() {
+        let keys = Keys::generate();
+        let now = Timestamp::from_secs(NOW);
+        let parse =
+            |c: &ListingContent| Listing::from_event(&c.to_event(&keys, G, now).unwrap(), NOW);
+        let mut c = content();
+        c.title = "é".repeat(TITLE_MAX);
+        c.map = "é".repeat(MAP_MAX);
+        c.seats[0].name = Some("é".repeat(NAME_MAX));
+        assert!(parse(&c).unwrap().is_some());
+        for long in 0..3 {
+            let mut c = c.clone();
+            match long {
+                0 => c.title.push('x'),
+                1 => c.map.push('x'),
+                _ => c.seats[0].name.as_mut().unwrap().push('x'),
+            }
+            assert!(parse(&c).is_err(), "{long}");
+        }
     }
 
     #[test]
@@ -954,13 +1075,13 @@ mod tests {
         let mut c = content();
         c.title = "Friday\u{202E}1v1\u{200B}".into();
         c.map = "\u{2066}Lava Run\u{2069}\n".into();
-        c.seats[0].name = Some("Alice\u{200F} · friend, really".into());
+        c.seats[0].name = Some("Al\u{200F} · friend".into());
         c.seats[2].name = Some("\u{200B}".into());
         let event = c.to_event(&keys, G, Timestamp::now()).unwrap();
-        let l = Listing::from_event(&event).unwrap().unwrap();
+        let l = Listing::from_event(&event, NOW).unwrap().unwrap();
         assert_eq!(l.content.title, "Friday1v1");
         assert_eq!(l.content.map, "Lava Run");
-        assert_eq!(l.content.seats[0].name.as_deref(), Some("Alice · frie"));
+        assert_eq!(l.content.seats[0].name.as_deref(), Some("Al · friend"));
         assert_eq!(l.content.seats[2].name, None);
     }
 
@@ -1021,7 +1142,7 @@ mod tests {
         c.seats[1].team = 5;
         let keys = Keys::generate();
         let event = c.to_event(&keys, G, Timestamp::now()).unwrap();
-        assert!(Listing::from_event(&event).is_err());
+        assert!(Listing::from_event(&event, NOW).is_err());
     }
 
     #[test]
@@ -1117,5 +1238,54 @@ mod tests {
 
         assert!(board.prune(230));
         assert!(board.games(150, none).is_empty());
+    }
+
+    #[test]
+    fn board_keeps_the_newest_few_per_host() {
+        let a = Keys::generate().public_key();
+        let b = Keys::generate().public_key();
+        let mut board = ListingBoard::new();
+        for i in 0..5u64 {
+            let game = format!("{:016x}", 0xa0 + i);
+            assert!(board.apply(listing(a, &game, 100 + i, ListingState::Open)));
+        }
+        assert!(board.apply(listing(b, "00000000000000b0", 50, ListingState::Open)));
+        let mine: Vec<u64> = board
+            .games(150, |_| 0)
+            .into_iter()
+            .filter(|l| l.host == a)
+            .map(|l| l.created_at)
+            .collect();
+        assert_eq!(mine.len(), LISTINGS_PER_HOST);
+        assert_eq!(mine, [104, 103, 102]);
+        assert!(
+            !board.apply(listing(a, "00000000000000c0", 90, ListingState::Open)),
+            "older than all of a's: dropped at once"
+        );
+        assert_eq!(board.games(150, |_| 0).len(), LISTINGS_PER_HOST + 1);
+        let mut no_expiry = listing(b, "00000000000000b1", 60, ListingState::Open);
+        no_expiry.expires_at = None;
+        assert!(!board.apply(no_expiry));
+    }
+
+    #[test]
+    fn board_keeps_the_newest_overall() {
+        let mut board = ListingBoard::new();
+        let hosts: Vec<PublicKey> = (0..BOARD_MAX + 10)
+            .map(|_| Keys::generate().public_key())
+            .collect();
+        for (i, host) in hosts.iter().enumerate() {
+            board.apply(listing(*host, G, 1000 + i as u64, ListingState::Open));
+        }
+        let games = board.games(1000, |_| 0);
+        assert_eq!(games.len(), BOARD_MAX);
+        assert_eq!(games.last().unwrap().created_at, 1010);
+        assert!(!games.iter().any(|l| l.host == hosts[9]));
+        assert!(!board.apply(listing(
+            Keys::generate().public_key(),
+            G,
+            5,
+            ListingState::Open
+        )));
     }
 }

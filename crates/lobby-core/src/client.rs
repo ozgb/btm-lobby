@@ -21,8 +21,8 @@ use nostr_sdk::relay::{ReqExitPolicy, SubscribeAutoCloseOptions};
 use crate::error::{Error, Result};
 use crate::identity::Identity;
 use crate::protocol::{
-    Incoming, LISTING_REPUBLISH, LISTING_TAG, LISTING_TTL, Listing, ListingContent, ListingState,
-    MESSAGE_TTL, Message, WRAP_BACKDATE_MAX, listing_kind,
+    CLOCK_SKEW, Incoming, LISTING_REPUBLISH, LISTING_TAG, LISTING_TTL, Listing, ListingContent,
+    ListingState, MESSAGE_TTL, Message, WRAP_BACKDATE_MAX, listing_kind,
 };
 use crate::room::Outgoing;
 use crate::settings::check_relay_url;
@@ -31,8 +31,6 @@ use crate::text::clean_text;
 const CONNECT_WAIT: Duration = Duration::from_secs(5);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 const SEEN_MAX: usize = 10_000;
-/// A message written this far ahead of our clock is dropped.
-const CLOCK_SKEW: u64 = 300;
 const AUTH_RETRIES: u32 = 5;
 const AUTH_RETRY_DELAY: Duration = Duration::from_millis(500);
 const FOLLOWERS_MAX: usize = 500;
@@ -148,8 +146,9 @@ impl LobbyClient {
             .hashtag(LISTING_TAG)
             .since(since);
         self.updates(filter, |event| {
-            let listing = Listing::from_event(&event).ok()??;
-            (!listing.is_expired(Timestamp::now().as_secs())).then_some(listing)
+            let now = Timestamp::now().as_secs();
+            let listing = Listing::from_event(&event, now).ok()??;
+            (!listing.is_expired(now)).then_some(listing)
         })
     }
 
