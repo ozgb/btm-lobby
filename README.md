@@ -27,7 +27,7 @@ BTM_LOBBY_EXTRA_ARGS="--headless --realtime --frames 900" \
 cargo test -p btm-lobby --test e2e -- --nocapture
 ```
 
-There is no CI, and Windows-only code (`cfg(windows)`) doesn't build on Linux by default. Check it with a Windows target before merging a change that touches it:
+CI (`.github/workflows/ci.yml`) runs rustfmt, clippy and the tests on Linux, macOS and Windows; the relay tests run on Linux only, against `dev/relay.sh`. Windows-only code (`cfg(windows)`) doesn't build on Linux by default; to check it locally:
 
 ```
 rustup target add x86_64-pc-windows-gnu
