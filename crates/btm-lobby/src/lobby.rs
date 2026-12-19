@@ -1242,6 +1242,10 @@ impl Lobby {
         let (Some(room), Some(net), HostPhase::Open) = (h.room.as_mut(), h.net, h.phase) else {
             return Vec::new();
         };
+        let net_out = match run_dir(&config_dir, room.game()) {
+            Ok(dir) => dir,
+            Err(e) => return self.fail(&e.to_string()),
+        };
         let before = room.listing();
         let (plan, out) = match room.start() {
             Ok(x) => x,
@@ -1253,15 +1257,7 @@ impl Lobby {
             .iter()
             .filter_map(|(_, a)| a.parse().ok())
             .collect();
-        let launch = host_launch(
-            &plan,
-            btm,
-            game_dir,
-            net,
-            h.secret.clone(),
-            name,
-            run_dir(&config_dir, &plan.game),
-        );
+        let launch = host_launch(&plan, btm, game_dir, net, h.secret.clone(), name, net_out);
         let token = h.token;
         let mut fx = host_changes(h.room.as_ref(), before, out);
         fx.push(Effect::StartHost {
@@ -1371,6 +1367,14 @@ impl Lobby {
                 let (Some(net), Some(btm), Some(game_dir)) = (g.net, btm, game_dir) else {
                     return Vec::new();
                 };
+                let net_out = match run_dir(&config_dir, g.view.game()) {
+                    Ok(dir) => dir,
+                    Err(e) => {
+                        let fx = self.end_session();
+                        self.notice = Some(e.to_string());
+                        return fx;
+                    }
+                };
                 g.phase = GuestPhase::Launched;
                 let launch = GuestLaunch {
                     btm,
@@ -1378,7 +1382,7 @@ impl Lobby {
                     port: net.port,
                     slot,
                     name,
-                    net_out: run_dir(&config_dir, g.view.game()),
+                    net_out,
                     invite,
                 };
                 let token = g.token;

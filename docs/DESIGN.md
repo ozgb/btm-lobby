@@ -17,8 +17,9 @@ Constants live in `lobby_core::protocol`. All JSON has `"v": 1`; an unknown `v` 
 
 ### 2.1 Game listing: kind 30777 (addressable), signed by the host
 
-- Tags: `["d", <game id: 16 random hex>]`, `["t", "btm-lobby"]`, `["expiration", <now + 120 s>]` (NIP-40).
+- Tags: `["d", <game id: 16 random lowercase hex digits>]`, `["t", "btm-lobby"]`, `["expiration", <now + 120 s>]` (NIP-40).
 - Content: `{"v":1, "title", "map", "commander_death": 0|1, "btm": <the host's btm version label, 3.4>, "seats": [{"slot", "kind": "open"|"human"|"ai", "name"?, "pubkey"? (hex), "side": "ARM"|"CORE", "color": 0-9, "team": 0-4}], "state": "open"|"started"|"closed"}`.
+- The game id names a directory on disk (`runs/<game id>/`), so a listing or message (2.2) whose id is anything else is an error.
 - **No IP address or port, ever.**
 - Republished every 30 s while open, and once on every change. Closing publishes `"state": "closed"` with a short expiration.
 

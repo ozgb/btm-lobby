@@ -805,6 +805,35 @@ fn friends_following_and_followers() {
 }
 
 #[test]
+fn a_listing_whose_game_id_is_not_16_hex_digits_is_dropped() {
+    let (mut l, _) = ready("Me", 'a');
+    let host = Identity::generate().public_key();
+    for game in [
+        "/tmp/evil",
+        "../../../../tmp",
+        "0123456789ABCDEF",
+        "0123456789abcdef",
+    ] {
+        l.update(Msg::Listing(Listing {
+            game: game.into(),
+            host,
+            created_at: NOW,
+            expires_at: Some(NOW + 120),
+            content: lobby_core::protocol::ListingContent {
+                title: "t".into(),
+                map: "m".into(),
+                commander_death: true,
+                btm: "0.1.0 (aaaaaaa)".into(),
+                seats: vec![],
+                state: ListingState::Open,
+            },
+        }));
+    }
+    let games: Vec<_> = l.games().iter().map(|g| g.game.clone()).collect();
+    assert_eq!(games, ["0123456789abcdef"]);
+}
+
+#[test]
 fn saving_settings_checks_btm_again_and_reconnects_when_needed() {
     let (mut l, _) = ready("Me", 'a');
     l.update(Msg::Tab(Tab::Settings));

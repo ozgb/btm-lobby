@@ -36,7 +36,6 @@ pub const MAX_SEATS: usize = 10;
 pub const MAX_COLOR: u8 = 9;
 /// Teams are 1 to `MAX_TEAM`; 0 is no team.
 pub const MAX_TEAM: u8 = 4;
-const GAME_ID_MAX: usize = 64;
 /// The longest btm version label, in bytes.
 pub const BTM_MAX: usize = 64;
 
@@ -406,8 +405,14 @@ fn versioned(json: &str) -> Result<Option<serde_json::Value>> {
     Ok((value.get("v").and_then(|v| v.as_u64()) == Some(VERSION)).then_some(value))
 }
 
+/// Whether `game` is a game id as [`new_game_id`] makes them: 16 lowercase hex digits.
+pub fn is_game_id(game: &str) -> bool {
+    game.len() == 16 && game.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+// The id names a directory on disk (`run_dir`), so anything else could be a path.
 fn check_game_id(game: &str) -> Result<()> {
-    if game.is_empty() || game.len() > GAME_ID_MAX {
+    if !is_game_id(game) {
         return Err(Error::Protocol("bad game id".into()));
     }
     Ok(())
@@ -444,8 +449,11 @@ impl ListingBoard {
         Self::default()
     }
 
-    /// Takes a listing in; returns whether the board changed.
+    /// Takes a listing in; returns whether the board changed. A listing with a bad game id is dropped.
     pub fn apply(&mut self, listing: Listing) -> bool {
+        if !is_game_id(&listing.game) {
+            return false;
+        }
         let key = (listing.host, listing.game.clone());
         if let Some(old) = self.listings.get(&key)
             && old.created_at > listing.created_at
@@ -506,6 +514,8 @@ mod bool01 {
 mod tests {
     use super::*;
 
+    const G: &str = "0123456789abcdef";
+
     fn seat(slot: u8, kind: SeatKind) -> Seat {
         Seat {
             slot,
@@ -560,6 +570,47 @@ mod tests {
     }
 
     #[test]
+    fn only_16_lowercase_hex_digits_are_game_ids() {
+        assert!(is_game_id(&new_game_id()));
+        assert!(is_game_id(G));
+        let keys = Keys::generate();
+        let now = Timestamp::from_secs(1_800_000_000);
+        for bad in [
+            "",
+            "0123456789abcde",
+            "0123456789abcdef0",
+            "0123456789ABCDEF",
+            "0123456789abcdeg",
+            "../../../../tmp/",
+            "/tmp/evil0000000",
+            "..",
+            "/etc",
+            "C:\\Windows\\x0000",
+        ] {
+            assert!(!is_game_id(bad), "{bad:?}");
+            assert!(content().to_event(&keys, bad, now).is_err(), "{bad:?}");
+            let event = EventBuilder::new(listing_kind(), content().to_json())
+                .tag(Tag::identifier(bad))
+                .tag(Tag::hashtag(LISTING_TAG))
+                .finalize(&keys)
+                .unwrap();
+            assert!(Listing::from_event(&event).is_err(), "{bad:?}");
+            let json = Message::new(bad, Body::Leave).to_json();
+            assert!(Message::from_json(&json).is_err(), "{bad:?}");
+            assert!(
+                Message::new(bad, Body::Leave)
+                    .wrap(&keys, &[keys.public_key()], now)
+                    .is_err()
+            );
+            let mut board = ListingBoard::new();
+            let mut l = listing(keys.public_key(), G, 100, ListingState::Open);
+            l.game = bad.into();
+            assert!(!board.apply(l), "{bad:?}");
+            assert!(board.games(150, |_| 0).is_empty());
+        }
+    }
+
+    #[test]
     fn listing_json_matches_the_contract() {
         let c = content();
         let v: serde_json::Value = serde_json::from_str(&c.to_json()).unwrap();
@@ -608,7 +659,7 @@ mod tests {
         let now = Timestamp::from_secs(1_800_000_000);
         let mut c = content();
         c.state = ListingState::Closed;
-        let event = c.to_event(&keys, "g", now).unwrap();
+        let event = c.to_event(&keys, G, now).unwrap();
         assert_eq!(event.tags.expiration(), Some(now + CLOSED_TTL));
     }
 
@@ -616,7 +667,7 @@ mod tests {
     fn foreign_or_future_listings_are_ignored() {
         let keys = Keys::generate();
         let other_tag = EventBuilder::new(listing_kind(), content().to_json())
-            .tag(Tag::identifier("g"))
+            .tag(Tag::identifier(G))
             .tag(Tag::hashtag("other-game"))
             .finalize(&keys)
             .unwrap();
@@ -624,7 +675,7 @@ mod tests {
 
         let v2 = content().to_json().replacen("\"v\":1", "\"v\":2", 1);
         let event = EventBuilder::new(listing_kind(), v2)
-            .tag(Tag::identifier("g"))
+            .tag(Tag::identifier(G))
             .tag(Tag::hashtag(LISTING_TAG))
             .finalize(&keys)
             .unwrap();
@@ -696,10 +747,10 @@ mod tests {
 
     #[test]
     fn message_wire_names() {
-        let json = Message::new("g", Body::Leave).to_json();
-        assert_eq!(json, r#"{"v":1,"game":"g","type":"leave"}"#);
+        let json = Message::new(G, Body::Leave).to_json();
+        assert_eq!(json, r#"{"v":1,"game":"0123456789abcdef","type":"leave"}"#);
         let json = Message::new(
-            "g",
+            G,
             Body::Refuse {
                 reason: RefuseReason::Kicked,
             },
@@ -707,7 +758,7 @@ mod tests {
         .to_json();
         assert!(json.contains(r#""type":"refuse""#) && json.contains(r#""reason":"kicked""#));
         let json = Message::new(
-            "g",
+            G,
             Body::Seat {
                 side: None,
                 color: Some(4),
@@ -715,35 +766,44 @@ mod tests {
             },
         )
         .to_json();
-        assert_eq!(json, r#"{"v":1,"game":"g","type":"seat","color":4}"#);
+        assert_eq!(
+            json,
+            r#"{"v":1,"game":"0123456789abcdef","type":"seat","color":4}"#
+        );
     }
 
     #[test]
     fn unknown_version_or_type_is_ignored() {
         assert_eq!(
-            Message::from_json(r#"{"v":2,"game":"g","type":"leave"}"#).unwrap(),
+            Message::from_json(r#"{"v":2,"game":"0123456789abcdef","type":"leave"}"#).unwrap(),
             None
         );
         assert_eq!(
-            Message::from_json(r#"{"game":"g","type":"leave"}"#).unwrap(),
+            Message::from_json(r#"{"game":"0123456789abcdef","type":"leave"}"#).unwrap(),
             None
         );
         assert_eq!(
-            Message::from_json(r#"{"v":1,"game":"g","type":"dance"}"#).unwrap(),
+            Message::from_json(r#"{"v":1,"game":"0123456789abcdef","type":"dance"}"#).unwrap(),
             None
         );
-        assert_eq!(Message::from_json(r#"{"v":1,"game":"g"}"#).unwrap(), None);
+        assert_eq!(
+            Message::from_json(r#"{"v":1,"game":"0123456789abcdef"}"#).unwrap(),
+            None
+        );
     }
 
     #[test]
     fn unknown_fields_and_reasons_are_tolerated() {
-        let m = Message::from_json(r#"{"v":1,"game":"g","type":"leave","extra":true}"#)
-            .unwrap()
-            .unwrap();
+        let m =
+            Message::from_json(r#"{"v":1,"game":"0123456789abcdef","type":"leave","extra":true}"#)
+                .unwrap()
+                .unwrap();
         assert_eq!(m.body, Body::Leave);
-        let m = Message::from_json(r#"{"v":1,"game":"g","type":"refuse","reason":"bored"}"#)
-            .unwrap()
-            .unwrap();
+        let m = Message::from_json(
+            r#"{"v":1,"game":"0123456789abcdef","type":"refuse","reason":"bored"}"#,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(
             m.body,
             Body::Refuse {
@@ -751,7 +811,7 @@ mod tests {
             }
         );
         let m = Message::from_json(
-            r#"{"v":1,"game":"g","type":"room","seats":[],"map":"m","commander_death":0}"#,
+            r#"{"v":1,"game":"0123456789abcdef","type":"room","seats":[],"map":"m","commander_death":0}"#,
         )
         .unwrap()
         .unwrap();
@@ -763,17 +823,17 @@ mod tests {
         for json in [
             "not json",
             "[1]",
-            r#"{"v":1,"game":"g","type":"accept"}"#,
+            r#"{"v":1,"game":"0123456789abcdef","type":"accept"}"#,
             r#"{"v":1,"type":"leave"}"#,
             r#"{"v":1,"game":"","type":"leave"}"#,
-            r#"{"v":1,"game":"g","type":"accept","slot":10,"invite":"x"}"#,
-            r#"{"v":1,"game":"g","type":"room","seats":[],"map":"m","commander_death":2}"#,
+            r#"{"v":1,"game":"0123456789abcdef","type":"accept","slot":10,"invite":"x"}"#,
+            r#"{"v":1,"game":"0123456789abcdef","type":"room","seats":[],"map":"m","commander_death":2}"#,
         ] {
             assert!(Message::from_json(json).is_err(), "{json}");
         }
         let long = "x".repeat(CHAT_MAX + 1);
         let json = Message::new(
-            "g",
+            G,
             Body::Chat {
                 text: long,
                 from: None,
@@ -783,7 +843,7 @@ mod tests {
         assert!(Message::from_json(&json).is_err());
         let ok = "é".repeat(CHAT_MAX);
         let json = Message::new(
-            "g",
+            G,
             Body::Chat {
                 text: ok,
                 from: None,
@@ -799,7 +859,7 @@ mod tests {
         let now = Timestamp::from_secs(1_800_000_000);
         let join = |btm: &str| {
             Message::new(
-                "g",
+                G,
                 Body::Join {
                     name: "bob".into(),
                     btm: btm.into(),
@@ -810,7 +870,7 @@ mod tests {
         for good in ["", "0.1.3-dev (unknown)", &"x".repeat(BTM_MAX)] {
             let mut c = content();
             c.btm = good.into();
-            let event = c.to_event(&keys, "g", now).unwrap();
+            let event = c.to_event(&keys, G, now).unwrap();
             assert_eq!(
                 Listing::from_event(&event).unwrap().unwrap().content.btm,
                 good
@@ -826,9 +886,9 @@ mod tests {
         ] {
             let mut c = content();
             c.btm = bad.into();
-            assert!(c.to_event(&keys, "g", now).is_err(), "{bad:?}");
+            assert!(c.to_event(&keys, G, now).is_err(), "{bad:?}");
             let event = EventBuilder::new(listing_kind(), c.to_json())
-                .tag(Tag::identifier("g"))
+                .tag(Tag::identifier(G))
                 .tag(Tag::hashtag(LISTING_TAG))
                 .finalize(&keys)
                 .unwrap();
@@ -841,7 +901,7 @@ mod tests {
         }
         let old = content().to_json().replace(r#""btm":"#, r#""build":"#);
         let event = EventBuilder::new(listing_kind(), old)
-            .tag(Tag::identifier("g"))
+            .tag(Tag::identifier(G))
             .tag(Tag::hashtag(LISTING_TAG))
             .finalize(&keys)
             .unwrap();
@@ -861,11 +921,11 @@ mod tests {
             commander_death: false,
             seq: 1,
         };
-        assert!(Message::from_json(&Message::new("g", body).to_json()).is_err());
+        assert!(Message::from_json(&Message::new(G, body).to_json()).is_err());
         let mut c = content();
         c.seats[1].team = 5;
         let keys = Keys::generate();
-        let event = c.to_event(&keys, "g", Timestamp::now()).unwrap();
+        let event = c.to_event(&keys, G, Timestamp::now()).unwrap();
         assert!(Listing::from_event(&event).is_err());
     }
 
@@ -938,20 +998,26 @@ mod tests {
         let b = Keys::generate().public_key();
         let c = Keys::generate().public_key();
         let mut board = ListingBoard::new();
-        assert!(board.apply(listing(a, "g1", 100, ListingState::Open)));
-        assert!(board.apply(listing(b, "g2", 110, ListingState::Open)));
-        assert!(!board.apply(listing(a, "g1", 90, ListingState::Open)));
-        assert!(!board.apply(listing(a, "g1", 100, ListingState::Open)));
+        assert!(board.apply(listing(a, "00000000000000a1", 100, ListingState::Open)));
+        assert!(board.apply(listing(b, "00000000000000a2", 110, ListingState::Open)));
+        assert!(!board.apply(listing(a, "00000000000000a1", 90, ListingState::Open)));
+        assert!(!board.apply(listing(a, "00000000000000a1", 100, ListingState::Open)));
 
-        assert!(board.apply(listing(c, "g3", 105, ListingState::Open)));
+        assert!(board.apply(listing(c, "00000000000000a3", 105, ListingState::Open)));
         let none = |_: &PublicKey| 0;
         let ids = |games: Vec<Listing>| games.into_iter().map(|l| l.game).collect::<Vec<_>>();
-        assert_eq!(ids(board.games(150, none)), ["g2", "g3", "g1"]);
+        assert_eq!(
+            ids(board.games(150, none)),
+            ["00000000000000a2", "00000000000000a3", "00000000000000a1"]
+        );
         let tiers = |pk: &PublicKey| u8::from(*pk != a) + u8::from(*pk == b);
-        assert_eq!(ids(board.games(150, tiers)), ["g1", "g3", "g2"]);
+        assert_eq!(
+            ids(board.games(150, tiers)),
+            ["00000000000000a1", "00000000000000a3", "00000000000000a2"]
+        );
 
-        assert!(board.apply(listing(a, "g1", 120, ListingState::Closed)));
-        assert!(!board.apply(listing(a, "g1", 100, ListingState::Open)));
+        assert!(board.apply(listing(a, "00000000000000a1", 120, ListingState::Closed)));
+        assert!(!board.apply(listing(a, "00000000000000a1", 100, ListingState::Open)));
         assert_eq!(board.games(150, none).len(), 2);
 
         assert!(board.prune(230));

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::protocol::is_game_id;
 
 /// Replaces the config directory, so two lobbies can run on one machine.
 pub const CONFIG_DIR_ENV: &str = "BTM_LOBBY_CONFIG_DIR";
@@ -32,9 +33,13 @@ pub fn config_dir() -> Result<PathBuf> {
     }
 }
 
-/// The `--net-out` directory of one match.
-pub fn run_dir(config_dir: &Path, game: &str) -> PathBuf {
-    config_dir.join(RUNS_DIR).join(game)
+/// The `--net-out` directory of one match; an error unless `game` is a game id.
+pub fn run_dir(config_dir: &Path, game: &str) -> Result<PathBuf> {
+    // an absolute id would replace the base, and `..` would climb out of it
+    if !is_game_id(game) {
+        return Err(Error::Protocol(format!("bad game id {game:?}")));
+    }
+    Ok(config_dir.join(RUNS_DIR).join(game))
 }
 
 /// The contents of `settings.toml`.
@@ -204,6 +209,18 @@ mod tests {
                 ..Settings::default()
             };
             assert!(matches!(empty.effective_relays(), Err(Error::NoRelays)));
+        }
+    }
+
+    #[test]
+    fn run_dirs_take_only_game_ids() {
+        let base = Path::new("/cfg");
+        assert_eq!(
+            run_dir(base, "0123456789abcdef").unwrap(),
+            Path::new("/cfg/runs/0123456789abcdef")
+        );
+        for bad in ["/tmp/evil", "../../x", "..", "", "0123456789ABCDEF"] {
+            assert!(run_dir(base, bad).is_err(), "{bad:?}");
         }
     }
 
