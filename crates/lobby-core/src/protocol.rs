@@ -1,6 +1,6 @@
 //! The Nostr protocol between lobbies (DESIGN section 2): game listings and private messages.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use nostr::nips::nip44;
@@ -453,8 +453,8 @@ impl ListingBoard {
         self.listings.len() != before
     }
 
-    /// Live listings: friends' first, then the rest, newest first within each.
-    pub fn games(&self, now: u64, friends: &HashSet<PublicKey>) -> Vec<Listing> {
+    /// Live listings, by the host's `tier` (lowest first), then newest first.
+    pub fn games(&self, now: u64, tier: impl Fn(&PublicKey) -> u8) -> Vec<Listing> {
         let mut games: Vec<Listing> = self
             .listings
             .values()
@@ -462,9 +462,8 @@ impl ListingBoard {
             .cloned()
             .collect();
         games.sort_by(|a, b| {
-            friends
-                .contains(&b.host)
-                .cmp(&friends.contains(&a.host))
+            tier(&a.host)
+                .cmp(&tier(&b.host))
                 .then(b.created_at.cmp(&a.created_at))
                 .then(a.game.cmp(&b.game))
         });
@@ -861,33 +860,28 @@ mod tests {
     }
 
     #[test]
-    fn board_keeps_newest_and_orders_friends_first() {
+    fn board_keeps_newest_and_orders_by_tier() {
         let a = Keys::generate().public_key();
         let b = Keys::generate().public_key();
+        let c = Keys::generate().public_key();
         let mut board = ListingBoard::new();
         assert!(board.apply(listing(a, "g1", 100, ListingState::Open)));
         assert!(board.apply(listing(b, "g2", 110, ListingState::Open)));
         assert!(!board.apply(listing(a, "g1", 90, ListingState::Open)));
         assert!(!board.apply(listing(a, "g1", 100, ListingState::Open)));
 
-        let none = HashSet::new();
-        let games = board.games(150, &none);
-        assert_eq!(
-            games.iter().map(|l| l.game.as_str()).collect::<Vec<_>>(),
-            ["g2", "g1"]
-        );
-        let friends = HashSet::from([a]);
-        let games = board.games(150, &friends);
-        assert_eq!(
-            games.iter().map(|l| l.game.as_str()).collect::<Vec<_>>(),
-            ["g1", "g2"]
-        );
+        assert!(board.apply(listing(c, "g3", 105, ListingState::Open)));
+        let none = |_: &PublicKey| 0;
+        let ids = |games: Vec<Listing>| games.into_iter().map(|l| l.game).collect::<Vec<_>>();
+        assert_eq!(ids(board.games(150, none)), ["g2", "g3", "g1"]);
+        let tiers = |pk: &PublicKey| u8::from(*pk != a) + u8::from(*pk == b);
+        assert_eq!(ids(board.games(150, tiers)), ["g1", "g3", "g2"]);
 
         assert!(board.apply(listing(a, "g1", 120, ListingState::Closed)));
         assert!(!board.apply(listing(a, "g1", 100, ListingState::Open)));
-        assert_eq!(board.games(150, &none).len(), 1);
+        assert_eq!(board.games(150, none).len(), 2);
 
         assert!(board.prune(230));
-        assert!(board.games(150, &none).is_empty());
+        assert!(board.games(150, none).is_empty());
     }
 }

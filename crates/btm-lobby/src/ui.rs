@@ -259,6 +259,8 @@ fn game_row(lobby: &Lobby, l: Listing) -> Element<'_, Msg> {
         .count();
     let friend = if lobby.is_friend(&l.host) {
         " · friend"
+    } else if lobby.is_following(&l.host) {
+        " · following"
     } else {
         ""
     };
@@ -494,26 +496,50 @@ fn friends(lobby: &Lobby) -> Element<'_, Msg> {
             button("Follow").on_press(Msg::Follow),
         ]
         .spacing(GAP),
-        text("Following").size(18),
     ]
     .spacing(GAP * 2.0);
-    if lobby.follows().is_empty() {
-        col = col.push(text("Nobody yet. Friends' games are listed first."));
-    }
-    for pk in lobby.follows() {
-        let name = lobby.profile_name(pk).unwrap_or("(no name)").to_string();
-        col = col.push(
-            row![
-                column![text(name), text(lobby_core::identity::npub(pk)).size(12)].width(Fill),
-                button("Unfollow")
-                    .style(button::secondary)
-                    .on_press(Msg::Unfollow(*pk)),
-            ]
-            .spacing(GAP)
-            .align_y(Alignment::Center),
-        );
+    let unfollow = |pk| {
+        button("Unfollow")
+            .style(button::secondary)
+            .on_press(Msg::Unfollow(pk))
+    };
+    let sections = [
+        ("Friends", lobby.friends(), false),
+        ("Following", lobby.following_only(), false),
+        ("Followers", lobby.followers_only(), true),
+    ];
+    for (title, keys, follow_back) in sections {
+        col = col.push(text(title).size(18));
+        if keys.is_empty() {
+            col = col.push(text("Nobody yet."));
+        }
+        for pk in keys {
+            let action = if follow_back {
+                button("Follow back").on_press(Msg::FollowBack(pk))
+            } else {
+                unfollow(pk)
+            };
+            col = col.push(person_row(lobby, pk, action));
+        }
     }
     col.into()
+}
+
+fn person_row<'a>(
+    lobby: &Lobby,
+    pk: lobby_core::PublicKey,
+    action: iced::widget::Button<'a, Msg>,
+) -> Element<'a, Msg> {
+    let name = lobby
+        .profile_name(&pk)
+        .map_or_else(|| short_npub(&pk), str::to_string);
+    row![
+        column![text(name), text(lobby_core::identity::npub(&pk)).size(12)].width(Fill),
+        action,
+    ]
+    .spacing(GAP)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 fn settings(lobby: &Lobby) -> Element<'_, Msg> {

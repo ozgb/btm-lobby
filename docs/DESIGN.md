@@ -44,7 +44,7 @@ A message from a pubkey that isn't the host (for guests) or a seated or joining 
 
 ### 2.3 Profiles and friends
 
-Names and pictures: kind 0. Friends: the follow list, kind 3 (NIP-02). The games list shows friends' games first.
+Names and pictures: kind 0. Following: the player's own follow list, kind 3 (NIP-02). Followers: the authors of kind 3 lists that tag the player (a `#p` query, up to 500). Kind 3 is replaceable and a relay can keep a stale copy that still tags the player after an unfollow, so an author counts only while its newest list across all relays still names the player. Friends: keys that are both, followed and following back. The games list shows friends' games first, then those of keys the player follows, then the rest.
 
 ### 2.4 Room and launch
 
@@ -121,7 +121,7 @@ Not part of the contract. `BTM_LOBBY_EXTRA_ARGS` (whitespace-separated) is appen
 
 ## 5. The app (btm-lobby)
 
-iced (0.14). Background work maps onto iced: Nostr streams become `Subscription`s, lobby-net calls and launching btm become `Task`s. Screens: first run (name, btm path, game directory), games (friends' first, then others; host a game), room (seats, map, options, chat, start), match running, outcome, friends, settings. Friends: follow and unfollow by npub; show names from profiles. Pictures are not shown: fetching the URL a profile names would tell any server a stranger picks the player's IP address.
+iced (0.14). Background work maps onto iced: Nostr streams become `Subscription`s, lobby-net calls and launching btm become `Task`s. Screens: first run (name, btm path, game directory), games (friends' first, then others; host a game), room (seats, map, options, chat, start), match running, outcome, friends, settings. Friends: three lists, each key in exactly one: Friends (followed both ways; Unfollow), Following (followed, not following back; Unfollow) and Followers (following the player, not followed; Follow back). Follow by npub; names from profiles, else a short npub. Followers are fetched on connecting and each time the Friends tab opens, not subscribed to: an unfollow publishes a list without the player's `p` tag, which a `#p` subscription never sees. Pictures are not shown: fetching the URL a profile names would tell any server a stranger picks the player's IP address.
 
 - `btm_lobby::lobby`: the state machine. `Lobby::update(Msg) -> Vec<Effect>`, `Lobby::subscriptions() -> Vec<Sub>`; no I/O, no clock (time comes in `Msg::Tick`).
 - `btm_lobby::services`: runs each `Effect` as a future whose result is a `Msg`, and builds each `Sub`'s stream. Blocking lobby-net calls run on blocking threads. Relay writes (messages and the listing) go out in the order the state machine made them.

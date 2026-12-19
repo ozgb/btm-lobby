@@ -1,6 +1,6 @@
 //! The lobby's state machine: messages in, state and effects out. No I/O, no window, no clock.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -78,6 +78,8 @@ pub enum Effect {
     SetProfile(String),
     /// Answered by `Msg::Follows`.
     FetchFollows,
+    /// Answered by `Msg::Followers`.
+    FetchFollowers,
     /// Answered by `Msg::Profiles`.
     FetchProfiles(Vec<PublicKey>),
     /// Answered by `Msg::Followed`.
@@ -171,6 +173,7 @@ pub enum Msg {
 
     FriendInput(String),
     Follow,
+    FollowBack(PublicKey),
     Unfollow(PublicKey),
 
     VersionChecked {
@@ -194,6 +197,7 @@ pub enum Msg {
     BtmStarted(Result<(), String>),
     BtmEnded(Result<Ended, String>),
     Follows(Result<Vec<PublicKey>, String>),
+    Followers(Result<Vec<PublicKey>, String>),
     Profiles(HashMap<PublicKey, Profile>),
     Followed(Result<(), String>),
     Failed(String),
@@ -381,6 +385,7 @@ pub struct Lobby {
     now: u64,
     ticks: u64,
     follows: Vec<PublicKey>,
+    followers: Vec<PublicKey>,
     profiles: HashMap<PublicKey, Profile>,
     friend_input: String,
     host_form: Option<HostForm>,
@@ -416,6 +421,7 @@ impl Lobby {
             now,
             ticks: 0,
             follows: Vec::new(),
+            followers: Vec::new(),
             profiles: HashMap::new(),
             friend_input: String::new(),
             host_form: None,
@@ -473,12 +479,54 @@ impl Lobby {
         &self.relays
     }
 
+    /// Everyone this player follows.
     pub fn follows(&self) -> &[PublicKey] {
         &self.follows
     }
 
-    pub fn is_friend(&self, pk: &PublicKey) -> bool {
+    /// Everyone who follows this player.
+    pub fn followers(&self) -> &[PublicKey] {
+        &self.followers
+    }
+
+    pub fn is_following(&self, pk: &PublicKey) -> bool {
         self.follows.contains(pk)
+    }
+
+    pub fn follows_me(&self, pk: &PublicKey) -> bool {
+        self.followers.contains(pk)
+    }
+
+    /// Followed and following back.
+    pub fn is_friend(&self, pk: &PublicKey) -> bool {
+        self.is_following(pk) && self.follows_me(pk)
+    }
+
+    /// Keys followed both ways.
+    pub fn friends(&self) -> Vec<PublicKey> {
+        self.follows
+            .iter()
+            .filter(|pk| self.follows_me(pk))
+            .copied()
+            .collect()
+    }
+
+    /// Keys this player follows that don't follow back.
+    pub fn following_only(&self) -> Vec<PublicKey> {
+        self.follows
+            .iter()
+            .filter(|pk| !self.follows_me(pk))
+            .copied()
+            .collect()
+    }
+
+    /// Keys following this player that it doesn't follow back.
+    pub fn followers_only(&self) -> Vec<PublicKey> {
+        self.followers
+            .iter()
+            .filter(|pk| !self.is_following(pk))
+            .copied()
+            .collect()
     }
 
     pub fn friend_input(&self) -> &str {
@@ -522,10 +570,17 @@ impl Lobby {
         matches!(&self.version, VersionCheck::Ok(p, _) if Some(p) == self.form.btm_path().as_ref())
     }
 
-    /// Live games: friends' first.
+    /// Live games: friends' first, then those of keys this player follows, then the rest.
     pub fn games(&self) -> Vec<Listing> {
-        let friends: HashSet<PublicKey> = self.follows.iter().copied().collect();
-        self.board.games(self.now, &friends)
+        self.board.games(self.now, |pk| {
+            if self.is_friend(pk) {
+                0
+            } else if self.is_following(pk) {
+                1
+            } else {
+                2
+            }
+        })
     }
 
     /// Whether this player can join `listing` now.
@@ -560,7 +615,7 @@ impl Lobby {
             .unwrap_or_else(|| short_npub(pk))
     }
 
-    /// A followed key's profile name, if it has one.
+    /// A key's profile name, if it has one.
     pub fn profile_name(&self, pk: &PublicKey) -> Option<&str> {
         self.profiles.get(pk).and_then(|p| p.name.as_deref())
     }
@@ -734,7 +789,7 @@ impl Lobby {
             }
             Msg::FinishSetup => return self.finish_setup(),
             Msg::SaveSettings => return self.save_settings(),
-            Msg::Tab(tab) => self.open_tab(tab),
+            Msg::Tab(tab) => return self.open_tab(tab),
             Msg::CopyNpub => return vec![Effect::Copy(self.npub.clone())],
             Msg::DismissNotice => self.notice = None,
 
@@ -838,6 +893,7 @@ impl Lobby {
                 }
                 Err(e) => return self.fail(&e.to_string()),
             },
+            Msg::FollowBack(pk) => return vec![Effect::Follow(pk)],
             Msg::Unfollow(pk) => return vec![Effect::Unfollow(pk)],
 
             Msg::VersionChecked { path, result } => {
@@ -851,6 +907,7 @@ impl Lobby {
                 return vec![
                     Effect::SetProfile(self.settings.name.clone()),
                     Effect::FetchFollows,
+                    Effect::FetchFollowers,
                     Effect::RelayStatus,
                 ];
             }
@@ -872,6 +929,22 @@ impl Lobby {
                 }
             }
             Msg::Follows(Err(e)) => return self.fail(&format!("Could not read your follows: {e}")),
+            Msg::Followers(Ok(mut keys)) => {
+                keys.retain(|pk| *pk != self.me);
+                self.followers = keys;
+                let unknown: Vec<PublicKey> = self
+                    .followers
+                    .iter()
+                    .filter(|pk| !self.profiles.contains_key(pk))
+                    .copied()
+                    .collect();
+                if !unknown.is_empty() {
+                    return vec![Effect::FetchProfiles(unknown)];
+                }
+            }
+            Msg::Followers(Err(e)) => {
+                return self.fail(&format!("Could not read your followers: {e}"));
+            }
             Msg::Profiles(p) => self.profiles.extend(p),
             Msg::Followed(Ok(())) => return vec![Effect::FetchFollows],
             Msg::Followed(Err(e)) => {
@@ -943,9 +1016,9 @@ impl Lobby {
         fx
     }
 
-    fn open_tab(&mut self, tab: Tab) {
+    fn open_tab(&mut self, tab: Tab) -> Vec<Effect> {
         if !matches!(self.page, Page::Games | Page::Friends | Page::Settings) {
-            return;
+            return Vec::new();
         }
         if tab == Tab::Settings && self.page != Page::Settings {
             self.form = SettingsForm::from_settings(&self.settings);
@@ -955,6 +1028,12 @@ impl Lobby {
             Tab::Friends => Page::Friends,
             Tab::Settings => Page::Settings,
         };
+        // A subscription would miss unfollows: the new list no longer carries our p tag.
+        if tab == Tab::Friends && matches!(self.connection, Connection::Online(_)) {
+            vec![Effect::FetchFollowers]
+        } else {
+            Vec::new()
+        }
     }
 
     fn edit_host_form(&mut self, f: impl FnOnce(&mut HostForm)) {

@@ -67,6 +67,7 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
             Effect::Connect(_) => "connect",
             Effect::SetProfile(_) => "profile",
             Effect::FetchFollows => "follows",
+            Effect::FetchFollowers => "followers",
             Effect::FetchProfiles(_) => "profiles",
             Effect::Follow(_) => "follow",
             Effect::Unfollow(_) => "unfollow",
@@ -305,7 +306,7 @@ fn first_run_needs_a_name_a_checked_btm_and_a_game_directory() {
 
     assert_eq!(
         kinds(&l.update(Msg::Connected(Ok(7)))),
-        ["profile", "follows", "relays"]
+        ["profile", "follows", "followers", "relays"]
     );
     assert_eq!(
         l.subscriptions(),
@@ -704,9 +705,9 @@ fn outside_address_changes_reach_the_host() {
 }
 
 #[test]
-fn follows_and_friends_games_first() {
+fn friends_following_and_followers() {
     let (mut l, me) = ready("Me", 'a');
-    assert_eq!(l.update(Msg::Tab(Tab::Friends)).len(), 0);
+    assert_eq!(kinds(&l.update(Msg::Tab(Tab::Friends))), ["followers"]);
     assert_eq!(l.page(), Page::Friends);
     l.update(Msg::FriendInput("npub1nope".into()));
     assert!(l.update(Msg::Follow).is_empty());
@@ -715,6 +716,8 @@ fn follows_and_friends_games_first() {
     assert!(l.update(Msg::Follow).is_empty(), "not oneself");
 
     let friend = Identity::generate().public_key();
+    let followed = Identity::generate().public_key();
+    let follower = Identity::generate().public_key();
     let stranger = Identity::generate().public_key();
     l.update(Msg::FriendInput(format!(
         " {} ",
@@ -724,7 +727,7 @@ fn follows_and_friends_games_first() {
     assert_eq!(l.friend_input(), "");
     assert_eq!(kinds(&l.update(Msg::Followed(Ok(())))), ["follows"]);
     assert_eq!(
-        kinds(&l.update(Msg::Follows(Ok(vec![friend])))),
+        kinds(&l.update(Msg::Follows(Ok(vec![friend, followed])))),
         ["profiles"]
     );
     l.update(Msg::Profiles(HashMap::from([(
@@ -736,7 +739,39 @@ fn follows_and_friends_games_first() {
         },
     )])));
     assert_eq!(l.profile_name(&friend), Some("Buddy"));
+
+    let fx = l.update(Msg::Followers(Ok(vec![me, friend, follower])));
+    assert!(
+        matches!(&fx[..], [Effect::FetchProfiles(keys)] if keys == &[follower]),
+        "only names not known yet: {fx:?}"
+    );
+    assert_eq!(l.followers(), [friend, follower], "never oneself");
+    assert!(l.follows_me(&follower));
+    assert!(!l.follows_me(&followed));
+    assert!(l.is_friend(&friend));
+    assert!(!l.is_friend(&followed) && l.is_following(&followed));
+    assert!(!l.is_friend(&follower) && !l.is_following(&follower));
+    assert_eq!(l.friends(), [friend]);
+    assert_eq!(l.following_only(), [followed]);
+    assert_eq!(l.followers_only(), [follower]);
+
+    assert!(
+        matches!(l.update(Msg::FollowBack(follower))[..], [Effect::Follow(pk)] if pk == follower)
+    );
     assert!(matches!(l.update(Msg::Unfollow(friend))[..], [Effect::Unfollow(pk)] if pk == friend));
+    assert!(
+        l.update(Msg::Followers(Ok(vec![friend]))).is_empty(),
+        "names already known"
+    );
+    assert!(
+        l.followers_only().is_empty(),
+        "unfollows show up on a refetch"
+    );
+
+    l.update(Msg::Tab(Tab::Games));
+    assert_eq!(kinds(&l.update(Msg::Tab(Tab::Friends))), ["followers"]);
+    l.update(Msg::Connected(Err("down".into())));
+    assert!(l.update(Msg::Tab(Tab::Friends)).is_empty(), "offline");
 
     let listing = |host, created_at| Listing {
         game: format!("{created_at:016x}"),
@@ -753,9 +788,11 @@ fn follows_and_friends_games_first() {
         },
     };
     l.update(Msg::Listing(listing(stranger, NOW + 5)));
+    l.update(Msg::Listing(listing(followed, NOW + 3)));
+    l.update(Msg::Listing(listing(follower, NOW + 4)));
     l.update(Msg::Listing(listing(friend, NOW)));
     let hosts: Vec<_> = l.games().iter().map(|g| g.host).collect();
-    assert_eq!(hosts, [friend, stranger]);
+    assert_eq!(hosts, [friend, followed, stranger, follower]);
     l.update(Msg::Tick(NOW + 121));
     assert!(l.games().is_empty(), "expired listings go");
 }

@@ -33,6 +33,7 @@ const SEEN_MAX: usize = 10_000;
 const CLOCK_SKEW: u64 = 300;
 const AUTH_RETRIES: u32 = 5;
 const AUTH_RETRY_DELAY: Duration = Duration::from_millis(500);
+const FOLLOWERS_MAX: usize = 500;
 
 /// A kind 0 profile, the parts the lobby shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,17 +204,7 @@ impl LobbyClient {
         let filter = Filter::new()
             .kind(Kind::Metadata)
             .authors(pubkeys.iter().copied());
-        let events = self.fetch(filter).await?;
-        let mut newest: HashMap<PublicKey, Event> = HashMap::new();
-        for event in events {
-            match newest.get(&event.pubkey) {
-                Some(old) if old.created_at >= event.created_at => {}
-                _ => {
-                    newest.insert(event.pubkey, event);
-                }
-            }
-        }
-        Ok(newest
+        Ok(newest_by_author(self.fetch(filter).await?)
             .into_iter()
             .filter_map(|(pubkey, event)| {
                 let meta = Metadata::from_json(&event.content).ok()?;
@@ -249,6 +240,29 @@ impl LobbyClient {
         Ok(list
             .map(|e| e.tags.public_keys().filter(|pk| seen.insert(*pk)).collect())
             .unwrap_or_default())
+    }
+
+    /// The keys whose newest follow list (kind 3) names this player, sorted.
+    pub async fn followers(&self) -> Result<Vec<PublicKey>> {
+        let me = self.public_key();
+        let tagged = Filter::new()
+            .kind(Kind::ContactList)
+            .pubkey(me)
+            .limit(FOLLOWERS_MAX);
+        let mut events = self.fetch(tagged).await?;
+        let authors: HashSet<PublicKey> = events
+            .iter()
+            .map(|e| e.pubkey)
+            .filter(|pk| *pk != me)
+            .collect();
+        if authors.is_empty() {
+            return Ok(Vec::new());
+        }
+        // A relay can keep a stale list that still names us after an unfollow, so each
+        // author's newest list on any relay decides.
+        let lists = Filter::new().kind(Kind::ContactList).authors(authors);
+        events.extend(self.fetch(lists).await?);
+        Ok(followers_in(me, events))
     }
 
     pub async fn follow(&self, pubkey: PublicKey) -> Result<()> {
@@ -407,6 +421,34 @@ impl LobbyClient {
     }
 }
 
+fn newest_by_author(events: impl IntoIterator<Item = Event>) -> HashMap<PublicKey, Event> {
+    let mut newest: HashMap<PublicKey, Event> = HashMap::new();
+    for event in events {
+        match newest.get(&event.pubkey) {
+            Some(old) if old.created_at >= event.created_at => {}
+            _ => {
+                newest.insert(event.pubkey, event);
+            }
+        }
+    }
+    newest
+}
+
+/// The authors, other than `me`, whose newest kind 3 among `events` names `me`, sorted.
+fn followers_in(me: PublicKey, events: impl IntoIterator<Item = Event>) -> Vec<PublicKey> {
+    let mut followers: Vec<PublicKey> = newest_by_author(
+        events
+            .into_iter()
+            .filter(|e| e.kind == Kind::ContactList && e.pubkey != me),
+    )
+    .into_values()
+    .filter(|e| e.tags.public_keys().any(|pk| pk == me))
+    .map(|e| e.pubkey)
+    .collect();
+    followers.sort();
+    followers
+}
+
 // strfry closes with "ERROR: auth-required: …", which nostr-sdk reads as a final error and
 // drops the subscription instead of resubscribing once it has authenticated.
 async fn resubscribe(
@@ -543,5 +585,42 @@ async fn republish(client: LobbyClient, game: String, content: Arc<Mutex<Listing
         if current.state == ListingState::Open {
             let _ = client.publish_listing(&game, &current).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contacts(author: &Keys, follows: &[PublicKey], at: u64) -> Event {
+        EventBuilder::new(Kind::ContactList, "")
+            .tags(follows.iter().map(|pk| Tag::public_key(*pk)))
+            .custom_created_at(Timestamp::from(at))
+            .finalize(author)
+            .unwrap()
+    }
+
+    #[test]
+    fn only_the_newest_list_of_each_author_counts() {
+        let me = Keys::generate();
+        let mk = me.public_key();
+        let other = Keys::generate().public_key();
+        let stays = Keys::generate();
+        let left = Keys::generate();
+        let events = vec![
+            contacts(&stays, &[other, mk], 100),
+            contacts(&left, &[mk], 100),
+            contacts(&left, &[other], 200),
+            contacts(&stays, &[mk], 50),
+            contacts(&me, &[mk], 100),
+        ];
+        assert_eq!(followers_in(mk, events), vec![stays.public_key()]);
+
+        let a = Keys::generate();
+        let b = Keys::generate();
+        let mut want = vec![a.public_key(), b.public_key()];
+        want.sort();
+        let events = vec![contacts(&b, &[mk], 1), contacts(&a, &[mk], 1)];
+        assert_eq!(followers_in(mk, events), want);
     }
 }

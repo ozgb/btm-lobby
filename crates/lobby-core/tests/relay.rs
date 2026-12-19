@@ -1,6 +1,5 @@
 //! Against a real relay: set BTM_LOBBY_TEST_RELAY=ws://127.0.0.1:7777 (dev/relay.sh start).
 
-use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -129,7 +128,7 @@ async fn listing_published_by_one_is_seen_by_the_other() {
     })
     .await;
     board.apply(closed);
-    assert!(board.games(0, &HashSet::new()).is_empty());
+    assert!(board.games(0, |_| 0).is_empty());
 }
 
 #[tokio::test]
@@ -309,6 +308,24 @@ async fn profiles_and_follows() {
     assert!(relays[0].connected);
 }
 
+#[tokio::test]
+async fn followers_see_follows_and_unfollows() {
+    let Some(relay) = relay() else { return };
+    let a = player(&relay).await;
+    let b = player(&relay).await;
+    let ak = a.identity.public_key();
+    let bk = b.identity.public_key();
+
+    assert!(a.client.followers().await.unwrap().is_empty());
+    b.client.follow(ak).await.unwrap();
+    assert_eq!(a.client.followers().await.unwrap(), vec![bk]);
+    assert!(b.client.followers().await.unwrap().is_empty());
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    b.client.unfollow(ak).await.unwrap();
+    assert!(a.client.followers().await.unwrap().is_empty());
+}
+
 #[allow(dead_code)]
 fn futures_and_streams_are_send_and_static(client: LobbyClient, identity: Identity) {
     fn check<T: Send + 'static>(_: T) {}
@@ -316,6 +333,8 @@ fn futures_and_streams_are_send_and_static(client: LobbyClient, identity: Identi
     let c = client.clone();
     check(async move { LobbyClient::connect(&identity, &[]).await });
     check(async move { c.follows().await });
+    let c = client.clone();
+    check(async move { c.followers().await });
     let c = client.clone();
     check(async move { c.profiles(&[]).await });
     let c = client.clone();

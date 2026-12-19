@@ -176,6 +176,12 @@ impl Services {
                 let c = s.client()?;
                 Some(Msg::Follows(c.follows().await.map_err(|e| e.to_string())))
             }),
+            Effect::FetchFollowers => Box::pin(async move {
+                let c = s.client()?;
+                Some(Msg::Followers(
+                    c.followers().await.map_err(|e| e.to_string()),
+                ))
+            }),
             Effect::FetchProfiles(keys) => Box::pin(async move {
                 let c = s.client()?;
                 Some(match c.profiles(&keys).await {
