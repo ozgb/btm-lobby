@@ -763,31 +763,46 @@ mod tests {
         b.into_inner().unwrap().finish().unwrap()
     }
 
-    #[cfg(not(windows))]
     #[test]
-    fn an_archive_unpacks_to_its_program_and_licences() {
+    fn a_tar_gz_unpacks_to_its_program_and_licences() {
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("a.tar.gz");
+        let program_entry = format!("top/{PROGRAM}");
+        let deep_entry = format!("other/deep/{PROGRAM}");
         fs::write(
             &archive,
             tar_gz(&[
-                ("top/btm-playtest", b"#!/bin/sh\n"),
+                (program_entry.as_str(), b"#!/bin/sh\n"),
                 ("top/LICENSE", b"MIT"),
                 ("top/notes.txt", b"no"),
-                ("other/deep/btm-playtest", b"no"),
+                (deep_entry.as_str(), b"no"),
             ]),
         )
         .unwrap();
         let into = dir.path().join("out");
         fs::create_dir(&into).unwrap();
-        unpack(&archive, &into).unwrap();
+        unpack_tar_gz(File::open(&archive).unwrap(), &into).unwrap();
         let mut names: Vec<String> = fs::read_dir(&into)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         names.sort();
-        assert_eq!(names, ["LICENSE", "btm-playtest"]);
-        assert_eq!(fs::read(into.join("btm-playtest")).unwrap(), b"#!/bin/sh\n");
+        let mut want = vec!["LICENSE".to_string(), PROGRAM.to_string()];
+        want.sort();
+        assert_eq!(names, want);
+        assert_eq!(fs::read(into.join(PROGRAM)).unwrap(), b"#!/bin/sh\n");
+    }
+
+    // On Windows `unpack` reads a zip, which the zip test covers.
+    #[cfg(not(windows))]
+    #[test]
+    fn an_unpacked_program_is_runnable_and_required() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("a.tar.gz");
+        fs::write(&archive, tar_gz(&[("top/btm-playtest", b"#!/bin/sh\n")])).unwrap();
+        let into = dir.path().join("out");
+        fs::create_dir(&into).unwrap();
+        unpack(&archive, &into).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
