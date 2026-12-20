@@ -2013,3 +2013,72 @@ fn a_release_in_use_is_not_removed() {
     w.send(hk, Msg::RemoveBuild(RELEASE.into()));
     assert_eq!(kinds(&w.take(&hk)), ["remove-build"]);
 }
+
+#[test]
+fn a_release_newer_than_the_cached_list_is_looked_up_again() {
+    let (host, hk) = ready("Hostess");
+    let (guest, gk) = bare("Guest");
+    let mut w = World::new(vec![(host, hk), (guest, gk)]);
+    w.send(gk, Msg::OpenHostForm);
+    w.send(gk, releases(&["v0.1.5"]));
+    w.send(gk, Msg::CloseHostForm);
+    w.take(&gk);
+    let game = open_room(&mut w, hk);
+    w.send(gk, Msg::Join { game, host: hk });
+    assert_eq!(
+        kinds(&w.take(&gk)),
+        ["releases"],
+        "the cached list lacks it"
+    );
+    assert!(w.get(&gk).notice().is_none());
+    w.send(gk, releases(&["v0.1.5", RELEASE]));
+    assert_eq!(kinds(&w.take(&gk)), ["download"]);
+}
+
+#[test]
+fn a_local_build_is_checked_again_each_time_the_form_opens() {
+    let (mut l, _) = ready("Hostess");
+    l.update(Msg::OpenHostForm);
+    l.update(Msg::HostBtm(BtmChoice::Local));
+    l.update(Msg::LocalPath(LOCAL.into()));
+    l.update(Msg::CheckBtm);
+    l.update(Msg::VersionChecked {
+        path: LOCAL.into(),
+        result: Ok(version('a')),
+    });
+    assert_eq!(l.local_label().as_deref(), Some("0.1.0 (aaaaaaa)"));
+    l.update(Msg::CloseHostForm);
+    let fx = l.update(Msg::OpenHostForm);
+    assert!(kinds(&fx).contains(&"check"), "it may have been rebuilt");
+    assert_eq!(l.local_label(), None, "not trusted until checked again");
+    l.update(Msg::VersionChecked {
+        path: LOCAL.into(),
+        result: Ok(version('b')),
+    });
+    assert_eq!(l.local_label().as_deref(), Some("0.1.0 (bbbbbbb)"));
+}
+
+#[test]
+fn the_room_opens_on_the_release_that_was_downloaded() {
+    let (mut l, _) = ready("Hostess");
+    l.update(Msg::OpenHostForm);
+    l.update(releases(&["v0.1.5", RELEASE]));
+    l.update(Msg::HostBtm(BtmChoice::Release("v0.1.5".into())));
+    let token = download_token(&l.update(Msg::CreateRoom));
+    assert!(l.host_downloading());
+    assert!(l.update(Msg::HostBtm(BtmChoice::Local)).is_empty());
+    l.update(Msg::HostBtm(BtmChoice::Release(RELEASE.into())));
+    assert_eq!(
+        l.host_form().unwrap().btm,
+        Some(BtmChoice::Release("v0.1.5".into())),
+        "locked while it downloads"
+    );
+    l.update(Msg::Downloaded {
+        token,
+        result: Ok(kept("v0.1.5")),
+    });
+    match l.session() {
+        Session::Host(h) => assert_eq!(h.build.build, Build::Release("v0.1.5".into())),
+        s => panic!("{s:?}"),
+    }
+}

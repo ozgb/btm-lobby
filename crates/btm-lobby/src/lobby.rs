@@ -430,6 +430,9 @@ pub struct Download {
     pub received: u64,
     pub total: u64,
     pub then: AfterDownload,
+    /// GitHub has been asked since this download began, so a release missing from the list
+    /// really is gone.
+    pub fresh: bool,
 }
 
 /// Asks for a local build to join a host that runs one.
@@ -1223,6 +1226,9 @@ impl Lobby {
                 }
             }
             Msg::HostBtm(choice) => {
+                if self.host_downloading() {
+                    return Vec::new();
+                }
                 let local = choice == BtmChoice::Local;
                 self.edit_host_form(|f| f.btm = Some(choice));
                 if local {
@@ -1593,7 +1599,15 @@ impl Lobby {
         };
     }
 
-    /// Fills the local path from the last one used, and checks it unless it is checked already.
+    /// Whether the host form's release is downloading; its build can't change meanwhile.
+    pub fn host_downloading(&self) -> bool {
+        self.download
+            .as_ref()
+            .is_some_and(|d| d.then == AfterDownload::Host)
+    }
+
+    /// Fills the local path from the last one used and checks it again: the build at a path
+    /// may have been rebuilt since the last check.
     fn fill_local_path(&mut self) -> Vec<Effect> {
         if self.local_path.trim().is_empty()
             && let Some(p) = &self.settings.local_btm
@@ -1603,17 +1617,10 @@ impl Lobby {
         let Some(path) = local_path(&self.local_path) else {
             return Vec::new();
         };
-        let checked = match &self.version {
-            VersionCheck::Ok(p, _) | VersionCheck::Checking(p) | VersionCheck::Failed(p, _) => {
-                *p == path
-            }
-            VersionCheck::NotChecked => false,
-        };
-        if checked {
-            Vec::new()
-        } else {
-            vec![self.check_btm(path)]
+        if matches!(&self.version, VersionCheck::Checking(p) if *p == path) {
+            return Vec::new();
         }
+        vec![self.check_btm(path)]
     }
 
     /// Asks GitHub for the releases, unless it is being asked already.
@@ -1644,24 +1651,38 @@ impl Lobby {
         if self.download.is_some() {
             return self.fail("Another btm is downloading.");
         }
+        let cached = matches!(self.releases, ReleaseList::Ready(_));
         self.download = Some(Download {
             id,
             token: None,
             received: 0,
             total: 0,
             then,
+            fresh: !cached,
         });
-        match self.releases {
-            ReleaseList::Ready(_) => self.start_download(),
-            _ => self.fetch_releases(),
+        if cached {
+            self.start_download()
+        } else {
+            self.fetch_releases()
         }
     }
 
     /// Starts the waiting download, now that GitHub's list is in (or failed).
     fn start_download(&mut self) -> Vec<Effect> {
-        let Some(id) = self.download.as_ref().map(|d| d.id.clone()) else {
+        let Some((id, fresh)) = self.download.as_ref().map(|d| (d.id.clone(), d.fresh)) else {
             return Vec::new();
         };
+        let listed = match &self.releases {
+            ReleaseList::Ready(list) => list.iter().any(|r| r.id == id),
+            _ => false,
+        };
+        // a release newer than the cached list
+        if !listed && !fresh && matches!(self.releases, ReleaseList::Ready(_)) {
+            if let Some(d) = self.download.as_mut() {
+                d.fresh = true;
+            }
+            return self.fetch_releases();
+        }
         let found = match &self.releases {
             ReleaseList::Ready(list) => list
                 .iter()
@@ -1709,6 +1730,10 @@ impl Lobby {
         let Some(d) = wanted else {
             return Vec::new();
         };
+        if d.then == AfterDownload::Host {
+            let id = d.id.clone();
+            self.edit_host_form(|f| f.btm = Some(BtmChoice::Release(id)));
+        }
         let mut fx = vec![Effect::ScanBuilds];
         fx.extend(match d.then {
             AfterDownload::Host => self.create_room(),

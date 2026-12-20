@@ -334,17 +334,21 @@ fn btm_chooser<'a>(lobby: &'a Lobby, form: &'a HostForm) -> Element<'a, Msg> {
             .cloned(),
         None => None,
     };
-    let mut col = column![
-        row![
-            text("btm:"),
-            pick_list(options, selected, |o| Msg::HostBtm(match o {
+    let picker: Element<'a, Msg> = match (&form.btm, lobby.host_downloading()) {
+        (Some(BtmChoice::Release(id)), true) => text(format!("{id} (downloading)")).into(),
+        _ => pick_list(options, selected, |o| {
+            Msg::HostBtm(match o {
                 BtmOpt::Release(r) => BtmChoice::Release(r.id),
                 BtmOpt::Local => BtmChoice::Local,
-            }))
-            .placeholder("Choose a build"),
-        ]
-        .spacing(GAP)
-        .align_y(Alignment::Center)
+            })
+        })
+        .placeholder("Choose a build")
+        .into(),
+    };
+    let mut col = column![
+        row![text("btm:"), picker]
+            .spacing(GAP)
+            .align_y(Alignment::Center)
     ]
     .spacing(4.0);
     let status = match lobby.releases() {

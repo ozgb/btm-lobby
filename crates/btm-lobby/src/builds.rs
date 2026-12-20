@@ -6,6 +6,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use lobby_core::protocol::is_release_id;
@@ -40,6 +41,8 @@ pub const PLATFORM: Option<&str> = if cfg!(all(target_os = "linux", target_arch 
 const DOWNLOAD_MAX: u64 = 256 << 20;
 const LISTING_MAX: u64 = 8 << 20;
 const PROGRESS_STEP: u64 = 256 << 10;
+/// Long enough for the largest archive on a slow line; a stalled download fails after it.
+const BODY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const USER_AGENT: &str = concat!("btm-lobby/", env!("CARGO_PKG_VERSION"));
 
 /// A release the lobby can offer.
@@ -250,6 +253,7 @@ fn agent() -> ureq::Agent {
         .user_agent(USER_AGENT)
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_recv_body(Some(BODY_TIMEOUT))
         .build()
         .into()
 }
@@ -335,8 +339,7 @@ pub fn install(
         return Err(format!("btm {} is too large to download", release.id));
     }
     fs::create_dir_all(versions).map_err(|e| format!("{}: {e}", versions.display()))?;
-    let archive = versions.join(format!(".{}.download", release.id));
-    let unpacked = versions.join(format!(".{}.unpack", release.id));
+    let (archive, unpacked) = scratch_paths(versions, &release.id);
     let result = (|| {
         download(asset, &archive, &mut progress)?;
         let _ = fs::remove_dir_all(&unpacked);
@@ -357,6 +360,18 @@ pub fn install(
     let _ = fs::remove_file(&archive);
     let _ = fs::remove_dir_all(&unpacked);
     result
+}
+
+/// Where one install attempt downloads and unpacks. A cancelled attempt runs on until its next
+/// progress report, so a new attempt at the same release must not share its files.
+fn scratch_paths(versions: &Path, id: &str) -> (PathBuf, PathBuf) {
+    static ATTEMPT: AtomicU64 = AtomicU64::new(0);
+    let n = ATTEMPT.fetch_add(1, Ordering::Relaxed);
+    let tag = format!(".{id}.{}-{n}", std::process::id());
+    (
+        versions.join(format!("{tag}.download")),
+        versions.join(format!("{tag}.unpack")),
+    )
 }
 
 fn download(
@@ -672,6 +687,20 @@ mod tests {
         }
         assert!(list.windows(2).all(|w| w[0].published >= w[1].published));
         assert!(list.iter().any(|r| r.id == OLDEST_RELEASE));
+    }
+
+    #[test]
+    fn every_install_attempt_has_its_own_scratch_files() {
+        let dir = Path::new("/data/versions");
+        let (a1, u1) = scratch_paths(dir, "v0.1.5");
+        let (a2, u2) = scratch_paths(dir, "v0.1.5");
+        assert_ne!(a1, a2);
+        assert_ne!(u1, u2);
+        for p in [&a1, &u1] {
+            let name = p.file_name().unwrap().to_str().unwrap();
+            assert!(name.starts_with(".v0.1.5."), "{name}");
+            assert!(!is_offered_id(name), "never taken for a kept release");
+        }
     }
 
     #[test]
