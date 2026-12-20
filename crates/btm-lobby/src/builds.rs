@@ -167,12 +167,16 @@ fn sha256_hex(digest: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-fn archive_ext() -> &'static str {
-    if cfg!(windows) { ".zip" } else { ".tar.gz" }
+fn archive_ext(platform: &str) -> &'static str {
+    if platform.starts_with("windows") {
+        ".zip"
+    } else {
+        ".tar.gz"
+    }
 }
 
 fn pick_asset(assets: &[GhAsset], platform: &str) -> Option<Asset> {
-    let end = format!("-{platform}{}", archive_ext());
+    let end = format!("-{platform}{}", archive_ext(platform));
     assets
         .iter()
         .find(|a| a.name.ends_with(&end))
@@ -621,6 +625,11 @@ mod tests {
         let a = got[4].asset.as_ref().unwrap();
         assert_eq!(a.name, "btm-playtest-0.1.4-f37c4f5-linux-x86_64.tar.gz");
         assert_eq!(a.sha256, sha256_hex(DIGEST).unwrap());
+        let win = parse_releases(&sample(), Some("windows-x86_64")).unwrap();
+        assert_eq!(
+            win[4].asset.as_ref().unwrap().name,
+            "btm-playtest-0.1.4-f37c4f5-windows-x86_64.zip"
+        );
         let mac = parse_releases(&sample(), Some("macos-universal")).unwrap();
         assert!(
             mac[0]
