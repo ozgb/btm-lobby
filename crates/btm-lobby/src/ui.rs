@@ -345,10 +345,21 @@ fn btm_chooser<'a>(lobby: &'a Lobby, form: &'a HostForm) -> Element<'a, Msg> {
         .placeholder("Choose a build")
         .into(),
     };
+    let fetching = matches!(lobby.releases(), ReleaseList::Fetching);
     let mut col = column![
-        row![text("btm:"), picker]
-            .spacing(GAP)
-            .align_y(Alignment::Center)
+        row![
+            text("btm:"),
+            picker,
+            button("Refresh")
+                .style(button::secondary)
+                .on_press_maybe((!fetching).then_some(Msg::RefreshReleases)),
+            checkbox(lobby.settings().show_prereleases)
+                .label("Show prereleases")
+                .on_toggle(Msg::ShowPrereleases),
+        ]
+        .spacing(GAP)
+        .align_y(Alignment::Center)
+        .wrap()
     ]
     .spacing(4.0);
     let status = match lobby.releases() {
@@ -1105,15 +1116,7 @@ fn settings(lobby: &Lobby) -> Element<'_, Msg> {
             .size(13),
         );
     }
-    let mut builds = column![
-        text("btm releases you have").size(14),
-        checkbox(lobby.settings().show_prereleases)
-            .label(
-                "Show prereleases when hosting (nightly builds, release candidates, test builds)"
-            )
-            .on_toggle(Msg::ShowPrereleases),
-    ]
-    .spacing(4.0);
+    let mut builds = column![text("btm releases you have").size(14)].spacing(4.0);
     if lobby.installed().is_empty() {
         builds = builds.push(
             text("None yet: hosting or joining downloads the release a game needs.").size(13),

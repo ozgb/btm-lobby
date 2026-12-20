@@ -1688,6 +1688,7 @@ fn the_host_form_offers_kept_releases_first_and_downloads_before_the_room_opens(
     assert!(l.can_host(), "no build is needed before the form");
     assert_eq!(kinds(&l.update(Msg::OpenHostForm)), ["releases"]);
     assert!(matches!(l.releases(), ReleaseList::Fetching));
+    assert!(l.update(Msg::RefreshReleases).is_empty(), "already asking");
     assert_eq!(l.host_form().unwrap().btm, None);
     l.update(Msg::Builds(vec![kept(RELEASE)]));
     assert_eq!(
@@ -1707,6 +1708,8 @@ fn the_host_form_offers_kept_releases_first_and_downloads_before_the_room_opens(
         [("v0.1.5".into(), false), (RELEASE.into(), true)],
         "newest published first, and no prerelease unless asked for"
     );
+    assert_eq!(kinds(&l.update(Msg::RefreshReleases)), ["releases"]);
+    l.update(releases(&["v0.1.5", RELEASE, "20261220-607dc22"]));
     assert_eq!(kinds(&l.update(Msg::ShowPrereleases(true))), ["save"]);
     assert_eq!(
         options(&l),

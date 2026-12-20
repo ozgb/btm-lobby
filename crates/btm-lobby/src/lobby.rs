@@ -190,6 +190,8 @@ pub enum Msg {
     FinishSetup,
     SaveSettings,
     ShowPrereleases(bool),
+    /// Asks GitHub for btm's releases again.
+    RefreshReleases,
     RemoveBuild(String),
     /// The path of a local build, in the host form or the join prompt.
     LocalPath(String),
@@ -1180,6 +1182,7 @@ impl Lobby {
                 return vec![Effect::SaveSettings(self.settings.clone())];
             }
             Msg::RemoveBuild(id) => return self.remove_build(id),
+            Msg::RefreshReleases => return self.fetch_releases(),
             Msg::LocalPath(v) => self.local_path = v,
             Msg::CheckBtm => {
                 return match local_path(&self.local_path) {
