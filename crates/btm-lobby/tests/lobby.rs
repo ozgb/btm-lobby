@@ -5,17 +5,25 @@ use std::net::SocketAddrV4;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use btm_lobby::builds::{Asset, Installed, Release};
 use btm_lobby::lobby::{
-    BtmState, Connection, Effect, GuestPhase, HostPhase, JOIN_TRIES, JoinRule, Lobby, MapList, Msg,
-    NetInfo, Page, Session, Sub, Tab, Trust, VersionCheck, WAIT_MAX, short_npub,
+    BtmChoice, BtmState, Connection, Effect, GuestPhase, HostPhase, JOIN_TRIES, JoinRule, Lobby,
+    MapList, Msg, NetInfo, Page, ReleaseList, RoomBuild, Session, Sub, Tab, Trust, WAIT_MAX,
+    short_npub,
 };
 use btm_lobby::maps::MapInfo;
-use lobby_core::protocol::{Incoming, Listing, ListingState, SeatKind, Side};
+use lobby_core::protocol::{
+    Body, Build, Incoming, Listing, ListingContent, ListingState, Message, SeatKind, Side,
+};
 use lobby_core::room::DECLINES_MAX;
+use lobby_core::settings::BtmConfig;
 use lobby_core::{Identity, PublicKey, Settings};
 use lobby_net::{BtmVersion, Ended, Outcome, Outside, Role};
 
-const BTM: &str = "/opt/btm/btm-playtest";
+/// The program of [`RELEASE`], as [`kept`] has it.
+const BTM: &str = "/data/versions/v0.1.4/btm-playtest";
+const RELEASE: &str = "v0.1.4";
+const LOCAL: &str = "/home/me/btm/target/release/btm-playtest";
 const NOW: u64 = 1_800_000_000;
 
 /// A btm whose commit is `commit` seven times.
@@ -30,9 +38,10 @@ fn version(commit: char) -> BtmVersion {
 fn settings(name: &str) -> Settings {
     Settings {
         name: name.into(),
-        btm: Some(BTM.into()),
         game_dir: Some("/games/ta".into()),
         relays: vec!["ws://127.0.0.1:7777".into()],
+        release: Some(RELEASE.into()),
+        ..Settings::default()
     }
 }
 
@@ -62,16 +71,28 @@ fn internet(addr: &str) -> NetInfo {
     }
 }
 
-/// A lobby that has checked its btm and is online.
-fn ready(name: &str, commit: char) -> (Lobby, PublicKey) {
+fn kept(id: &str) -> Installed {
+    Installed {
+        id: id.into(),
+        program: PathBuf::from(format!("/data/versions/{id}/btm-playtest")),
+        published: None,
+    }
+}
+
+/// A lobby that is online with no release kept.
+fn bare(name: &str) -> (Lobby, PublicKey) {
     let pk = Identity::generate().public_key();
     let (mut l, fx) = Lobby::new(PathBuf::from("/cfg").join(name), settings(name), pk, NOW);
-    assert!(matches!(fx[0], Effect::CheckBtm(ref p) if p == &PathBuf::from(BTM)));
-    l.update(Msg::VersionChecked {
-        path: BTM.into(),
-        result: Ok(version(commit)),
-    });
+    assert_eq!(kinds(&fx), ["builds", "connect", "maps"]);
+    l.update(Msg::Builds(Vec::new()));
     l.update(Msg::Connected(Ok(1)));
+    (l, pk)
+}
+
+/// A lobby that is online and keeps release [`RELEASE`].
+fn ready(name: &str) -> (Lobby, PublicKey) {
+    let (mut l, pk) = bare(name);
+    l.update(Msg::Builds(vec![kept(RELEASE)]));
     assert_eq!(l.page(), Page::Games);
     (l, pk)
 }
@@ -80,7 +101,12 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
     fx.iter()
         .map(|e| match e {
             Effect::SaveSettings(_) => "save",
+            Effect::ReadBtmConfig => "btm-config",
             Effect::CheckBtm(_) => "check",
+            Effect::FetchReleases => "releases",
+            Effect::ScanBuilds => "builds",
+            Effect::Download { .. } => "download",
+            Effect::RemoveBuild(_) => "remove-build",
             Effect::Connect(_) => "connect",
             Effect::SetProfile(_) => "profile",
             Effect::FetchFollows => "follows",
@@ -227,10 +253,11 @@ fn seated() -> (World, PublicKey, PublicKey) {
 }
 
 fn seated_on(host_net: NetInfo, guest_net: NetInfo) -> (World, PublicKey, PublicKey) {
-    let (host, hk) = ready("Hostess", 'a');
-    let (guest, gk) = ready("Guest", 'a');
+    let (host, hk) = ready("Hostess");
+    let (guest, gk) = ready("Guest");
     let mut w = World::new(vec![(host, hk), (guest, gk)]);
     w.send(hk, Msg::OpenHostForm);
+    w.take(&hk);
     w.send(hk, Msg::HostSeats(3));
     w.send(hk, Msg::CreateRoom);
     let fx = w.take(&hk);
@@ -298,35 +325,31 @@ fn seated_on(host_net: NetInfo, guest_net: NetInfo) -> (World, PublicKey, Public
 }
 
 #[test]
-fn first_run_needs_a_name_a_checked_btm_and_a_game_directory() {
+fn first_run_needs_a_name_and_a_game_directory_and_reads_btms_defaults() {
     let pk = Identity::generate().public_key();
     let (mut l, fx) = Lobby::new("/cfg".into(), Settings::default(), pk, NOW);
-    assert!(fx.is_empty());
+    assert_eq!(kinds(&fx), ["builds", "btm-config"]);
     assert_eq!(l.page(), Page::Setup);
     assert!(l.npub().starts_with("npub1"));
     assert_eq!(kinds(&l.update(Msg::CopyNpub)), ["copy"]);
 
     l.update(Msg::FormName("  A very long name  ".into()));
-    l.update(Msg::FormBtm(BTM.into()));
+    l.update(Msg::BtmDefaults(BtmConfig {
+        name: Some("Ann".into()),
+        game_dir: Some("/from/btm".into()),
+    }));
+    assert_eq!(
+        l.form().name,
+        "  A very long name  ",
+        "what the player typed stays"
+    );
+    assert_eq!(l.form().game_dir, "/from/btm");
+    l.update(Msg::FormGameDir(String::new()));
     assert!(l.update(Msg::FinishSetup).is_empty());
     assert_eq!(l.page(), Page::Setup);
     assert!(l.notice().is_some());
 
     l.update(Msg::FormGameDir("/games/ta".into()));
-    assert!(l.update(Msg::FinishSetup).is_empty(), "btm not checked yet");
-    assert_eq!(kinds(&l.update(Msg::CheckBtm)), ["check"]);
-    assert!(matches!(l.version(), VersionCheck::Checking(_)));
-    l.update(Msg::VersionChecked {
-        path: BTM.into(),
-        result: Err("cannot start".into()),
-    });
-    assert!(!l.form_btm_ok());
-    l.update(Msg::VersionChecked {
-        path: BTM.into(),
-        result: Ok(version('a')),
-    });
-    assert!(l.form_btm_ok());
-
     let fx = l.update(Msg::FinishSetup);
     assert_eq!(kinds(&fx), ["save", "connect", "maps"]);
     match &fx[0] {
@@ -348,7 +371,6 @@ fn first_run_needs_a_name_a_checked_btm_and_a_game_directory() {
         l.subscriptions(),
         [Sub::Tick, Sub::Listings(7), Sub::Messages(7)]
     );
-    assert_eq!(l.btm_label().as_deref(), Some("0.1.0 (aaaaaaa)"));
 }
 
 fn punch_list(host_net: NetInfo, guest_net: NetInfo) -> Vec<std::net::SocketAddr> {
@@ -387,10 +409,11 @@ fn on_the_internet_the_host_punches_only_to_public_addresses() {
 
 #[test]
 fn a_guest_without_a_usable_address_does_not_ask() {
-    let (host, hk) = ready("Hostess", 'a');
-    let (guest, gk) = ready("Guest", 'a');
+    let (host, hk) = ready("Hostess");
+    let (guest, gk) = ready("Guest");
     let mut w = World::new(vec![(host, hk), (guest, gk)]);
     w.send(hk, Msg::OpenHostForm);
+    w.take(&hk);
     w.send(hk, Msg::CreateRoom);
     let token = token_of(&w.take(&hk));
     w.send(
@@ -450,7 +473,7 @@ fn invite_of(w: &World, pk: &PublicKey) -> Option<String> {
 #[test]
 fn a_kick_gives_the_guests_left_a_new_invite() {
     let (mut w, hk, gk) = seated();
-    let (other, ok) = ready("Other", 'a');
+    let (other, ok) = ready("Other");
     w.add(other, ok);
     let listing = w.get(&gk).games()[0].clone();
     w.send(ok, Msg::Listing(listing.clone()));
@@ -534,11 +557,11 @@ fn a_seated_guest_gets_the_invite_for_the_hosts_new_address() {
 }
 
 #[test]
-fn a_complete_install_checks_btm_and_connects_at_once() {
+fn a_complete_install_lists_its_builds_and_connects_at_once() {
     let pk = Identity::generate().public_key();
     let (l, fx) = Lobby::new("/cfg".into(), settings("x"), pk, NOW);
     assert_eq!(l.page(), Page::Games);
-    assert_eq!(kinds(&fx), ["check", "connect", "maps"]);
+    assert_eq!(kinds(&fx), ["builds", "connect", "maps"]);
     assert!(matches!(&fx[2], Effect::LoadMaps(d) if d == &PathBuf::from("/games/ta")));
 }
 
@@ -566,7 +589,7 @@ fn maps_loaded(names: &[&str]) -> Msg {
 
 #[test]
 fn the_map_picker_sets_the_host_forms_map() {
-    let (mut l, _) = ready("Hostess", 'a');
+    let (mut l, _) = ready("Hostess");
     l.update(Msg::MapsLoaded {
         dir: "/games/other".into(),
         result: Ok(Arc::new(vec![map("Elsewhere")])),
@@ -628,7 +651,7 @@ fn the_map_picker_changes_the_rooms_map() {
 
 #[test]
 fn a_new_game_directory_reads_its_maps() {
-    let (mut l, _) = ready("x", 'a');
+    let (mut l, _) = ready("x");
     l.update(maps_loaded(&["Lava Run"]));
     l.update(Msg::Tab(Tab::Settings));
     l.update(Msg::FormName("y".into()));
@@ -645,7 +668,7 @@ fn a_new_game_directory_reads_its_maps() {
 
 #[test]
 fn a_map_the_room_cant_carry_is_not_used() {
-    let (mut l, _) = ready("Hostess", 'a');
+    let (mut l, _) = ready("Hostess");
     let long = "L".repeat(lobby_core::protocol::MAP_MAX + 1);
     l.update(maps_loaded(&[&long, "Lava Run"]));
     l.update(Msg::OpenHostForm);
@@ -664,7 +687,7 @@ fn a_map_the_room_cant_carry_is_not_used() {
 
 #[test]
 fn failed_maps_can_be_read_again() {
-    let (mut l, _) = ready("x", 'a');
+    let (mut l, _) = ready("x");
     l.update(Msg::MapsLoaded {
         dir: "/games/ta".into(),
         result: Err("not mounted".into()),
@@ -745,6 +768,7 @@ fn host_and_guest_chat_change_seats_and_launch_in_order() {
         e => panic!("{e:?}"),
     };
     assert_eq!(punch, ["127.0.0.1:50000".parse().unwrap()]);
+    assert_eq!(launch.btm, PathBuf::from(BTM), "the room's release");
     assert_eq!(launch.port, 40000);
     assert_eq!(launch.advertise.to_string(), "127.0.0.1");
     assert_eq!(launch.seats.len(), 2, "open seats are dropped");
@@ -771,6 +795,7 @@ fn host_and_guest_chat_change_seats_and_launch_in_order() {
         [Effect::StartGuest { launch, .. }] => launch.clone(),
         other => panic!("{other:?}"),
     };
+    assert_eq!(guest_launch.btm, PathBuf::from(BTM));
     assert_eq!(guest_launch.slot, 1);
     assert_eq!(guest_launch.port, 50000);
     assert!(guest_launch.invite.starts_with("BTM-"));
@@ -911,48 +936,35 @@ fn a_kicked_guest_is_sent_back_and_refused_after() {
 }
 
 #[test]
-fn btm_versions_that_differ_are_warned_about_on_both_sides() {
-    let (host, hk) = ready("Hostess", 'a');
-    let (guest, gk) = ready("Guest", 'b');
-    let mut w = World::new(vec![(host, hk), (guest, gk)]);
-    w.send(hk, Msg::OpenHostForm);
-    w.send(hk, Msg::CreateRoom);
-    let token = token_of(&w.take(&hk));
+fn a_guest_on_another_build_is_warned_about_not_refused() {
+    let (host, hk) = ready("Hostess");
+    let mut w = World::new(vec![(host, hk)]);
+    let game = open_room(&mut w, hk);
+    let gk = Identity::generate().public_key();
     w.send(
         hk,
-        Msg::Discovered {
-            token,
-            result: Ok(net(40000)),
-        },
+        Msg::Incoming(Incoming {
+            sender: gk,
+            created_at: NOW,
+            message: Message {
+                game,
+                body: Body::Join {
+                    name: "Old".into(),
+                    btm: "0.1.0 (bbbbbbb)".into(),
+                },
+            },
+        }),
     );
-    let game = w.get(&gk).games()[0].game.clone();
-    w.send(gk, Msg::Join { game, host: hk });
-    let token = token_of(&w.take(&gk));
-    w.send(
-        gk,
-        Msg::Discovered {
-            token,
-            result: Ok(net(50000)),
-        },
-    );
-    assert_eq!(
-        w.get(&gk).btm_warnings(),
-        ["The host has btm 0.1.0 (aaaaaaa), not 0.1.0 (bbbbbbb): the match may not start."]
-    );
-    assert!(
-        matches!(w.get(&gk).session(), Session::Guest(_)),
-        "a warning, not a refusal"
-    );
-    w.send(hk, Msg::AcceptRequest(gk));
+    assert!(w.get(&hk).seats().iter().any(|s| s.pubkey == Some(gk)));
     assert_eq!(
         w.get(&hk).btm_warnings(),
-        ["Guest has btm 0.1.0 (bbbbbbb), not 0.1.0 (aaaaaaa): the match may not start."]
+        ["Old has btm 0.1.0 (bbbbbbb), not v0.1.4: the match may not start."]
     );
 }
 
 #[test]
 fn a_late_discovery_after_leaving_closes_its_endpoint() {
-    let (mut host, _) = ready("Hostess", 'a');
+    let (mut host, _) = ready("Hostess");
     host.update(Msg::OpenHostForm);
     let token = token_of(&host.update(Msg::CreateRoom));
     assert_eq!(
@@ -973,7 +985,7 @@ fn a_late_discovery_after_leaving_closes_its_endpoint() {
 
 #[test]
 fn a_failed_discovery_goes_back_with_a_notice() {
-    let (mut host, _) = ready("Hostess", 'a');
+    let (mut host, _) = ready("Hostess");
     host.update(Msg::OpenHostForm);
     let token = token_of(&host.update(Msg::CreateRoom));
     let fx = host.update(Msg::Discovered {
@@ -987,10 +999,11 @@ fn a_failed_discovery_goes_back_with_a_notice() {
 
 #[test]
 fn a_silent_host_gets_the_join_again_then_is_given_up() {
-    let (host, hk) = ready("Hostess", 'a');
-    let (mut guest, _) = ready("Guest", 'a');
+    let (host, hk) = ready("Hostess");
+    let (mut guest, _) = ready("Guest");
     let mut w = World::new(vec![(host, hk)]);
     w.send(hk, Msg::OpenHostForm);
+    w.take(&hk);
     let token = token_of(&{
         w.send(hk, Msg::CreateRoom);
         w.take(&hk)
@@ -1077,7 +1090,7 @@ fn outside_address_changes_reach_the_host() {
 
 #[test]
 fn friends_following_and_followers() {
-    let (mut l, me) = ready("Me", 'a');
+    let (mut l, me) = ready("Me");
     assert_eq!(kinds(&l.update(Msg::Tab(Tab::Friends))), ["followers"]);
     assert_eq!(l.page(), Page::Friends);
     l.update(Msg::FriendInput("npub1nope".into()));
@@ -1190,7 +1203,7 @@ fn friends_following_and_followers() {
 
 #[test]
 fn a_listing_whose_game_id_is_not_16_hex_digits_is_dropped() {
-    let (mut l, _) = ready("Me", 'a');
+    let (mut l, _) = ready("Me");
     let host = Identity::generate().public_key();
     for game in [
         "/tmp/evil",
@@ -1219,8 +1232,8 @@ fn a_listing_whose_game_id_is_not_16_hex_digits_is_dropped() {
 }
 
 #[test]
-fn saving_settings_checks_btm_again_and_reconnects_when_needed() {
-    let (mut l, _) = ready("Me", 'a');
+fn saving_settings_reconnects_when_needed() {
+    let (mut l, _) = ready("Me");
     l.update(Msg::Tab(Tab::Settings));
     assert_eq!(l.form().relays, "ws://127.0.0.1:7777");
     l.update(Msg::FormRelays("http://nope".into()));
@@ -1228,15 +1241,13 @@ fn saving_settings_checks_btm_again_and_reconnects_when_needed() {
     l.update(Msg::FormRelays(
         "ws://127.0.0.1:7777, wss://relay.example".into(),
     ));
-    l.update(Msg::FormBtm("/elsewhere/btm-playtest".into()));
     l.update(Msg::FormName("Renamed".into()));
     let fx = l.update(Msg::SaveSettings);
-    assert_eq!(kinds(&fx), ["save", "check", "connect"]);
+    assert_eq!(kinds(&fx), ["save", "connect"]);
     assert_eq!(
         l.settings().relays,
         ["ws://127.0.0.1:7777", "wss://relay.example"]
     );
-    assert_eq!(l.btm_label(), None, "the new btm isn't checked yet");
 
     l.update(Msg::FormName("Again".into()));
     assert_eq!(kinds(&l.update(Msg::SaveSettings)), ["save"]);
@@ -1252,8 +1263,8 @@ fn ask_under(
     host_follows: bool,
     follows_host: bool,
 ) -> (World, PublicKey, PublicKey) {
-    let (host, hk) = ready("Hostess", 'a');
-    let (guest, gk) = ready("Guest", 'a');
+    let (host, hk) = ready("Hostess");
+    let (guest, gk) = ready("Guest");
     let mut w = World::new(vec![(host, hk), (guest, gk)]);
     if host_follows {
         w.send(hk, Msg::Follows(Ok(vec![gk])));
@@ -1262,6 +1273,7 @@ fn ask_under(
         w.send(hk, Msg::Followers(Ok(vec![gk])));
     }
     w.send(hk, Msg::OpenHostForm);
+    w.take(&hk);
     assert_eq!(
         w.get(&hk).join_rule(),
         Some(JoinRule::Friends),
@@ -1345,7 +1357,7 @@ fn the_host_changes_the_rule_in_the_room() {
         "a request already made still waits for the host"
     );
     w.send(gk, Msg::Leave);
-    let (other, ok) = ready("Other", 'a');
+    let (other, ok) = ready("Other");
     w.add(other, ok);
     let listing = w.get(&gk).games()[0].clone();
     w.send(ok, Msg::Listing(listing.clone()));
@@ -1493,7 +1505,7 @@ fn a_declined_guest_may_ask_again_until_the_last_decline() {
 
 #[test]
 fn the_start_waits_for_the_guests_address() {
-    let (mut host, hk) = ready("Hostess", 'a');
+    let (mut host, hk) = ready("Hostess");
     host.update(Msg::OpenHostForm);
     let token = token_of(&host.update(Msg::CreateRoom));
     let fx = host.update(Msg::Discovered {
@@ -1617,4 +1629,387 @@ fn a_guest_does_not_start_btm_with_an_invite_it_cannot_read() {
     w.send(gk, from_host(lobby_core::protocol::Body::Launch));
     assert!(!kinds(&w.take(&gk)).contains(&"start-guest"));
     assert!(w.get(&gk).notice().unwrap().contains("can't be read"));
+}
+
+/// Opens a room that lets everyone in on the host's default build; returns its game id.
+fn open_room(w: &mut World, hk: PublicKey) -> String {
+    w.send(hk, Msg::OpenHostForm);
+    w.take(&hk);
+    w.send(hk, Msg::HostJoinRule(JoinRule::Everyone));
+    w.send(hk, Msg::CreateRoom);
+    let token = token_of(&w.take(&hk));
+    w.send(
+        hk,
+        Msg::Discovered {
+            token,
+            result: Ok(net(40000)),
+        },
+    );
+    w.take(&hk);
+    w.listing.clone().expect("a listing").0
+}
+
+fn release(id: &str) -> Release {
+    let published = match id {
+        "v0.1.4" => "2026-12-19T12:28:19Z",
+        "20261220-607dc22" => "2026-12-20T09:28:02Z",
+        "v0.1.5" => "2026-12-21T10:00:00Z",
+        _ => "2026-12-22T10:00:00Z",
+    };
+    Release {
+        id: id.into(),
+        prerelease: btm_lobby::builds::is_prerelease_id(id),
+        published: published.into(),
+        asset: Some(Asset {
+            name: format!("{id}-linux-x86_64.tar.gz"),
+            url: format!("https://example.invalid/{id}"),
+            size: 1000,
+            sha256: [0; 32],
+        }),
+    }
+}
+
+fn releases(ids: &[&str]) -> Msg {
+    Msg::Releases(Ok(Arc::new(ids.iter().map(|id| release(id)).collect())))
+}
+
+fn download_token(fx: &[Effect]) -> u64 {
+    fx.iter()
+        .find_map(|e| match e {
+            Effect::Download { token, .. } => Some(*token),
+            _ => None,
+        })
+        .expect("a Download")
+}
+
+#[test]
+fn the_host_form_offers_kept_releases_first_and_downloads_before_the_room_opens() {
+    let (mut l, _) = bare("Hostess");
+    assert!(l.can_host(), "no build is needed before the form");
+    assert_eq!(kinds(&l.update(Msg::OpenHostForm)), ["releases"]);
+    assert!(matches!(l.releases(), ReleaseList::Fetching));
+    assert_eq!(l.host_form().unwrap().btm, None);
+    l.update(Msg::Builds(vec![kept(RELEASE)]));
+    assert_eq!(
+        l.host_form().unwrap().btm,
+        Some(BtmChoice::Release(RELEASE.into())),
+        "the release last hosted with"
+    );
+    l.update(releases(&["v0.1.5", RELEASE, "20261220-607dc22"]));
+    let options = |l: &Lobby| -> Vec<(String, bool)> {
+        l.release_options()
+            .into_iter()
+            .map(|o| (o.id, o.installed))
+            .collect()
+    };
+    assert_eq!(
+        options(&l),
+        [("v0.1.5".into(), false), (RELEASE.into(), true)],
+        "newest published first, and no prerelease unless asked for"
+    );
+    assert_eq!(kinds(&l.update(Msg::ShowPrereleases(true))), ["save"]);
+    assert_eq!(
+        options(&l),
+        [
+            ("v0.1.5".into(), false),
+            ("20261220-607dc22".into(), false),
+            (RELEASE.into(), true)
+        ]
+    );
+    l.update(Msg::HostBtm(BtmChoice::Release("20261220-607dc22".into())));
+    l.update(Msg::ShowPrereleases(false));
+    assert_eq!(
+        l.host_form().unwrap().btm,
+        Some(BtmChoice::Release(RELEASE.into())),
+        "a prerelease no longer offered isn't kept as the choice"
+    );
+
+    l.update(Msg::HostBtm(BtmChoice::Release("v0.1.5".into())));
+    let fx = l.update(Msg::CreateRoom);
+    assert_eq!(kinds(&fx), ["download"]);
+    let token = download_token(&fx);
+    assert!(l.subscriptions().contains(&Sub::Download(token)));
+    assert!(!l.can_host());
+    assert!(matches!(l.session(), Session::None));
+    l.update(Msg::DownloadProgress {
+        token,
+        received: 500,
+        total: 1000,
+    });
+    assert_eq!(l.download().unwrap().received, 500);
+
+    let fx = l.update(Msg::Downloaded {
+        token,
+        result: Ok(kept("v0.1.5")),
+    });
+    assert_eq!(kinds(&fx), ["builds", "save", "open"]);
+    assert!(matches!(&fx[1], Effect::SaveSettings(s) if s.release.as_deref() == Some("v0.1.5")));
+    assert!(!l.subscriptions().contains(&Sub::Download(token)));
+    match l.session() {
+        Session::Host(h) => assert_eq!(
+            h.build,
+            RoomBuild {
+                build: Build::Release("v0.1.5".into()),
+                program: kept("v0.1.5").program,
+            }
+        ),
+        s => panic!("{s:?}"),
+    }
+}
+
+#[test]
+fn a_cancelled_or_failed_download_opens_nothing() {
+    let (mut l, _) = bare("Hostess");
+    l.update(Msg::OpenHostForm);
+    l.update(releases(&["v0.1.5"]));
+    assert_eq!(
+        l.host_form().unwrap().btm,
+        Some(BtmChoice::Release("v0.1.5".into())),
+        "the newest, as the last one isn't offered"
+    );
+    let token = download_token(&l.update(Msg::CreateRoom));
+    l.update(Msg::CancelDownload);
+    assert!(l.download().is_none());
+    assert!(!l.subscriptions().contains(&Sub::Download(token)));
+    assert!(
+        l.update(Msg::Downloaded {
+            token,
+            result: Ok(kept("v0.1.5")),
+        })
+        .is_empty()
+    );
+    assert!(matches!(l.session(), Session::None));
+    assert_eq!(l.installed(), [kept("v0.1.5")], "what was kept anyway");
+
+    l.update(Msg::RemoveBuild("v0.1.5".into()));
+    l.update(Msg::Builds(Vec::new()));
+    l.update(Msg::HostBtm(BtmChoice::Release("v0.1.5".into())));
+    let token = download_token(&l.update(Msg::CreateRoom));
+    let fx = l.update(Msg::Downloaded {
+        token,
+        result: Err("bad digest".into()),
+    });
+    assert!(fx.is_empty());
+    assert_eq!(
+        l.notice(),
+        Some("Could not download btm v0.1.5: bad digest")
+    );
+    assert!(l.host_form().is_some());
+    assert!(matches!(l.session(), Session::None));
+}
+
+#[test]
+fn a_guest_downloads_the_hosts_release_then_joins() {
+    let (host, hk) = ready("Hostess");
+    let (guest, gk) = bare("Guest");
+    let mut w = World::new(vec![(host, hk), (guest, gk)]);
+    open_room(&mut w, hk);
+    let listing = w.get(&gk).games()[0].clone();
+    assert_eq!(listing.content.btm, RELEASE);
+    assert_eq!(
+        w.get(&gk).listing_build(&listing),
+        Some((Build::Release(RELEASE.into()), false))
+    );
+    assert!(w.get(&gk).can_join(&listing));
+
+    w.send(
+        gk,
+        Msg::Join {
+            game: listing.game.clone(),
+            host: hk,
+        },
+    );
+    assert_eq!(kinds(&w.take(&gk)), ["releases"]);
+    assert!(matches!(w.get(&gk).session(), Session::None));
+    w.send(gk, releases(&["v0.1.5", RELEASE]));
+    let token = download_token(&w.take(&gk));
+    w.send(
+        gk,
+        Msg::Downloaded {
+            token,
+            result: Ok(kept(RELEASE)),
+        },
+    );
+    let fx = w.take(&gk);
+    assert_eq!(kinds(&fx), ["builds", "open"]);
+    w.send(
+        gk,
+        Msg::Discovered {
+            token: token_of(&fx),
+            result: Ok(net(50000)),
+        },
+    );
+    match w.get(&gk).session() {
+        Session::Guest(g) => {
+            assert_eq!(g.phase, GuestPhase::Seated);
+            assert_eq!(g.build.program, kept(RELEASE).program);
+        }
+        s => panic!("{s:?}"),
+    }
+    assert!(w.get(&hk).btm_warnings().is_empty());
+    assert!(w.get(&gk).btm_warnings().is_empty());
+}
+
+#[test]
+fn a_release_gone_from_github_is_not_joined() {
+    let (host, hk) = ready("Hostess");
+    let (guest, gk) = bare("Guest");
+    let mut w = World::new(vec![(host, hk), (guest, gk)]);
+    let game = open_room(&mut w, hk);
+    w.send(gk, Msg::Join { game, host: hk });
+    w.send(gk, releases(&["v0.1.5"]));
+    assert_eq!(
+        w.get(&gk).notice(),
+        Some("btm v0.1.4 is not on the releases page any more.")
+    );
+    assert!(w.get(&gk).download().is_none());
+    assert!(matches!(w.get(&gk).session(), Session::None));
+}
+
+#[test]
+fn a_host_on_a_local_build_takes_guests_on_the_same_one() {
+    let (host, hk) = ready("Hostess");
+    let (guest, gk) = ready("Guest");
+    let mut w = World::new(vec![(host, hk), (guest, gk)]);
+    w.send(hk, Msg::OpenHostForm);
+    w.take(&hk);
+    w.send(hk, Msg::HostJoinRule(JoinRule::Everyone));
+    w.send(hk, Msg::HostBtm(BtmChoice::Local));
+    w.send(hk, Msg::LocalPath(LOCAL.into()));
+    w.send(hk, Msg::CreateRoom);
+    assert_eq!(w.get(&hk).notice(), Some("Check the local build first."));
+    assert!(matches!(w.get(&hk).session(), Session::None));
+    w.send(hk, Msg::CheckBtm);
+    assert_eq!(kinds(&w.take(&hk)), ["check"]);
+    w.send(
+        hk,
+        Msg::VersionChecked {
+            path: LOCAL.into(),
+            result: Ok(version('a')),
+        },
+    );
+    w.send(hk, Msg::CreateRoom);
+    let fx = w.take(&hk);
+    assert_eq!(kinds(&fx), ["save", "open"]);
+    assert!(matches!(&fx[0], Effect::SaveSettings(s) if s.local_btm == Some(PathBuf::from(LOCAL))));
+    w.send(
+        hk,
+        Msg::Discovered {
+            token: token_of(&fx),
+            result: Ok(net(40000)),
+        },
+    );
+    let listing = w.get(&gk).games()[0].clone();
+    assert_eq!(listing.content.btm, "local 0.1.0 (aaaaaaa)");
+
+    w.send(
+        gk,
+        Msg::Join {
+            game: listing.game.clone(),
+            host: hk,
+        },
+    );
+    assert!(w.take(&gk).is_empty(), "no local path to check yet");
+    assert_eq!(w.get(&gk).join_prompt().unwrap().label, "0.1.0 (aaaaaaa)");
+    let check = |w: &mut World, commit: char| {
+        w.send(gk, Msg::CheckBtm);
+        w.send(
+            gk,
+            Msg::VersionChecked {
+                path: "/guest/btm-playtest".into(),
+                result: Ok(version(commit)),
+            },
+        );
+    };
+    w.send(gk, Msg::LocalPath("/guest/btm-playtest".into()));
+    check(&mut w, 'b');
+    w.send(gk, Msg::JoinLocal);
+    assert!(w.get(&gk).notice().unwrap().contains("must be the same"));
+    assert!(matches!(w.get(&gk).session(), Session::None));
+    w.take(&gk);
+
+    check(&mut w, 'a');
+    w.send(gk, Msg::JoinLocal);
+    let fx = w.take(&gk);
+    assert_eq!(kinds(&fx), ["check", "save", "open"]);
+    assert_eq!(
+        w.get(&gk).settings().local_btm,
+        Some(PathBuf::from("/guest/btm-playtest"))
+    );
+    assert!(w.get(&gk).join_prompt().is_none());
+    match w.get(&gk).session() {
+        Session::Guest(g) => assert_eq!(
+            g.build,
+            RoomBuild {
+                build: Build::Local("0.1.0 (aaaaaaa)".into()),
+                program: "/guest/btm-playtest".into(),
+            }
+        ),
+        s => panic!("{s:?}"),
+    }
+}
+
+#[test]
+fn a_listing_whose_build_cannot_be_read_cannot_be_joined() {
+    let (mut l, _) = ready("Me");
+    let host = Identity::generate().public_key();
+    let listing = Listing {
+        game: "0123456789abcdef".into(),
+        host,
+        created_at: NOW,
+        expires_at: Some(NOW + 120),
+        content: ListingContent {
+            title: "old".into(),
+            map: "Painted Desert".into(),
+            commander_death: true,
+            ask: false,
+            btm: "0.1.3 (a7e3c43)".into(),
+            seats: vec![
+                lobby_core::protocol::Seat {
+                    slot: 0,
+                    kind: SeatKind::Human,
+                    name: Some("Host".into()),
+                    pubkey: Some(host),
+                    side: Side::Arm,
+                    color: 0,
+                    team: 0,
+                },
+                lobby_core::protocol::Seat {
+                    slot: 1,
+                    kind: SeatKind::Open,
+                    name: None,
+                    pubkey: None,
+                    side: Side::Core,
+                    color: 1,
+                    team: 0,
+                },
+            ],
+            state: ListingState::Open,
+        },
+    };
+    l.update(Msg::Listing(listing.clone()));
+    assert_eq!(l.listing_build(&listing), None);
+    assert!(!l.can_join(&listing));
+    assert!(
+        l.update(Msg::Join {
+            game: listing.game,
+            host,
+        })
+        .is_empty()
+    );
+    assert!(matches!(l.session(), Session::None));
+}
+
+#[test]
+fn a_release_in_use_is_not_removed() {
+    let (host, hk) = ready("Hostess");
+    let mut w = World::new(vec![(host, hk)]);
+    open_room(&mut w, hk);
+    w.send(hk, Msg::RemoveBuild(RELEASE.into()));
+    assert!(w.take(&hk).is_empty());
+    assert_eq!(w.get(&hk).notice(), Some("That btm is in use."));
+    w.send(hk, Msg::Leave);
+    w.take(&hk);
+    w.send(hk, Msg::RemoveBuild(RELEASE.into()));
+    assert_eq!(kinds(&w.take(&hk)), ["remove-build"]);
 }

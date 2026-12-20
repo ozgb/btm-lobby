@@ -3,8 +3,9 @@
 use std::fmt;
 
 use btm_lobby::lobby::{
-    BtmState, Connection, GuestPhase, HostForm, JoinRule, Lobby, MapList, MapPicker, Msg, Page,
-    RequestRow, SeatRow, Session, Tab, Trust, VersionCheck, short_npub,
+    AfterDownload, BtmChoice, BtmState, Connection, GuestPhase, HostForm, JoinPrompt, JoinRule,
+    Lobby, MapList, MapPicker, Msg, Page, ReleaseList, ReleaseOption, RequestRow, SeatRow, Session,
+    Tab, Trust, VersionCheck, short_npub,
 };
 use btm_lobby::maps::MapInfo;
 use iced::widget::{
@@ -12,7 +13,7 @@ use iced::widget::{
     text_input,
 };
 use iced::{Alignment, ContentFit, Element, Fill, Length};
-use lobby_core::protocol::{Listing, MAP_MAX, MAX_COLOR, MAX_TEAM, SeatKind, Side};
+use lobby_core::protocol::{Build, Listing, MAP_MAX, MAX_COLOR, MAX_TEAM, SeatKind, Side};
 use lobby_core::room::DECLINES_MAX;
 
 const GAP: f32 = 8.0;
@@ -60,6 +61,33 @@ impl fmt::Display for RuleOpt {
             JoinRule::Everyone => "Everyone",
             JoinRule::Nobody => "Nobody",
         })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BtmOpt {
+    Release(ReleaseOption),
+    Local,
+}
+
+impl fmt::Display for BtmOpt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BtmOpt::Release(r) => {
+                if btm_lobby::builds::is_nightly_id(&r.id) {
+                    write!(f, "Nightly {}", r.id)?;
+                } else if r.prerelease {
+                    write!(f, "{} (prerelease)", r.id)?;
+                } else {
+                    f.write_str(&r.id)?;
+                }
+                if !r.installed {
+                    f.write_str(" (download)")?;
+                }
+                Ok(())
+            }
+            BtmOpt::Local => f.write_str("Local build…"),
+        }
     }
 }
 
@@ -170,6 +198,11 @@ fn field<'a>(label: &'a str, value: &'a str, on: fn(String) -> Msg) -> Element<'
 fn version_line(lobby: &Lobby) -> Element<'_, Msg> {
     let t = match lobby.version() {
         VersionCheck::NotChecked => "Not checked yet.".to_string(),
+        VersionCheck::Checking(p) | VersionCheck::Ok(p, _) | VersionCheck::Failed(p, _)
+            if p.display().to_string() != lobby.local_path().trim() =>
+        {
+            "Not checked yet.".to_string()
+        }
         VersionCheck::Checking(_) => "Checking…".to_string(),
         VersionCheck::Ok(p, v) => format!("{}: btm-playtest {}", p.display(), v.label()),
         VersionCheck::Failed(p, e) => format!("{}: {e}", p.display()),
@@ -193,23 +226,11 @@ fn npub_line(lobby: &Lobby) -> Element<'_, Msg> {
 
 fn setup(lobby: &Lobby) -> Element<'_, Msg> {
     let f = lobby.form();
-    let ready = lobby.form_btm_ok() && !f.name.trim().is_empty() && !f.game_dir.trim().is_empty();
+    let ready = !f.name.trim().is_empty() && !f.game_dir.trim().is_empty();
     column![
         text("Welcome to btm-lobby").size(24),
-        text("Pick a name and tell the lobby where btm is. Your Nostr key was made for you."),
+        text("Pick a name and tell the lobby where the game is. Your Nostr key was made for you; btm is chosen for each game."),
         field("Name (at most 12 characters)", &f.name, Msg::FormName),
-        column![
-            text("Path of btm-playtest").size(14),
-            row![
-                text_input("/path/to/btm-playtest", &f.btm)
-                    .on_input(Msg::FormBtm)
-                    .on_submit(Msg::CheckBtm),
-                button("Check").on_press(Msg::CheckBtm),
-            ]
-            .spacing(GAP),
-            version_line(lobby),
-        ]
-        .spacing(4.0),
         field(
             "Game directory (Total Annihilation 3.1c)",
             &f.game_dir,
@@ -225,19 +246,17 @@ fn setup(lobby: &Lobby) -> Element<'_, Msg> {
 
 fn games(lobby: &Lobby) -> Element<'_, Msg> {
     let mut col = column![].spacing(GAP * 2.0);
-    match lobby.host_form() {
-        Some(form) => col = col.push(host_form(lobby, form)),
-        None => {
-            let mut top = row![
-                button("Host a game").on_press_maybe(lobby.can_host().then_some(Msg::OpenHostForm))
-            ]
-            .spacing(GAP)
-            .align_y(Alignment::Center);
-            if lobby.btm_label().is_none() {
-                top = top.push(text("Check btm-playtest in Settings to host or join.").size(14));
-            }
-            col = col.push(top);
+    match (lobby.host_form(), lobby.join_prompt()) {
+        (Some(form), _) => col = col.push(host_form(lobby, form)),
+        (None, Some(p)) => col = col.push(join_prompt(lobby, p)),
+        (None, None) => {
+            col = col.push(
+                button("Host a game").on_press_maybe(lobby.can_host().then_some(Msg::OpenHostForm)),
+            );
         }
+    }
+    if let Some(d) = download_line(lobby, false) {
+        col = col.push(d);
     }
     let list = lobby.games();
     if list.is_empty() {
@@ -250,11 +269,12 @@ fn games(lobby: &Lobby) -> Element<'_, Msg> {
 }
 
 fn host_form<'a>(lobby: &'a Lobby, form: &'a HostForm) -> Element<'a, Msg> {
-    let can = lobby.can_host() && !form.map.trim().is_empty();
+    let can = lobby.can_host() && !form.map.trim().is_empty() && form.btm.is_some();
     container(
         column![
             text("Host a game").size(18),
             field("Title", &form.title, Msg::HostTitle),
+            btm_chooser(lobby, form),
             map_setting(lobby, &form.map, field("Map", &form.map, Msg::HostMap)),
             row![
                 text(format!("Seats: {}", form.seats)),
@@ -281,6 +301,145 @@ fn host_form<'a>(lobby: &'a Lobby, form: &'a HostForm) -> Element<'a, Msg> {
     .padding(PAD)
     .style(container::rounded_box)
     .into()
+}
+
+/// The local build's path field, its Check button and what the check found.
+fn local_build_field(lobby: &Lobby) -> Element<'_, Msg> {
+    column![
+        row![
+            text_input("/path/to/btm-playtest", lobby.local_path())
+                .on_input(Msg::LocalPath)
+                .on_submit(Msg::CheckBtm),
+            button("Check").on_press(Msg::CheckBtm),
+        ]
+        .spacing(GAP),
+        version_line(lobby),
+    ]
+    .spacing(4.0)
+    .into()
+}
+
+fn btm_chooser<'a>(lobby: &'a Lobby, form: &'a HostForm) -> Element<'a, Msg> {
+    let mut options: Vec<BtmOpt> = lobby
+        .release_options()
+        .into_iter()
+        .map(BtmOpt::Release)
+        .collect();
+    options.push(BtmOpt::Local);
+    let selected = match &form.btm {
+        Some(BtmChoice::Local) => Some(BtmOpt::Local),
+        Some(BtmChoice::Release(id)) => options
+            .iter()
+            .find(|o| matches!(o, BtmOpt::Release(r) if r.id == *id))
+            .cloned(),
+        None => None,
+    };
+    let mut col = column![
+        row![
+            text("btm:"),
+            pick_list(options, selected, |o| Msg::HostBtm(match o {
+                BtmOpt::Release(r) => BtmChoice::Release(r.id),
+                BtmOpt::Local => BtmChoice::Local,
+            }))
+            .placeholder("Choose a build"),
+        ]
+        .spacing(GAP)
+        .align_y(Alignment::Center)
+    ]
+    .spacing(4.0);
+    let status = match lobby.releases() {
+        ReleaseList::Fetching => Some("Asking GitHub for btm's releases…".to_string()),
+        ReleaseList::Failed(e) => Some(format!("Could not list btm's releases: {e}")),
+        _ => None,
+    };
+    if let Some(s) = status {
+        col = col.push(text(s).size(13).style(text::secondary));
+    }
+    match &form.btm {
+        Some(BtmChoice::Local) => col = col.push(local_build_field(lobby)),
+        Some(BtmChoice::Release(id)) if !lobby.installed().iter().any(|i| i.id == *id) => {
+            col = col.push(
+                text("Opening the room downloads this release first.")
+                    .size(13)
+                    .style(text::secondary),
+            );
+        }
+        _ => {}
+    }
+    col.into()
+}
+
+fn join_prompt<'a>(lobby: &'a Lobby, p: &'a JoinPrompt) -> Element<'a, Msg> {
+    let matches = lobby.local_label().as_deref() == Some(p.label.as_str());
+    let mut col = column![
+        text("Join with a local build").size(18),
+        text(format!(
+            "This host plays on a build of its own, {}. Give the path of your build of the same version.",
+            p.label
+        )),
+        local_build_field(lobby),
+    ]
+    .spacing(GAP);
+    if let Some(mine) = lobby.local_label()
+        && !matches
+    {
+        col = col.push(
+            text(format!("Your build is {mine}, not {}.", p.label))
+                .size(13)
+                .style(text::danger),
+        );
+    }
+    container(
+        col.push(
+            row![
+                button("Join").on_press_maybe(matches.then_some(Msg::JoinLocal)),
+                button("Cancel")
+                    .style(button::secondary)
+                    .on_press(Msg::CloseJoinPrompt),
+            ]
+            .spacing(GAP),
+        ),
+    )
+    .padding(PAD)
+    .style(container::rounded_box)
+    .into()
+}
+
+/// The download under way, if any; `all` shows it whatever it is for.
+fn download_line(lobby: &Lobby, all: bool) -> Option<Element<'_, Msg>> {
+    let d = lobby.download()?;
+    if !all && d.then == AfterDownload::Host && lobby.host_form().is_none() {
+        return None;
+    }
+    let what = match d.token {
+        None => format!("Looking up btm {}…", d.id),
+        Some(_) if d.total > 0 => format!(
+            "Downloading btm {}: {:.1} of {:.1} MB",
+            d.id,
+            d.received as f64 / 1e6,
+            d.total as f64 / 1e6
+        ),
+        Some(_) => format!("Downloading btm {}…", d.id),
+    };
+    let then = match d.then {
+        AfterDownload::Host => "The room opens when it is done.",
+        AfterDownload::Join { .. } => "You join the game when it is done.",
+    };
+    Some(
+        container(
+            row![
+                column![text(what), text(then).size(13).style(text::secondary)].width(Fill),
+                button("Cancel")
+                    .style(button::secondary)
+                    .on_press(Msg::CancelDownload),
+            ]
+            .spacing(GAP)
+            .align_y(Alignment::Center),
+        )
+        .padding(GAP)
+        .style(container::bordered_box)
+        .into(),
+    )
 }
 
 fn map_picture(m: &MapInfo, side: f32) -> Element<'static, Msg> {
@@ -576,10 +735,14 @@ fn game_row(lobby: &Lobby, l: Listing) -> Element<'_, Msg> {
     if l.content.ask {
         info = info.push(text("Ask to join").size(13).style(text::secondary));
     }
-    if lobby.btm_label().is_some_and(|b| b != l.content.btm) {
-        info = info.push(text(format!("Different btm version: {}", l.content.btm)).size(13));
-    }
-    let join = button("Join").on_press_maybe(lobby.can_join(&l).then(|| Msg::Join {
+    let (build, join_label) = match lobby.listing_build(&l) {
+        Some((Build::Release(id), true)) => (format!("btm {id}"), "Join"),
+        Some((Build::Release(id), false)) => (format!("btm {id}"), "Download and join"),
+        Some((Build::Local(label), _)) => (format!("btm local build {label}"), "Join"),
+        None => ("btm build unknown to this lobby".to_string(), "Join"),
+    };
+    info = info.push(text(build).size(13).style(text::secondary));
+    let join = button(join_label).on_press_maybe(lobby.can_join(&l).then(|| Msg::Join {
         game: l.game.clone(),
         host: l.host,
     }));
@@ -938,21 +1101,41 @@ fn settings(lobby: &Lobby) -> Element<'_, Msg> {
             .size(13),
         );
     }
+    let mut builds = column![
+        text("btm releases you have").size(14),
+        checkbox(lobby.settings().show_prereleases)
+            .label(
+                "Show prereleases when hosting (nightly builds, release candidates, test builds)"
+            )
+            .on_toggle(Msg::ShowPrereleases),
+    ]
+    .spacing(4.0);
+    if lobby.installed().is_empty() {
+        builds = builds.push(
+            text("None yet: hosting or joining downloads the release a game needs.").size(13),
+        );
+    }
+    for i in lobby.installed() {
+        builds = builds.push(
+            row![
+                text(i.id.clone()).width(Fill),
+                button("Remove")
+                    .style(button::secondary)
+                    .on_press(Msg::RemoveBuild(i.id.clone())),
+            ]
+            .spacing(GAP)
+            .align_y(Alignment::Center),
+        );
+    }
+    if let Some(d) = download_line(lobby, true) {
+        builds = builds.push(d);
+    }
     column![
         field("Name (at most 12 characters)", &f.name, Msg::FormName),
-        column![
-            text("Path of btm-playtest").size(14),
-            row![
-                text_input("/path/to/btm-playtest", &f.btm).on_input(Msg::FormBtm),
-                button("Check").on_press(Msg::CheckBtm),
-            ]
-            .spacing(GAP),
-            version_line(lobby),
-        ]
-        .spacing(4.0),
         field("Game directory", &f.game_dir, Msg::FormGameDir),
         relays,
         button("Save").on_press(Msg::SaveSettings),
+        builds,
         text(format!(
             "Config directory: {}",
             lobby.config_dir().display()

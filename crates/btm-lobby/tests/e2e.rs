@@ -1,6 +1,6 @@
 //! Two real lobbies, the real relay and a real btm match, driven through the state machine.
 //!
-//! Skipped unless BTM_LOBBY_E2E_BTM names btm-playtest. Also set BTM_LOBBY_E2E_GAME (the game directory),
+//! Skipped unless BTM_LOBBY_E2E_BTM names btm-playtest, which both lobbies use as a local build. Also set BTM_LOBBY_E2E_GAME (the game directory),
 //! BTM_LOBBY_RELAYS=ws://127.0.0.1:7777, BTM_LOBBY_NET=loopback, and BTM_LOBBY_EXTRA_ARGS so that the match
 //! ends by itself (for example "--headless --realtime --frames 900").
 
@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use btm_lobby::driver::Driver;
-use btm_lobby::lobby::{Connection, GuestPhase, HostPhase, Lobby, Msg, Page, Session};
+use btm_lobby::lobby::{BtmChoice, Connection, GuestPhase, HostPhase, Lobby, Msg, Page, Session};
 use btm_lobby::services::{Services, now};
 use lobby_core::protocol::SeatKind;
 use lobby_core::{Identity, Settings};
@@ -19,7 +19,12 @@ const MATCH_WAIT: u64 = 600;
 fn player(dir: &Path) -> Driver {
     std::fs::create_dir_all(dir).unwrap();
     let identity = Identity::load_or_create(dir).unwrap();
-    let services = Services::new(identity.clone(), dir.to_path_buf(), Mode::from_env());
+    let services = Services::new(
+        identity.clone(),
+        dir.to_path_buf(),
+        &dir.join("data"),
+        Mode::from_env(),
+    );
     let (lobby, fx) = Lobby::new(
         dir.to_path_buf(),
         Settings::load(dir).unwrap(),
@@ -69,11 +74,10 @@ async fn until(
     }
 }
 
-fn first_run(d: &mut Driver, name: &str, btm: &str, game: &str) {
+fn first_run(d: &mut Driver, name: &str, game: &str) {
     d.send(Msg::FormName(name.into()));
-    d.send(Msg::FormBtm(btm.into()));
     d.send(Msg::FormGameDir(game.into()));
-    d.send(Msg::CheckBtm);
+    d.send(Msg::FinishSetup);
 }
 
 fn online(l: &Lobby) -> bool {
@@ -113,20 +117,8 @@ fn two_lobbies_host_join_chat_and_play_a_match() {
         let mut guest = player(&root.join("guest"));
         let (hk, gk) = (host.lobby().me(), guest.lobby().me());
 
-        first_run(&mut host, "Hostess", &btm, &game);
-        first_run(&mut guest, "Guest", &btm, &game);
-        until(
-            &clock,
-            &mut host,
-            &mut guest,
-            30,
-            "both checked btm",
-            |h, g| h.form_btm_ok() && g.form_btm_ok(),
-        )
-        .await;
-        host.send(Msg::FinishSetup);
-        guest.send(Msg::FinishSetup);
-        eprintln!("btm {}", host.lobby().btm_label().unwrap_or("?".into()));
+        first_run(&mut host, "Hostess", &game);
+        first_run(&mut guest, "Guest", &game);
         until(&clock, &mut host, &mut guest, 30, "both online", |h, g| {
             online(h) && online(g)
         })
@@ -137,6 +129,19 @@ fn two_lobbies_host_join_chat_and_play_a_match() {
         host.send(Msg::OpenHostForm);
         host.send(Msg::HostTitle("e2e match".into()));
         host.send(Msg::HostSeats(2));
+        host.send(Msg::HostBtm(BtmChoice::Local));
+        host.send(Msg::LocalPath(btm.clone()));
+        host.send(Msg::CheckBtm);
+        until(
+            &clock,
+            &mut host,
+            &mut guest,
+            30,
+            "the host checked its local build",
+            |h, _| h.local_label().is_some(),
+        )
+        .await;
+        eprintln!("btm {}", host.lobby().local_label().unwrap_or_default());
         host.send(Msg::CreateRoom);
         until(
             &clock,
@@ -171,6 +176,19 @@ fn two_lobbies_host_join_chat_and_play_a_match() {
             game: listing.game.clone(),
             host: hk,
         });
+        assert!(guest.lobby().join_prompt().is_some(), "a local build is asked for");
+        guest.send(Msg::LocalPath(btm.clone()));
+        guest.send(Msg::CheckBtm);
+        until(
+            &clock,
+            &mut host,
+            &mut guest,
+            30,
+            "the guest checked its local build",
+            |_, g| g.local_label().is_some(),
+        )
+        .await;
+        guest.send(Msg::JoinLocal);
         // two fresh keys aren't friends, so the guest goes on the host's request list
         until(
             &clock,

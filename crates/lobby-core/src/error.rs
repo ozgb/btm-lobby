@@ -5,6 +5,8 @@ use std::path::PathBuf;
 pub enum Error {
     #[error("no config directory: set BTM_LOBBY_CONFIG_DIR")]
     NoConfigDir,
+    #[error("no data directory: set BTM_LOBBY_DATA_DIR")]
+    NoDataDir,
     #[error("{path}: {source}")]
     Io {
         path: PathBuf,

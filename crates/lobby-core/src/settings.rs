@@ -10,10 +10,16 @@ use crate::text::clean_text;
 
 /// Replaces the config directory, so two lobbies can run on one machine.
 pub const CONFIG_DIR_ENV: &str = "BTM_LOBBY_CONFIG_DIR";
+/// Replaces the data directory, where downloaded btm releases are kept.
+pub const DATA_DIR_ENV: &str = "BTM_LOBBY_DATA_DIR";
 /// Comma-separated relay URLs that replace `Settings::relays`.
 pub const RELAYS_ENV: &str = "BTM_LOBBY_RELAYS";
 pub const SETTINGS_FILE: &str = "settings.toml";
 pub const RUNS_DIR: &str = "runs";
+/// Under the data directory: one folder per downloaded btm release.
+pub const VERSIONS_DIR: &str = "versions";
+/// btm's own settings, under `<platform config dir>/btm`; read for first-run defaults, never written.
+pub const BTM_CONFIG_FILE: &str = "btm-config.toml";
 /// The longest name btm shows, in characters.
 pub const NAME_MAX: usize = 12;
 
@@ -34,6 +40,16 @@ pub fn config_dir() -> Result<PathBuf> {
     }
 }
 
+/// The lobby's data directory: `BTM_LOBBY_DATA_DIR`, else `<platform data dir>/btm-lobby`.
+pub fn data_dir() -> Result<PathBuf> {
+    match std::env::var_os(DATA_DIR_ENV) {
+        Some(dir) if !dir.is_empty() => Ok(PathBuf::from(dir)),
+        _ => dirs::data_dir()
+            .map(|d| d.join("btm-lobby"))
+            .ok_or(Error::NoDataDir),
+    }
+}
+
 /// The `--net-out` directory of one match; an error unless `game` is a game id.
 pub fn run_dir(config_dir: &Path, game: &str) -> Result<PathBuf> {
     // an absolute id would replace the base, and `..` would climb out of it
@@ -49,19 +65,26 @@ pub fn run_dir(config_dir: &Path, game: &str) -> Result<PathBuf> {
 pub struct Settings {
     /// Shown in btm; at most [`NAME_MAX`] characters.
     pub name: String,
-    /// Path of `btm-playtest`.
-    pub btm: Option<PathBuf>,
     pub game_dir: Option<PathBuf>,
     pub relays: Vec<String>,
+    /// The local build last chosen, to fill in the host form and the join prompt.
+    #[serde(alias = "btm")]
+    pub local_btm: Option<PathBuf>,
+    /// The release last hosted with, to choose in the host form.
+    pub release: Option<String>,
+    /// Offer prereleases (the nightly, release candidates, manual runs) in the host form.
+    pub show_prereleases: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             name: String::new(),
-            btm: None,
             game_dir: None,
             relays: DEFAULT_RELAYS.iter().map(|r| r.to_string()).collect(),
+            local_btm: None,
+            release: None,
+            show_prereleases: false,
         }
     }
 }
@@ -94,9 +117,9 @@ impl Settings {
         std::fs::rename(&tmp, &path).map_err(|e| Error::io(path, e))
     }
 
-    /// Whether first-run setup is done: a name, btm and a game directory.
+    /// Whether first-run setup is done: a name and a game directory.
     pub fn is_complete(&self) -> bool {
-        !self.name.trim().is_empty() && self.btm.is_some() && self.game_dir.is_some()
+        !self.name.trim().is_empty() && self.game_dir.is_some()
     }
 
     /// Sets the name, trimmed and cut to [`NAME_MAX`] characters.
@@ -121,6 +144,29 @@ impl Settings {
             return Err(Error::NoRelays);
         }
         Ok(relays)
+    }
+}
+
+/// What btm's own settings say, for first-run defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct BtmConfig {
+    pub name: Option<String>,
+    pub game_dir: Option<PathBuf>,
+}
+
+impl BtmConfig {
+    /// `<platform config dir>/btm/btm-config.toml`.
+    pub fn path() -> Option<PathBuf> {
+        dirs::config_dir().map(|d| d.join("btm").join(BTM_CONFIG_FILE))
+    }
+
+    /// Reads the file; empty when it is missing or can't be read, since it only offers defaults.
+    pub fn load(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|t| toml::from_str(&t).ok())
+            .unwrap_or_default()
     }
 }
 
@@ -159,7 +205,9 @@ mod tests {
         let sub = dir.path().join("nested");
         let mut s = Settings::default();
         s.set_name("  Commander Longname  ");
-        s.btm = Some("/opt/btm/btm-playtest".into());
+        s.local_btm = Some("/opt/btm/btm-playtest".into());
+        s.release = Some("v0.1.4".into());
+        s.show_prereleases = true;
         s.game_dir = Some("/games/ta".into());
         s.relays = vec!["ws://127.0.0.1:7777".into()];
         s.save(&sub).unwrap();
@@ -176,6 +224,36 @@ mod tests {
         let s = Settings::load(dir.path()).unwrap();
         assert_eq!(s.name, "x");
         assert_eq!(s.relays, Settings::default().relays);
+    }
+
+    #[test]
+    fn an_old_btm_path_becomes_the_local_build() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(SETTINGS_FILE),
+            "name = \"x\"\nbtm = \"/opt/btm-playtest\"\ngame_dir = \"/ta\"\n",
+        )
+        .unwrap();
+        let s = Settings::load(dir.path()).unwrap();
+        assert_eq!(s.local_btm.as_deref(), Some(Path::new("/opt/btm-playtest")));
+        assert!(s.is_complete());
+    }
+
+    #[test]
+    fn btm_config_gives_defaults_and_tolerates_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(BTM_CONFIG_FILE);
+        assert_eq!(BtmConfig::load(&path), BtmConfig::default());
+        std::fs::write(
+            &path,
+            "name = \"Ann\"\ngame_dir = \"/ta\"\nsize = \"native\"\n",
+        )
+        .unwrap();
+        let c = BtmConfig::load(&path);
+        assert_eq!(c.name.as_deref(), Some("Ann"));
+        assert_eq!(c.game_dir.as_deref(), Some(Path::new("/ta")));
+        std::fs::write(&path, "name = [").unwrap();
+        assert_eq!(BtmConfig::load(&path), BtmConfig::default());
     }
 
     #[test]

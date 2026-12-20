@@ -46,8 +46,12 @@ pub const MAX_SEATS: usize = 10;
 pub const MAX_COLOR: u8 = 9;
 /// Teams are 1 to `MAX_TEAM`; 0 is no team.
 pub const MAX_TEAM: u8 = 4;
-/// The longest btm version label, in bytes.
-pub const BTM_MAX: usize = 64;
+/// The longest `btm` field, in bytes: [`LOCAL_BUILD`] and a version label of at most 64.
+pub const BTM_MAX: usize = 70;
+/// What starts the `btm` field of a room on a local build.
+pub const LOCAL_BUILD: &str = "local ";
+/// The longest release id, in bytes.
+pub const RELEASE_ID_MAX: usize = 64;
 /// The longest game title, in characters.
 pub const TITLE_MAX: usize = 64;
 /// The longest map name, in characters.
@@ -116,7 +120,7 @@ pub struct ListingContent {
     /// Some keys must ask the host before they get a seat.
     #[serde(default, with = "bool01")]
     pub ask: bool,
-    /// The host's btm version label, for example `0.1.3 (a7e3c43)`.
+    /// The host's build, as [`Build::wire`] writes it.
     pub btm: String,
     pub seats: Vec<Seat>,
     pub state: ListingState,
@@ -238,7 +242,7 @@ pub enum RefuseReason {
 pub enum Body {
     Join {
         name: String,
-        /// The guest's btm version label.
+        /// The guest's build, as [`Build::wire`] writes it.
         btm: String,
     },
     /// The host has the `join` on its request list and hasn't decided yet.
@@ -466,6 +470,52 @@ fn versioned(json: &str) -> Result<Option<serde_json::Value>> {
 /// Whether `game` is a game id as [`new_game_id`] makes them: 16 lowercase hex digits.
 pub fn is_game_id(game: &str) -> bool {
     game.len() == 16 && game.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The btm a room runs, as the `btm` field of a listing or `join` carries it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Build {
+    /// A release from btm's releases page: its tag, or `<date>-<commit>` for a nightly.
+    Release(String),
+    /// A build the player made, by its version label.
+    Local(String),
+}
+
+impl Build {
+    /// `None` for a field this lobby can't read; such a room can't be joined.
+    pub fn parse(btm: &str) -> Option<Build> {
+        match btm.strip_prefix(LOCAL_BUILD) {
+            Some("") => None,
+            Some(label) => Some(Build::Local(label.to_string())),
+            None => is_release_id(btm).then(|| Build::Release(btm.to_string())),
+        }
+    }
+
+    /// The `btm` field: the release id, or `local ` and the version label.
+    pub fn wire(&self) -> String {
+        match self {
+            Build::Release(id) => id.clone(),
+            Build::Local(label) => format!("{LOCAL_BUILD}{label}"),
+        }
+    }
+}
+
+impl std::fmt::Display for Build {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Build::Release(id) => write!(f, "btm {id}"),
+            Build::Local(label) => write!(f, "a local btm build, {label}"),
+        }
+    }
+}
+
+/// Whether `id` can be a release id. It names a folder on disk, so only these characters.
+pub fn is_release_id(id: &str) -> bool {
+    (1..=RELEASE_ID_MAX).contains(&id.len())
+        && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 // The id names a directory on disk (`run_dir`), so anything else could be a path.
@@ -1028,6 +1078,35 @@ mod tests {
         )
         .to_json();
         assert!(Message::from_json(&json).unwrap().is_some());
+    }
+
+    #[test]
+    fn builds_are_read_from_the_btm_field() {
+        assert_eq!(
+            Build::parse("v0.1.4"),
+            Some(Build::Release("v0.1.4".into()))
+        );
+        assert_eq!(
+            Build::parse("20261219-9efdd87"),
+            Some(Build::Release("20261219-9efdd87".into()))
+        );
+        let local = Build::parse("local 0.1.4 (f37c4f5+dirty)").unwrap();
+        assert_eq!(local, Build::Local("0.1.4 (f37c4f5+dirty)".into()));
+        assert_eq!(local.wire(), "local 0.1.4 (f37c4f5+dirty)");
+        assert_eq!(Build::Release("v0.1.4".into()).wire(), "v0.1.4");
+        for bad in [
+            "",
+            "local ",
+            "0.1.3 (a7e3c43)",
+            "../x",
+            ".hidden",
+            "a/b",
+            "a\\b",
+            "x y",
+        ] {
+            assert_eq!(Build::parse(bad), None, "{bad:?}");
+        }
+        assert!(!is_release_id(&"a".repeat(RELEASE_ID_MAX + 1)));
     }
 
     #[test]
