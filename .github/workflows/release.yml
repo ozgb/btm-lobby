@@ -1,7 +1,9 @@
 name: release
 
 on:
+  # A tag publishes its release; a commit on main is only built.
   push:
+    branches: [main]
     tags:
       - "v[0-9]*"
       - "[0-9]*"
@@ -15,12 +17,7 @@ on:
   # Builds every platform and publishes nothing.
   pull_request:
     paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "crates/btm-lobby/Cargo.toml"
-      - "crates/btm-lobby/build.rs"
       - ".github/workflows/release.yml"
-      - ".github/release-notes.md"
 
 permissions:
   contents: read
@@ -43,10 +40,11 @@ jobs:
         run: |
           set -eu
           hash=$(git rev-parse --short=7 HEAD)
-          case "$GITHUB_EVENT_NAME" in
-            push) name="btm-lobby-${GITHUB_REF_NAME#v}-$hash" ;;
-            workflow_dispatch | pull_request) name="btm-lobby-$hash" ;;
-          esac
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            name="btm-lobby-${GITHUB_REF_NAME#v}-$hash"
+          else
+            name="btm-lobby-$hash"
+          fi
           echo "name=$name" >> "$GITHUB_OUTPUT"
 
   build:
@@ -75,7 +73,7 @@ jobs:
       # release-notes.md names it.
       MACOSX_DEPLOYMENT_TARGET: "11.0"
       # --version shows it (crates/btm-lobby/build.rs); empty on other builds, which find the latest tag themselves.
-      BTM_LOBBY_VERSION: ${{ github.event_name == 'push' && github.ref_name || '' }}
+      BTM_LOBBY_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
     steps: &build-steps
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -131,7 +129,7 @@ jobs:
     steps: *build-steps
 
   publish:
-    if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.publish)
+    if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish)
     needs: [name, build]
     runs-on: ubuntu-24.04
     permissions:
