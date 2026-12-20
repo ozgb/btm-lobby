@@ -2,9 +2,9 @@
 //!
 //! Needs a tokio runtime (iced's, or a test's). Blocking lobby-net calls run on blocking threads.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -13,9 +13,11 @@ use futures::stream::{self, BoxStream, StreamExt};
 use lobby_core::client::HostedListing;
 use lobby_core::protocol::ListingContent;
 use lobby_core::room::Outgoing;
+use lobby_core::settings::{BtmConfig, VERSIONS_DIR};
 use lobby_core::{Identity, LobbyClient};
 use lobby_net::{Endpoint, Mode, PortMapping, Running};
 
+use crate::builds::{self, Release};
 use crate::lobby::{Effect, Msg, NetInfo, Sub};
 
 /// How long the host punches towards its guests before starting btm.
@@ -38,6 +40,9 @@ enum Write {
 struct Inner {
     identity: Identity,
     config_dir: PathBuf,
+    versions: PathBuf,
+    /// Downloads started by `Effect::Download`, until `Sub::Download` takes them.
+    downloads: Mutex<HashMap<u64, Release>>,
     mode: Mode,
     client: Mutex<Newest<LobbyClient>>,
     endpoint: Mutex<Newest<Endpoint>>,
@@ -150,12 +155,15 @@ async fn blocking<T: Send + 'static>(
 }
 
 impl Services {
-    /// `mode` is how endpoints learn their outside address (`Mode::from_env` in the app).
-    pub fn new(identity: Identity, config_dir: PathBuf, mode: Mode) -> Self {
+    /// `mode` is how endpoints learn their outside address (`Mode::from_env` in the app);
+    /// releases are kept under `data_dir`.
+    pub fn new(identity: Identity, config_dir: PathBuf, data_dir: &Path, mode: Mode) -> Self {
         Self {
             inner: Arc::new(Inner {
                 identity,
                 config_dir,
+                versions: data_dir.join(VERSIONS_DIR),
+                downloads: Mutex::new(HashMap::new()),
                 mode,
                 client: Mutex::new(Newest::default()),
                 endpoint: Mutex::new(Newest::default()),
@@ -192,7 +200,30 @@ impl Services {
                 Some((Msg::Tick(now()), ()))
             })
             .boxed(),
+            Sub::Download(token) => self.download(token),
         }
+    }
+
+    /// Runs the download `Effect::Download` registered under `token`. Dropping the stream (the
+    /// lobby no longer wants it) stops the download at its next progress report.
+    fn download(&self, token: u64) -> BoxStream<'static, Msg> {
+        let Some(release) = self.inner.downloads.lock().unwrap().remove(&token) else {
+            return stream::empty().boxed();
+        };
+        let versions = self.inner.versions.clone();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::task::spawn_blocking(move || {
+            let result = builds::install(&versions, &release, |received, total| {
+                tx.send(Msg::DownloadProgress {
+                    token,
+                    received,
+                    total,
+                })
+                .is_ok()
+            });
+            let _ = tx.send(Msg::Downloaded { token, result });
+        });
+        stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|m| (m, rx)) }).boxed()
     }
 
     /// Starts an effect. The synchronous part (queueing relay writes in order) happens now; the
@@ -207,6 +238,45 @@ impl Services {
                         .await
                         .err()
                         .map(|e| Msg::Failed(format!("Could not save the settings: {e}")))
+                })
+            }
+            Effect::ReadBtmConfig => Box::pin(async move {
+                let config = blocking(|| Ok(BtmConfig::path().map(|p| BtmConfig::load(&p))))
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                Some(Msg::BtmDefaults(config))
+            }),
+            Effect::FetchReleases => Box::pin(async move {
+                let result = blocking(builds::fetch_releases).await.map(Arc::new);
+                Some(Msg::Releases(result))
+            }),
+            Effect::ScanBuilds => {
+                let versions = self.inner.versions.clone();
+                Box::pin(async move {
+                    let list = blocking(move || Ok(builds::installed(&versions)))
+                        .await
+                        .unwrap_or_default();
+                    Some(Msg::Builds(list))
+                })
+            }
+            Effect::Download { token, release } => {
+                self.inner.downloads.lock().unwrap().insert(token, release);
+                nothing()
+            }
+            Effect::RemoveBuild(id) => {
+                let versions = self.inner.versions.clone();
+                Box::pin(async move {
+                    let v = versions.clone();
+                    let removed = blocking(move || builds::remove(&v, &id)).await;
+                    let list = blocking(move || Ok(builds::installed(&versions)))
+                        .await
+                        .unwrap_or_default();
+                    match removed {
+                        Ok(()) => Some(Msg::Builds(list)),
+                        Err(e) => Some(Msg::Failed(format!("Could not remove that btm: {e}"))),
+                    }
                 })
             }
             Effect::CheckBtm(path) => Box::pin(async move {

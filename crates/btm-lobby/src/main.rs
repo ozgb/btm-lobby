@@ -17,8 +17,14 @@ struct App {
 fn boot() -> Result<(App, Vec<Effect>), String> {
     let dir = settings::config_dir().map_err(|e| e.to_string())?;
     let settings = Settings::load(&dir).map_err(|e| e.to_string())?;
+    let data = settings::data_dir().map_err(|e| e.to_string())?;
     let identity = Identity::load_or_create(&dir).map_err(|e| e.to_string())?;
-    let services = Services::new(identity.clone(), dir.clone(), lobby_net::Mode::from_env());
+    let services = Services::new(
+        identity.clone(),
+        dir.clone(),
+        &data,
+        lobby_net::Mode::from_env(),
+    );
     let (lobby, effects) = Lobby::new(
         dir,
         settings,

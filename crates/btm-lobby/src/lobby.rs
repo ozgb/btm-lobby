@@ -9,19 +9,20 @@ use lobby_core::PublicKey;
 use lobby_core::client::{Profile, RelayState};
 use lobby_core::identity::{npub, parse_public_key};
 use lobby_core::protocol::{
-    Incoming, Listing, ListingBoard, ListingContent, MAX_SEATS, MIN_SEATS, RefuseReason, Seat,
-    SeatKind, Side, new_game_id,
+    Build, Incoming, Listing, ListingBoard, ListingContent, MAX_SEATS, MIN_SEATS, RefuseReason,
+    Seat, SeatKind, Side, new_game_id,
 };
 use lobby_core::room::{
     Admit, ChatLine, GuestEvent, GuestStatus, GuestView, LaunchPlan, Outgoing, PlayerKind, Room,
     RoomError, RoomSetup, SeatChange,
 };
-use lobby_core::settings::{Settings, check_relay_url, clean_name, run_dir};
+use lobby_core::settings::{BtmConfig, Settings, check_relay_url, clean_name, run_dir};
 use lobby_net::{
     BtmVersion, Ended, GuestLaunch, HostLaunch, Outcome, Outside, Role, Secret, invite_addr,
     invite_code,
 };
 
+use crate::builds::{Installed, Release};
 use crate::maps::{self, MapInfo};
 
 /// Seconds between `join`s while the host hasn't answered.
@@ -101,14 +102,29 @@ pub enum Sub {
     Messages(u64),
     /// `Msg::Tick` every second.
     Tick,
+    /// The progress and end of the download `Effect::Download` with this token started.
+    Download(u64),
 }
 
 /// Work for the outside world; its result, if any, comes back as a `Msg`.
 #[derive(Debug)]
 pub enum Effect {
     SaveSettings(Settings),
-    /// Answered by `Msg::VersionChecked`.
+    /// Reads btm's own settings for first-run defaults; answered by `Msg::BtmDefaults`.
+    ReadBtmConfig,
+    /// Runs a local build's `--version`; answered by `Msg::VersionChecked`.
     CheckBtm(PathBuf),
+    /// Asks GitHub for btm's releases; answered by `Msg::Releases`.
+    FetchReleases,
+    /// Lists the releases kept on disk; answered by `Msg::Builds`.
+    ScanBuilds,
+    /// Downloads and keeps a release; `Sub::Download(token)` carries its progress and end.
+    Download {
+        token: u64,
+        release: Release,
+    },
+    /// Deletes a kept release; answered by `Msg::Builds`.
+    RemoveBuild(String),
     /// Replaces the relay connection; answered by `Msg::Connected`.
     Connect(Vec<String>),
     SetProfile(String),
@@ -169,12 +185,19 @@ pub enum Effect {
 #[derive(Debug, Clone)]
 pub enum Msg {
     FormName(String),
-    FormBtm(String),
     FormGameDir(String),
     FormRelays(String),
-    CheckBtm,
     FinishSetup,
     SaveSettings,
+    ShowPrereleases(bool),
+    /// Asks GitHub for btm's releases again.
+    RefreshReleases,
+    RemoveBuild(String),
+    /// The path of a local build, in the host form or the join prompt.
+    LocalPath(String),
+    /// Runs `--version` on the local build's path.
+    CheckBtm,
+    CancelDownload,
     Tab(Tab),
     CopyNpub,
     DismissNotice,
@@ -186,11 +209,15 @@ pub enum Msg {
     HostSeats(usize),
     HostCommanderDeath(bool),
     HostJoinRule(JoinRule),
+    HostBtm(BtmChoice),
     CreateRoom,
     Join {
         game: String,
         host: PublicKey,
     },
+    /// Joins the game of the join prompt with the checked local build.
+    JoinLocal,
+    CloseJoinPrompt,
 
     ChatInput(String),
     SendChat,
@@ -230,6 +257,18 @@ pub enum Msg {
         path: PathBuf,
         result: Result<BtmVersion, String>,
     },
+    BtmDefaults(BtmConfig),
+    Releases(Result<Arc<Vec<Release>>, String>),
+    Builds(Vec<Installed>),
+    DownloadProgress {
+        token: u64,
+        received: u64,
+        total: u64,
+    },
+    Downloaded {
+        token: u64,
+        result: Result<Installed, String>,
+    },
     Connected(Result<u64, String>),
     Relays(Vec<RelayState>),
     Listing(Listing),
@@ -261,7 +300,6 @@ pub enum Msg {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SettingsForm {
     pub name: String,
-    pub btm: String,
     pub game_dir: String,
     /// Relay URLs, separated by commas or new lines.
     pub relays: String,
@@ -276,15 +314,9 @@ impl SettingsForm {
         };
         Self {
             name: s.name.clone(),
-            btm: path(&s.btm),
             game_dir: path(&s.game_dir),
             relays: s.relays.join(", "),
         }
-    }
-
-    fn btm_path(&self) -> Option<PathBuf> {
-        let t = self.btm.trim();
-        (!t.is_empty()).then(|| PathBuf::from(t))
     }
 
     fn relay_list(&self) -> Vec<String> {
@@ -303,7 +335,6 @@ impl SettingsForm {
         if s.name.is_empty() {
             return Err("Enter a name.".into());
         }
-        s.btm = Some(self.btm_path().ok_or("Enter the path of btm-playtest.")?);
         let dir = self.game_dir.trim();
         if dir.is_empty() {
             return Err("Enter the game directory.".into());
@@ -321,7 +352,7 @@ impl SettingsForm {
     }
 }
 
-/// The state of the btm path check.
+/// The state of the local build's `--version` check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VersionCheck {
     NotChecked,
@@ -356,6 +387,72 @@ pub struct MapPicker {
     pub picked: Option<String>,
 }
 
+/// Which btm the host form runs the room on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BtmChoice {
+    Release(String),
+    Local,
+}
+
+/// A release the host form offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseOption {
+    pub id: String,
+    pub prerelease: bool,
+    pub installed: bool,
+    pub published: Option<String>,
+}
+
+/// btm's releases, as GitHub last listed them.
+#[derive(Debug, Clone)]
+pub enum ReleaseList {
+    NotFetched,
+    Fetching,
+    Ready(Arc<Vec<Release>>),
+    Failed(String),
+}
+
+/// What to do once a download is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AfterDownload {
+    /// Open the room of the host form.
+    Host,
+    Join {
+        game: String,
+        host: PublicKey,
+    },
+}
+
+/// A release being downloaded, or waiting for GitHub's list to say where it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Download {
+    pub id: String,
+    /// `None` while the releases are being listed.
+    pub token: Option<u64>,
+    pub received: u64,
+    pub total: u64,
+    pub then: AfterDownload,
+    /// GitHub has been asked since this download began, so a release missing from the list
+    /// really is gone.
+    pub fresh: bool,
+}
+
+/// Asks for a local build to join a host that runs one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinPrompt {
+    pub game: String,
+    pub host: PublicKey,
+    /// The host's version label.
+    pub label: String,
+}
+
+/// The btm a room runs on, and where it is on this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomBuild {
+    pub build: Build,
+    pub program: PathBuf,
+}
+
 /// The "host a game" form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostForm {
@@ -364,6 +461,8 @@ pub struct HostForm {
     pub seats: usize,
     pub commander_death: bool,
     pub join_rule: JoinRule,
+    /// `None` until there is a build to offer.
+    pub btm: Option<BtmChoice>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -386,6 +485,7 @@ pub struct HostSession {
     pub room: Option<Room>,
     pub map_draft: String,
     pub join_rule: JoinRule,
+    pub build: RoomBuild,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -411,6 +511,7 @@ pub struct GuestSession {
     pub view: GuestView,
     pub token: u64,
     pub net: Option<NetInfo>,
+    pub build: RoomBuild,
 }
 
 #[derive(Debug)]
@@ -492,6 +593,11 @@ pub struct Lobby {
     notice: Option<String>,
     maps: MapList,
     map_picker: Option<MapPicker>,
+    releases: ReleaseList,
+    installed: Vec<Installed>,
+    download: Option<Download>,
+    local_path: String,
+    join_prompt: Option<JoinPrompt>,
 }
 
 impl Lobby {
@@ -530,13 +636,17 @@ impl Lobby {
             notice: None,
             maps: MapList::None,
             map_picker: None,
+            releases: ReleaseList::NotFetched,
+            installed: Vec::new(),
+            download: None,
+            local_path: String::new(),
+            join_prompt: None,
         };
-        let mut fx = Vec::new();
-        if let Some(path) = lobby.settings.btm.clone() {
-            fx.push(lobby.check_btm(path));
-        }
+        let mut fx = vec![Effect::ScanBuilds];
         if complete {
             fx.extend(lobby.connect());
+        } else {
+            fx.push(Effect::ReadBtmConfig);
         }
         fx.extend(lobby.load_maps());
         (lobby, fx)
@@ -683,19 +793,90 @@ impl Lobby {
         self.map_picker.as_ref().filter(|_| open)
     }
 
-    /// The version label of the configured btm, once checked.
-    pub fn btm_label(&self) -> Option<String> {
+    pub fn releases(&self) -> &ReleaseList {
+        &self.releases
+    }
+
+    /// The releases kept on disk, newest first.
+    pub fn installed(&self) -> &[Installed] {
+        &self.installed
+    }
+
+    pub fn download(&self) -> Option<&Download> {
+        self.download.as_ref()
+    }
+
+    pub fn local_path(&self) -> &str {
+        &self.local_path
+    }
+
+    pub fn join_prompt(&self) -> Option<&JoinPrompt> {
+        self.join_prompt.as_ref()
+    }
+
+    fn installed_program(&self, id: &str) -> Option<PathBuf> {
+        self.installed
+            .iter()
+            .find(|i| i.id == id)
+            .map(|i| i.program.clone())
+    }
+
+    /// The version label of the local build in the path field, once checked.
+    pub fn local_label(&self) -> Option<String> {
         match &self.version {
-            VersionCheck::Ok(path, v) if Some(path) == self.settings.btm.as_ref() => {
+            VersionCheck::Ok(p, v) if Some(p) == local_path(&self.local_path).as_ref() => {
                 Some(v.label())
             }
             _ => None,
         }
     }
 
-    /// Whether the form's btm path has been checked and works.
-    pub fn form_btm_ok(&self) -> bool {
-        matches!(&self.version, VersionCheck::Ok(p, _) if Some(p) == self.form.btm_path().as_ref())
+    /// The releases the host form offers, newest published first: those kept, and those GitHub
+    /// lists for this computer (prereleases only with "Show prereleases").
+    pub fn release_options(&self) -> Vec<ReleaseOption> {
+        let listed: &[Release] = match &self.releases {
+            ReleaseList::Ready(list) => list,
+            _ => &[],
+        };
+        let mut out: Vec<ReleaseOption> = self
+            .installed
+            .iter()
+            .map(|i| ReleaseOption {
+                id: i.id.clone(),
+                prerelease: crate::builds::is_prerelease_id(&i.id),
+                installed: true,
+                published: i.published.clone().or_else(|| {
+                    listed
+                        .iter()
+                        .find(|r| r.id == i.id)
+                        .map(|r| r.published.clone())
+                }),
+            })
+            .collect();
+        for r in listed {
+            let offered = r.asset.is_some() && (!r.prerelease || self.settings.show_prereleases);
+            if offered && !out.iter().any(|o| o.id == r.id) {
+                out.push(ReleaseOption {
+                    id: r.id.clone(),
+                    prerelease: r.prerelease,
+                    installed: false,
+                    published: Some(r.published.clone()),
+                });
+            }
+        }
+        crate::builds::sort_by_date(&mut out, |o| (o.published.as_deref(), o.id.as_str()));
+        out
+    }
+
+    /// The build a listing names, and whether this player has it: `None` when the listing's
+    /// `btm` can't be read.
+    pub fn listing_build(&self, listing: &Listing) -> Option<(Build, bool)> {
+        let build = Build::parse(&listing.content.btm)?;
+        let have = match &build {
+            Build::Release(id) => self.installed_program(id).is_some(),
+            Build::Local(_) => false,
+        };
+        Some((build, have))
     }
 
     /// Live games: friends' first, then those of keys this player follows, then the rest.
@@ -713,14 +894,15 @@ impl Lobby {
             && listing.open_seats() > 0
             && listing.content.state == lobby_core::protocol::ListingState::Open
             && matches!(self.session, Session::None)
-            && self.btm_label().is_some()
+            && self.download.is_none()
+            && Build::parse(&listing.content.btm).is_some()
             && matches!(self.connection, Connection::Online(_))
     }
 
     /// Whether this player can host now.
     pub fn can_host(&self) -> bool {
         matches!(self.session, Session::None)
-            && self.btm_label().is_some()
+            && self.download.is_none()
             && matches!(self.connection, Connection::Online(_))
     }
 
@@ -852,13 +1034,17 @@ impl Lobby {
                         .collect()
                 })
                 .unwrap_or_default(),
-            Session::Guest(g) => match self.btm_label() {
-                Some(b) if b != g.listing.content.btm => vec![format!(
-                    "The host has btm {}, not {b}: the match may not start.",
-                    g.listing.content.btm
-                )],
-                _ => Vec::new(),
-            },
+            Session::Guest(g) => {
+                let mine = g.build.build.wire();
+                if mine == g.listing.content.btm {
+                    Vec::new()
+                } else {
+                    vec![format!(
+                        "The host has btm {}, not {mine}: the match may not start.",
+                        g.listing.content.btm
+                    )]
+                }
+            }
             Session::None => Vec::new(),
         }
     }
@@ -966,6 +1152,9 @@ impl Lobby {
             subs.push(Sub::Listings(generation));
             subs.push(Sub::Messages(generation));
         }
+        if let Some(token) = self.download.as_ref().and_then(|d| d.token) {
+            subs.push(Sub::Download(token));
+        }
         subs
     }
 
@@ -973,17 +1162,35 @@ impl Lobby {
     pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
         match msg {
             Msg::FormName(v) => self.form.name = v,
-            Msg::FormBtm(v) => self.form.btm = v,
             Msg::FormGameDir(v) => self.form.game_dir = v,
             Msg::FormRelays(v) => self.form.relays = v,
+            Msg::FinishSetup => return self.finish_setup(),
+            Msg::SaveSettings => return self.save_settings(),
+            Msg::ShowPrereleases(on) => {
+                self.settings.show_prereleases = on;
+                let hidden = match self.host_form.as_ref().and_then(|f| f.btm.as_ref()) {
+                    Some(BtmChoice::Release(id)) => {
+                        !on && crate::builds::is_prerelease_id(id)
+                            && self.installed_program(id).is_none()
+                    }
+                    _ => false,
+                };
+                if hidden {
+                    self.edit_host_form(|f| f.btm = None);
+                    self.choose_default_btm();
+                }
+                return vec![Effect::SaveSettings(self.settings.clone())];
+            }
+            Msg::RemoveBuild(id) => return self.remove_build(id),
+            Msg::RefreshReleases => return self.fetch_releases(),
+            Msg::LocalPath(v) => self.local_path = v,
             Msg::CheckBtm => {
-                return match self.form.btm_path() {
+                return match local_path(&self.local_path) {
                     Some(p) => vec![self.check_btm(p)],
                     None => self.fail("Enter the path of btm-playtest."),
                 };
             }
-            Msg::FinishSetup => return self.finish_setup(),
-            Msg::SaveSettings => return self.save_settings(),
+            Msg::CancelDownload => self.download = None,
             Msg::Tab(tab) => return self.open_tab(tab),
             Msg::CopyNpub => return vec![Effect::Copy(self.npub.clone())],
             Msg::DismissNotice => self.notice = None,
@@ -1001,12 +1208,35 @@ impl Lobby {
                         seats: DEFAULT_SEATS,
                         commander_death: true,
                         join_rule: JoinRule::default(),
+                        btm: None,
                     });
+                    self.join_prompt = None;
+                    self.choose_default_btm();
+                    let mut fx = self.fill_local_path();
+                    fx.extend(self.fetch_releases());
+                    return fx;
                 }
             }
             Msg::CloseHostForm => {
                 self.host_form = None;
                 self.map_picker = None;
+                if self
+                    .download
+                    .as_ref()
+                    .is_some_and(|d| d.then == AfterDownload::Host)
+                {
+                    self.download = None;
+                }
+            }
+            Msg::HostBtm(choice) => {
+                if self.host_downloading() {
+                    return Vec::new();
+                }
+                let local = choice == BtmChoice::Local;
+                self.edit_host_form(|f| f.btm = Some(choice));
+                if local {
+                    return self.fill_local_path();
+                }
             }
             Msg::HostTitle(v) => self.edit_host_form(|f| f.title = v),
             Msg::HostMap(v) => self.edit_host_form(|f| f.map = v),
@@ -1017,6 +1247,10 @@ impl Lobby {
             Msg::HostJoinRule(rule) => self.edit_host_form(|f| f.join_rule = rule),
             Msg::CreateRoom => return self.create_room(),
             Msg::Join { game, host } => return self.join(&game, host),
+            Msg::JoinLocal => return self.join_local(),
+            Msg::CloseJoinPrompt => {
+                self.join_prompt = None;
+            }
 
             Msg::ChatInput(v) => self.chat_input = v,
             Msg::SendChat => return self.send_chat(),
@@ -1135,11 +1369,47 @@ impl Lobby {
             Msg::Unfollow(pk) => return vec![Effect::Unfollow(pk)],
 
             Msg::VersionChecked { path, result } => {
-                self.version = match result {
-                    Ok(v) => VersionCheck::Ok(path, v),
-                    Err(e) => VersionCheck::Failed(path, e),
-                };
+                if matches!(&self.version, VersionCheck::Checking(p) if *p == path) {
+                    self.version = match result {
+                        Ok(v) => VersionCheck::Ok(path, v),
+                        Err(e) => VersionCheck::Failed(path, e),
+                    };
+                }
             }
+            Msg::BtmDefaults(c) => {
+                if self.page == Page::Setup {
+                    if self.form.name.trim().is_empty()
+                        && let Some(n) = c.name
+                    {
+                        self.form.name = clean_name(&n);
+                    }
+                    if self.form.game_dir.trim().is_empty()
+                        && let Some(d) = c.game_dir
+                    {
+                        self.form.game_dir = d.display().to_string();
+                    }
+                }
+            }
+            Msg::Releases(result) => return self.releases_listed(result),
+            Msg::Builds(list) => {
+                self.installed = list;
+                if self.host_form.as_ref().is_some_and(|f| f.btm.is_none()) {
+                    self.choose_default_btm();
+                }
+            }
+            Msg::DownloadProgress {
+                token,
+                received,
+                total,
+            } => {
+                if let Some(d) = &mut self.download
+                    && d.token == Some(token)
+                {
+                    d.received = received;
+                    d.total = total;
+                }
+            }
+            Msg::Downloaded { token, result } => return self.downloaded(token, result),
             Msg::Connected(Ok(generation)) => {
                 self.connection = Connection::Online(generation);
                 return vec![
@@ -1261,9 +1531,6 @@ impl Lobby {
             Ok(s) => s,
             Err(e) => return self.fail(&e),
         };
-        if !self.form_btm_ok() {
-            return self.fail("Check btm-playtest first.");
-        }
         self.settings = settings.clone();
         self.form = SettingsForm::from_settings(&settings);
         self.page = Page::Games;
@@ -1281,11 +1548,6 @@ impl Lobby {
         let old = std::mem::replace(&mut self.settings, settings.clone());
         self.form = SettingsForm::from_settings(&settings);
         let mut fx = vec![Effect::SaveSettings(settings.clone())];
-        if old.btm != settings.btm
-            && let Some(p) = settings.btm.clone()
-        {
-            fx.push(self.check_btm(p));
-        }
         if old.relays != settings.relays {
             fx.extend(self.connect());
         } else if old.name != settings.name && matches!(self.connection, Connection::Online(_)) {
@@ -1318,6 +1580,191 @@ impl Lobby {
         }
     }
 
+    /// Gives the host form a build when it has none: the release last hosted with, else the
+    /// newest offered, else the last local build.
+    fn choose_default_btm(&mut self) {
+        let options = self.release_options();
+        let last = self.settings.release.clone();
+        let local = self.settings.local_btm.is_some();
+        let Some(form) = &mut self.host_form else {
+            return;
+        };
+        if form.btm.is_some() {
+            return;
+        }
+        let pick = last
+            .filter(|id| options.iter().any(|o| o.id == *id))
+            .or_else(|| options.first().map(|o| o.id.clone()));
+        form.btm = match pick {
+            Some(id) => Some(BtmChoice::Release(id)),
+            None if local => Some(BtmChoice::Local),
+            None => None,
+        };
+    }
+
+    /// Whether the host form's release is downloading; its build can't change meanwhile.
+    pub fn host_downloading(&self) -> bool {
+        self.download
+            .as_ref()
+            .is_some_and(|d| d.then == AfterDownload::Host)
+    }
+
+    /// Fills the local path from the last one used and checks it again: the build at a path
+    /// may have been rebuilt since the last check.
+    fn fill_local_path(&mut self) -> Vec<Effect> {
+        if self.local_path.trim().is_empty()
+            && let Some(p) = &self.settings.local_btm
+        {
+            self.local_path = p.display().to_string();
+        }
+        let Some(path) = local_path(&self.local_path) else {
+            return Vec::new();
+        };
+        if matches!(&self.version, VersionCheck::Checking(p) if *p == path) {
+            return Vec::new();
+        }
+        vec![self.check_btm(path)]
+    }
+
+    /// Asks GitHub for the releases, unless it is being asked already.
+    fn fetch_releases(&mut self) -> Vec<Effect> {
+        if matches!(self.releases, ReleaseList::Fetching) {
+            return Vec::new();
+        }
+        self.releases = ReleaseList::Fetching;
+        vec![Effect::FetchReleases]
+    }
+
+    fn releases_listed(&mut self, result: Result<Arc<Vec<Release>>, String>) -> Vec<Effect> {
+        self.releases = match result {
+            Ok(list) => ReleaseList::Ready(list),
+            Err(e) => ReleaseList::Failed(e),
+        };
+        if self.host_form.as_ref().is_some_and(|f| f.btm.is_none()) {
+            self.choose_default_btm();
+        }
+        match &self.download {
+            Some(d) if d.token.is_none() => self.start_download(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Gets release `id`, then carries on with `then`.
+    fn begin_download(&mut self, id: String, then: AfterDownload) -> Vec<Effect> {
+        if self.download.is_some() {
+            return self.fail("Another btm is downloading.");
+        }
+        let cached = matches!(self.releases, ReleaseList::Ready(_));
+        self.download = Some(Download {
+            id,
+            token: None,
+            received: 0,
+            total: 0,
+            then,
+            fresh: !cached,
+        });
+        if cached {
+            self.start_download()
+        } else {
+            self.fetch_releases()
+        }
+    }
+
+    /// Starts the waiting download, now that GitHub's list is in (or failed).
+    fn start_download(&mut self) -> Vec<Effect> {
+        let Some((id, fresh)) = self.download.as_ref().map(|d| (d.id.clone(), d.fresh)) else {
+            return Vec::new();
+        };
+        let listed = match &self.releases {
+            ReleaseList::Ready(list) => list.iter().any(|r| r.id == id),
+            _ => false,
+        };
+        // a release newer than the cached list
+        if !listed && !fresh && matches!(self.releases, ReleaseList::Ready(_)) {
+            if let Some(d) = self.download.as_mut() {
+                d.fresh = true;
+            }
+            return self.fetch_releases();
+        }
+        let found = match &self.releases {
+            ReleaseList::Ready(list) => list
+                .iter()
+                .find(|r| r.id == id)
+                .cloned()
+                .ok_or_else(|| format!("btm {id} is not on the releases page any more.")),
+            ReleaseList::Failed(e) => Err(format!("Could not list btm's releases: {e}")),
+            _ => return Vec::new(),
+        };
+        let release = match found.and_then(|r| {
+            r.asset
+                .is_some()
+                .then_some(r)
+                .ok_or_else(|| format!("btm {id} has no build for this computer."))
+        }) {
+            Ok(r) => r,
+            Err(e) => {
+                self.download = None;
+                return self.fail(&e);
+            }
+        };
+        let token = self.next_token();
+        let Some(d) = self.download.as_mut() else {
+            return Vec::new();
+        };
+        d.token = Some(token);
+        d.total = release.asset.as_ref().map_or(0, |a| a.size);
+        vec![Effect::Download { token, release }]
+    }
+
+    fn downloaded(&mut self, token: u64, result: Result<Installed, String>) -> Vec<Effect> {
+        let wanted = self.download.take_if(|d| d.token == Some(token));
+        let installed = match (result, &wanted) {
+            (Ok(i), _) => i,
+            (Err(e), Some(d)) => {
+                return self.fail(&format!("Could not download btm {}: {e}", d.id));
+            }
+            (Err(_), None) => return Vec::new(),
+        };
+        self.installed.retain(|i| i.id != installed.id);
+        self.installed.push(installed);
+        crate::builds::sort_by_date(&mut self.installed, |i| {
+            (i.published.as_deref(), i.id.as_str())
+        });
+        let Some(d) = wanted else {
+            return Vec::new();
+        };
+        if d.then == AfterDownload::Host {
+            let id = d.id.clone();
+            self.edit_host_form(|f| f.btm = Some(BtmChoice::Release(id)));
+        }
+        let mut fx = vec![Effect::ScanBuilds];
+        fx.extend(match d.then {
+            AfterDownload::Host => self.create_room(),
+            AfterDownload::Join { game, host } => self.join(&game, host),
+        });
+        fx
+    }
+
+    fn remove_build(&mut self, id: String) -> Vec<Effect> {
+        let in_use = match &self.session {
+            Session::Host(h) => h.build.build == Build::Release(id.clone()),
+            Session::Guest(g) => g.build.build == Build::Release(id.clone()),
+            Session::None => false,
+        };
+        if in_use {
+            return self.fail("That btm is in use.");
+        }
+        if self.download.as_ref().is_some_and(|d| d.id == id) {
+            return self.fail("That btm is downloading.");
+        }
+        if let Some(f) = &mut self.host_form
+            && f.btm == Some(BtmChoice::Release(id.clone()))
+        {
+            f.btm = None;
+        }
+        vec![Effect::RemoveBuild(id)]
+    }
+
     fn edit_host_form(&mut self, f: impl FnOnce(&mut HostForm)) {
         if let Some(form) = &mut self.host_form {
             f(form);
@@ -1346,11 +1793,33 @@ impl Lobby {
             return Vec::new();
         };
         if !self.can_host() {
-            return self.fail("Hosting needs a checked btm and a relay connection.");
+            return self.fail("Hosting needs a relay connection.");
         }
         if form.map.trim().is_empty() {
             return self.fail("Enter a map name.");
         }
+        let build = match &form.btm {
+            None => return self.fail("Choose a btm build."),
+            Some(BtmChoice::Release(id)) => match self.installed_program(id) {
+                Some(program) => RoomBuild {
+                    build: Build::Release(id.clone()),
+                    program,
+                },
+                None => return self.begin_download(id.clone(), AfterDownload::Host),
+            },
+            Some(BtmChoice::Local) => {
+                let (Some(program), Some(label)) =
+                    (local_path(&self.local_path), self.local_label())
+                else {
+                    return self.fail("Check the local build first.");
+                };
+                RoomBuild {
+                    build: Build::Local(label),
+                    program,
+                }
+            }
+        };
+        let mut fx = self.remember_build(&build);
         let token = self.next_token();
         self.session = Session::Host(Box::new(HostSession {
             phase: HostPhase::Preparing,
@@ -1361,28 +1830,115 @@ impl Lobby {
             net: None,
             secret: Secret::random(),
             room: None,
+            build,
         }));
         self.host_form = None;
         self.map_picker = None;
         self.chat_input.clear();
         self.page = Page::Room;
-        vec![Effect::OpenEndpoint {
+        fx.push(Effect::OpenEndpoint {
             token,
             role: Role::Host,
-        }]
+        });
+        fx
     }
 
-    fn join(&mut self, game: &str, host: PublicKey) -> Vec<Effect> {
+    /// Saves the build just used, to offer it first next time.
+    fn remember_build(&mut self, build: &RoomBuild) -> Vec<Effect> {
+        let mut s = self.settings.clone();
+        match &build.build {
+            Build::Release(id) => s.release = Some(id.clone()),
+            Build::Local(_) => s.local_btm = Some(build.program.clone()),
+        }
+        if s == self.settings {
+            return Vec::new();
+        }
+        self.settings = s.clone();
+        vec![Effect::SaveSettings(s)]
+    }
+
+    fn joinable(&mut self, game: &str, host: PublicKey) -> Result<Listing, Vec<Effect>> {
         let Some(listing) = self
             .games()
             .into_iter()
             .find(|l| l.game == game && l.host == host)
         else {
-            return self.fail("That game is gone.");
+            return Err(self.fail("That game is gone."));
         };
         if !self.can_join(&listing) {
-            return self.fail("You can't join that game now.");
+            return Err(self.fail("You can't join that game now."));
         }
+        Ok(listing)
+    }
+
+    /// Joins with the host's release, downloading it first if needed; a host on a local
+    /// build gets the join prompt.
+    fn join(&mut self, game: &str, host: PublicKey) -> Vec<Effect> {
+        let listing = match self.joinable(game, host) {
+            Ok(l) => l,
+            Err(fx) => return fx,
+        };
+        match Build::parse(&listing.content.btm) {
+            Some(Build::Release(id)) => match self.installed_program(&id) {
+                Some(program) => self.start_join(
+                    listing,
+                    RoomBuild {
+                        build: Build::Release(id),
+                        program,
+                    },
+                ),
+                None => self.begin_download(
+                    id,
+                    AfterDownload::Join {
+                        game: game.to_string(),
+                        host,
+                    },
+                ),
+            },
+            Some(Build::Local(label)) => {
+                self.host_form = None;
+                self.map_picker = None;
+                self.join_prompt = Some(JoinPrompt {
+                    game: game.to_string(),
+                    host,
+                    label,
+                });
+                self.fill_local_path()
+            }
+            None => self.fail("That game's btm build can't be read."),
+        }
+    }
+
+    fn join_local(&mut self) -> Vec<Effect> {
+        let Some(prompt) = self.join_prompt.clone() else {
+            return Vec::new();
+        };
+        let (Some(program), Some(mine)) = (local_path(&self.local_path), self.local_label()) else {
+            return self.fail("Check your local build first.");
+        };
+        if mine != prompt.label {
+            return self.fail(&format!(
+                "Your build is {mine} and the host's is {}: they must be the same.",
+                prompt.label
+            ));
+        }
+        let listing = match self.joinable(&prompt.game, prompt.host) {
+            Ok(l) => l,
+            Err(fx) => {
+                self.join_prompt = None;
+                return fx;
+            }
+        };
+        let build = RoomBuild {
+            build: Build::Local(mine),
+            program,
+        };
+        let mut fx = self.remember_build(&build);
+        fx.extend(self.start_join(listing, build));
+        fx
+    }
+
+    fn start_join(&mut self, listing: Listing, build: RoomBuild) -> Vec<Effect> {
         let token = self.next_token();
         let view = GuestView::from_listing(&listing, self.me);
         self.session = Session::Guest(Box::new(GuestSession {
@@ -1391,7 +1947,11 @@ impl Lobby {
             view,
             token,
             net: None,
+            build,
         }));
+        self.join_prompt = None;
+        self.host_form = None;
+        self.map_picker = None;
         self.chat_input.clear();
         self.page = Page::Room;
         vec![Effect::OpenEndpoint {
@@ -1402,7 +1962,6 @@ impl Lobby {
 
     fn discovered(&mut self, token: u64, result: Result<NetInfo, String>) -> Vec<Effect> {
         let name = self.settings.name.clone();
-        let btm = self.btm_label().unwrap_or_default();
         let me = self.me;
         let now = self.now;
         let admit = match &self.session {
@@ -1416,7 +1975,7 @@ impl Lobby {
                     title: h.form.title.trim().to_string(),
                     map: h.form.map.trim().to_string(),
                     commander_death: h.form.commander_death,
-                    btm,
+                    btm: h.build.build.wire(),
                     seats: h.form.seats,
                     invite: invite_code(&net.outside, &h.secret),
                     admit,
@@ -1445,7 +2004,7 @@ impl Lobby {
             (Session::Guest(g), Ok(net))
                 if g.token == token && g.phase == GuestPhase::Discovering =>
             {
-                let out = g.view.join(&name, &btm);
+                let out = g.view.join(&name, &g.build.build.wire());
                 g.net = Some(net);
                 g.phase = GuestPhase::Joining {
                     sent_at: now,
@@ -1556,9 +2115,6 @@ impl Lobby {
     }
 
     fn start(&mut self) -> Vec<Effect> {
-        let Some(btm) = self.settings.btm.clone() else {
-            return self.fail("Set the path of btm-playtest first.");
-        };
         let Some(game_dir) = self.settings.game_dir.clone() else {
             return self.fail("Set the game directory first.");
         };
@@ -1591,6 +2147,7 @@ impl Lobby {
         };
         h.phase = HostPhase::Started;
         let punch = punch_targets(&plan, net.loopback);
+        let btm = h.build.program.clone();
         let launch = host_launch(&plan, btm, game_dir, net, h.secret.clone(), name, net_out);
         let token = h.token;
         let mut fx = host_changes(h.room.as_ref(), before, out);
@@ -1667,7 +2224,6 @@ impl Lobby {
     fn guest_event(&mut self, event: GuestEvent) -> Vec<Effect> {
         let btm_busy = self.btm != BtmState::Idle;
         let name = self.settings.name.clone();
-        let btm = self.settings.btm.clone();
         let game_dir = self.settings.game_dir.clone();
         let config_dir = self.config_dir.clone();
         let now = self.now;
@@ -1716,9 +2272,10 @@ impl Lobby {
                 fx
             }
             GuestEvent::Launch { slot, invite } => {
-                let (Some(net), Some(btm), Some(game_dir)) = (g.net, btm, game_dir) else {
+                let (Some(net), Some(game_dir)) = (g.net, game_dir) else {
                     return Vec::new();
                 };
+                let btm = g.build.program.clone();
                 // btm would connect wherever the invite points, so a host could aim it at the
                 // guest's own network
                 let host_addr = invite_addr(&invite);
@@ -1766,7 +2323,6 @@ impl Lobby {
         self.board.prune(now);
         let mut fx = Vec::new();
         let name = self.settings.name.clone();
-        let btm = self.btm_label().unwrap_or_default();
         let mut gave_up = None;
         if let Session::Guest(g) = &mut self.session {
             match g.phase {
@@ -1774,6 +2330,7 @@ impl Lobby {
                     if tries >= JOIN_TRIES {
                         gave_up = Some("The host didn't answer.");
                     } else {
+                        let btm = g.build.build.wire();
                         fx.push(Effect::Send(vec![g.view.join(&name, &btm)]));
                         g.phase = GuestPhase::Joining {
                             sent_at: now,
@@ -1924,6 +2481,11 @@ impl Lobby {
         self.page = Page::Outcome;
         fx
     }
+}
+
+fn local_path(text: &str) -> Option<PathBuf> {
+    let t = text.trim();
+    (!t.is_empty()).then(|| PathBuf::from(t))
 }
 
 fn send(out: Vec<Outgoing>) -> Vec<Effect> {

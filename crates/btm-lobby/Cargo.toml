@@ -7,6 +7,14 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+flate2 = "1"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tar = "0.4"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 btm-files = { git = "https://github.com/ozgb/btm", rev = "39c157258569fe5b974dd5556291ba57b320582a" }
 futures = "0.3"
 iced = { version = "0.14", features = ["tokio", "image-without-codecs"] }

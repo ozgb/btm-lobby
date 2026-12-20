@@ -4,6 +4,7 @@
 //! [`services::Services`] runs the effects and subscriptions; [`driver::Driver`] ties the two
 //! together without a window, the way the iced app does with one.
 
+pub mod builds;
 pub mod driver;
 pub mod lobby;
 pub mod maps;
