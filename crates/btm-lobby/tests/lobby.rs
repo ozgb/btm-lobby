@@ -3,11 +3,13 @@
 use std::collections::HashMap;
 use std::net::SocketAddrV4;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use btm_lobby::lobby::{
-    BtmState, Connection, Effect, GuestPhase, HostPhase, JOIN_TRIES, JoinRule, Lobby, Msg, NetInfo,
-    Page, Session, Sub, Tab, Trust, VersionCheck, WAIT_MAX, short_npub,
+    BtmState, Connection, Effect, GuestPhase, HostPhase, JOIN_TRIES, JoinRule, Lobby, MapList, Msg,
+    NetInfo, Page, Session, Sub, Tab, Trust, VersionCheck, WAIT_MAX, short_npub,
 };
+use btm_lobby::maps::MapInfo;
 use lobby_core::protocol::{Incoming, Listing, ListingState, SeatKind, Side};
 use lobby_core::room::DECLINES_MAX;
 use lobby_core::{Identity, PublicKey, Settings};
@@ -99,6 +101,7 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
             Effect::WaitBtm => "wait",
             Effect::KillBtm => "kill",
             Effect::Copy(_) => "copy",
+            Effect::LoadMaps(_) => "maps",
         })
         .collect()
 }
@@ -325,7 +328,7 @@ fn first_run_needs_a_name_a_checked_btm_and_a_game_directory() {
     assert!(l.form_btm_ok());
 
     let fx = l.update(Msg::FinishSetup);
-    assert_eq!(kinds(&fx), ["save", "connect"]);
+    assert_eq!(kinds(&fx), ["save", "connect", "maps"]);
     match &fx[0] {
         Effect::SaveSettings(s) => {
             assert_eq!(s.name, "A very long");
@@ -535,7 +538,148 @@ fn a_complete_install_checks_btm_and_connects_at_once() {
     let pk = Identity::generate().public_key();
     let (l, fx) = Lobby::new("/cfg".into(), settings("x"), pk, NOW);
     assert_eq!(l.page(), Page::Games);
-    assert_eq!(kinds(&fx), ["check", "connect"]);
+    assert_eq!(kinds(&fx), ["check", "connect", "maps"]);
+    assert!(matches!(&fx[2], Effect::LoadMaps(d) if d == &PathBuf::from("/games/ta")));
+}
+
+fn map(name: &str) -> MapInfo {
+    MapInfo {
+        name: name.into(),
+        title: None,
+        description: String::new(),
+        players: "2, 4".into(),
+        size: "8 x 8".into(),
+        planet: String::new(),
+        wind: None,
+        tidal: None,
+        gravity: None,
+        picture: None,
+    }
+}
+
+fn maps_loaded(names: &[&str]) -> Msg {
+    Msg::MapsLoaded {
+        dir: "/games/ta".into(),
+        result: Ok(Arc::new(names.iter().map(|n| map(n)).collect())),
+    }
+}
+
+#[test]
+fn the_map_picker_sets_the_host_forms_map() {
+    let (mut l, _) = ready("Hostess", 'a');
+    l.update(Msg::MapsLoaded {
+        dir: "/games/other".into(),
+        result: Ok(Arc::new(vec![map("Elsewhere")])),
+    });
+    assert!(
+        matches!(l.maps(), MapList::Loading(_)),
+        "not this game directory's"
+    );
+    l.update(maps_loaded(&["Acid Pools", "Lava Run"]));
+    assert_eq!(l.map_list().len(), 2);
+
+    l.update(Msg::OpenHostForm);
+    assert_eq!(
+        l.host_form().unwrap().map,
+        "Acid Pools",
+        "the first map when the default isn't there"
+    );
+    l.update(Msg::OpenMapPicker);
+    assert_eq!(
+        l.map_picker().unwrap().picked.as_deref(),
+        Some("Acid Pools")
+    );
+    l.update(Msg::MapFilter("lava".into()));
+    l.update(Msg::PickMap("Lava Run".into()));
+    assert!(l.update(Msg::UseMap).is_empty());
+    assert!(l.map_picker().is_none());
+    assert_eq!(l.host_form().unwrap().map, "Lava Run");
+
+    l.update(Msg::OpenMapPicker);
+    l.update(Msg::CloseHostForm);
+    l.update(Msg::OpenHostForm);
+    assert!(
+        l.map_picker().is_none(),
+        "closing the form closes the picker"
+    );
+}
+
+#[test]
+fn the_map_picker_changes_the_rooms_map() {
+    let (mut w, hk, gk) = seated();
+    w.send(hk, maps_loaded(&["Lava Run", "Painted Desert"]));
+    w.send(gk, Msg::OpenMapPicker);
+    assert!(
+        w.get(&gk).map_picker().is_none(),
+        "a guest doesn't set the map"
+    );
+
+    w.send(hk, Msg::OpenMapPicker);
+    assert_eq!(
+        w.get(&hk).map_picker().unwrap().picked.as_deref(),
+        Some("Painted Desert")
+    );
+    w.send(hk, Msg::PickMap("Lava Run".into()));
+    w.send(hk, Msg::UseMap);
+    assert!(w.get(&hk).map_picker().is_none());
+    assert_eq!(w.get(&gk).room_map(), "Lava Run");
+    assert_eq!(w.get(&gk).games()[0].content.map, "Lava Run");
+}
+
+#[test]
+fn a_new_game_directory_reads_its_maps() {
+    let (mut l, _) = ready("x", 'a');
+    l.update(maps_loaded(&["Lava Run"]));
+    l.update(Msg::Tab(Tab::Settings));
+    l.update(Msg::FormName("y".into()));
+    assert!(!kinds(&l.update(Msg::SaveSettings)).contains(&"maps"));
+    l.update(Msg::FormGameDir("/games/new".into()));
+    let fx = l.update(Msg::SaveSettings);
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, Effect::LoadMaps(d) if d == &PathBuf::from("/games/new")))
+    );
+    assert!(l.map_list().is_empty());
+    assert!(l.update(Msg::ReloadMaps).is_empty(), "already reading them");
+}
+
+#[test]
+fn a_map_the_room_cant_carry_is_not_used() {
+    let (mut l, _) = ready("Hostess", 'a');
+    let long = "L".repeat(lobby_core::protocol::MAP_MAX + 1);
+    l.update(maps_loaded(&[&long, "Lava Run"]));
+    l.update(Msg::OpenHostForm);
+    assert_eq!(
+        l.host_form().unwrap().map,
+        "Lava Run",
+        "the first usable map"
+    );
+    l.update(Msg::OpenMapPicker);
+    l.update(Msg::PickMap(long.clone()));
+    assert!(l.update(Msg::UseMap).is_empty());
+    assert_eq!(l.host_form().unwrap().map, "Lava Run");
+    assert!(l.map_picker().is_some(), "the picker stays open");
+    assert!(l.notice().is_some());
+}
+
+#[test]
+fn failed_maps_can_be_read_again() {
+    let (mut l, _) = ready("x", 'a');
+    l.update(Msg::MapsLoaded {
+        dir: "/games/ta".into(),
+        result: Err("not mounted".into()),
+    });
+    assert!(matches!(l.maps(), MapList::Failed(..)));
+    assert_eq!(kinds(&l.update(Msg::ReloadMaps)), ["maps"]);
+    l.update(Msg::MapsLoaded {
+        dir: "/games/ta".into(),
+        result: Err("not mounted".into()),
+    });
+    l.update(Msg::Tab(Tab::Settings));
+    assert!(
+        kinds(&l.update(Msg::SaveSettings)).contains(&"maps"),
+        "the same directory, read again"
+    );
 }
 
 #[test]

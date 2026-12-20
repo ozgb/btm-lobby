@@ -6,6 +6,7 @@
 
 pub mod driver;
 pub mod lobby;
+pub mod maps;
 pub mod services;
 
 pub use lobby::{Effect, Lobby, Msg, Page, Sub};

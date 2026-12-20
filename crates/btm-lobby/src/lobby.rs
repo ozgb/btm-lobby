@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use lobby_core::PublicKey;
 use lobby_core::client::{Profile, RelayState};
@@ -20,6 +21,8 @@ use lobby_net::{
     BtmVersion, Ended, GuestLaunch, HostLaunch, Outcome, Outside, Role, Secret, invite_addr,
     invite_code,
 };
+
+use crate::maps::{self, MapInfo};
 
 /// Seconds between `join`s while the host hasn't answered.
 pub const JOIN_RESEND: u64 = 5;
@@ -158,6 +161,8 @@ pub enum Effect {
     KillBtm,
     /// Puts text on the clipboard.
     Copy(String),
+    /// Reads the maps of a game directory; answered by `Msg::MapsLoaded`.
+    LoadMaps(PathBuf),
 }
 
 /// Everything that can happen to the lobby: the player's input and the results of effects.
@@ -202,6 +207,14 @@ pub enum Msg {
     RemoveSeat,
     MapDraft(String),
     ApplyMap,
+    OpenMapPicker,
+    CloseMapPicker,
+    MapFilter(String),
+    /// Shows a map's details in the picker.
+    PickMap(String),
+    /// Makes the picked map the game's.
+    UseMap,
+    ReloadMaps,
     CommanderDeath(bool),
     Start,
     Leave,
@@ -237,6 +250,10 @@ pub enum Msg {
     Followers(Result<Vec<PublicKey>, String>),
     Profiles(HashMap<PublicKey, Profile>),
     Followed(Result<(), String>),
+    MapsLoaded {
+        dir: PathBuf,
+        result: Result<Arc<Vec<MapInfo>>, String>,
+    },
     Failed(String),
 }
 
@@ -319,6 +336,24 @@ pub enum Connection {
     Connecting,
     Online(u64),
     Failed(String),
+}
+
+/// The maps of the configured game directory.
+#[derive(Debug, Clone)]
+pub enum MapList {
+    /// No game directory is set.
+    None,
+    Loading(PathBuf),
+    Ready(PathBuf, Arc<Vec<MapInfo>>),
+    Failed(PathBuf, String),
+}
+
+/// The map picker, open over the host form or the hosted room.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MapPicker {
+    pub filter: String,
+    /// The map whose details are shown.
+    pub picked: Option<String>,
 }
 
 /// The "host a game" form.
@@ -455,6 +490,8 @@ pub struct Lobby {
     outcome: Option<Finished>,
     chat_input: String,
     notice: Option<String>,
+    maps: MapList,
+    map_picker: Option<MapPicker>,
 }
 
 impl Lobby {
@@ -491,6 +528,8 @@ impl Lobby {
             outcome: None,
             chat_input: String::new(),
             notice: None,
+            maps: MapList::None,
+            map_picker: None,
         };
         let mut fx = Vec::new();
         if let Some(path) = lobby.settings.btm.clone() {
@@ -499,6 +538,7 @@ impl Lobby {
         if complete {
             fx.extend(lobby.connect());
         }
+        fx.extend(lobby.load_maps());
         (lobby, fx)
     }
 
@@ -614,6 +654,33 @@ impl Lobby {
 
     pub fn notice(&self) -> Option<&str> {
         self.notice.as_deref()
+    }
+
+    pub fn maps(&self) -> &MapList {
+        &self.maps
+    }
+
+    /// The maps read from the game directory; empty until they are.
+    pub fn map_list(&self) -> &[MapInfo] {
+        match &self.maps {
+            MapList::Ready(_, list) => list,
+            _ => &[],
+        }
+    }
+
+    /// The map of that name in this player's game data.
+    pub fn map_info(&self, name: &str) -> Option<&MapInfo> {
+        maps::find(self.map_list(), name)
+    }
+
+    /// The map picker, while it is open and there is a map to set.
+    pub fn map_picker(&self) -> Option<&MapPicker> {
+        let open = match &self.session {
+            Session::Host(h) => h.room.is_some() && h.phase == HostPhase::Open,
+            Session::None => self.host_form.is_some() && self.page == Page::Games,
+            Session::Guest(_) => false,
+        };
+        self.map_picker.as_ref().filter(|_| open)
     }
 
     /// The version label of the configured btm, once checked.
@@ -923,16 +990,24 @@ impl Lobby {
 
             Msg::OpenHostForm => {
                 if self.host_form.is_none() {
+                    let usable = self.map_list().iter().find(|m| m.room_problem().is_none());
+                    let map = match usable {
+                        Some(first) if self.map_info(DEFAULT_MAP).is_none() => first.name.clone(),
+                        _ => DEFAULT_MAP.into(),
+                    };
                     self.host_form = Some(HostForm {
                         title: format!("{}'s game", self.settings.name),
-                        map: DEFAULT_MAP.into(),
+                        map,
                         seats: DEFAULT_SEATS,
                         commander_death: true,
                         join_rule: JoinRule::default(),
                     });
                 }
             }
-            Msg::CloseHostForm => self.host_form = None,
+            Msg::CloseHostForm => {
+                self.host_form = None;
+                self.map_picker = None;
+            }
             Msg::HostTitle(v) => self.edit_host_form(|f| f.title = v),
             Msg::HostMap(v) => self.edit_host_form(|f| f.map = v),
             Msg::HostSeats(n) => {
@@ -1006,6 +1081,31 @@ impl Lobby {
                 }
                 return self.with_room(|r| r.set_map(&map));
             }
+            Msg::OpenMapPicker => {
+                let current = match &self.session {
+                    Session::Host(h) => h.room.as_ref().map(|r| r.map().to_string()),
+                    _ => self.host_form.as_ref().map(|f| f.map.clone()),
+                };
+                self.map_picker = Some(MapPicker {
+                    filter: String::new(),
+                    picked: current
+                        .and_then(|m| self.map_info(&m))
+                        .map(|m| m.name.clone()),
+                });
+            }
+            Msg::CloseMapPicker => self.map_picker = None,
+            Msg::MapFilter(v) => {
+                if let Some(p) = &mut self.map_picker {
+                    p.filter = v;
+                }
+            }
+            Msg::PickMap(name) => {
+                if let Some(p) = &mut self.map_picker {
+                    p.picked = Some(name);
+                }
+            }
+            Msg::UseMap => return self.use_map(),
+            Msg::ReloadMaps => return self.load_maps().into_iter().collect(),
             Msg::CommanderDeath(on) => return self.with_room(|r| r.set_commander_death(on)),
             Msg::Start => return self.start(),
             Msg::Leave => return self.leave(),
@@ -1092,6 +1192,14 @@ impl Lobby {
             Msg::Followed(Err(e)) => {
                 return self.fail(&format!("Could not save your follows: {e}"));
             }
+            Msg::MapsLoaded { dir, result } => {
+                if self.settings.game_dir.as_ref() == Some(&dir) {
+                    self.maps = match result {
+                        Ok(list) => MapList::Ready(dir, list),
+                        Err(e) => MapList::Failed(dir, e),
+                    };
+                }
+            }
             Msg::Failed(e) => self.notice = Some(e),
         }
         Vec::new()
@@ -1120,6 +1228,34 @@ impl Lobby {
         }
     }
 
+    /// Reads the maps of the game directory, unless they are being read already.
+    fn load_maps(&mut self) -> Option<Effect> {
+        let Some(dir) = self.settings.game_dir.clone() else {
+            self.maps = MapList::None;
+            return None;
+        };
+        if matches!(&self.maps, MapList::Loading(d) if *d == dir) {
+            return None;
+        }
+        self.maps = MapList::Loading(dir.clone());
+        Some(Effect::LoadMaps(dir))
+    }
+
+    fn use_map(&mut self) -> Vec<Effect> {
+        let Some(name) = self.map_picker().and_then(|p| p.picked.clone()) else {
+            return Vec::new();
+        };
+        if let Some(why) = self.map_info(&name).and_then(|m| m.room_problem()) {
+            return self.fail(why);
+        }
+        self.map_picker = None;
+        if matches!(&self.session, Session::Host(h) if h.room.is_some()) {
+            return self.with_room(|r| r.set_map(&name));
+        }
+        self.edit_host_form(|f| f.map = name);
+        Vec::new()
+    }
+
     fn finish_setup(&mut self) -> Vec<Effect> {
         let settings = match self.form.to_settings(&self.settings) {
             Ok(s) => s,
@@ -1133,6 +1269,7 @@ impl Lobby {
         self.page = Page::Games;
         let mut fx = vec![Effect::SaveSettings(settings)];
         fx.extend(self.connect());
+        fx.extend(self.load_maps());
         fx
     }
 
@@ -1153,6 +1290,9 @@ impl Lobby {
             fx.extend(self.connect());
         } else if old.name != settings.name && matches!(self.connection, Connection::Online(_)) {
             fx.push(Effect::SetProfile(settings.name.clone()));
+        }
+        if old.game_dir != settings.game_dir || matches!(self.maps, MapList::Failed(..)) {
+            fx.extend(self.load_maps());
         }
         self.notice = Some("Settings saved.".into());
         fx
@@ -1223,6 +1363,7 @@ impl Lobby {
             room: None,
         }));
         self.host_form = None;
+        self.map_picker = None;
         self.chat_input.clear();
         self.page = Page::Room;
         vec![Effect::OpenEndpoint {
@@ -1334,6 +1475,7 @@ impl Lobby {
             Session::None => None,
         };
         self.session = Session::None;
+        self.map_picker = None;
         self.chat_input.clear();
         if matches!(self.page, Page::Room | Page::Match) {
             self.page = Page::Games;

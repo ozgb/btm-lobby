@@ -7,8 +7,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+btm-files = { git = "https://github.com/ozgb/btm", rev = "39c157258569fe5b974dd5556291ba57b320582a" }
 futures = "0.3"
-iced = { version = "0.14", features = ["tokio"] }
+iced = { version = "0.14", features = ["tokio", "image-without-codecs"] }
 lobby-core = { path = "../lobby-core" }
 lobby-net = { path = "../lobby-net" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
