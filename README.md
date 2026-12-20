@@ -29,7 +29,9 @@ cargo test -p btm-lobby --test e2e -- --nocapture
 
 Both lobbies in it host and join with that `btm-playtest` as a local build. Downloading a real release from GitHub is an ignored test: `cargo test -p btm-lobby --lib -- --ignored`.
 
-CI (`.github/workflows/ci.yml`) runs rustfmt, clippy and the tests on Linux, macOS and Windows; the relay tests run on Linux only, against `dev/relay.sh`. Windows-only code (`cfg(windows)`) doesn't build on Linux by default; to check it locally:
+CI (`.github/workflows/ci.yml`) runs rustfmt, clippy and the tests on Linux, macOS and Windows; the relay tests run on Linux only, against `dev/relay.sh`.
+
+Releases (`.github/workflows/release.yml`) build Linux, Windows and macOS (universal) archives. Pushing a `v*` tag publishes that release; each commit on `main` is built, and its archives kept as the run's artifacts; running the workflow by hand builds the branch and, with "publish", makes a prerelease named after the commit. `btm-lobby --version` shows the tag, or the latest tag before the build with `-dev`. Windows-only code (`cfg(windows)`) doesn't build on Linux by default; to check it locally:
 
 ```
 rustup target add x86_64-pc-windows-gnu
