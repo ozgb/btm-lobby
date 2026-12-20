@@ -3,19 +3,25 @@
 use std::fmt;
 
 use btm_lobby::lobby::{
-    BtmState, Connection, GuestPhase, HostForm, JoinRule, Lobby, Msg, Page, RequestRow, SeatRow,
-    Session, Tab, Trust, VersionCheck, short_npub,
+    BtmState, Connection, GuestPhase, HostForm, JoinRule, Lobby, MapList, MapPicker, Msg, Page,
+    RequestRow, SeatRow, Session, Tab, Trust, VersionCheck, short_npub,
 };
+use btm_lobby::maps::MapInfo;
 use iced::widget::{
-    button, checkbox, column, container, pick_list, row, rule, scrollable, text, text_input,
+    button, checkbox, column, container, image, pick_list, row, rule, scrollable, stack, text,
+    text_input,
 };
-use iced::{Alignment, Element, Fill, Length};
-use lobby_core::protocol::{Listing, MAX_COLOR, MAX_TEAM, SeatKind, Side};
+use iced::{Alignment, ContentFit, Element, Fill, Length};
+use lobby_core::protocol::{Listing, MAP_MAX, MAX_COLOR, MAX_TEAM, SeatKind, Side};
 use lobby_core::room::DECLINES_MAX;
 
 const GAP: f32 = 8.0;
 const PAD: f32 = 12.0;
 const CHAT_SHOWN: usize = 60;
+const TILE: f32 = 96.0;
+const CARD_PICTURE: f32 = 128.0;
+const BIG_PICTURE: f32 = 252.0;
+const ROW_PICTURE: f32 = 56.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SideOpt(Side);
@@ -72,12 +78,20 @@ fn join_rule_picker(rule: JoinRule, on: fn(JoinRule) -> Msg) -> Element<'static,
 }
 
 pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
+    // The picker scrolls only its grid, so its details stay in view.
+    let picking = lobby.map_picker().is_some();
     let body: Element<'_, Msg> = match lobby.page() {
         Page::Setup => setup(lobby),
-        Page::Games => games(lobby),
+        Page::Games => match lobby.map_picker() {
+            Some(p) => map_picker(lobby, p),
+            None => games(lobby),
+        },
         Page::Friends => friends(lobby),
         Page::Settings => settings(lobby),
-        Page::Room => room(lobby),
+        Page::Room => match lobby.map_picker() {
+            Some(p) => map_picker(lobby, p),
+            None => room(lobby),
+        },
         Page::Match => running(lobby),
         Page::Outcome => outcome(lobby),
     };
@@ -97,7 +111,13 @@ pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
         );
     }
     page = page.push(rule::horizontal(1));
-    page = page.push(scrollable(container(body).padding(PAD).width(Fill)).height(Fill));
+    page = page.push(if picking {
+        Element::from(container(body).padding(PAD).width(Fill).height(Fill))
+    } else {
+        scrollable(container(body).padding(PAD).width(Fill))
+            .height(Fill)
+            .into()
+    });
     container(page).padding(PAD).into()
 }
 
@@ -235,7 +255,7 @@ fn host_form<'a>(lobby: &'a Lobby, form: &'a HostForm) -> Element<'a, Msg> {
         column![
             text("Host a game").size(18),
             field("Title", &form.title, Msg::HostTitle),
-            field("Map", &form.map, Msg::HostMap),
+            map_setting(lobby, &form.map, field("Map", &form.map, Msg::HostMap)),
             row![
                 text(format!("Seats: {}", form.seats)),
                 button("−").on_press(Msg::HostSeats(form.seats.saturating_sub(1))),
@@ -260,6 +280,257 @@ fn host_form<'a>(lobby: &'a Lobby, form: &'a HostForm) -> Element<'a, Msg> {
     )
     .padding(PAD)
     .style(container::rounded_box)
+    .into()
+}
+
+fn map_picture(m: &MapInfo, side: f32) -> Element<'static, Msg> {
+    match &m.picture {
+        Some(p) => image(p.handle.clone())
+            .width(side)
+            .height(side)
+            .content_fit(ContentFit::Contain)
+            .opacity(if m.room_problem().is_some() {
+                0.35_f32
+            } else {
+                1.0
+            })
+            .into(),
+        None => container(text("No picture").size(12).style(text::secondary))
+            .center_x(side)
+            .center_y(side)
+            .style(container::bordered_box)
+            .into(),
+    }
+}
+
+/// Why a map can't be shown from the game data, if there is something to say.
+fn maps_status(lobby: &Lobby) -> Option<String> {
+    match lobby.maps() {
+        MapList::None => None,
+        MapList::Loading(_) => Some("Reading the game's maps…".into()),
+        MapList::Failed(dir, e) => Some(format!("Could not read maps from {}: {e}", dir.display())),
+        MapList::Ready(dir, list) if list.is_empty() => {
+            Some(format!("No multiplayer maps in {}.", dir.display()))
+        }
+        MapList::Ready(..) => None,
+    }
+}
+
+fn map_facts(m: &MapInfo) -> String {
+    let mut facts = Vec::new();
+    if !m.players.is_empty() {
+        facts.push(format!("{} players", m.players));
+    }
+    if !m.size.is_empty() {
+        facts.push(m.size.clone());
+    }
+    if !m.planet.is_empty() {
+        facts.push(m.planet.clone());
+    }
+    facts.join(" · ")
+}
+
+fn map_conditions(m: &MapInfo) -> String {
+    let mut c = Vec::new();
+    if let Some((lo, hi)) = m.wind {
+        c.push(format!("wind {lo}–{hi}"));
+    }
+    if let Some(t) = m.tidal {
+        c.push(format!("tidal {t}"));
+    }
+    if let Some(g) = m.gravity {
+        c.push(format!("gravity {g}"));
+    }
+    c.join(" · ")
+}
+
+fn map_details(m: &MapInfo, name_size: f32) -> iced::widget::Column<'static, Msg> {
+    let mut col = column![text(m.name.clone()).size(name_size)].spacing(4.0);
+    if let Some(t) = &m.title {
+        col = col.push(text(format!("({t})")).size(13).style(text::secondary));
+    }
+    let facts = map_facts(m);
+    if !facts.is_empty() {
+        col = col.push(text(facts).size(14));
+    }
+    let conditions = map_conditions(m);
+    if !conditions.is_empty() {
+        col = col.push(text(conditions).size(13).style(text::secondary));
+    }
+    if !m.description.is_empty() {
+        col = col.push(text(m.description.clone()).size(14));
+    }
+    col
+}
+
+/// The map \`name\` with its picture and details, as far as this player's game data has it.
+fn map_card(
+    lobby: &Lobby,
+    name: &str,
+    action: Option<Element<'static, Msg>>,
+) -> Element<'static, Msg> {
+    let mut line = row![].spacing(GAP * 1.5).align_y(Alignment::Center);
+    match lobby.map_info(name) {
+        Some(m) => {
+            line = line
+                .push(map_picture(m, CARD_PICTURE))
+                .push(map_details(m, 18.0).width(Fill));
+        }
+        None => {
+            let mut col = column![text(name.to_string()).size(18)].spacing(4.0);
+            let why = match lobby.maps() {
+                MapList::Ready(_, list) if !list.is_empty() => {
+                    Some("This map is not in your game data.".to_string())
+                }
+                _ => maps_status(lobby),
+            };
+            if let Some(why) = why {
+                col = col.push(text(why).size(13).style(text::warning));
+            }
+            line = line.push(col.width(Fill));
+        }
+    }
+    if let Some(a) = action {
+        line = line.push(a);
+    }
+    container(line)
+        .padding(GAP)
+        .style(container::bordered_box)
+        .into()
+}
+
+/// The map of the host form or room: the picker when there are maps to pick from, else \`typed\`.
+fn map_setting<'a>(lobby: &'a Lobby, current: &str, typed: Element<'a, Msg>) -> Element<'a, Msg> {
+    if lobby.map_list().is_empty() {
+        let mut col = column![typed].spacing(4.0);
+        if let Some(s) = maps_status(lobby) {
+            let mut status = row![text(s).size(13).style(text::secondary).width(Fill)]
+                .spacing(GAP)
+                .align_y(Alignment::Center);
+            if !matches!(lobby.maps(), MapList::Loading(_)) {
+                status = status.push(
+                    button("Reload maps")
+                        .style(button::secondary)
+                        .on_press(Msg::ReloadMaps),
+                );
+            }
+            col = col.push(status);
+        }
+        return col.into();
+    }
+    map_card(
+        lobby,
+        current,
+        Some(button("Choose map").on_press(Msg::OpenMapPicker).into()),
+    )
+}
+
+/// A map's picture with why a room can't use it written over it.
+fn map_picture_marked(m: &MapInfo, side: f32) -> Element<'static, Msg> {
+    let Some(why) = m.room_problem() else {
+        return map_picture(m, side);
+    };
+    stack![
+        map_picture(m, side),
+        container(
+            container(text(why).size(11).center())
+                .padding([2, 4])
+                .style(container::dark)
+        )
+        .center_x(side)
+        .center_y(side),
+    ]
+    .into()
+}
+
+fn map_tile(m: &MapInfo, picked: bool) -> Element<'static, Msg> {
+    let label = text(m.name.clone()).size(12).width(TILE).center();
+    button(
+        column![
+            map_picture_marked(m, TILE),
+            if m.room_problem().is_some() {
+                label.style(text::secondary)
+            } else {
+                label
+            },
+        ]
+        .spacing(4.0)
+        .align_x(Alignment::Center),
+    )
+    .padding(6)
+    .style(if picked {
+        button::primary
+    } else {
+        button::secondary
+    })
+    .on_press(Msg::PickMap(m.name.clone()))
+    .into()
+}
+
+fn map_picker<'a>(lobby: &'a Lobby, p: &'a MapPicker) -> Element<'a, Msg> {
+    let top = row![
+        text("Choose a map").size(22).width(Fill),
+        button("Reload maps")
+            .style(button::secondary)
+            .on_press(Msg::ReloadMaps),
+        button("Cancel")
+            .style(button::secondary)
+            .on_press(Msg::CloseMapPicker),
+    ]
+    .spacing(GAP)
+    .align_y(Alignment::Center);
+    let mut col = column![
+        top,
+        text_input("Search maps", &p.filter).on_input(Msg::MapFilter)
+    ]
+    .spacing(GAP * 2.0);
+
+    let picked = p.picked.as_deref().and_then(|n| lobby.map_info(n));
+    col = col.push(match picked {
+        Some(m) => container(
+            row![
+                map_picture_marked(m, BIG_PICTURE),
+                map_details(m, 22.0)
+                    .push(match m.room_problem() {
+                        None => Element::from(button("Use this map").on_press(Msg::UseMap)),
+                        Some(why) => text(format!(
+                            "{why}: a room can carry map names of at most {MAP_MAX} plain characters, so it can't be used."
+                        ))
+                        .style(text::danger)
+                        .into(),
+                    })
+                    .spacing(GAP)
+                    .width(Fill),
+            ]
+            .spacing(GAP * 2.0),
+        )
+        .padding(PAD)
+        .style(container::rounded_box)
+        .into(),
+        None => Element::from(text("Pick a map to see more about it.")),
+    });
+
+    if let Some(s) = maps_status(lobby) {
+        col = col.push(text(s));
+    }
+    let shown: Vec<&MapInfo> = lobby
+        .map_list()
+        .iter()
+        .filter(|m| m.matches(&p.filter))
+        .collect();
+    if shown.is_empty() && !lobby.map_list().is_empty() {
+        col = col.push(text("No map matches."));
+    }
+    let picked_name = picked.map(|m| m.name.as_str());
+    let tiles = shown
+        .into_iter()
+        .map(|m| map_tile(m, Some(m.name.as_str()) == picked_name));
+    col.push(
+        scrollable(container(row(tiles).spacing(GAP).wrap()).width(Fill))
+            .height(Fill)
+            .spacing(GAP),
+    )
+    .height(Fill)
     .into()
 }
 
@@ -312,7 +583,11 @@ fn game_row(lobby: &Lobby, l: Listing) -> Element<'_, Msg> {
         game: l.game.clone(),
         host: l.host,
     }));
-    container(row![info, join].spacing(GAP).align_y(Alignment::Center))
+    let mut line = row![].spacing(GAP).align_y(Alignment::Center);
+    if let Some(m) = lobby.map_info(&l.content.map) {
+        line = line.push(map_picture(m, ROW_PICTURE));
+    }
+    container(line.push(info).push(join))
         .padding(GAP)
         .style(container::bordered_box)
         .into()
@@ -342,15 +617,18 @@ fn room(lobby: &Lobby) -> Element<'_, Msg> {
     if let Session::Host(h) = lobby.session()
         && h.room.is_some()
     {
-        col = col.push(
+        col = col.push(map_setting(
+            lobby,
+            lobby.room_map(),
             row![
                 text_input("Map", &h.map_draft)
                     .on_input(Msg::MapDraft)
                     .on_submit(Msg::ApplyMap),
                 button("Set map").on_press(Msg::ApplyMap),
             ]
-            .spacing(GAP),
-        );
+            .spacing(GAP)
+            .into(),
+        ));
         col = col.push(
             checkbox(lobby.room_commander_death())
                 .label("Commander death")
@@ -358,9 +636,9 @@ fn room(lobby: &Lobby) -> Element<'_, Msg> {
         );
         col = col.push(join_rule_picker(h.join_rule, Msg::JoinRule));
     } else {
+        col = col.push(map_card(lobby, lobby.room_map(), None));
         col = col.push(text(format!(
-            "Map: {} · commander death {}",
-            lobby.room_map(),
+            "Commander death {}",
             if lobby.room_commander_death() {
                 "on"
             } else {

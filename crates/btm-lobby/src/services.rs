@@ -396,6 +396,11 @@ impl Services {
                 .map(|e| Msg::Failed(format!("Could not stop btm: {e}")))
             }),
             Effect::Copy(_) => nothing(),
+            Effect::LoadMaps(dir) => Box::pin(async move {
+                let d = dir.clone();
+                let result = blocking(move || crate::maps::scan(&d)).await.map(Arc::new);
+                Some(Msg::MapsLoaded { dir, result })
+            }),
         }
     }
 
