@@ -1,0 +1,199 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v[0-9]*"
+      - "[0-9]*"
+  # Builds the head of the branch it is run from.
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a prerelease (otherwise the archives are only kept as the run's artifacts)
+        type: boolean
+        default: false
+  # Builds every platform and publishes nothing.
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/btm-lobby/Cargo.toml"
+      - "crates/btm-lobby/build.rs"
+      - ".github/workflows/release.yml"
+      - ".github/release-notes.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  name:
+    runs-on: ubuntu-24.04
+    outputs:
+      name: ${{ steps.name.outputs.name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Name the release
+        id: name
+        run: |
+          set -eu
+          hash=$(git rev-parse --short=7 HEAD)
+          case "$GITHUB_EVENT_NAME" in
+            push) name="btm-lobby-${GITHUB_REF_NAME#v}-$hash" ;;
+            workflow_dispatch | pull_request) name="btm-lobby-$hash" ;;
+          esac
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: name
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Not ubuntu-latest: the runner's glibc is the oldest the binary runs on, and release-notes.md names it.
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+            targets: x86_64-unknown-linux-gnu
+          - platform: windows-x86_64
+            os: windows-2025
+            targets: x86_64-pc-windows-msvc
+            # Without it the player needs the Visual C++ runtime installed.
+            rustflags: -C target-feature=+crt-static
+    runs-on: &build-runs-on ${{ matrix.os }}
+    defaults: &build-defaults
+      run:
+        shell: bash
+    env: &build-env
+      NAME: ${{ needs.name.outputs.name }}-${{ matrix.platform }}
+      TARGETS: ${{ matrix.targets }}
+      RUSTFLAGS: ${{ matrix.rustflags }}
+      # release-notes.md names it.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      # --version shows it (crates/btm-lobby/build.rs); empty on other builds, which find the latest tag themselves.
+      BTM_LOBBY_VERSION: ${{ github.event_name == 'push' && github.ref_name || '' }}
+    steps: &build-steps
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          # the whole history and its tags, so that a build that is not of a tag finds the latest release tag before it
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-11-04
+        with:
+          toolchain: "1.100.1"
+          targets: ${{ matrix.targets }}
+      - name: Build btm-lobby
+        run: |
+          set -eu
+          for t in ${TARGETS//,/ }; do cargo build --release --locked -p btm-lobby --target "$t"; done
+      - name: Package
+        run: |
+          set -eu
+          out="dist/$NAME"
+          mkdir -p "$out"
+          cp LICENSE "$out/"
+          case "$RUNNER_OS" in
+            Windows) cp "target/$TARGETS/release/btm-lobby.exe" "$out/" ;;
+            macOS) lipo -create -output "$out/btm-lobby" target/*/release/btm-lobby ;;
+            Linux) cp "target/$TARGETS/release/btm-lobby" "$out/" ;;
+          esac
+          # Public runners have no display: this checks only that the program starts.
+          version=$("$out/btm-lobby" --version)
+          echo "$version"
+          [[ $version == "btm-lobby "* && $version != *$'\n'* ]]
+          cd dist
+          if [ "$RUNNER_OS" = Windows ]; then 7z a "$NAME.zip" "$NAME"; else tar -czf "$NAME.tar.gz" "$NAME"; fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+
+  # Its own job so the release need not wait for a macOS runner: publish-macos adds it afterwards.
+  build-macos:
+    needs: name
+    strategy:
+      matrix:
+        include:
+          - platform: macos-universal
+            os: macos-15
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            rustflags: ""
+    runs-on: *build-runs-on
+    defaults: *build-defaults
+    env: *build-env
+    steps: *build-steps
+
+  publish:
+    if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.publish)
+    needs: [name, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      NAME: ${{ needs.name.outputs.name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Write the release notes
+        run: sed "s|@NAME@|$NAME|g" .github/release-notes.md > notes.md
+      - name: Publish the tagged release
+        if: github.event_name == 'push'
+        run: |
+          set -eu
+          # The release exists already when the tag was made on the releases page, or on a re-run.
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --notes-file notes.md --prerelease=false --latest
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --latest \
+              --title "btm-lobby $GITHUB_REF_NAME" --notes-file notes.md --generate-notes
+          fi
+      - name: Publish the manual release
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -eu
+          # GitHub keeps every release under a tag: this makes one named after the commit.
+          tag=$NAME
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+          else
+            gh release create "$tag" dist/* --target "$GITHUB_SHA" --prerelease --latest=false \
+              --title "$NAME" --notes-file notes.md
+          fi
+
+  publish-macos:
+    needs: [name, publish, build-macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      NAME: ${{ needs.name.outputs.name }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-macos-universal
+          path: dist
+      - name: Add to the release
+        run: |
+          set -eu
+          case "$GITHUB_EVENT_NAME" in
+            push) tag=$GITHUB_REF_NAME ;;
+            workflow_dispatch) tag=$NAME ;;
+          esac
+          gh release upload "$tag" dist/* --clobber

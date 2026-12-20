@@ -75,6 +75,10 @@ fn subscription(app: &App) -> Subscription<Msg> {
 }
 
 fn main() -> iced::Result {
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("btm-lobby {}", env!("BTM_LOBBY_VERSION"));
+        return Ok(());
+    }
     let started = match boot() {
         Ok(b) => b,
         Err(e) => {
