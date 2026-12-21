@@ -229,12 +229,12 @@ Every download goes through one prompt, whether it comes from Install on the mod
 
 - the manifest's `url` and each `fallback`, and each `part` URL, in full;
 - `base`, in full, with "and the files under it";
-- a `github` release as `<owner>/<repo>` and its tag, with "api.github.com and github.com";
+- a `github` release as `<owner>/<repo>` and its tag, with "api.github.com, github.com, and GitHub's download hosts objects.githubusercontent.com and release-assets.githubusercontent.com", where a release asset's download redirects to;
 - each Blossom server.
 
 Each source shows its host name first and most visibly, since the host is what learns the player's address. Mods already in the store are listed as "Already downloaded" and fetch nothing. When any mod carries the 7.5 marker, the prompt shows the 7.5 warning too.
 
-Download fetches the listed mods, with progress per mod, and Cancel fetches nothing. The prompt is a promise: the lobby contacts only the hosts it listed. The parts aren't known until the manifest is in, so a part that none of the listed sources has fails, naming the mod and the part's short digest, and the lobby never tries another host for it.
+Download fetches the listed mods, with progress per mod, and Cancel fetches nothing. The prompt is a promise: the lobby contacts only the hosts it listed. The parts aren't known until the manifest is in, so a part that none of the listed sources has fails, naming the mod and the part's short digest, and the lobby never tries another host for it. A redirect to a host the prompt didn't list for that source isn't followed: that source counts as not having the file.
 
 ### 7.7 Publishing
 
