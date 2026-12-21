@@ -2,7 +2,7 @@
 
 The decisions are in [#1](https://github.com/ozgb/btm-lobby/issues/1). This file is the contract between the crates, and between the lobby and btm ([ozgb/btm#237](https://github.com/ozgb/btm/issues/237)). Change it in the same commit as the code that changes it.
 
-MVP: internet play, friends, room chat. Not in the MVP: mods, logging in with an existing Nostr account, skill matchmaking, a UDP relay.
+MVP: internet play, friends, room chat. Not in the MVP: mods (planned, 7), logging in with an existing Nostr account, skill matchmaking, a UDP relay.
 
 ## 1. Files
 
@@ -164,3 +164,91 @@ The host chooses btm when it opens a room: a release from [btm's releases page](
 - **Joining:** the game's row shows its build. A release the guest has: Join. A release it lacks: "Download and join"; when GitHub's list from earlier this session lacks it, GitHub is asked again once before the lobby says it is gone. A host on a local build: Join opens the join prompt, which asks for the path of a local build, runs its `--version` and joins only if the label is the host's; the path is remembered.
 - **Settings** lists the releases kept, with Remove (refused for the release of the current room).
 - **After the MVP:** release signatures beyond GitHub's digest (for example the digests signed by the maintainer's npub); removing old releases automatically.
+
+## 7. Mods (planned)
+
+Not built yet. btm's side is [specs/mods.md](https://github.com/ozgb/btm/blob/10df49a296cbe71958d1164204b66863b1ed871e/specs/mods.md) (ozgb/btm#249): btm reads mods only from a local store, by digest, and never fetches one. Finding, fetching and publishing mods, and choosing a match's mods and their order, are the lobby's. Building this changes 1, 2.1, 2.2, 2.4, 3.1 and 3.2 in the same commit.
+
+A **digest** is what the spec calls one: the SHA-256 of a file's bytes, 64 lowercase hex digits. The same hash names a file in NIP-94's `x` tag, on a Blossom server and in a GitHub release asset's `digest` (`sha256:<hex>`), so one name finds a file in all three. A mod is one manifest file; the **mod digest** is the manifest's digest, and the manifest names every other file of the mod, its **parts**, by digest. Where a file can be downloaded is never in the manifest: moving a file would change the mod digest.
+
+Every file the lobby downloads is checked against its digest before it is kept. One that doesn't match counts as not found at that source, and the next source is tried. A source is only a hint: a wrong or hostile one costs a download, never a wrong file.
+
+### 7.1 The store
+
+The lobby writes to the store btm reads by default (spec 4.2: `BTM_MOD_STORE`, else `$XDG_DATA_HOME/btm/store` and so on), and always passes it to btm as `--mod-store`. A file with digest D is at `blobs/<first 2 digits of D>/<D>`. A download goes to `tmp/<D>.<pid>-<n>.download` in the store, its own for each attempt, and is renamed into place once its digest checks; btm ignores everything but `blobs/`.
+
+### 7.2 Mod version: kind 1063 (NIP-94), signed by the author
+
+One event per version of a mod, published once and never replaced.
+
+- `["x", <mod digest>]`, `["m", "application/json"]`, `["size", <the manifest's bytes>]`, `["url", <the manifest's URL>]`, and any number of `["fallback", <URL>]` (NIP-94).
+- `["t", "btm-mod"]`.
+- `["a", "30778:<author pubkey>:<mod id>"]`: the mod's listing (7.3). An `a` that names another key's listing is ignored.
+- `["name", <the manifest's name>]` and `["version", <the manifest's version>]`, so a mod can be shown without fetching its manifest. When the manifest is fetched and either differs from it, the event is dropped.
+- Part sources (7.4), any of: `["base", <URL ending in />]`; `["github", "<owner>/<repo>", <tag>]`; and any number of `["part", <part digest>, <URL>]`.
+- Content: the mod's description, cleaned and cut to 500 characters (2).
+
+Any key may publish a 1063 for a digest it didn't write (a mirror). The lobby takes sources from every 1063 with the mod's `x`, but shows the mod under each publishing key separately, and 7.5 judges each key on its own.
+
+### 7.3 Mod listing: kind 30778 (addressable), signed by the author
+
+- Tags: `["d", <mod id: 1 to 64 of a-z 0-9 _ ->]`, `["t", "btm-mod"]`, `["x", <the latest version's mod digest>]`, `["e", <the id of that version's 1063>]`, `["name", <its name>]`.
+- Content: the mod's description, as in 7.2.
+
+The author republishes it for each new version. As with kind 3 (2.3), the newest across all relays counts. A version finds its listing through its `a` tag; the listing's older versions are the author's 1063s with that `a` (an `#a` query). When the listing's `x` isn't a digest the player has, the lobby shows "Update to <version>" on the mod. It never updates anything by itself: rooms name digests, and to btm a new version is another mod.
+
+### 7.4 Fetching
+
+The manifest comes first, from `url`, then each `fallback`, then Blossom (step 4 below). It is checked with the rules of spec 2. A manifest btm would refuse isn't installed, and the message names the rule it breaks. Then each part, with digest D, comes from the first source that has it:
+
+1. a `part` tag for D;
+2. the `github` release: `GET https://api.github.com/repos/<owner>/<repo>/releases/tags/<tag>`, once per mod and unauthenticated (as in 6); the asset whose `digest` is `sha256:<D>`, from its `browser_download_url`;
+3. `base` followed by the part's `path` (`data` parts) or `name` (`lua` and `module` parts), with every byte outside `A-Z a-z 0-9 - . _ ~ /` percent-encoded;
+4. Blossom: `GET <server>/<D>` on each server of the author's kind 10063 list (BUD-03), then on each of the player's `blossom_servers` (a new `settings.toml` list, empty by default).
+
+So a Lua-only mod needs no release, only a commit: `base` is `https://raw.githubusercontent.com/<owner>/<repo>/<commit>/` and the manifest sits under it. Modules and large data files can go in a GitHub release, named by `github`. GitHub lists every asset's SHA-256, so the lobby finds each part by its digest without a URL per part.
+
+- URLs are `https://` only, redirects included (`http://` too in loopback mode, 4, for tests).
+- Limits: a manifest 1 MiB, a part 64 MiB, a mod 512 MiB in all. A body that takes over 30 minutes fails. Progress and cancelling work as in 6.
+- A tag can move, an asset can be replaced and a branch moves on every push. Each makes a source lose the file, never hand over the wrong bytes.
+- **When:** only after the player confirms the download prompt (7.6), never to show a list. Every source learns the player's IP address (as in 6), so nothing is fetched just to show a mod; the events (7.2, 7.3) hold what the list shows.
+
+### 7.5 Which mods are shown
+
+A mod's author is the key that signed its 1063 or 30778. The mod list shows only mods by authors the player follows (2.3).
+
+Below the list, a checkbox "Show mods from authors you don't follow", off at every start and not saved. Next to it, always visible, a warning: "Anyone can publish a mod under any name, including the name of a mod you know. A mod changes the game and runs its code in it. Only install mods from people you trust."
+
+Every mod by an author the player doesn't follow carries a warning marker and "Not from someone you follow", wherever it is shown: the mod list, a room, the download prompt. The marker is a widget of its own, never part of a string from an event. An author is shown as their profile name, else their short npub, never a name from the mod's events.
+
+A room's mods (7.8) are shown whoever published them, since the host chose them. A digest is from someone the guest follows when any key the guest follows has a 1063 for it; otherwise it carries the marker. A digest with no 1063 the lobby can find shows as "Unknown mod <short digest>": it can't be downloaded, so a guest can play it only if the store already has every file of the mod.
+
+### 7.6 The download prompt
+
+Every download goes through one prompt, whether it comes from Install on the mods screen or from Download mods in a room (7.8). It lists each mod to fetch with its name, version, short digest, author and the 7.5 marker, and under it every source the lobby may contact for it, in the order of 7.4:
+
+- the manifest's `url` and each `fallback`, and each `part` URL, in full;
+- `base`, in full, with "and the files under it";
+- a `github` release as `<owner>/<repo>` and its tag, with "api.github.com and github.com";
+- each Blossom server.
+
+Each source shows its host name first and most visibly, since the host is what learns the player's address. Mods already in the store are listed as "Already downloaded" and fetch nothing. When any mod carries the 7.5 marker, the prompt shows the 7.5 warning too.
+
+Download fetches the listed mods, with progress per mod, and Cancel fetches nothing. The prompt is a promise: the lobby contacts only the hosts it listed. The parts aren't known until the manifest is in, so a part that none of the listed sources has fails, naming the mod and the part's short digest, and the lobby never tries another host for it.
+
+### 7.7 Publishing
+
+"Publish mod", on the mods screen, asks for the manifest's URL, a mod id, a description, and optionally `base` (offered as the manifest URL's folder) and a GitHub release (`owner/repo` and a tag). Before signing, the lobby does all a player's lobby would. It fetches the manifest and checks it (7.4), finds every part from the given sources alone, without Blossom, and checks every digest. It refuses a `raw.githubusercontent.com` or `github.com/.../raw/` URL whose ref isn't a 40-digit commit, since a branch breaks on the next push. Then it publishes the 1063, then the 30778 that points at it. Publishing a new manifest under a mod id the author already has is an update.
+
+### 7.8 Rooms
+
+- 2.1 gains `"mods": [{"digest": <mod digest>, "settings"?: {<name>: <value as text, as in spec 4.1>}}]`, in load order, at most 64, no digest twice, and `"mods_rev"`, a number. Leaving `mods` out means the base set. A lobby that can't read it shows the game but can't join it. The games list shows how many mods a room has.
+- The host chooses the mods in the host form and can change them in the room at any time before the start: add a mod (from those installed), remove one, change the order and the settings, from each manifest's `settings` (spec 4.7). Every change adds 1 to `mods_rev` and goes out in `room` (2.2, which gains `mods` and `mods_rev`) and in the listing.
+- A guest joins without having the mods. In the room it sees the mods in order, each marked "Downloaded" or "Missing"; when any is missing, Download mods opens the download prompt (7.6) for the missing ones. Before telling the host it is ready, a guest checks the settings against the manifests, as btm would, and when btm would refuse them it says what is wrong and doesn't send `mods_ready`.
+- 2.2 gains `mods_ready`, from a guest, with `rev`: the guest has every file of the room's mods at that `mods_rev`. It is sent when the last file is in, and again for each `room` with a new `mods_rev` whose files the guest already has. It is ignored from a key that isn't seated, and when `rev` isn't the room's current one.
+- The start check gains: every seated guest has sent `mods_ready` for the current `mods_rev`. As with `addr`, the start button stays off, saying whose mods it is waiting for. The host can't check the claim, but btm compares the mod-set digest itself and refuses a mismatch (spec 4.11).
+- Launch: 3.1 and 3.2 both gain `--mod-set D1,D2,...`, one `--mod-setting N:NAME=VALUE` per setting, and `--mod-store DIR`.
+
+### 7.9 Later
+
+Mod presets (ozgb/btm#237); client mods (`--client-mod`, spec 4.16) and the host's `client_mod_policy`; sending a missing file between seated players over the room's connection; dependencies between mods; uploading to Blossom from the lobby; removing files no mod the player keeps uses.
