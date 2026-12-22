@@ -113,7 +113,7 @@ fn join_rule_picker(rule: JoinRule, on: fn(JoinRule) -> Msg) -> Element<'static,
 
 pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
     // The picker scrolls only its grid, so its details stay in view.
-    let picking = lobby.map_picker().is_some();
+    let picking = matches!(lobby.page(), Page::Games | Page::Room) && lobby.map_picker().is_some();
     let body: Element<'_, Msg> = match lobby.page() {
         Page::Setup => setup(lobby),
         Page::Games => match lobby.map_picker() {
@@ -173,31 +173,23 @@ fn header(lobby: &Lobby) -> Element<'_, Msg> {
     let mut bar = row![text("btm-lobby").size(20)]
         .spacing(GAP)
         .align_y(Alignment::Center);
-    if matches!(
-        lobby.page(),
-        Page::Games | Page::Mods | Page::Friends | Page::Settings
-    ) {
-        let tab = |label, t: Tab, current: Page| {
-            let here = matches!(
-                (t, current),
-                (Tab::Games, Page::Games)
-                    | (Tab::Mods, Page::Mods)
-                    | (Tab::Friends, Page::Friends)
-                    | (Tab::Settings, Page::Settings)
-            );
+    for t in lobby.tabs() {
+        let (label, page) = match t {
+            Tab::Games => ("Games", Page::Games),
+            Tab::Mods => ("Mods", Page::Mods),
+            Tab::Friends => ("Friends", Page::Friends),
+            Tab::Settings => ("Settings", Page::Settings),
+            Tab::Room => ("Room", Page::Room),
+        };
+        bar = bar.push(
             button(label)
-                .style(if here {
+                .style(if page == lobby.page() {
                     button::primary
                 } else {
                     button::secondary
                 })
-                .on_press(Msg::Tab(t))
-        };
-        bar = bar
-            .push(tab("Games", Tab::Games, lobby.page()))
-            .push(tab("Mods", Tab::Mods, lobby.page()))
-            .push(tab("Friends", Tab::Friends, lobby.page()))
-            .push(tab("Settings", Tab::Settings, lobby.page()));
+                .on_press(Msg::Tab(*t)),
+        );
     }
     if lobby.page() != Page::Setup {
         bar = bar.push(text(status).size(14));
@@ -1130,6 +1122,16 @@ fn person_row<'a>(
 }
 
 fn settings(lobby: &Lobby) -> Element<'_, Msg> {
+    if lobby.is_in_session() {
+        return column![
+            btm_settings(lobby),
+            text("btm reads these when the match starts. To change the lobby's own settings, leave the room.")
+                .size(13),
+        ]
+        .spacing(GAP * 2.0)
+        .max_width(720)
+        .into();
+    }
     let f = lobby.form();
     let mut relays = column![
         text("Relays (comma-separated, ws:// or wss://)").size(14),

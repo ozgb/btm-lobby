@@ -140,9 +140,11 @@ The *version label* is the line without `btm-playtest `: `0.1.3 (a7e3c43)`, at m
 
 ### 3.5 btm's settings
 
-`btm-playtest --config-schema` prints JSON and exits 0: `{"schema": 1, "settings": [{"key", "label", "help", "type": "bool"|"size", "default", "min"?, "max"?, "choices"?}]}`. The lobby knows no setting by name: the settings page asks the newest release kept, else the local build, and shows what it answers. A setting of an unknown type isn't shown; another `schema` number is an error.
+`btm-playtest --config-schema` prints JSON and exits 0: `{"schema": 1, "settings": [{"key", "label", "help", "type": "bool"|"size", "default", "min"?, "max"?, "choices"?}]}`. The lobby knows no setting by name: the settings page asks the room's btm in a room, else the newest release kept, else the local build, and shows what it answers. A setting of an unknown type isn't shown; another `schema` number is an error.
 
 The values are in btm's `btm-config.toml` (1), one top-level key each. btm reads the file itself, so the lobby passes none of them on the command line. Saving changes only the keys the player changed: comments, other keys and a symlink stay, and the new file replaces the old one in one step. A file that isn't TOML is an error and is left alone.
+
+A room has a Settings tab too, until the match starts. There the page has only btm's settings, which btm reads when it starts; the lobby's own (name, game directory, relays) can't be changed in a room, since the room depends on them.
 
 ### 3.6 Mods support
 

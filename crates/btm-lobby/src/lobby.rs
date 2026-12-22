@@ -90,6 +90,8 @@ pub enum Tab {
     Mods,
     Friends,
     Settings,
+    /// Back to the room from its settings page.
+    Room,
 }
 
 /// The port the lobby holds and its address from outside.
@@ -1656,6 +1658,10 @@ impl Lobby {
     }
 
     fn save_settings(&mut self) -> Vec<Effect> {
+        // new relays or another game directory would pull the ground from under the room
+        if self.is_in_session() {
+            return self.fail("Leave the room to change the lobby's settings.");
+        }
         let settings = match self.form.to_settings(&self.settings) {
             Ok(s) => s,
             Err(e) => return self.fail(&e),
@@ -1675,11 +1681,23 @@ impl Lobby {
         fx
     }
 
+    /// The pages the player can switch between now.
+    pub fn tabs(&self) -> &'static [Tab] {
+        match (self.page, self.is_in_session()) {
+            (Page::Room | Page::Settings, true) => &[Tab::Room, Tab::Settings],
+            (Page::Games | Page::Mods | Page::Friends | Page::Settings, false) => {
+                &[Tab::Games, Tab::Mods, Tab::Friends, Tab::Settings]
+            }
+            _ => &[],
+        }
+    }
+
+    pub fn is_in_session(&self) -> bool {
+        !matches!(self.session, Session::None)
+    }
+
     fn open_tab(&mut self, tab: Tab) -> Vec<Effect> {
-        if !matches!(
-            self.page,
-            Page::Games | Page::Mods | Page::Friends | Page::Settings
-        ) {
+        if !self.tabs().contains(&tab) {
             return Vec::new();
         }
         if tab == Tab::Settings && self.page != Page::Settings {
@@ -1691,6 +1709,7 @@ impl Lobby {
             Tab::Mods => Page::Mods,
             Tab::Friends => Page::Friends,
             Tab::Settings => Page::Settings,
+            Tab::Room => Page::Room,
         };
         match tab {
             // A subscription would miss unfollows: the new list no longer carries our p tag.
@@ -1708,13 +1727,17 @@ impl Lobby {
         }
     }
 
-    /// Asks the newest release kept, else the local build, what settings it has.
+    /// Asks the room's btm, else the newest release kept, else the local build, what settings it has.
     fn read_btm_settings(&mut self) -> Vec<Effect> {
-        let program = self
-            .installed
-            .first()
-            .map(|i| i.program.clone())
-            .or_else(|| self.settings.local_btm.clone());
+        let program = match &self.session {
+            Session::Host(h) => Some(h.build.program.clone()),
+            Session::Guest(g) => Some(g.build.program.clone()),
+            Session::None => self
+                .installed
+                .first()
+                .map(|i| i.program.clone())
+                .or_else(|| self.settings.local_btm.clone()),
+        };
         match program {
             Some(p) => {
                 // what is there stays on screen while it is read again

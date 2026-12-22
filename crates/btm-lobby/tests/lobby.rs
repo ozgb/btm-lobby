@@ -2650,3 +2650,46 @@ fn mods_that_replace_the_same_module_are_reported() {
     let why = w.get(&hk).room_mods_problem().unwrap();
     assert!(why.contains("A and B both replace"), "{why}");
 }
+
+#[test]
+fn btms_settings_can_be_changed_from_a_room() {
+    let (mut w, hk, gk) = seated();
+    for pk in [hk, gk] {
+        assert_eq!(w.get(&pk).tabs(), [Tab::Room, Tab::Settings]);
+        w.send(pk, Msg::Tab(Tab::Games));
+        assert_eq!(w.get(&pk).page(), Page::Room, "the room can't be left so");
+        w.send(pk, Msg::Tab(Tab::Settings));
+        assert_eq!(w.get(&pk).page(), Page::Settings);
+        assert!(matches!(
+            &w.take(&pk)[..],
+            [Effect::ReadBtmSettings(p)] if p == &PathBuf::from(BTM)
+        ));
+        w.send(pk, Msg::FormRelays("ws://127.0.0.1:1".into()));
+        w.send(pk, Msg::SaveSettings);
+        assert!(w.take(&pk).is_empty(), "the room needs its relays");
+    }
+    w.send(gk, Msg::Tab(Tab::Room));
+    assert_eq!(w.get(&gk).page(), Page::Room);
+
+    // the room goes on meanwhile, and a start shows the match
+    w.send(gk, Msg::ChatInput("hi".into()));
+    w.send(gk, Msg::SendChat);
+    assert!(w.get(&hk).chat().iter().any(|c| c.text == "hi"));
+    w.send(gk, Msg::Tab(Tab::Settings));
+    w.send(hk, Msg::Tab(Tab::Room));
+    w.send(hk, Msg::Start);
+    w.send(hk, Msg::BtmStarted(Ok(())));
+    assert_eq!(w.get(&gk).page(), Page::Match);
+    assert!(w.get(&gk).tabs().is_empty());
+}
+
+#[test]
+fn a_room_that_ends_leaves_the_settings_page_open() {
+    let (mut w, hk, gk) = seated();
+    w.send(gk, Msg::Tab(Tab::Settings));
+    w.send(hk, Msg::Kick(gk));
+    assert!(matches!(w.get(&gk).session(), Session::None));
+    assert_eq!(w.get(&gk).page(), Page::Settings);
+    assert!(w.get(&gk).tabs().contains(&Tab::Games));
+    assert!(w.get(&gk).notice().is_some());
+}
