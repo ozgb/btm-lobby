@@ -4,8 +4,11 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
-use std::io::{Read, Write};
+use std::hash::{BuildHasher, RandomState};
+use std::io::{self, Read, Write};
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
+use std::time::{Duration, Instant};
 
 use lobby_core::PublicKey;
 use lobby_core::mods::{Digest, GithubRelease, ModDraft, ModVersion, PartSources};
@@ -20,6 +23,12 @@ const MOD_MAX: u64 = 512 << 20;
 const RELEASE_MAX: u64 = 8 << 20;
 const REDIRECTS_MAX: usize = 5;
 const PROGRESS_STEP: u64 = 256 << 10;
+/// A body has to bring `SLOW_BYTES` in this time, or the next source is tried.
+const SLOW_AFTER: Duration = Duration::from_secs(30);
+const SLOW_BYTES: u64 = 32 << 10;
+/// How long a cancelled fetch may take to notice.
+const TURN: Duration = Duration::from_millis(500);
+const RAW_HOST: &str = "raw.githubusercontent.com";
 /// Publishing keys whose sources are used for one mod: anyone can publish for any digest.
 const PUBLISHERS_MAX: usize = 8;
 
@@ -72,6 +81,36 @@ fn host_of(url: &Url) -> String {
     }
 }
 
+/// Whether a URL is one of github.com's, which answers with a redirect to where the file is.
+fn is_github(url: &Url) -> bool {
+    matches!(url.host_str(), Some("github.com" | "www.github.com"))
+}
+
+/// The hosts a listed URL may send the lobby to.
+fn hosts_for(url: &Url) -> Vec<String> {
+    let mut hosts = vec![host_of(url)];
+    if is_github(url) {
+        hosts.extend(Github::default().hosts);
+        hosts.push(RAW_HOST.into());
+    }
+    hosts
+}
+
+/// A listed URL's line in the prompt, with `and` after it.
+fn url_line(url: &Url, and: &str) -> SourceLine {
+    let mut detail = format!("{url}{and}");
+    if is_github(url) {
+        detail.push_str(
+            "; github.com sends the lobby on to raw.githubusercontent.com, \
+             objects.githubusercontent.com or release-assets.githubusercontent.com",
+        );
+    }
+    SourceLine {
+        host: host_of(url),
+        detail,
+    }
+}
+
 /// Whether the lobby fetches from this URL at all; `http` only in loopback mode.
 pub fn is_usable(url: &Url, loopback: bool) -> bool {
     url.scheme() == "https" || (loopback && url.scheme() == "http")
@@ -108,11 +147,12 @@ fn base_file(base: &Url, part: &Part) -> Option<Url> {
 }
 
 impl ModFetch {
-    /// `versions` with those by `followed` keys first, then the oldest first, and only as many
-    /// publishing keys as the lobby asks. `servers` are the authors' Blossom servers, `own` the player's.
+    /// `versions` with the one by `first` first, then those by `followed` keys, then the rest in
+    /// any order, and only as many publishing keys as the lobby asks. `servers` are the authors' Blossom servers, `own` the player's.
     pub fn new(
         digest: Digest,
         mut versions: Vec<ModVersion>,
+        first: Option<PublicKey>,
         followed: impl Fn(&PublicKey) -> bool,
         servers: &HashMap<PublicKey, Vec<Url>>,
         own: &[Url],
@@ -122,7 +162,15 @@ impl ModFetch {
         versions.sort_by_key(|v| std::cmp::Reverse((v.created_at, v.id)));
         let mut seen = BTreeSet::new();
         versions.retain(|v| v.digest == digest && seen.insert(v.author));
-        versions.sort_by_key(|v| (!followed(&v.author), v.created_at, v.id));
+        // everything in an event is its publisher's to choose, so only chance is fair to the rest
+        let chance = RandomState::new();
+        versions.sort_by_cached_key(|v| {
+            (
+                Some(v.author) != first,
+                !followed(&v.author),
+                chance.hash_one(v.author),
+            )
+        });
         versions.truncate(PUBLISHERS_MAX);
         for v in &mut versions {
             let s = &mut v.sources;
@@ -151,38 +199,40 @@ impl ModFetch {
     /// Every source a fetch may contact, in the order they are tried.
     pub fn sources(&self) -> Vec<SourceLine> {
         let mut out: Vec<SourceLine> = Vec::new();
-        let mut add = |host: String, detail: String| {
-            let line = SourceLine { host, detail };
+        let mut add = |line: SourceLine| {
             if !out.contains(&line) {
                 out.push(line);
             }
         };
         for u in self.versions.iter().flat_map(|v| &v.urls) {
-            add(host_of(u), u.to_string());
+            add(url_line(u, ""));
         }
         for (_, u) in self.versions.iter().flat_map(|v| &v.sources.parts) {
-            add(host_of(u), u.to_string());
+            add(url_line(u, ""));
         }
         for g in self
             .versions
             .iter()
             .filter_map(|v| v.sources.github.as_ref())
         {
-            add(
-                "api.github.com".into(),
-                format!(
+            add(SourceLine {
+                host: "api.github.com".into(),
+                detail: format!(
                     "the release {} of {}; its files come from github.com and GitHub's download hosts \
                      objects.githubusercontent.com and release-assets.githubusercontent.com",
                     g.tag,
                     g.repo()
                 ),
-            );
+            });
         }
         for u in self.versions.iter().filter_map(|v| v.sources.base.as_ref()) {
-            add(host_of(u), format!("{u} and the files under it"));
+            add(url_line(u, " and the files under it"));
         }
         for u in &self.blossom {
-            add(host_of(u), format!("Blossom server {u}"));
+            add(SourceLine {
+                host: host_of(u),
+                detail: format!("Blossom server {u}"),
+            });
         }
         out
     }
@@ -235,6 +285,7 @@ pub struct Fetcher<'a> {
     agent: ureq::Agent,
     releases: HashMap<GithubRelease, Assets>,
     progress: Progress,
+    slow_after: Duration,
     report: &'a mut dyn FnMut(Progress) -> bool,
 }
 
@@ -256,6 +307,7 @@ impl<'a> Fetcher<'a> {
             }),
             releases: HashMap::new(),
             progress: Progress::default(),
+            slow_after: SLOW_AFTER,
             report,
         }
     }
@@ -266,6 +318,24 @@ impl<'a> Fetcher<'a> {
         } else {
             Err(Miss::Stop("cancelled".into()))
         }
+    }
+
+    /// `get`, which counts what arrives towards the mod's size only when `want` says the file is
+    /// the right one, so a source's junk can't use up the limit.
+    fn get_as(
+        &mut self,
+        want: impl FnOnce(&Digest) -> bool,
+        url: &Url,
+        hosts: &[String],
+        limit: u64,
+        out: &mut dyn Write,
+    ) -> Result<Digest, Miss> {
+        let before = self.progress.received;
+        let got = self.get(url, hosts, limit, out);
+        if !got.as_ref().is_ok_and(want) {
+            self.progress.received = before;
+        }
+        got
     }
 
     /// Streams `url` into `out`, following redirects only to `hosts`; returns the digest of the body.
@@ -311,16 +381,29 @@ impl<'a> Fetcher<'a> {
                 s => return Err(miss(format!("HTTP {s}"))),
             }
         }
-        let mut resp = resp.ok_or_else(|| miss("too many redirects".into()))?;
-        let mut body = resp.body_mut().with_config().limit(limit + 1).reader();
+        let resp = resp.ok_or_else(|| miss("too many redirects".into()))?;
+        let body = resp.into_body().into_with_config().limit(limit + 1);
+        let chunks = read_apart(body.reader());
         let mut hash = Hasher::new();
-        let mut buf = vec![0; 64 << 10];
         let (mut size, mut unreported) = (0, 0);
+        let (mut since, mut brought) = (Instant::now(), 0);
         loop {
-            let n = body.read(&mut buf).map_err(|e| miss(e.to_string()))?;
-            if n == 0 {
-                break;
+            if since.elapsed() >= self.slow_after {
+                if brought < SLOW_BYTES {
+                    return Err(miss("too slow".into()));
+                }
+                (since, brought) = (Instant::now(), 0);
             }
+            let chunk = match chunks.recv_timeout(TURN.min(self.slow_after)) {
+                Ok(c) => c.map_err(|e| miss(e.to_string()))?,
+                Err(RecvTimeoutError::Timeout) => {
+                    self.reported()?;
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            let n = chunk.len();
+            brought += n as u64;
             size += n as u64;
             unreported += n as u64;
             self.progress.received += n as u64;
@@ -333,8 +416,8 @@ impl<'a> Fetcher<'a> {
                     MOD_MAX >> 20
                 )));
             }
-            hash.update(&buf[..n]);
-            out.write_all(&buf[..n])
+            hash.update(&chunk);
+            out.write_all(&chunk)
                 .map_err(|e| Miss::Stop(e.to_string()))?;
             if unreported >= PROGRESS_STEP {
                 unreported = 0;
@@ -347,7 +430,7 @@ impl<'a> Fetcher<'a> {
     /// Fetches the file `d` from `url` into the store.
     fn keep(&mut self, d: &Digest, url: &Url, hosts: &[String]) -> Result<(), Miss> {
         let mut file = self.store.begin(d).map_err(Miss::Stop)?;
-        let got = self.get(url, hosts, PART_MAX, &mut file)?;
+        let got = self.get_as(|got| got == d, url, hosts, PART_MAX, &mut file)?;
         if file.keep(got).map_err(Miss::Stop)? {
             Ok(())
         } else {
@@ -374,7 +457,7 @@ impl<'a> Fetcher<'a> {
         let answer = Url::parse(&url)
             .map_err(|e| e.to_string())
             .and_then(|u| {
-                self.get(&u, &hosts, RELEASE_MAX, &mut body)
+                self.get_as(|_| false, &u, &hosts, RELEASE_MAX, &mut body)
                     .map_err(|m| m.to_string())
             })
             .and_then(|_| {
@@ -399,7 +482,13 @@ impl<'a> Fetcher<'a> {
         let mut why = Vec::new();
         for url in urls {
             let mut bytes = Vec::new();
-            match self.get(url, &[host_of(url)], MANIFEST_MAX, &mut bytes) {
+            match self.get_as(
+                |got| got == d,
+                url,
+                &hosts_for(url),
+                MANIFEST_MAX,
+                &mut bytes,
+            ) {
                 Ok(got) if got == *d => return Ok(bytes),
                 Ok(_) => why.push(format!("{}: another file", host_of(url))),
                 Err(Miss::Source(e)) => why.push(e),
@@ -429,7 +518,7 @@ impl<'a> Fetcher<'a> {
             .flat_map(|s| &s.parts)
             .filter(|(p, _)| p == d)
         {
-            if attempt(self, url, &[host_of(url)])? {
+            if attempt(self, url, &hosts_for(url))? {
                 return Ok(());
             }
         }
@@ -453,7 +542,7 @@ impl<'a> Fetcher<'a> {
             .filter_map(|b| base_file(b, part))
             .chain(blossom.iter().filter_map(|s| blossom_url(s, d)))
         {
-            if attempt(self, &url, &[host_of(&url)])? {
+            if attempt(self, &url, &hosts_for(&url))? {
                 return Ok(());
             }
         }
@@ -529,7 +618,7 @@ impl<'a> Fetcher<'a> {
     pub fn check(&mut self, r: &PublishRequest) -> Result<ModDraft, String> {
         let mut bytes = Vec::new();
         let mut run = |f: &mut Self| {
-            let digest = f.get(&r.url, &[host_of(&r.url)], MANIFEST_MAX, &mut bytes)?;
+            let digest = f.get(&r.url, &hosts_for(&r.url), MANIFEST_MAX, &mut bytes)?;
             let m = checked(&bytes)?;
             f.parts(&m, &[&r.sources], &[], true)?;
             f.store.put(&bytes).map_err(Miss::Stop)?;
@@ -547,6 +636,27 @@ impl<'a> Fetcher<'a> {
             description: r.description.clone(),
         })
     }
+}
+
+/// Reads `body` on a thread of its own, so that waiting for it can be given up: a read can't.
+/// The thread of a body given up ends with its next chunk or the agent's timeout.
+fn read_apart(mut body: impl Read + Send + 'static) -> Receiver<io::Result<Vec<u8>>> {
+    let (tx, rx) = sync_channel(4);
+    std::thread::spawn(move || {
+        let mut buf = vec![0; 64 << 10];
+        loop {
+            let chunk = match body.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => Ok(buf[..n].to_vec()),
+                Err(e) => Err(e),
+            };
+            let last = chunk.is_err();
+            if tx.send(chunk).is_err() || last {
+                return;
+            }
+        }
+    });
+    rx
 }
 
 fn checked(bytes: &[u8]) -> Result<Manifest, Miss> {

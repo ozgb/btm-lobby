@@ -340,7 +340,11 @@ impl Services {
                 };
                 mods(ModMsg::Scanned(scan.await))
             }),
-            ModEffect::Catalog { authors, everyone } => Box::pin(async move {
+            ModEffect::Catalog {
+                token,
+                authors,
+                everyone,
+            } => Box::pin(async move {
                 let list = async {
                     let c = s.client().ok_or("not connected to a relay")?;
                     let (mut listings, mut versions) = c
@@ -355,7 +359,8 @@ impl Services {
                     }
                     Ok((listings, versions))
                 };
-                mods(ModMsg::Catalog(list.await))
+                let result = list.await;
+                mods(ModMsg::Catalog { token, result })
             }),
             ModEffect::Find { digests, followed } => Box::pin(async move {
                 let versions = s.client()?.mod_versions(&digests, &followed).await.ok()?;
@@ -364,10 +369,11 @@ impl Services {
             ModEffect::LookUp {
                 token,
                 digests,
+                first,
                 followed,
                 blossom,
             } => Box::pin(async move {
-                let result = s.look_up(digests, followed, blossom).await;
+                let result = s.look_up(digests, first, followed, blossom).await;
                 mods(ModMsg::LookedUp { token, result })
             }),
             ModEffect::Run { token, job } => {
@@ -394,12 +400,14 @@ impl Services {
     async fn look_up(
         &self,
         digests: Vec<Digest>,
+        first: Option<PublicKey>,
         followed: Vec<PublicKey>,
         blossom: Vec<String>,
     ) -> Result<Vec<ModFetch>, String> {
         let c = self.client().ok_or("not connected to a relay")?;
+        let asked: Vec<PublicKey> = followed.iter().copied().chain(first).collect();
         let versions = c
-            .mod_versions(&digests, &followed)
+            .mod_versions(&digests, &asked)
             .await
             .map_err(|e| e.to_string())?;
         let own: Vec<_> = blossom.iter().filter_map(|u| source_url(u)).collect();
@@ -410,6 +418,7 @@ impl Services {
                     ModFetch::new(
                         *d,
                         versions.clone(),
+                        first,
                         |pk| followed.contains(pk),
                         servers,
                         &own,

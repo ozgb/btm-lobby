@@ -637,6 +637,8 @@ pub struct Lobby {
     btm_settings: BtmSettingsState,
     /// Values changed on the settings page and not saved.
     btm_changes: BTreeMap<String, btm_config::Value>,
+    /// Those being saved now.
+    btm_saving: Vec<(String, btm_config::Value)>,
 }
 
 impl Lobby {
@@ -683,6 +685,7 @@ impl Lobby {
             mods: Mods::default(),
             btm_settings: BtmSettingsState::NoBtm,
             btm_changes: BTreeMap::new(),
+            btm_saving: Vec::new(),
         };
         let mut fx = vec![Effect::ScanBuilds];
         if complete {
@@ -1483,11 +1486,16 @@ impl Lobby {
                 };
             }
             Msg::BtmSettingsSaved(Ok(())) => {
-                self.btm_changes.clear();
+                for (key, saved) in std::mem::take(&mut self.btm_saving) {
+                    if self.btm_changes.get(&key) == Some(&saved) {
+                        self.btm_changes.remove(&key);
+                    }
+                }
                 self.notice = Some("btm's settings saved.".into());
                 return self.read_btm_settings();
             }
             Msg::BtmSettingsSaved(Err(e)) => {
+                self.btm_saving.clear();
                 return self.fail(&format!("Could not save btm's settings: {e}"));
             }
             Msg::Releases(result) => return self.releases_listed(result),
@@ -1525,7 +1533,11 @@ impl Lobby {
                 self.board.apply(l);
             }
             Msg::Incoming(m) => return self.incoming(m),
-            Msg::Tick(now) => return self.tick(now),
+            Msg::Tick(now) => {
+                let mut fx = self.tick(now);
+                fx.extend(self.tick_mods());
+                return fx;
+            }
             Msg::Discovered { token, result } => return self.discovered(token, result),
             Msg::Outside { token, outside } => return self.outside_changed(token, outside),
             Msg::BtmStarted(result) => return self.btm_started(result),
@@ -1673,6 +1685,7 @@ impl Lobby {
         if tab == Tab::Settings && self.page != Page::Settings {
             self.form = SettingsForm::from_settings(&self.settings);
         }
+        let from = self.page;
         self.page = match tab {
             Tab::Games => Page::Games,
             Tab::Mods => Page::Mods,
@@ -1686,7 +1699,9 @@ impl Lobby {
             }
             Tab::Mods => self.refresh_mods(),
             Tab::Settings => {
-                self.btm_changes.clear();
+                if from != Page::Settings {
+                    self.btm_changes.clear();
+                }
                 self.read_btm_settings()
             }
             _ => Vec::new(),
@@ -1719,6 +1734,9 @@ impl Lobby {
         let BtmSettingsState::Ready(b) = &self.btm_settings else {
             return Vec::new();
         };
+        if !self.btm_saving.is_empty() {
+            return Vec::new();
+        }
         let mut changes = Vec::new();
         for s in &b.settings {
             let Some(v) = self.btm_changes.get(&s.key) else {
@@ -1733,6 +1751,7 @@ impl Lobby {
         if changes.is_empty() {
             return Vec::new();
         }
+        self.btm_saving.clone_from(&changes);
         vec![Effect::SaveBtmSettings(changes)]
     }
 
@@ -1951,6 +1970,9 @@ impl Lobby {
         if !self.can_host() {
             return self.fail("Hosting needs a relay connection.");
         }
+        if self.is_downloading_mods() {
+            return self.fail(MODS_FIRST);
+        }
         if form.map.trim().is_empty() {
             return self.fail("Enter a map name.");
         }
@@ -2097,6 +2119,9 @@ impl Lobby {
     }
 
     fn start_join(&mut self, listing: Listing, build: RoomBuild) -> Vec<Effect> {
+        if self.is_downloading_mods() {
+            return self.fail(MODS_FIRST);
+        }
         let token = self.next_token();
         let view = GuestView::from_listing(&listing, self.me);
         self.session = Session::Guest(Box::new(GuestSession {
@@ -2115,10 +2140,12 @@ impl Lobby {
         self.forget_mod_support();
         self.chat_input.clear();
         self.page = Page::Room;
-        vec![Effect::OpenEndpoint {
+        let mut fx = vec![Effect::OpenEndpoint {
             token,
             role: Role::Guest,
-        }]
+        }];
+        fx.extend(self.room_mods_changed());
+        fx
     }
 
     fn discovered(&mut self, token: u64, result: Result<NetInfo, String>) -> Vec<Effect> {
@@ -2386,11 +2413,12 @@ impl Lobby {
                     return Vec::new();
                 };
                 let mut fx = self.guest_event(event);
-                if let Session::Guest(g) = &self.session
-                    && g.phase == GuestPhase::Seated
-                    && g.mods_seen != Some(g.view.mods_rev())
-                {
-                    fx.extend(self.room_mods_changed());
+                if let Session::Guest(g) = &self.session {
+                    fx.extend(if g.mods_seen == Some(g.view.mods_rev()) {
+                        self.tell_mods_ready()
+                    } else {
+                        self.room_mods_changed()
+                    });
                 }
                 fx
             }
@@ -2711,6 +2739,8 @@ fn punch_targets(plan: &LaunchPlan, loopback: bool) -> Vec<SocketAddr> {
         .map(SocketAddr::V4)
         .collect()
 }
+
+const MODS_FIRST: &str = "Mods are still downloading: wait, or cancel them on the Mods page.";
 
 #[allow(clippy::too_many_arguments)]
 fn host_launch(

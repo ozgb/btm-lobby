@@ -372,7 +372,11 @@ impl Room {
     }
 
     /// Seated guests that haven't said they have the mods as they are now, in slot order.
+    /// None when the room has no mods.
     pub fn guests_without_mods(&self) -> Vec<PublicKey> {
+        if self.mods.is_empty() {
+            return Vec::new();
+        }
         self.guests()
             .into_iter()
             .filter(|g| g.mods_ready != Some(self.mods_rev))
@@ -835,7 +839,6 @@ impl Room {
         self.seats[i].name = Some(name.clone());
         let known = self.guests.get(&from);
         let addr = known.and_then(|g| g.addr.clone());
-        let mods_ready = known.and_then(|g| g.mods_ready);
         self.guests.insert(
             from,
             Guest {
@@ -843,7 +846,8 @@ impl Room {
                 name,
                 btm,
                 addr,
-                mods_ready,
+                // the guest's lobby may have started anew and not know its mods yet
+                mods_ready: None,
             },
         );
         self.requests.retain(|r| r.pubkey != from);
@@ -1172,9 +1176,16 @@ impl GuestView {
         self.mods_rev
     }
 
-    /// Whether the host has been told that this guest has the mods as they are now.
+    /// Whether the host has been told that this guest has the mods as they are now. A room
+    /// without mods needs no telling.
     pub fn is_mods_ready(&self) -> bool {
-        self.mods_ready == Some(self.mods_rev)
+        self.mods.as_ref().is_some_and(Vec::is_empty) || self.mods_ready == Some(self.mods_rev)
+    }
+
+    /// What `set_mods_ready` last sent, again, while it still holds: a relay may have lost it.
+    pub fn mods_ready_again(&self) -> Option<Outgoing> {
+        let told = self.status == GuestStatus::Seated && self.mods_ready == Some(self.mods_rev);
+        told.then(|| self.to_host(Body::ModsReady { rev: self.mods_rev }))
     }
 
     /// Tells the host, once for each `mods_rev`, that this guest has every file of the mods.

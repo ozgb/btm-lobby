@@ -1352,7 +1352,8 @@ fn mod_row(lobby: &Lobby, r: ModRow) -> Element<'static, Msg> {
         Offer::Install => "Install".to_string(),
         Offer::Update => format!("Update to {}", r.label.version),
     };
-    let install = (r.offer != Offer::Installed).then(|| act(ModMsg::Install(r.label.digest)));
+    let install =
+        (r.offer != Offer::Installed).then(|| act(ModMsg::Install(r.label.digest, r.label.author)));
     container(
         row![info, button(text(label)).on_press_maybe(install)]
             .spacing(GAP)
@@ -1440,7 +1441,7 @@ fn mod_prompt<'a>(lobby: &'a Lobby, p: &'a ModPrompt) -> Element<'a, Msg> {
     }
     let mut warn = false;
     for m in &p.mods {
-        let label = lobby.mod_label(&m.fetch.digest);
+        let label = lobby.prompt_label(m);
         warn |= !label.followed;
         let mut card =
             column![text(mod_title(&label)).size(16), mod_author(lobby, &label)].spacing(4.0);

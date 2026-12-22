@@ -64,6 +64,11 @@ fn answer(
         return;
     };
     while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
+    if first.contains("/stall") {
+        let _ = write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n");
+        std::thread::sleep(Duration::from_secs(20));
+        return;
+    }
     let path = first.split(' ').nth(1).unwrap_or_default().to_string();
     let found = files.lock().unwrap().get(&path).cloned();
     asked.lock().unwrap().push(path);
@@ -112,7 +117,15 @@ fn version(url: Url, sources: PartSources) -> ModVersion {
 
 fn want(versions: Vec<ModVersion>, blossom: &[Url]) -> ModFetch {
     let digest = sha256(manifest().as_bytes());
-    ModFetch::new(digest, versions, |_| false, &HashMap::new(), blossom, true)
+    ModFetch::new(
+        digest,
+        versions,
+        None,
+        |_| false,
+        &HashMap::new(),
+        blossom,
+        true,
+    )
 }
 
 struct Case {
@@ -304,7 +317,15 @@ fn a_manifest_btm_refuses_is_not_installed() {
     c.server.put("/mod.json", bad);
     let mut v = version(c.server.url("/mod.json"), c.base());
     v.digest = sha256(bad.as_bytes());
-    let want = ModFetch::new(v.digest, vec![v], |_| false, &HashMap::new(), &[], true);
+    let want = ModFetch::new(
+        v.digest,
+        vec![v],
+        None,
+        |_| false,
+        &HashMap::new(),
+        &[],
+        true,
+    );
     let e = c.fetch(&want).unwrap_err();
     assert!(e.contains("key colour is not a key of the manifest"), "{e}");
 }
@@ -333,6 +354,7 @@ fn plain_http_is_only_for_loopback() {
     let w = ModFetch::new(
         v.digest,
         vec![v],
+        None,
         |_| false,
         &HashMap::new(),
         &servers,
@@ -365,6 +387,7 @@ fn the_prompt_lists_every_source_followed_keys_first() {
     let w = ModFetch::new(
         mine.digest,
         vec![theirs, mine],
+        None,
         |pk| *pk == me,
         &servers,
         &[u("https://blossom.example"), u("https://own.example")],
@@ -449,4 +472,114 @@ fn github_file_urls_must_name_a_commit() {
     ] {
         assert!(check_pinned(&source_url(bad).unwrap()).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn a_source_that_stalls_is_passed_over() {
+    let c = Case::new();
+    c.server.put("/mod.json", manifest());
+    let urls = [c.server.url("/stall"), c.server.url("/mod.json")];
+    let d = sha256(manifest().as_bytes());
+    let started = Instant::now();
+    let got = c.run(|f| {
+        f.slow_after = Duration::from_millis(100);
+        f.manifest(&d, &urls)
+    });
+    assert!(got.is_ok());
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn a_stalled_fetch_can_be_cancelled() {
+    let c = Case::new();
+    let url = c.server.url("/stall");
+    let store = c.store();
+    let mut calls = 0;
+    let mut report = |_| {
+        calls += 1;
+        calls < 2
+    };
+    let mut f = Fetcher::new(&store, true, &mut report);
+    let e = f.get(&url, &hosts_for(&url), 10, &mut Vec::new());
+    assert!(matches!(e, Err(Miss::Stop(w)) if w == "cancelled"));
+}
+
+#[test]
+fn junk_does_not_count_towards_the_mods_size() {
+    let c = Case::new();
+    c.server
+        .put("/junk/main.lua", "x".repeat(5000))
+        .put("/m/mod.json", manifest())
+        .put("/m/main.lua", SCRIPT)
+        .put("/m/units/A%2BB%231.fbi", DATA);
+    let junk = PartSources {
+        base: base_url(c.server.url("/junk/").as_str()),
+        ..PartSources::default()
+    };
+    let versions = vec![
+        version(c.server.url("/m/mod.json"), junk),
+        version(c.server.url("/m/mod.json"), c.base()),
+    ];
+    let first = versions[0].author;
+    let d = versions[0].digest;
+    let want = ModFetch::new(
+        d,
+        versions,
+        Some(first),
+        |_| false,
+        &HashMap::new(),
+        &[],
+        true,
+    );
+    let received = c.run(|f| {
+        f.fetch(&want).unwrap();
+        f.progress.received
+    });
+    assert_eq!(
+        received as usize,
+        manifest().len() + SCRIPT.len() + DATA.len()
+    );
+}
+
+#[test]
+fn the_picked_author_is_never_crowded_out() {
+    let url = source_url("https://a.example/mod.json").unwrap();
+    let mut versions: Vec<ModVersion> = (0..20)
+        .map(|_| version(url.clone(), PartSources::default()))
+        .collect();
+    for v in &mut versions[1..] {
+        v.created_at = 1;
+    }
+    let (picked, followed) = (versions[0].author, versions[1].author);
+    let w = ModFetch::new(
+        versions[0].digest,
+        versions,
+        Some(picked),
+        |pk| *pk == followed,
+        &HashMap::new(),
+        &[],
+        false,
+    );
+    assert_eq!(w.versions.len(), PUBLISHERS_MAX);
+    assert_eq!(w.versions[0].author, picked);
+    assert_eq!(w.versions[1].author, followed);
+}
+
+#[test]
+fn github_urls_may_go_to_the_hosts_the_prompt_names() {
+    let url = source_url("https://github.com/me/mods/releases/download/v1/mod.json").unwrap();
+    let hosts = hosts_for(&url);
+    let line = url_line(&url, "");
+    for h in [
+        RAW_HOST,
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    ] {
+        assert!(
+            hosts.iter().any(|x| x == h) && line.detail.contains(h),
+            "{h}"
+        );
+    }
+    let other = source_url("https://a.example/mod.json").unwrap();
+    assert_eq!(hosts_for(&other), ["a.example"]);
 }

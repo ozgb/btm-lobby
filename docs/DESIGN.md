@@ -45,7 +45,7 @@ Every message between lobbies is a rumor of kind 7790 (not 14, so room traffic s
 | `room` | host | `seats`, `mods`, `mods_rev` (as in 2.1), `map`, `commander_death`, `seq`, `invite` | the room changed; sent to every seated guest. `seq` counts up per room; a guest ignores a `room` whose `seq` isn't above the last. `invite` is the btm invite code as it is now, which replaces the one from `accept` |
 | `seat` | guest | `side`?, `color`?, `team`? | change my own seat |
 | `addr` | guest | `addr` ("ip:port", the guest's outside UDP address) | my outside address: sent right after `accept` and again when it moves, never before `accept`; ignored from a key that isn't seated, and unless it is an IPv4 `ip:port` with a port that isn't 0 |
-| `mods_ready` | guest | `rev` | I have every file of the room's mods at that `mods_rev`, and my btm can play them (7.8). Sent once for each `mods_rev`, also when the room has no mods; ignored from a key that isn't seated, and when `rev` isn't the room's current one |
+| `mods_ready` | guest | `rev` | I have every file of the room's mods at that `mods_rev`, and my btm can play them (7.8). Sent for each `mods_rev`, and again every 20 s while seated, since a relay can lose it; not sent when the room has no mods; ignored from a key that isn't seated, and when `rev` isn't the room's current one |
 | `leave` | guest | | I left |
 | `kick` | host | | you were removed |
 | `chat` | anyone | `text` (at most 500 chars) | room chat; the host relays a guest's chat to the other guests (`from` field: the original pubkey) |
@@ -60,7 +60,7 @@ Names and pictures: kind 0. Following: the player's own follow list, kind 3 (NIP
 
 ### 2.4 Room and launch
 
-The host's room is a pure state machine (`lobby_core::room`): seats, joins, join requests (2.5), seat changes, kicks, start checks (at least two seats taken; not everyone on one team; every seated guest has sent a usable `addr`, and `mods_ready` for the current `mods_rev`), and the `LaunchPlan` it produces for lobby-net (map, commander_death, and per btm slot: kind host/guest/ai, name, pubkey, the guest's `addr`, side, color, team; and the mods). On start the host drops open seats, numbers the rest from 0 and sends a last `room`; a guest's btm `--slot` is its seat's `slot` in that `room`. Start sequence:
+The host's room is a pure state machine (`lobby_core::room`): seats, joins, join requests (2.5), seat changes, kicks, start checks (at least two seats taken; not everyone on one team; every seated guest has sent a usable `addr`, and, in a room with mods, `mods_ready` for the current `mods_rev`), and the `LaunchPlan` it produces for lobby-net (map, commander_death, and per btm slot: kind host/guest/ai, name, pubkey, the guest's `addr`, side, color, team; and the mods). On start the host drops open seats, numbers the rest from 0 and sends a last `room`; a guest's btm `--slot` is its seat's `slot` in that `room`. Start sequence:
 
 1. Host lobby: punches from its port to every guest's `addr` (lobby-net), releases the port, starts btm as host (3), then sends `launch` to every guest. A guest picks its own `addr`, so the host punches only to public unicast addresses: not loopback, private, link-local, shared (100.64/10), documentation, benchmarking, multicast, reserved, broadcast or unspecified ones. In loopback mode (4) every address is punched to. The guest's lobby sends nothing to the host's address; its btm connects to the address in the invite.
 2. Guest lobby, on `launch`: decodes the host address from the invite code and refuses to start btm, with a notice and a `leave` to the host, unless it is a public unicast IPv4 address with a port that isn't 0 (the same test as the host's punch filter), or the lobby is in loopback mode. It refuses the same way when it hasn't sent `mods_ready` for the room's mods. Otherwise it releases its port and starts btm as guest (3).
@@ -226,13 +226,13 @@ The manifest comes first, from `url`, then each `fallback`, then Blossom (step 4
 So a Lua-only mod needs no release, only a commit: `base` is `https://raw.githubusercontent.com/<owner>/<repo>/<commit>/` and the manifest sits under it. Modules and large data files can go in a GitHub release, named by `github`. GitHub lists every asset's SHA-256, so the lobby finds each part by its digest without a URL per part.
 
 - URLs are `https://` only, redirects included (`http://` too in loopback mode, 4, for tests).
-- Limits: a manifest 1 MiB, a part 64 MiB, a mod 512 MiB in all, and the sources of at most 8 publishing keys per mod, those the player follows first. A body that takes over 30 minutes fails. Progress and cancelling work as in 6.
+- Limits: a manifest 1 MiB, a part 64 MiB, a mod 512 MiB in all, and the sources of at most 8 publishing keys per mod: the key whose mod the player picked in the list, then those the player follows, then others at random, since anyone can publish for any digest with any date. Only files kept count towards the mod's size. A body that takes over 30 minutes fails, and one that brings under 32 KiB in 30 s counts as not found at that source. Progress and cancelling work as in 6. No room can be opened or joined while mods download.
 - A tag can move, an asset can be replaced and a branch moves on every push. Each makes a source lose the file, never hand over the wrong bytes.
 - **When:** only after the player confirms the download prompt (7.6), never to show a list. Every source learns the player's IP address (as in 6), so nothing is fetched just to show a mod; the events (7.2, 7.3) hold what the list shows.
 
 ### 7.5 Which mods are shown
 
-A mod's author is the key that signed its 1063 or 30778. The mod list shows only mods by authors the player follows (2.3), and the player's own, which count as followed everywhere below. It shows the latest version of each listing, and versions that have no listing.
+A mod's author is the key that signed its 1063 or 30778. The mod list shows only mods by authors the player follows (2.3), and the player's own, which count as followed everywhere below. It shows the latest version of each listing, and versions that have no listing. When the relays have a listing but not the version it names, the newest version they have is shown.
 
 Below the list, a checkbox "Show mods from authors you don't follow", off at every start and not saved. Next to it, always visible, a warning: "Anyone can publish a mod under any name, including the name of a mod you know. A mod changes the game and runs its code in it. Only install mods from people you trust."
 
@@ -249,6 +249,8 @@ Every download goes through one prompt, whether it comes from Install on the mod
 - a `github` release as `<owner>/<repo>` and its tag, with "api.github.com, github.com, and GitHub's download hosts objects.githubusercontent.com and release-assets.githubusercontent.com", where a release asset's download redirects to;
 - each Blossom server.
 
+A `github.com` URL (`/raw/<commit>/` or `/releases/download/`) always redirects, so its line also names raw.githubusercontent.com and the two download hosts, and it may lead there.
+
 Each source shows its host name first and most visibly, since the host is what learns the player's address. Mods already in the store are listed as "Already downloaded" and fetch nothing. When any mod carries the 7.5 marker, the prompt shows the 7.5 warning too.
 
 Download fetches the listed mods, with progress per mod, and Cancel fetches nothing. The prompt is a promise: the lobby contacts only the hosts it listed. The parts aren't known until the manifest is in, so a part that none of the listed sources has fails, naming the mod and the part's short digest, and the lobby never tries another host for it. A redirect to a host the prompt didn't list for that source isn't followed: that source counts as not having the file.
@@ -261,8 +263,8 @@ Download fetches the listed mods, with progress per mod, and Cancel fetches noth
 
 - A room's mods are `mods` and `mods_rev` of 2.1.
 - The host chooses the mods in the host form and can change them in the room at any time before the start: add a mod (from those installed), remove one, change the order and the settings, from each manifest's `settings` (spec 4.7). Every change adds 1 to `mods_rev` and goes out in `room` (2.2) and in the listing. A setting left at the manifest's default isn't sent.
-- A guest joins without having the mods. In the room it sees the mods in order, each marked "Downloaded" or "Missing"; when any is missing, Download mods opens the download prompt (7.6) for the missing ones. Before telling the host it is ready, a guest checks the settings against the manifests, as btm would, and when btm would refuse them it says what is wrong and doesn't send `mods_ready`. It says so too when its btm can't play mods (3.6). The host's start button stays off for the same reasons on its own side.
-- A guest sends `mods_ready` (2.2) when the last file is in, and again for each `room` with a new `mods_rev` whose files it already has.
+- A guest joins without having the mods. In the room it sees the mods in order, each marked "Downloaded" or "Missing"; when any is missing, Download mods opens the download prompt (7.6) for the missing ones. Before telling the host it is ready, a guest checks the settings against the manifests, as btm would, and when btm would refuse them it says what is wrong and doesn't send `mods_ready`. It says so too when its btm can't play mods (3.6), and when two of the mods replace the same btm module. A mod that replaces a module this btm doesn't have is refused only by btm, which has no way to list its modules. The host's start button stays off for the same reasons on its own side.
+- A guest sends `mods_ready` (2.2) when it is seated and the last file is in, and again for each `room` with a new `mods_rev` whose files it already has.
 - The start check (2.4) needs every seated guest to have sent `mods_ready` for the current `mods_rev`. As with `addr`, the start button stays off, saying whose mods it is waiting for. The host can't check the claim, but btm compares the mod-set digest itself and refuses a mismatch (spec 4.11).
 - Launch: the `[mods]` flags of 3.1.
 

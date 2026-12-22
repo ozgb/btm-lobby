@@ -1624,9 +1624,7 @@ fn the_start_waits_for_every_guests_mods() {
     let a = key();
     r.handle(a, &join_body("alice"), 0);
     send_addr(&mut r, a);
-    assert_eq!(r.check_start().unwrap_err(), RoomError::ModsNotReady);
-    mods_ready(&mut r, a, 0);
-    assert!(r.check_start().is_ok());
+    assert!(r.check_start().is_ok(), "no mods, nothing to have");
 
     let out = r.set_mods(vec![a_mod(1), a_mod(2)]).unwrap();
     assert!(matches!(
@@ -1639,6 +1637,14 @@ fn the_start_waits_for_every_guests_mods() {
         mods_ready(&mut r, a, old);
         assert_eq!(r.check_start().unwrap_err(), RoomError::ModsNotReady);
     }
+    mods_ready(&mut r, a, 1);
+    assert!(r.check_start().is_ok());
+    r.handle(a, &join_body("alice"), 0);
+    assert_eq!(
+        r.check_start().unwrap_err(),
+        RoomError::ModsNotReady,
+        "a guest that joins again starts over"
+    );
     mods_ready(&mut r, a, 1);
     // the same mods again change nothing
     assert!(r.set_mods(vec![a_mod(1), a_mod(2)]).unwrap().is_empty());
@@ -1666,15 +1672,17 @@ fn a_guest_says_once_per_change_that_it_has_the_mods() {
     for m in r.handle(a, &join_body("alice"), 0) {
         view.handle(host, &m.message);
     }
-    let ready = view.set_mods_ready().unwrap();
-    assert_eq!(view.set_mods_ready(), None);
-    r.handle(a, &ready.message, 0);
-    assert!(r.guests_without_mods().is_empty());
+    assert_eq!(view.set_mods_ready(), None, "no mods");
+    assert_eq!(view.mods_ready_again(), None);
     for m in r.set_mods(vec![a_mod(3)]).unwrap() {
         view.handle(host, &m.message);
     }
     assert_eq!(view.mods(), Some(&[a_mod(3)][..]));
     assert!(!view.is_mods_ready());
-    r.handle(a, &view.set_mods_ready().unwrap().message, 0);
+    assert_eq!(view.mods_ready_again(), None, "not said yet");
+    let ready = view.set_mods_ready().unwrap();
+    assert_eq!(view.set_mods_ready(), None);
+    assert_eq!(view.mods_ready_again(), Some(ready.clone()));
+    r.handle(a, &ready.message, 0);
     assert!(r.guests_without_mods().is_empty());
 }

@@ -1584,11 +1584,6 @@ fn the_start_waits_for_the_guests_address() {
     host.update(from_guest(lobby_core::protocol::Body::Addr {
         addr: "127.0.0.1:50000".into(),
     }));
-    assert_eq!(
-        host.check_start(),
-        Err("Waiting for the mods of Guest.".into())
-    );
-    host.update(from_guest(lobby_core::protocol::Body::ModsReady { rev: 0 }));
     assert_eq!(host.check_start(), Ok(()));
     assert!(kinds(&host.update(Msg::Start)).contains(&"start-host"));
     let _ = hk;
@@ -2164,7 +2159,15 @@ fn published(author: &Identity, m: &InstalledMod, at: u64) -> (ModListing, ModVe
 }
 
 fn fetch_of(digest: Digest, versions: Vec<ModVersion>) -> ModFetch {
-    ModFetch::new(digest, versions, |_| false, &HashMap::new(), &[], false)
+    ModFetch::new(
+        digest,
+        versions,
+        None,
+        |_| false,
+        &HashMap::new(),
+        &[],
+        false,
+    )
 }
 
 fn guest_ready(w: &World, gk: &PublicKey) -> bool {
@@ -2353,6 +2356,15 @@ fn a_guest_without_the_mods_leaves_instead_of_starting_btm() {
     assert!(w.get(&gk).notice().unwrap().contains("mods"));
 }
 
+fn catalog_of(fx: &[Effect]) -> u64 {
+    fx.iter()
+        .find_map(|e| match e {
+            Effect::Mods(ModEffect::Catalog { token, .. }) => Some(*token),
+            _ => None,
+        })
+        .expect("a Catalog")
+}
+
 #[test]
 fn the_mod_list_marks_who_is_followed_and_offers_updates() {
     let (mut l, _) = ready("Me");
@@ -2362,7 +2374,7 @@ fn the_mod_list_marks_who_is_followed_and_offers_updates() {
     assert_eq!(kinds(&fx), ["mods", "mod-catalog"]);
     assert!(matches!(
         &fx[1],
-        Effect::Mods(ModEffect::Catalog { authors, everyone: false })
+        Effect::Mods(ModEffect::Catalog { authors, everyone: false, .. })
             if authors.len() == 2 && authors.contains(&l.me())
     ));
     let (old, new) = (a_mod("Keys", "1"), a_mod("Keys", "2"));
@@ -2370,10 +2382,17 @@ fn the_mod_list_marks_who_is_followed_and_offers_updates() {
     let (list2, v2) = published(&friend, &new, NOW + 1);
     let (fake, vf) = published(&stranger, &new, NOW - 5);
     l.update(scanned(&[&old]));
-    l.update(Msg::Mods(ModMsg::Catalog(Ok((
-        vec![list2, fake],
-        vec![v1, v2, vf],
-    )))));
+    let old_token = catalog_of(&fx);
+    let token = catalog_of(&l.update(Msg::Mods(ModMsg::Refresh)));
+    let answer = |token, result| Msg::Mods(ModMsg::Catalog { token, result });
+    l.update(answer(
+        token,
+        Ok((
+            vec![list2.clone(), fake.clone()],
+            vec![v1.clone(), v2, vf.clone()],
+        )),
+    ));
+    l.update(answer(old_token, Ok((vec![], vec![]))));
     let rows = l.mod_rows();
     assert_eq!(rows.len(), 1, "only followed authors, only the latest");
     assert_eq!(rows[0].label.version, "2");
@@ -2389,6 +2408,11 @@ fn the_mod_list_marks_who_is_followed_and_offers_updates() {
     assert_eq!(rows[1].label.author, Some(stranger.public_key()));
     assert!(!rows[1].label.followed);
     assert_eq!(rows[1].offer, Offer::Install, "not an update of another's");
+
+    let token = catalog_of(&l.update(Msg::Mods(ModMsg::Refresh)));
+    l.update(answer(token, Ok((vec![list2, fake], vec![v1, vf]))));
+    let rows = l.mod_rows();
+    assert_eq!(rows[0].label.version, "1", "the listed version is lost");
 }
 
 #[test]
@@ -2399,7 +2423,10 @@ fn a_failed_download_is_said_and_a_cancelled_one_stops() {
     let author = Identity::generate();
     let (_, v) = published(&author, &keys, NOW);
     let open = |l: &mut Lobby| {
-        let fx = l.update(Msg::Mods(ModMsg::Install(keys.digest)));
+        let fx = l.update(Msg::Mods(ModMsg::Install(
+            keys.digest,
+            Some(author.public_key()),
+        )));
         let token = match &fx[..] {
             [Effect::Mods(ModEffect::LookUp { token, .. })] => *token,
             other => panic!("{other:?}"),
@@ -2422,8 +2449,23 @@ fn a_failed_download_is_said_and_a_cancelled_one_stops() {
     assert_eq!(p.mods[0].state, ModState::Failed("no source has it".into()));
     l.update(Msg::Mods(ModMsg::ClosePrompt));
 
+    l.update(Msg::Mods(ModMsg::OpenPublish));
+    l.update(Msg::Mods(ModMsg::PublishId("keys".into())));
+    l.update(Msg::Mods(ModMsg::PublishUrl(
+        "https://mods.example/mod.json".into(),
+    )));
+    let check = match &l.update(Msg::Mods(ModMsg::Publish))[..] {
+        [Effect::Mods(ModEffect::Run { token, .. })] => *token,
+        other => panic!("{other:?}"),
+    };
     let token = open(&mut l);
     assert!(l.subscriptions().contains(&Sub::Mods(token)));
+    assert!(l.subscriptions().contains(&Sub::Mods(check)), "goes on");
+    l.update(Msg::Tab(Tab::Games));
+    l.update(Msg::OpenHostForm);
+    l.update(maps_loaded(&["Lava Run"]));
+    assert!(l.update(Msg::CreateRoom).is_empty());
+    assert!(l.notice().unwrap().contains("still downloading"));
     l.update(Msg::Mods(ModMsg::ClosePrompt));
     assert!(!l.subscriptions().contains(&Sub::Mods(token)));
 }
@@ -2495,10 +2537,21 @@ fn btms_settings_are_read_checked_and_saved() {
         }
         other => panic!("{other:?}"),
     }
+    l.update(Msg::BtmSetting("fps".into(), Value::Bool(false)));
+    assert!(l.update(Msg::SaveBtmSettings).is_empty(), "one at a time");
     assert_eq!(
         kinds(&l.update(Msg::BtmSettingsSaved(Ok(())))),
         ["btm-settings"]
     );
+    assert_eq!(
+        l.btm_value(&settings[1]),
+        Value::Bool(false),
+        "not saved yet"
+    );
+    l.update(Msg::Tab(Tab::Settings));
+    assert!(l.has_btm_changes(), "the tab was open already");
+    l.update(Msg::Tab(Tab::Games));
+    l.update(Msg::Tab(Tab::Settings));
     assert!(!l.has_btm_changes());
 }
 
@@ -2516,4 +2569,84 @@ fn hidden_prereleases_are_mentioned_when_there_is_nothing_else() {
     assert!(l.only_prereleases());
     l.update(Msg::ShowPrereleases(true));
     assert!(!l.only_prereleases());
+}
+
+#[test]
+fn a_guest_says_again_that_it_has_the_mods_and_asks_a_silent_btm_again() {
+    let (mut w, hk, gk) = seated();
+    let keys = a_mod("Keys", "0.2");
+    w.send(hk, scanned(&[&keys]));
+    w.send(hk, Msg::Mods(ModMsg::Add(keys.digest)));
+    w.send(gk, scanned(&[&keys]));
+    w.send(
+        gk,
+        Msg::Mods(ModMsg::Support {
+            program: BTM.into(),
+            result: Err("no answer".into()),
+        }),
+    );
+    w.take(&gk);
+    w.send(gk, Msg::Tick(NOW + 100));
+    assert!(kinds(&w.take(&gk)).contains(&"mod-support"));
+    w.send(gk, plays_mods(true));
+    assert!(guest_ready(&w, &gk));
+    w.take(&gk);
+    w.send(gk, Msg::Tick(NOW + 101));
+    assert!(!kinds(&w.take(&gk)).contains(&"send"));
+    w.send(gk, Msg::Tick(NOW + 200));
+    assert!(kinds(&w.take(&gk)).contains(&"send"));
+}
+
+#[test]
+fn a_waiting_guest_already_looks_at_the_rooms_mods() {
+    let (host, hk) = ready("Hostess");
+    let (guest, gk) = ready("Guest");
+    let mut w = World::new(vec![(host, hk), (guest, gk)]);
+    let keys = a_mod("Keys", "0.2");
+    w.send(hk, scanned(&[&keys]));
+    w.send(hk, Msg::OpenHostForm);
+    w.take(&hk);
+    w.send(hk, Msg::Mods(ModMsg::Add(keys.digest)));
+    assert_eq!(kinds(&w.take(&hk)), ["mod-find"], "who published it");
+    w.send(hk, Msg::CreateRoom);
+    let token = token_of(&w.take(&hk));
+    let found = |token, port| Msg::Discovered {
+        token,
+        result: Ok(net(port)),
+    };
+    w.send(hk, found(token, 40000));
+    let game = w.get(&gk).games()[0].game.clone();
+    w.send(gk, Msg::Join { game, host: hk });
+    let fx = w.take(&gk);
+    assert_eq!(kinds(&fx), ["open", "mods", "mod-find", "mod-support"]);
+    w.send(gk, found(token_of(&fx), 50000));
+    w.send(gk, scanned(&[&keys]));
+    w.send(gk, plays_mods(true));
+    assert!(!guest_ready(&w, &gk), "not before it has a seat");
+    w.send(hk, Msg::AcceptRequest(gk));
+    assert!(guest_ready(&w, &gk));
+}
+
+#[test]
+fn mods_that_replace_the_same_module_are_reported() {
+    let (mut w, hk, _) = seated();
+    let replacing = |name: &str| {
+        let json = format!(
+            r#"{{"format": 1, "name": "{name}", "version": "1", "parts": [
+                {{"kind": "module", "digest": "{}", "name": "t", "replaces": "targeting"}}]}}"#,
+            sha256(name.as_bytes())
+        );
+        InstalledMod {
+            digest: sha256(json.as_bytes()),
+            manifest: Arc::new(btm_lobby::manifest::read_checked(json.as_bytes()).unwrap()),
+        }
+    };
+    let (a, b) = (replacing("A"), replacing("B"));
+    w.send(hk, scanned(&[&a, &b]));
+    w.send(hk, Msg::Mods(ModMsg::Add(a.digest)));
+    w.send(hk, Msg::Mods(ModMsg::Add(b.digest)));
+    w.send(hk, plays_mods(true));
+    w.send(hk, scanned(&[&a, &b]));
+    let why = w.get(&hk).room_mods_problem().unwrap();
+    assert!(why.contains("A and B both replace"), "{why}");
 }

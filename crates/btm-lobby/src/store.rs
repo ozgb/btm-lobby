@@ -178,7 +178,8 @@ impl Store {
     fn looks_like_json(&self, d: &Digest) -> bool {
         let mut start = [0; 64];
         let read = File::open(self.path_of(d)).and_then(|mut f| f.read(&mut start));
-        read.is_ok_and(|n| start[..n].trim_ascii_start().first() == Some(&b'{'))
+        // a manifest may start with any amount of space
+        read.is_ok_and(|n| matches!(start[..n].trim_ascii_start().first(), None | Some(b'{')))
     }
 
     /// A file to download `d` into, its own for each attempt.
@@ -315,5 +316,17 @@ mod tests {
         assert!(!s.has(&want));
         drop(s.begin(&want).unwrap());
         assert_eq!(fs::read_dir(dir.path().join("tmp")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_manifest_after_much_space_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::at(dir.path());
+        let json = format!(
+            r#"{}{{"format": 1, "name": "Keys", "version": "1", "parts": []}}"#,
+            " ".repeat(100)
+        );
+        let d = s.put(json.as_bytes()).unwrap();
+        assert_eq!(s.scan()[0].digest, d);
     }
 }
