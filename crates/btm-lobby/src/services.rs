@@ -11,14 +11,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::stream::{self, BoxStream, StreamExt};
 use lobby_core::client::HostedListing;
+use lobby_core::mods::{Digest, source_url};
 use lobby_core::protocol::ListingContent;
 use lobby_core::room::Outgoing;
 use lobby_core::settings::{BtmConfig, VERSIONS_DIR};
-use lobby_core::{Identity, LobbyClient};
+use lobby_core::{Identity, LobbyClient, PublicKey};
 use lobby_net::{Endpoint, Mode, PortMapping, Running};
 
+use crate::btm_config;
 use crate::builds::{self, Release};
+use crate::fetch::{Fetcher, ModFetch};
+use crate::lobby::mods::{ModEffect, ModJob, ModMsg, ModScan};
 use crate::lobby::{Effect, Msg, NetInfo, Sub};
+use crate::store::Store;
 
 /// How long the host punches towards its guests before starting btm.
 pub const PUNCH_TIME: Duration = Duration::from_millis(1000);
@@ -37,12 +42,34 @@ enum Write {
     Close,
 }
 
+/// btm's own files the lobby shares.
+#[derive(Debug, Clone)]
+pub struct BtmFiles {
+    /// `btm-config.toml`.
+    pub config: Option<PathBuf>,
+    /// The mod store.
+    pub store: Option<Store>,
+}
+
+impl BtmFiles {
+    /// Where btm looks for them by default.
+    pub fn locate() -> Self {
+        Self {
+            config: BtmConfig::path(),
+            store: Store::locate(),
+        }
+    }
+}
+
 struct Inner {
     identity: Identity,
     config_dir: PathBuf,
     versions: PathBuf,
     /// Downloads started by `Effect::Download`, until `Sub::Download` takes them.
     downloads: Mutex<HashMap<u64, Release>>,
+    /// Work on mods started by `ModEffect::Run`, until `Sub::Mods` takes it.
+    mod_jobs: Mutex<HashMap<u64, ModJob>>,
+    btm_files: BtmFiles,
     mode: Mode,
     client: Mutex<Newest<LobbyClient>>,
     endpoint: Mutex<Newest<Endpoint>>,
@@ -157,13 +184,21 @@ async fn blocking<T: Send + 'static>(
 impl Services {
     /// `mode` is how endpoints learn their outside address (`Mode::from_env` in the app);
     /// releases are kept under `data_dir`.
-    pub fn new(identity: Identity, config_dir: PathBuf, data_dir: &Path, mode: Mode) -> Self {
+    pub fn new(
+        identity: Identity,
+        config_dir: PathBuf,
+        data_dir: &Path,
+        btm_files: BtmFiles,
+        mode: Mode,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 identity,
                 config_dir,
                 versions: data_dir.join(VERSIONS_DIR),
                 downloads: Mutex::new(HashMap::new()),
+                mod_jobs: Mutex::new(HashMap::new()),
+                btm_files,
                 mode,
                 client: Mutex::new(Newest::default()),
                 endpoint: Mutex::new(Newest::default()),
@@ -201,6 +236,7 @@ impl Services {
             })
             .boxed(),
             Sub::Download(token) => self.download(token),
+            Sub::Mods(token) => self.work_on_mods(token),
         }
     }
 
@@ -226,6 +262,176 @@ impl Services {
         stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|m| (m, rx)) }).boxed()
     }
 
+    fn store(&self) -> Result<Store, String> {
+        let store = self.inner.btm_files.store.clone();
+        store.ok_or_else(|| "There is no folder for btm's mods on this computer.".into())
+    }
+
+    fn is_loopback(&self) -> bool {
+        matches!(self.inner.mode, Mode::Loopback)
+    }
+
+    /// Runs what `ModEffect::Run` registered under `token`. Dropping the stream stops it at its
+    /// next progress report.
+    fn work_on_mods(&self, token: u64) -> BoxStream<'static, Msg> {
+        let Some(job) = self.inner.mod_jobs.lock().unwrap().remove(&token) else {
+            return stream::empty().boxed();
+        };
+        let store = self.store();
+        let loopback = self.is_loopback();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::task::spawn_blocking(move || {
+            let report = |digest| {
+                let tx = tx.clone();
+                move |progress| {
+                    tx.send(Msg::Mods(ModMsg::Progress {
+                        token,
+                        digest,
+                        progress,
+                    }))
+                    .is_ok()
+                }
+            };
+            match job {
+                ModJob::Fetch(list) => {
+                    for want in list {
+                        let digest = want.digest;
+                        let result = store.clone().and_then(|s| {
+                            Fetcher::new(&s, loopback, &mut report(Some(digest))).fetch(&want)
+                        });
+                        let fetched = ModMsg::Fetched {
+                            token,
+                            digest,
+                            result,
+                        };
+                        if tx.send(Msg::Mods(fetched)).is_err() {
+                            return;
+                        }
+                    }
+                }
+                ModJob::Check(request) => {
+                    let result = store.and_then(|s| {
+                        Fetcher::new(&s, loopback, &mut report(None)).check(&request)
+                    });
+                    let _ = tx.send(Msg::Mods(ModMsg::Checked {
+                        token,
+                        result: result.map(Box::new),
+                    }));
+                }
+            }
+        });
+        stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|m| (m, rx)) }).boxed()
+    }
+
+    fn run_mods(&self, effect: ModEffect) -> Pending {
+        let s = self.clone();
+        let mods = |m| Some(Msg::Mods(m));
+        match effect {
+            ModEffect::Scan => Box::pin(async move {
+                let scan = async {
+                    let store = s.store()?;
+                    blocking(move || {
+                        Ok(ModScan {
+                            mods: store.scan(),
+                            store: store.root().to_path_buf(),
+                        })
+                    })
+                    .await
+                };
+                mods(ModMsg::Scanned(scan.await))
+            }),
+            ModEffect::Catalog { authors, everyone } => Box::pin(async move {
+                let list = async {
+                    let c = s.client().ok_or("not connected to a relay")?;
+                    let (mut listings, mut versions) = c
+                        .mod_catalog(Some(&authors))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if everyone {
+                        // asked for on top, so that others' mods can't crowd out the followed ones
+                        let (l, v) = c.mod_catalog(None).await.map_err(|e| e.to_string())?;
+                        listings.extend(l.into_iter().filter(|l| !authors.contains(&l.author)));
+                        versions.extend(v.into_iter().filter(|v| !authors.contains(&v.author)));
+                    }
+                    Ok((listings, versions))
+                };
+                mods(ModMsg::Catalog(list.await))
+            }),
+            ModEffect::Find { digests, followed } => Box::pin(async move {
+                let versions = s.client()?.mod_versions(&digests, &followed).await.ok()?;
+                mods(ModMsg::Found { digests, versions })
+            }),
+            ModEffect::LookUp {
+                token,
+                digests,
+                followed,
+                blossom,
+            } => Box::pin(async move {
+                let result = s.look_up(digests, followed, blossom).await;
+                mods(ModMsg::LookedUp { token, result })
+            }),
+            ModEffect::Run { token, job } => {
+                self.inner.mod_jobs.lock().unwrap().insert(token, job);
+                nothing()
+            }
+            ModEffect::Publish(draft) => Box::pin(async move {
+                let result = match s.client() {
+                    Some(c) => c.publish_mod(&draft).await.map_err(|e| e.to_string()),
+                    None => Err("not connected to a relay".into()),
+                };
+                mods(ModMsg::Published(result))
+            }),
+            ModEffect::Support(program) => Box::pin(async move {
+                let p = program.clone();
+                let result =
+                    blocking(move || lobby_net::btm_has_mods(&p).map_err(|e| e.to_string())).await;
+                mods(ModMsg::Support { program, result })
+            }),
+        }
+    }
+
+    /// Every source of these mods the relays and the player's settings know.
+    async fn look_up(
+        &self,
+        digests: Vec<Digest>,
+        followed: Vec<PublicKey>,
+        blossom: Vec<String>,
+    ) -> Result<Vec<ModFetch>, String> {
+        let c = self.client().ok_or("not connected to a relay")?;
+        let versions = c
+            .mod_versions(&digests, &followed)
+            .await
+            .map_err(|e| e.to_string())?;
+        let own: Vec<_> = blossom.iter().filter_map(|u| source_url(u)).collect();
+        let fetch = |servers: &HashMap<_, _>| -> Vec<ModFetch> {
+            digests
+                .iter()
+                .map(|d| {
+                    ModFetch::new(
+                        *d,
+                        versions.clone(),
+                        |pk| followed.contains(pk),
+                        servers,
+                        &own,
+                        self.is_loopback(),
+                    )
+                })
+                .collect()
+        };
+        // only the keys a fetch would use are asked for their servers
+        let mut authors: Vec<PublicKey> = fetch(&HashMap::new())
+            .iter()
+            .flat_map(|f| f.versions.iter().map(|v| v.author))
+            .collect();
+        authors.sort();
+        authors.dedup();
+        let servers = c
+            .blossom_servers(&authors)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(fetch(&servers))
+    }
+
     /// Starts an effect. The synchronous part (queueing relay writes in order) happens now; the
     /// returned future does the rest. `Effect::Copy` is the UI's and does nothing here.
     pub fn run(&self, effect: Effect) -> Pending {
@@ -241,13 +447,34 @@ impl Services {
                 })
             }
             Effect::ReadBtmConfig => Box::pin(async move {
-                let config = blocking(|| Ok(BtmConfig::path().map(|p| BtmConfig::load(&p))))
+                let path = s.inner.btm_files.config.clone();
+                let config = blocking(move || Ok(path.map(|p| BtmConfig::load(&p))))
                     .await
                     .ok()
                     .flatten()
                     .unwrap_or_default();
                 Some(Msg::BtmDefaults(config))
             }),
+            Effect::ReadBtmSettings(program) => Box::pin(async move {
+                let path = s.inner.btm_files.config.clone();
+                let result = blocking(move || {
+                    let path = path.ok_or("there is no config directory")?;
+                    let schema =
+                        lobby_net::btm_config_schema(&program).map_err(|e| e.to_string())?;
+                    btm_config::read(&path, btm_config::parse_schema(&schema)?)
+                })
+                .await;
+                Some(Msg::BtmSettings(result))
+            }),
+            Effect::SaveBtmSettings(changes) => Box::pin(async move {
+                let path = s.inner.btm_files.config.clone();
+                let result = blocking(move || {
+                    btm_config::save(&path.ok_or("there is no config directory")?, &changes)
+                })
+                .await;
+                Some(Msg::BtmSettingsSaved(result))
+            }),
+            Effect::Mods(e) => self.run_mods(e),
             Effect::FetchReleases => Box::pin(async move {
                 let result = blocking(builds::fetch_releases).await.map(Arc::new);
                 Some(Msg::Releases(result))

@@ -2,11 +2,17 @@
 
 use std::fmt;
 
-use btm_lobby::lobby::{
-    AfterDownload, BtmChoice, BtmState, Connection, GuestPhase, HostForm, JoinPrompt, JoinRule,
-    Lobby, MapList, MapPicker, Msg, Page, ReleaseList, ReleaseOption, RequestRow, SeatRow, Session,
-    Tab, Trust, VersionCheck, short_npub,
+use btm_lobby::btm_config::{Kind, Setting, Value};
+use btm_lobby::lobby::mods::{
+    ModLabel, ModMsg, ModPrompt, ModRow, ModState, NOT_FOLLOWED, Offer, PromptStage, PublishForm,
+    PublishStage, RoomModRow, SettingRow, WARNING,
 };
+use btm_lobby::lobby::{
+    AfterDownload, BtmChoice, BtmSettingsState, BtmState, Connection, GuestPhase, HostForm,
+    JoinPrompt, JoinRule, Lobby, MapList, MapPicker, Msg, Page, ReleaseList, ReleaseOption,
+    RequestRow, SeatRow, Session, Tab, Trust, VersionCheck, short_npub,
+};
+use btm_lobby::manifest::SettingKind;
 use btm_lobby::maps::MapInfo;
 use iced::widget::{
     button, checkbox, column, container, image, pick_list, row, rule, scrollable, stack, text,
@@ -114,11 +120,16 @@ pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
             Some(p) => map_picker(lobby, p),
             None => games(lobby),
         },
+        Page::Mods => match lobby.mod_prompt() {
+            Some(p) => mod_prompt(lobby, p),
+            None => mods(lobby),
+        },
         Page::Friends => friends(lobby),
         Page::Settings => settings(lobby),
-        Page::Room => match lobby.map_picker() {
-            Some(p) => map_picker(lobby, p),
-            None => room(lobby),
+        Page::Room => match (lobby.map_picker(), lobby.mod_prompt()) {
+            (Some(p), _) => map_picker(lobby, p),
+            (None, Some(p)) => mod_prompt(lobby, p),
+            (None, None) => room(lobby),
         },
         Page::Match => running(lobby),
         Page::Outcome => outcome(lobby),
@@ -162,11 +173,15 @@ fn header(lobby: &Lobby) -> Element<'_, Msg> {
     let mut bar = row![text("btm-lobby").size(20)]
         .spacing(GAP)
         .align_y(Alignment::Center);
-    if matches!(lobby.page(), Page::Games | Page::Friends | Page::Settings) {
+    if matches!(
+        lobby.page(),
+        Page::Games | Page::Mods | Page::Friends | Page::Settings
+    ) {
         let tab = |label, t: Tab, current: Page| {
             let here = matches!(
                 (t, current),
                 (Tab::Games, Page::Games)
+                    | (Tab::Mods, Page::Mods)
                     | (Tab::Friends, Page::Friends)
                     | (Tab::Settings, Page::Settings)
             );
@@ -180,6 +195,7 @@ fn header(lobby: &Lobby) -> Element<'_, Msg> {
         };
         bar = bar
             .push(tab("Games", Tab::Games, lobby.page()))
+            .push(tab("Mods", Tab::Mods, lobby.page()))
             .push(tab("Friends", Tab::Friends, lobby.page()))
             .push(tab("Settings", Tab::Settings, lobby.page()));
     }
@@ -286,6 +302,7 @@ fn host_form<'a>(lobby: &'a Lobby, form: &'a HostForm) -> Element<'a, Msg> {
             checkbox(form.commander_death)
                 .label("Commander death ends the game for that player")
                 .on_toggle(Msg::HostCommanderDeath),
+            room_mods(lobby),
             join_rule_picker(form.join_rule, Msg::HostJoinRule),
             text("Anyone else asks, and you accept or decline them in the room.").size(13),
             row![
@@ -369,6 +386,13 @@ fn btm_chooser<'a>(lobby: &'a Lobby, form: &'a HostForm) -> Element<'a, Msg> {
     };
     if let Some(s) = status {
         col = col.push(text(s).size(13).style(text::secondary));
+    }
+    if lobby.only_prereleases() {
+        col = col.push(
+            text("Only prereleases of btm work with this lobby so far: tick Show prereleases.")
+                .size(13)
+                .style(text::warning),
+        );
     }
     match &form.btm {
         Some(BtmChoice::Local) => col = col.push(local_build_field(lobby)),
@@ -747,6 +771,15 @@ fn game_row(lobby: &Lobby, l: Listing) -> Element<'_, Msg> {
     ]
     .spacing(2.0)
     .width(Fill);
+    let mods = match &l.content.mods {
+        Some(m) if m.is_empty() => None,
+        Some(m) if m.len() == 1 => Some("1 mod".to_string()),
+        Some(m) => Some(format!("{} mods", m.len())),
+        None => Some("Mods this lobby can't read: update btm-lobby to join".to_string()),
+    };
+    if let Some(m) = mods {
+        info = info.push(text(m).size(13));
+    }
     if l.content.ask {
         info = info.push(text("Ask to join").size(13).style(text::secondary));
     }
@@ -823,6 +856,10 @@ fn room(lobby: &Lobby) -> Element<'_, Msg> {
                 "off"
             }
         )));
+    }
+
+    if lobby.can_edit_mods() || lobby.room_mods().is_none_or(|m| !m.is_empty()) {
+        col = col.push(room_mods(lobby));
     }
 
     let mut seats = column![text("Seats").size(18)].spacing(GAP);
@@ -1143,6 +1180,7 @@ fn settings(lobby: &Lobby) -> Element<'_, Msg> {
         relays,
         button("Save").on_press(Msg::SaveSettings),
         builds,
+        btm_settings(lobby),
         text(format!(
             "Config directory: {}",
             lobby.config_dir().display()
@@ -1152,4 +1190,452 @@ fn settings(lobby: &Lobby) -> Element<'_, Msg> {
     .spacing(GAP * 2.0)
     .max_width(720)
     .into()
+}
+
+/// btm's own settings, as the btm on this machine describes them.
+fn btm_settings(lobby: &Lobby) -> Element<'_, Msg> {
+    let mut col = column![text("btm settings").size(18)].spacing(GAP);
+    match lobby.btm_settings() {
+        BtmSettingsState::NoBtm => {
+            col = col.push(text("They show here once you have a btm release.").size(13));
+        }
+        BtmSettingsState::Loading => col = col.push(text("Asking btm for its settings…").size(13)),
+        BtmSettingsState::Failed(e) => {
+            col = col.push(text(e.clone()).size(13).style(text::danger));
+        }
+        BtmSettingsState::Ready(b) => {
+            for s in &b.settings {
+                col = col.push(btm_setting(lobby, s));
+            }
+            col = col
+                .push(
+                    button("Save btm settings")
+                        .on_press_maybe(lobby.has_btm_changes().then_some(Msg::SaveBtmSettings)),
+                )
+                .push(
+                    text(format!("Kept in {}", b.path.display()))
+                        .size(13)
+                        .style(text::secondary),
+                );
+        }
+    }
+    col.into()
+}
+
+fn btm_setting<'a>(lobby: &Lobby, s: &'a Setting) -> Element<'a, Msg> {
+    let value = lobby.btm_value(s);
+    let key = s.key.clone();
+    let help = text(s.help.as_str()).size(12).style(text::secondary);
+    let field: Element<'a, Msg> = match (&s.kind, &value) {
+        (Kind::Size { choices, .. }, Value::Text(t)) => {
+            let typed = key.clone();
+            let mut line = row![
+                text(s.label.as_str()),
+                text_input("640x480", t)
+                    .on_input(move |v| Msg::BtmSetting(typed.clone(), Value::Text(v)))
+                    .width(Length::Fixed(140.0)),
+            ]
+            .spacing(GAP)
+            .align_y(Alignment::Center);
+            for c in choices {
+                line = line.push(
+                    button(c.as_str())
+                        .style(button::secondary)
+                        .on_press(Msg::BtmSetting(key.clone(), Value::Text(c.clone()))),
+                );
+            }
+            line.into()
+        }
+        (_, v) => checkbox(*v == Value::Bool(true))
+            .label(s.label.as_str())
+            .on_toggle(move |on| Msg::BtmSetting(key.clone(), Value::Bool(on)))
+            .into(),
+    };
+    let mut col = column![field, help].spacing(2.0);
+    if let Err(why) = s.kind.check(&value) {
+        col = col.push(text(format!("Takes {why}.")).size(12).style(text::danger));
+    }
+    col.into()
+}
+
+fn act(m: ModMsg) -> Msg {
+    Msg::Mods(m)
+}
+
+fn mod_title(l: &ModLabel) -> String {
+    format!("{} {}", l.name, l.version).trim_end().to_string()
+}
+
+/// Who published a mod. The marker is its own widget, so no text of an event can sit in it or
+/// pass for it.
+fn mod_author(lobby: &Lobby, l: &ModLabel) -> Element<'static, Msg> {
+    let mut line = row![].spacing(GAP).align_y(Alignment::Center);
+    if !l.followed {
+        line = line.push(
+            container(text(NOT_FOLLOWED).size(12).style(text::danger))
+                .padding([0, 6])
+                .style(container::rounded_box),
+        );
+    }
+    let who = match &l.author {
+        Some(pk) if *pk == lobby.me() => "by you".to_string(),
+        Some(pk) => {
+            let name = lobby.profile_name(pk);
+            format!("by {}", name.map_or_else(|| short_npub(pk), str::to_string))
+        }
+        None => "nobody the relays know of publishes it".to_string(),
+    };
+    line.push(text(who).size(13))
+        .push(text(l.digest.short()).size(12).style(text::secondary))
+        .wrap()
+        .into()
+}
+
+fn mods(lobby: &Lobby) -> Element<'_, Msg> {
+    let mut col = column![
+        row![
+            text("Mods").size(22).width(Fill),
+            button("Refresh")
+                .style(button::secondary)
+                .on_press_maybe((!lobby.is_fetching_mods()).then(|| act(ModMsg::Refresh))),
+            button("Publish mod").on_press_maybe(
+                lobby
+                    .publish_form()
+                    .is_none()
+                    .then(|| act(ModMsg::OpenPublish))
+            ),
+        ]
+        .spacing(GAP)
+        .align_y(Alignment::Center)
+    ]
+    .spacing(GAP * 2.0);
+    if let Some(f) = lobby.publish_form() {
+        col = col.push(publish_form(f));
+    }
+    if let Some(e) = lobby.mods_problem() {
+        col = col.push(text(e).style(text::danger));
+    }
+    let rows = lobby.mod_rows();
+    if rows.is_empty() {
+        col = col.push(text(if lobby.is_fetching_mods() {
+            "Asking the relays for mods…"
+        } else if lobby.shows_everyones_mods() {
+            "No mods found."
+        } else {
+            "No mods by people you follow."
+        }));
+    }
+    for r in rows {
+        col = col.push(mod_row(lobby, r));
+    }
+    col.push(
+        checkbox(lobby.shows_everyones_mods())
+            .label("Show mods from authors you don't follow")
+            .on_toggle(|on| act(ModMsg::Everyone(on))),
+    )
+    .push(text(WARNING).size(13).style(text::warning))
+    .into()
+}
+
+fn mod_row(lobby: &Lobby, r: ModRow) -> Element<'static, Msg> {
+    let mut info = column![
+        text(mod_title(&r.label)).size(16),
+        mod_author(lobby, &r.label),
+    ]
+    .spacing(2.0)
+    .width(Fill);
+    if !r.description.is_empty() {
+        info = info.push(text(r.description).size(13));
+    }
+    let label = match r.offer {
+        Offer::Installed => "Installed".to_string(),
+        Offer::Install => "Install".to_string(),
+        Offer::Update => format!("Update to {}", r.label.version),
+    };
+    let install = (r.offer != Offer::Installed).then(|| act(ModMsg::Install(r.label.digest)));
+    container(
+        row![info, button(text(label)).on_press_maybe(install)]
+            .spacing(GAP)
+            .align_y(Alignment::Center),
+    )
+    .padding(GAP)
+    .style(container::bordered_box)
+    .into()
+}
+
+fn publish_form(f: &PublishForm) -> Element<'_, Msg> {
+    let input = |label, value, on: fn(String) -> ModMsg| {
+        column![
+            text(label).size(14),
+            text_input("", value).on_input(move |v| act(on(v)))
+        ]
+        .spacing(4.0)
+    };
+    let editing = f.stage == PublishStage::Editing;
+    let status = match f.stage {
+        PublishStage::Editing => {
+            "The lobby first downloads the mod from these places, as other players would.".into()
+        }
+        PublishStage::Checking { progress: p, .. } if p.files_total > 0 => {
+            format!("Checking: {} of {} files", p.files, p.files_total)
+        }
+        PublishStage::Checking { .. } => "Checking the manifest…".to_string(),
+        PublishStage::Publishing => "Publishing…".to_string(),
+    };
+    container(
+        column![
+            text("Publish a mod").size(18),
+            input("URL of the manifest", &f.url, ModMsg::PublishUrl),
+            input(
+                "Mod id (a-z, 0-9, _ and -); the same id again is an update",
+                &f.mod_id,
+                ModMsg::PublishId
+            ),
+            input("Description", &f.description, ModMsg::PublishDescription),
+            input(
+                "Folder of the mod's files (optional, ends in /)",
+                &f.base,
+                ModMsg::PublishBase
+            ),
+            row![
+                input(
+                    "GitHub release (optional): owner/repo",
+                    &f.repo,
+                    ModMsg::PublishRepo
+                ),
+                input("Its tag", &f.tag, ModMsg::PublishTag),
+            ]
+            .spacing(GAP),
+            text(status).size(13).style(text::secondary),
+            row![
+                button("Check and publish").on_press_maybe(editing.then(|| act(ModMsg::Publish))),
+                button("Cancel").style(button::secondary).on_press_maybe(
+                    (f.stage != PublishStage::Publishing).then(|| act(ModMsg::ClosePublish))
+                ),
+            ]
+            .spacing(GAP),
+        ]
+        .spacing(GAP),
+    )
+    .padding(PAD)
+    .style(container::rounded_box)
+    .into()
+}
+
+fn mod_prompt<'a>(lobby: &'a Lobby, p: &'a ModPrompt) -> Element<'a, Msg> {
+    let title = match p.stage {
+        PromptStage::LookingUp => "Looking up where the mods are…",
+        PromptStage::Asking => "Download these mods?",
+        PromptStage::Fetching => "Downloading mods",
+        PromptStage::Failed => "Not every mod could be downloaded",
+    };
+    let mut col = column![text(title).size(22)].spacing(GAP * 2.0);
+    if p.to_fetch().next().is_some() {
+        col = col.push(
+            text(
+                "Each address below may be contacted, and learns your IP address. Nothing else is.",
+            )
+            .size(14),
+        );
+    }
+    let mut warn = false;
+    for m in &p.mods {
+        let label = lobby.mod_label(&m.fetch.digest);
+        warn |= !label.followed;
+        let mut card =
+            column![text(mod_title(&label)).size(16), mod_author(lobby, &label)].spacing(4.0);
+        let state = match &m.state {
+            ModState::Downloaded => Some("Already downloaded".to_string()),
+            ModState::Waiting => None,
+            ModState::Fetching(f) => Some(format!(
+                "{} of {} files, {:.1} MB",
+                f.files,
+                f.files_total.max(1),
+                f.received as f64 / 1e6
+            )),
+            ModState::Failed(e) => Some(format!("Failed: {e}")),
+            ModState::NoSource => Some("Nobody publishes it, so it can't be downloaded.".into()),
+        };
+        if let Some(s) = state {
+            let failed = matches!(m.state, ModState::Failed(_) | ModState::NoSource);
+            card = card.push(text(s).size(14).style(if failed {
+                text::danger
+            } else {
+                text::default
+            }));
+        }
+        if !matches!(m.state, ModState::Downloaded | ModState::NoSource) {
+            for s in m.sources() {
+                card = card.push(
+                    row![
+                        text(s.host).size(15),
+                        text(s.detail).size(12).style(text::secondary)
+                    ]
+                    .spacing(GAP)
+                    .align_y(Alignment::Center)
+                    .wrap(),
+                );
+            }
+        }
+        col = col.push(
+            container(card)
+                .padding(GAP)
+                .width(Fill)
+                .style(container::bordered_box),
+        );
+    }
+    if warn {
+        col = col.push(text(WARNING).size(14).style(text::warning));
+    }
+    let mut actions = row![].spacing(GAP);
+    if p.stage == PromptStage::Asking {
+        let some = p.to_fetch().next().is_some();
+        actions =
+            actions.push(button("Download").on_press_maybe(some.then(|| act(ModMsg::Confirm))));
+    }
+    let close = if p.stage == PromptStage::Failed {
+        "Close"
+    } else {
+        "Cancel"
+    };
+    actions = actions.push(
+        button(close)
+            .style(button::secondary)
+            .on_press(act(ModMsg::ClosePrompt)),
+    );
+    col.push(actions).into()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModOpt(ModLabel);
+
+impl fmt::Display for ModOpt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({})", mod_title(&self.0), self.0.digest.short())
+    }
+}
+
+/// The mods of the host form or the room, in load order.
+fn room_mods(lobby: &Lobby) -> Element<'_, Msg> {
+    let edit = lobby.can_edit_mods();
+    let rows = lobby.room_mod_rows();
+    let mut col = column![text("Mods").size(18)].spacing(GAP);
+    if let Some(why) = lobby.room_mods_problem() {
+        col = col.push(text(why).size(13).style(text::warning));
+    }
+    let count = rows.len();
+    let warn = rows.iter().any(|r| !r.label.followed);
+    let options: Vec<ModOpt> = lobby
+        .installed_mods()
+        .into_iter()
+        .filter(|m| !rows.iter().any(|r| r.label.digest == m.digest))
+        .map(ModOpt)
+        .collect();
+    for (i, r) in rows.into_iter().enumerate() {
+        col = col.push(room_mod_row(lobby, i, count, r, edit));
+    }
+    if warn {
+        col = col.push(text(WARNING).size(13).style(text::warning));
+    }
+    if edit {
+        col = col.push(if options.is_empty() && count == 0 {
+            Element::from(
+                text("None. Install mods on the Mods page to play with them.")
+                    .size(13)
+                    .style(text::secondary),
+            )
+        } else {
+            pick_list(options, None::<ModOpt>, |o| act(ModMsg::Add(o.0.digest)))
+                .placeholder("Add a mod")
+                .into()
+        });
+    }
+    if matches!(lobby.session(), Session::Guest(_)) && lobby.can_download_mods() {
+        col = col.push(button("Download mods").on_press(act(ModMsg::Download)));
+    }
+    col.into()
+}
+
+fn room_mod_row(
+    lobby: &Lobby,
+    at: usize,
+    count: usize,
+    r: RoomModRow,
+    edit: bool,
+) -> Element<'static, Msg> {
+    let state = if r.installed {
+        text("Downloaded").size(13).style(text::success)
+    } else {
+        text("Missing").size(13).style(text::danger)
+    };
+    let mut line = row![
+        text(format!("{}. {}", at + 1, mod_title(&r.label))).width(Fill),
+        state,
+    ]
+    .spacing(GAP)
+    .align_y(Alignment::Center);
+    if edit {
+        let step = |label, on: bool, m| {
+            button(label)
+                .style(button::secondary)
+                .on_press_maybe(on.then(|| act(m)))
+        };
+        line = line
+            .push(step("Earlier", at > 0, ModMsg::MoveUp(at)))
+            .push(step("Later", at + 1 < count, ModMsg::MoveDown(at)))
+            .push(step("Remove", true, ModMsg::Remove(at)));
+    }
+    let mut col = column![line, mod_author(lobby, &r.label)].spacing(4.0);
+    for s in r.settings {
+        col = col.push(mod_setting(at, s, edit));
+    }
+    container(col)
+        .padding(GAP)
+        .style(container::bordered_box)
+        .into()
+}
+
+fn mod_setting(at: usize, s: SettingRow, edit: bool) -> Element<'static, Msg> {
+    let name = s.name.clone();
+    if !edit {
+        let value = match (&s.kind, s.value.as_str()) {
+            (SettingKind::Bool { .. }, "1") => "on".to_string(),
+            (SettingKind::Bool { .. }, _) => "off".to_string(),
+            (_, v) => v.to_string(),
+        };
+        return text(format!("{name}: {value}")).size(13).into();
+    }
+    let set = move |v: String| act(ModMsg::Set(at, name.clone(), v));
+    match s.kind {
+        SettingKind::Bool { .. } => checkbox(s.value == "1")
+            .label(s.name)
+            .on_toggle(move |on| set((on as u8).to_string()))
+            .into(),
+        SettingKind::Choice { choices, .. } => row![
+            text(s.name).size(14),
+            pick_list(choices, Some(s.value), set)
+        ]
+        .spacing(GAP)
+        .align_y(Alignment::Center)
+        .into(),
+        SettingKind::Int { min, max, .. } => {
+            let shown = s.draft.clone().unwrap_or_else(|| s.value.clone());
+            let changed = s.draft.is_some_and(|d| d.trim() != s.value);
+            let label = format!("{} ({min} to {max})", s.name);
+            let name = s.name;
+            row![
+                text(label).size(14),
+                text_input("", &shown)
+                    .on_input(move |v| act(ModMsg::Draft(at, name.clone(), v)))
+                    .on_submit(set(shown.clone()))
+                    .width(Length::Fixed(120.0)),
+                button("Set")
+                    .style(button::secondary)
+                    .on_press_maybe(changed.then(|| set(shown.clone()))),
+            ]
+            .spacing(GAP)
+            .align_y(Alignment::Center)
+            .into()
+        }
+    }
 }

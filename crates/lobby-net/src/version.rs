@@ -1,12 +1,14 @@
 use crate::error::{Error, io};
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest label; matches the cap on the listing's `btm` field (docs/DESIGN.md 2.1).
 const LABEL_MAX: usize = 64;
+/// The most output read from btm, in bytes.
+const OUTPUT_MAX: u64 = 256 << 10;
 const UNKNOWN: &str = "unknown";
 
 /// What `btm-playtest --version` prints (docs/DESIGN.md 3.4).
@@ -75,13 +77,57 @@ impl BtmVersion {
 
 /// Runs `btm --version` and reads it. Blocks up to 10 s.
 pub fn btm_version(btm: &Path) -> Result<BtmVersion, Error> {
+    let (out, status) = ask(btm, "--version", Stdio::null())?;
+    if !status.success() {
+        return Err(Error::Version(format!(
+            "{} --version exited with {status}",
+            btm.display()
+        )));
+    }
+    BtmVersion::parse(&out)
+}
+
+/// What `btm --config-schema` prints. Blocks up to 10 s.
+pub fn btm_config_schema(btm: &Path) -> Result<String, Error> {
+    let (out, status) = ask(btm, "--config-schema", Stdio::null())?;
+    if !status.success() {
+        return Err(Error::Version(format!(
+            "{} has no --config-schema",
+            btm.display()
+        )));
+    }
+    Ok(out)
+}
+
+/// Whether this build of btm can play mods: a build without them doesn't know the flag. Blocks up
+/// to 10 s.
+pub fn btm_has_mods(btm: &Path) -> Result<bool, Error> {
+    let (err, _) = ask(btm, "--mod-store", Stdio::piped())?;
+    Ok(err.contains("--mod-store needs a value"))
+}
+
+/// Runs btm with one argument and reads its stderr when `stderr` is piped, else its stdout.
+fn ask(btm: &Path, arg: &str, stderr: Stdio) -> Result<(String, ExitStatus), Error> {
     let mut child = Command::new(btm)
-        .arg("--version")
+        .arg(arg)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(stderr)
         .spawn()
         .map_err(|e| io(format_args!("cannot start {}", btm.display()), e))?;
+    let mut text = Vec::new();
+    // read while it runs: a full pipe would keep btm from ending
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut pipe: Box<dyn Read + Send> = match (child.stderr.take(), child.stdout.take()) {
+        (Some(e), _) => Box::new(e),
+        (None, Some(o)) => Box::new(o),
+        (None, None) => Box::new(std::io::empty()),
+    };
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let r = pipe.by_ref().take(OUTPUT_MAX).read_to_end(&mut buf);
+        let _ = tx.send(r.map(|_| buf));
+    });
     let deadline = Instant::now() + TIMEOUT;
     let status = loop {
         if let Some(s) = child
@@ -94,26 +140,17 @@ pub fn btm_version(btm: &Path) -> Result<BtmVersion, Error> {
             let _ = child.kill();
             let _ = child.wait();
             return Err(Error::Version(format!(
-                "{} --version did not exit within {} s",
+                "{} {arg} did not exit within {} s",
                 btm.display(),
                 TIMEOUT.as_secs()
             )));
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let mut out = String::new();
-    if let Some(s) = child.stdout.take() {
-        s.take(4096)
-            .read_to_string(&mut out)
-            .map_err(|e| io("cannot read btm's version", e))?;
+    if let Ok(read) = rx.recv_timeout(TIMEOUT) {
+        text = read.map_err(|e| io("cannot read what btm printed", e))?;
     }
-    if !status.success() {
-        return Err(Error::Version(format!(
-            "{} --version exited with {status}",
-            btm.display()
-        )));
-    }
-    BtmVersion::parse(&out)
+    Ok((String::from_utf8_lossy(&text).into_owned(), status))
 }
 
 #[cfg(test)]

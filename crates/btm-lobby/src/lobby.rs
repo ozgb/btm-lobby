@@ -1,6 +1,6 @@
 //! The lobby's state machine: messages in, state and effects out. No I/O, no window, no clock.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,6 +8,7 @@ use std::sync::Arc;
 use lobby_core::PublicKey;
 use lobby_core::client::{Profile, RelayState};
 use lobby_core::identity::{npub, parse_public_key};
+use lobby_core::mods::RoomMod;
 use lobby_core::protocol::{
     Build, Incoming, Listing, ListingBoard, ListingContent, MAX_SEATS, MIN_SEATS, RefuseReason,
     Seat, SeatKind, Side, new_game_id,
@@ -18,12 +19,17 @@ use lobby_core::room::{
 };
 use lobby_core::settings::{BtmConfig, Settings, check_relay_url, clean_name, run_dir};
 use lobby_net::{
-    BtmVersion, Ended, GuestLaunch, HostLaunch, Outcome, Outside, Role, Secret, invite_addr,
-    invite_code,
+    BtmVersion, Ended, GuestLaunch, HostLaunch, ModSet, Outcome, Outside, Role, Secret,
+    invite_addr, invite_code,
 };
 
+use crate::btm_config::{self, BtmSettings};
 use crate::builds::{Installed, Release};
 use crate::maps::{self, MapInfo};
+
+pub mod mods;
+
+use mods::{ModEffect, ModMsg, Mods};
 
 /// Seconds between `join`s while the host hasn't answered.
 pub const JOIN_RESEND: u64 = 5;
@@ -41,6 +47,7 @@ pub const DEFAULT_SEATS: usize = 4;
 pub enum Page {
     Setup,
     Games,
+    Mods,
     Friends,
     Settings,
     Room,
@@ -80,6 +87,7 @@ impl JoinRule {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Games,
+    Mods,
     Friends,
     Settings,
 }
@@ -104,6 +112,8 @@ pub enum Sub {
     Tick,
     /// The progress and end of the download `Effect::Download` with this token started.
     Download(u64),
+    /// The progress and end of the work on mods `ModEffect::Run` with this token started.
+    Mods(u64),
 }
 
 /// Work for the outside world; its result, if any, comes back as a `Msg`.
@@ -112,6 +122,11 @@ pub enum Effect {
     SaveSettings(Settings),
     /// Reads btm's own settings for first-run defaults; answered by `Msg::BtmDefaults`.
     ReadBtmConfig,
+    /// Asks a btm for its settings and reads their values; answered by `Msg::BtmSettings`.
+    ReadBtmSettings(PathBuf),
+    /// Changes values in btm's settings file; answered by `Msg::BtmSettingsSaved`.
+    SaveBtmSettings(Vec<(String, btm_config::Value)>),
+    Mods(ModEffect),
     /// Runs a local build's `--version`; answered by `Msg::VersionChecked`.
     CheckBtm(PathBuf),
     /// Asks GitHub for btm's releases; answered by `Msg::Releases`.
@@ -189,6 +204,10 @@ pub enum Msg {
     FormRelays(String),
     FinishSetup,
     SaveSettings,
+    /// A new value for one of btm's settings, not saved yet.
+    BtmSetting(String, btm_config::Value),
+    SaveBtmSettings,
+    Mods(ModMsg),
     ShowPrereleases(bool),
     /// Asks GitHub for btm's releases again.
     RefreshReleases,
@@ -258,6 +277,8 @@ pub enum Msg {
         result: Result<BtmVersion, String>,
     },
     BtmDefaults(BtmConfig),
+    BtmSettings(Result<BtmSettings, String>),
+    BtmSettingsSaved(Result<(), String>),
     Releases(Result<Arc<Vec<Release>>, String>),
     Builds(Vec<Installed>),
     DownloadProgress {
@@ -379,6 +400,16 @@ pub enum MapList {
     Failed(PathBuf, String),
 }
 
+/// btm's own settings, for the settings page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BtmSettingsState {
+    /// There is no btm on this machine to ask.
+    NoBtm,
+    Loading,
+    Ready(BtmSettings),
+    Failed(String),
+}
+
 /// The map picker, open over the host form or the hosted room.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MapPicker {
@@ -463,6 +494,8 @@ pub struct HostForm {
     pub join_rule: JoinRule,
     /// `None` until there is a build to offer.
     pub btm: Option<BtmChoice>,
+    /// In load order.
+    pub mods: Vec<RoomMod>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -512,6 +545,8 @@ pub struct GuestSession {
     pub token: u64,
     pub net: Option<NetInfo>,
     pub build: RoomBuild,
+    /// The room's `mods_rev` this lobby last looked at.
+    mods_seen: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -598,6 +633,10 @@ pub struct Lobby {
     download: Option<Download>,
     local_path: String,
     join_prompt: Option<JoinPrompt>,
+    mods: Mods,
+    btm_settings: BtmSettingsState,
+    /// Values changed on the settings page and not saved.
+    btm_changes: BTreeMap<String, btm_config::Value>,
 }
 
 impl Lobby {
@@ -641,6 +680,9 @@ impl Lobby {
             download: None,
             local_path: String::new(),
             join_prompt: None,
+            mods: Mods::default(),
+            btm_settings: BtmSettingsState::NoBtm,
+            btm_changes: BTreeMap::new(),
         };
         let mut fx = vec![Effect::ScanBuilds];
         if complete {
@@ -810,6 +852,36 @@ impl Lobby {
         &self.local_path
     }
 
+    pub fn btm_settings(&self) -> &BtmSettingsState {
+        &self.btm_settings
+    }
+
+    /// The value the settings page shows for one of btm's settings: the unsaved one, else the
+    /// file's, else the default.
+    pub fn btm_value(&self, s: &btm_config::Setting) -> btm_config::Value {
+        let of_file = match &self.btm_settings {
+            BtmSettingsState::Ready(b) => b.values.get(&s.key),
+            _ => None,
+        };
+        self.btm_changes
+            .get(&s.key)
+            .or(of_file)
+            .cloned()
+            .unwrap_or_else(|| s.kind.default_value())
+    }
+
+    pub fn has_btm_changes(&self) -> bool {
+        !self.btm_changes.is_empty()
+    }
+
+    /// Whether every release GitHub lists for this computer is a prerelease the player hasn't
+    /// asked to see, which would otherwise look like there being none.
+    pub fn only_prereleases(&self) -> bool {
+        matches!(&self.releases, ReleaseList::Ready(list)
+            if list.iter().any(|r| r.asset.is_some()))
+            && self.release_options().is_empty()
+    }
+
     pub fn join_prompt(&self) -> Option<&JoinPrompt> {
         self.join_prompt.as_ref()
     }
@@ -896,6 +968,7 @@ impl Lobby {
             && matches!(self.session, Session::None)
             && self.download.is_none()
             && Build::parse(&listing.content.btm).is_some()
+            && listing.content.mods.is_some()
             && matches!(self.connection, Connection::Online(_))
     }
 
@@ -1053,6 +1126,9 @@ impl Lobby {
     pub fn check_start(&self) -> Result<(), String> {
         match &self.session {
             Session::Host(h) => match (&h.room, h.phase) {
+                (Some(_), HostPhase::Open) if self.room_mods_problem().is_some() => {
+                    Err(self.room_mods_problem().unwrap_or_default())
+                }
                 (Some(r), HostPhase::Open) => r.check_start().map_err(|e| match e {
                     RoomError::NoAddress => {
                         let names: Vec<String> = r
@@ -1061,6 +1137,14 @@ impl Lobby {
                             .map(|pk| self.name_of(pk))
                             .collect();
                         format!("Waiting for the network address of {}.", names.join(", "))
+                    }
+                    RoomError::ModsNotReady => {
+                        let names: Vec<String> = r
+                            .guests_without_mods()
+                            .iter()
+                            .map(|pk| self.name_of(pk))
+                            .collect();
+                        format!("Waiting for the mods of {}.", names.join(", "))
                     }
                     e => e.to_string(),
                 }),
@@ -1155,6 +1239,7 @@ impl Lobby {
         if let Some(token) = self.download.as_ref().and_then(|d| d.token) {
             subs.push(Sub::Download(token));
         }
+        subs.extend(self.mod_subscriptions());
         subs
     }
 
@@ -1166,6 +1251,11 @@ impl Lobby {
             Msg::FormRelays(v) => self.form.relays = v,
             Msg::FinishSetup => return self.finish_setup(),
             Msg::SaveSettings => return self.save_settings(),
+            Msg::BtmSetting(key, value) => {
+                self.btm_changes.insert(key, value);
+            }
+            Msg::SaveBtmSettings => return self.save_btm_settings(),
+            Msg::Mods(m) => return self.update_mods(m),
             Msg::ShowPrereleases(on) => {
                 self.settings.show_prereleases = on;
                 let hidden = match self.host_form.as_ref().and_then(|f| f.btm.as_ref()) {
@@ -1209,11 +1299,13 @@ impl Lobby {
                         commander_death: true,
                         join_rule: JoinRule::default(),
                         btm: None,
+                        mods: Vec::new(),
                     });
                     self.join_prompt = None;
                     self.choose_default_btm();
                     let mut fx = self.fill_local_path();
                     fx.extend(self.fetch_releases());
+                    fx.push(Effect::Mods(ModEffect::Scan));
                     return fx;
                 }
             }
@@ -1377,18 +1469,26 @@ impl Lobby {
                 }
             }
             Msg::BtmDefaults(c) => {
-                if self.page == Page::Setup {
-                    if self.form.name.trim().is_empty()
-                        && let Some(n) = c.name
-                    {
-                        self.form.name = clean_name(&n);
-                    }
-                    if self.form.game_dir.trim().is_empty()
-                        && let Some(d) = c.game_dir
-                    {
-                        self.form.game_dir = d.display().to_string();
-                    }
+                if self.page == Page::Setup
+                    && self.form.game_dir.trim().is_empty()
+                    && let Some(d) = c.game_dir
+                {
+                    self.form.game_dir = d.display().to_string();
                 }
+            }
+            Msg::BtmSettings(result) => {
+                self.btm_settings = match result {
+                    Ok(b) => BtmSettingsState::Ready(b),
+                    Err(e) => BtmSettingsState::Failed(e),
+                };
+            }
+            Msg::BtmSettingsSaved(Ok(())) => {
+                self.btm_changes.clear();
+                self.notice = Some("btm's settings saved.".into());
+                return self.read_btm_settings();
+            }
+            Msg::BtmSettingsSaved(Err(e)) => {
+                return self.fail(&format!("Could not save btm's settings: {e}"));
             }
             Msg::Releases(result) => return self.releases_listed(result),
             Msg::Builds(list) => {
@@ -1435,6 +1535,9 @@ impl Lobby {
                 let mut fx = self.refresh_admit();
                 if !self.follows.is_empty() {
                     fx.push(Effect::FetchProfiles(self.follows.clone()));
+                }
+                if self.page == Page::Mods {
+                    fx.extend(self.fetch_catalog());
                 }
                 return fx;
             }
@@ -1561,7 +1664,10 @@ impl Lobby {
     }
 
     fn open_tab(&mut self, tab: Tab) -> Vec<Effect> {
-        if !matches!(self.page, Page::Games | Page::Friends | Page::Settings) {
+        if !matches!(
+            self.page,
+            Page::Games | Page::Mods | Page::Friends | Page::Settings
+        ) {
             return Vec::new();
         }
         if tab == Tab::Settings && self.page != Page::Settings {
@@ -1569,15 +1675,65 @@ impl Lobby {
         }
         self.page = match tab {
             Tab::Games => Page::Games,
+            Tab::Mods => Page::Mods,
             Tab::Friends => Page::Friends,
             Tab::Settings => Page::Settings,
         };
-        // A subscription would miss unfollows: the new list no longer carries our p tag.
-        if tab == Tab::Friends && matches!(self.connection, Connection::Online(_)) {
-            vec![Effect::FetchFollowers]
-        } else {
-            Vec::new()
+        match tab {
+            // A subscription would miss unfollows: the new list no longer carries our p tag.
+            Tab::Friends if matches!(self.connection, Connection::Online(_)) => {
+                vec![Effect::FetchFollowers]
+            }
+            Tab::Mods => self.refresh_mods(),
+            Tab::Settings => {
+                self.btm_changes.clear();
+                self.read_btm_settings()
+            }
+            _ => Vec::new(),
         }
+    }
+
+    /// Asks the newest release kept, else the local build, what settings it has.
+    fn read_btm_settings(&mut self) -> Vec<Effect> {
+        let program = self
+            .installed
+            .first()
+            .map(|i| i.program.clone())
+            .or_else(|| self.settings.local_btm.clone());
+        match program {
+            Some(p) => {
+                // what is there stays on screen while it is read again
+                if !matches!(self.btm_settings, BtmSettingsState::Ready(_)) {
+                    self.btm_settings = BtmSettingsState::Loading;
+                }
+                vec![Effect::ReadBtmSettings(p)]
+            }
+            None => {
+                self.btm_settings = BtmSettingsState::NoBtm;
+                Vec::new()
+            }
+        }
+    }
+
+    fn save_btm_settings(&mut self) -> Vec<Effect> {
+        let BtmSettingsState::Ready(b) = &self.btm_settings else {
+            return Vec::new();
+        };
+        let mut changes = Vec::new();
+        for s in &b.settings {
+            let Some(v) = self.btm_changes.get(&s.key) else {
+                continue;
+            };
+            if let Err(why) = s.kind.check(v) {
+                let label = s.label.clone();
+                return self.fail(&format!("{label} takes {why}."));
+            }
+            changes.push((s.key.clone(), v.clone()));
+        }
+        if changes.is_empty() {
+            return Vec::new();
+        }
+        vec![Effect::SaveBtmSettings(changes)]
     }
 
     /// Gives the host form a build when it has none: the release last hosted with, else the
@@ -1687,11 +1843,11 @@ impl Lobby {
             return self.fetch_releases();
         }
         let found = match &self.releases {
-            ReleaseList::Ready(list) => list
-                .iter()
-                .find(|r| r.id == id)
-                .cloned()
-                .ok_or_else(|| format!("btm {id} is not on the releases page any more.")),
+            ReleaseList::Ready(list) => {
+                list.iter().find(|r| r.id == id).cloned().ok_or_else(|| {
+                    format!("btm {id} is not on the releases page, or is too old for this lobby.")
+                })
+            }
             ReleaseList::Failed(e) => Err(format!("Could not list btm's releases: {e}")),
             _ => return Vec::new(),
         };
@@ -1834,6 +1990,8 @@ impl Lobby {
         }));
         self.host_form = None;
         self.map_picker = None;
+        self.close_mod_prompt();
+        self.forget_mod_support();
         self.chat_input.clear();
         self.page = Page::Room;
         fx.push(Effect::OpenEndpoint {
@@ -1948,10 +2106,13 @@ impl Lobby {
             token,
             net: None,
             build,
+            mods_seen: None,
         }));
         self.join_prompt = None;
         self.host_form = None;
         self.map_picker = None;
+        self.close_mod_prompt();
+        self.forget_mod_support();
         self.chat_input.clear();
         self.page = Page::Room;
         vec![Effect::OpenEndpoint {
@@ -1975,6 +2136,7 @@ impl Lobby {
                     title: h.form.title.trim().to_string(),
                     map: h.form.map.trim().to_string(),
                     commander_death: h.form.commander_death,
+                    mods: h.form.mods.clone(),
                     btm: h.build.build.wire(),
                     seats: h.form.seats,
                     invite: invite_code(&net.outside, &h.secret),
@@ -2017,7 +2179,12 @@ impl Lobby {
             _ => return vec![Effect::CloseEndpoint { token }],
         };
         match ok {
-            Ok(fx) => fx,
+            Ok(mut fx) => {
+                if self.is_host() {
+                    fx.extend(self.room_mods_changed());
+                }
+                fx
+            }
             Err(e) => {
                 let fx = self.end_session();
                 self.notice = Some(format!("Network setup failed: {e}"));
@@ -2035,6 +2202,7 @@ impl Lobby {
         };
         self.session = Session::None;
         self.map_picker = None;
+        self.close_mod_prompt();
         self.chat_input.clear();
         if matches!(self.page, Page::Room | Page::Match) {
             self.page = Page::Games;
@@ -2130,6 +2298,7 @@ impl Lobby {
         }
         let name = self.settings.name.clone();
         let config_dir = self.config_dir.clone();
+        let mods = self.mod_set(self.room_mods().unwrap_or_default());
         let Session::Host(h) = &mut self.session else {
             return Vec::new();
         };
@@ -2148,7 +2317,8 @@ impl Lobby {
         h.phase = HostPhase::Started;
         let punch = punch_targets(&plan, net.loopback);
         let btm = h.build.program.clone();
-        let launch = host_launch(&plan, btm, game_dir, net, h.secret.clone(), name, net_out);
+        let secret = h.secret.clone();
+        let launch = host_launch(&plan, btm, game_dir, net, secret, mods, name, net_out);
         let token = h.token;
         let mut fx = host_changes(h.room.as_ref(), before, out);
         fx.push(Effect::StartHost {
@@ -2215,7 +2385,14 @@ impl Lobby {
                 let Some(event) = g.view.handle(m.sender, &m.message) else {
                     return Vec::new();
                 };
-                self.guest_event(event)
+                let mut fx = self.guest_event(event);
+                if let Session::Guest(g) = &self.session
+                    && g.phase == GuestPhase::Seated
+                    && g.mods_seen != Some(g.view.mods_rev())
+                {
+                    fx.extend(self.room_mods_changed());
+                }
+                fx
             }
             Session::None => Vec::new(),
         }
@@ -2227,6 +2404,7 @@ impl Lobby {
         let game_dir = self.settings.game_dir.clone();
         let config_dir = self.config_dir.clone();
         let now = self.now;
+        let mods = self.mod_set(self.room_mods().unwrap_or_default());
         let Session::Guest(g) = &mut self.session else {
             return Vec::new();
         };
@@ -2276,6 +2454,14 @@ impl Lobby {
                     return Vec::new();
                 };
                 let btm = g.build.program.clone();
+                if !g.view.is_mods_ready() {
+                    let mut fx = vec![Effect::Send(vec![g.view.leave()])];
+                    fx.extend(self.end_session());
+                    self.notice = Some(
+                        "Not starting btm: the host started before you had the room's mods.".into(),
+                    );
+                    return fx;
+                }
                 // btm would connect wherever the invite points, so a host could aim it at the
                 // guest's own network
                 let host_addr = invite_addr(&invite);
@@ -2303,6 +2489,7 @@ impl Lobby {
                     game_dir,
                     port: net.port,
                     slot,
+                    mods,
                     name,
                     net_out,
                     invite,
@@ -2525,12 +2712,14 @@ fn punch_targets(plan: &LaunchPlan, loopback: bool) -> Vec<SocketAddr> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn host_launch(
     plan: &LaunchPlan,
     btm: PathBuf,
     game_dir: PathBuf,
     net: NetInfo,
     secret: Secret,
+    mods: ModSet,
     name: String,
     net_out: PathBuf,
 ) -> HostLaunch {
@@ -2555,6 +2744,7 @@ fn host_launch(
             })
             .collect(),
         commander_death: plan.commander_death,
+        mods,
         name: clean_name(&name),
         net_out,
     }

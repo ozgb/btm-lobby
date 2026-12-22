@@ -16,7 +16,8 @@ pub use endpoint::{Config, DEFAULT_STUN, Endpoint, Mode, Outside, Released, Role
 pub use error::Error;
 pub use invite::{Secret, invite_addr, invite_code};
 pub use launch::{
-    EXTRA_ARGS_ENV, Ended, GuestLaunch, HostLaunch, LOCKSTEP_FILE, Outcome, Running, Seat, Side,
+    EXTRA_ARGS_ENV, Ended, GuestLaunch, HostLaunch, LOCKSTEP_FILE, ModArg, ModSet, Outcome,
+    Running, Seat, Side,
 };
 pub use portmap::{PortMapping, Router};
-pub use version::{BtmVersion, btm_version};
+pub use version::{BtmVersion, btm_config_schema, btm_has_mods, btm_version};

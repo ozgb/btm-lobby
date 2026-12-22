@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use lobby_core::client::Updates;
+use lobby_core::mods::{ModDraft, PartSources};
 use lobby_core::protocol::{
     Body, Incoming, ListingBoard, ListingState, Message, RefuseReason, new_game_id,
 };
@@ -88,6 +89,7 @@ async fn listing_published_by_one_is_seen_by_the_other() {
             title: "integration".into(),
             map: "Lava Run".into(),
             commander_death: true,
+            mods: Vec::new(),
             btm: "b".into(),
             seats: 4,
             invite: "INVITE".into(),
@@ -150,6 +152,7 @@ async fn join_accept_and_chat_as_gift_wraps_unreadable_by_a_third_key() {
             title: "t".into(),
             map: "Lava Run".into(),
             commander_death: false,
+            mods: Vec::new(),
             btm: "b".into(),
             seats: 2,
             invite: "INVITE-CODE".into(),
@@ -427,6 +430,7 @@ fn futures_and_streams_are_send_and_static(client: LobbyClient, identity: Identi
                         title: String::new(),
                         map: String::new(),
                         commander_death: false,
+                        mods: Vec::new(),
                         btm: String::new(),
                         seats: 2,
                         invite: String::new(),
@@ -443,4 +447,64 @@ fn futures_and_streams_are_send_and_static(client: LobbyClient, identity: Identi
     check(async move { c.send_all(Vec::new()).await });
     check_stream(client.listings());
     check_stream(client.messages());
+}
+
+#[tokio::test]
+async fn a_published_mod_is_listed_and_found_by_digest() {
+    let Some(relay) = relay() else { return };
+    let author = player(&relay).await;
+    let other = player(&relay).await;
+    let me = author.identity.public_key();
+    let draft = |n: u8, version: &str| ModDraft {
+        mod_id: "keys".into(),
+        // the relay keeps what earlier runs published
+        digest: format!("{n:02x}{}", &me.to_hex()[2..]).parse().unwrap(),
+        size: 10,
+        name: "Keys".into(),
+        version: version.into(),
+        url: format!("https://mods.example/{version}/mod.json")
+            .parse()
+            .unwrap(),
+        sources: PartSources::default(),
+        description: "Keys for all".into(),
+    };
+    let (one, two) = (draft(1, "1"), draft(2, "2"));
+    author.client.publish_mod(&one).await.unwrap();
+    author.client.publish_mod(&two).await.unwrap();
+
+    let (listings, versions) = other.client.mod_catalog(Some(&[me])).await.unwrap();
+    assert_eq!(listings.len(), 1);
+    assert_eq!(listings[0].digest, two.digest, "the later one replaces");
+    assert_eq!(versions.len(), 2);
+    let (all, _) = other.client.mod_catalog(None).await.unwrap();
+    assert!(all.iter().any(|l| l.author == me));
+
+    let found = other
+        .client
+        .mod_versions(&[one.digest], &[me])
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].author, me);
+    assert_eq!(found[0].urls, [one.url]);
+}
+
+#[tokio::test]
+async fn a_keys_blossom_servers_are_read() {
+    let Some(relay) = relay() else { return };
+    let author = player(&relay).await;
+    let other = player(&relay).await;
+    let me = author.identity.public_key();
+    let raw = nostr_sdk::client::Client::default();
+    raw.add_relay(&relay).await.unwrap();
+    raw.connect().await;
+    let list = EventBuilder::new(Kind::BlossomServerList, "")
+        .tag(Tag::parse(["server", "https://blossom.example/"]).unwrap())
+        .tag(Tag::parse(["server", "ftp://no.example/"]).unwrap())
+        .finalize(author.identity.keys())
+        .unwrap();
+    raw.send_event(&list).await.unwrap();
+    let servers = other.client.blossom_servers(&[me]).await.unwrap();
+    assert_eq!(servers[&me].len(), 1);
+    assert_eq!(servers[&me][0].as_str(), "https://blossom.example/");
 }

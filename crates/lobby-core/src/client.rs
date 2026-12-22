@@ -12,14 +12,19 @@ use std::time::Duration;
 use futures::{Stream, StreamExt};
 use nostr::prelude::{
     Event, EventBuilder, EventId, Filter, FinalizeEvent, Keys, Kind, Metadata, PublicKey,
-    RelayMessage, RelayUrl, SubscriptionId, Tag, Timestamp,
+    RelayMessage, RelayUrl, SingleLetterTag, SubscriptionId, Tag, Timestamp,
 };
 use nostr_sdk::authenticator::SignerAuthenticator;
 use nostr_sdk::client::{Client, ClientNotification, ReqTarget};
 use nostr_sdk::relay::{ReqExitPolicy, SubscribeAutoCloseOptions};
+use url::Url;
 
 use crate::error::{Error, Result};
 use crate::identity::Identity;
+use crate::mods::{
+    Digest, MOD_TAG, ModDraft, ModListing, ModVersion, mod_listing_kind, mod_version_kind,
+    source_url,
+};
 use crate::protocol::{
     CLOCK_SKEW, Incoming, LISTING_REPUBLISH, LISTING_TAG, LISTING_TTL, Listing, ListingContent,
     ListingState, MESSAGE_TTL, Message, WRAP_BACKDATE_MAX, listing_kind,
@@ -36,6 +41,8 @@ const AUTH_RETRY_DELAY: Duration = Duration::from_millis(500);
 const FOLLOWERS_MAX: usize = 500;
 /// The longest profile name shown, in characters.
 const PROFILE_NAME_MAX: usize = 32;
+const MODS_FETCH_MAX: usize = 500;
+const BLOSSOM_SERVERS_MAX: usize = 8;
 
 /// A kind 0 profile, the parts the lobby shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -352,6 +359,136 @@ impl LobbyClient {
         };
         cached.clone_from(&newest);
         Ok(newest)
+    }
+
+    /// The mods published by `authors`, or by anyone when it is `None`: the newest listing of
+    /// each, and the versions.
+    pub async fn mod_catalog(
+        &self,
+        authors: Option<&[PublicKey]>,
+    ) -> Result<(Vec<ModListing>, Vec<ModVersion>)> {
+        if authors.is_some_and(<[_]>::is_empty) {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let of = |kind| {
+            let f = Filter::new()
+                .kind(kind)
+                .hashtag(MOD_TAG)
+                .limit(MODS_FETCH_MAX);
+            match authors {
+                Some(a) => f.authors(a.iter().copied()),
+                None => f,
+            }
+        };
+        let (listings, versions) = futures::try_join!(
+            self.fetch(of(mod_listing_kind())),
+            self.fetch(of(mod_version_kind()))
+        )?;
+        let wanted = |pk: &PublicKey| authors.is_none_or(|a| a.contains(pk));
+        let listings = ModListing::newest(
+            listings
+                .iter()
+                .filter_map(ModListing::from_event)
+                .filter(|l| wanted(&l.author)),
+        );
+        let mut versions: Vec<ModVersion> = versions
+            .iter()
+            .filter_map(ModVersion::from_event)
+            .filter(|v| wanted(&v.author))
+            .collect();
+        let have: HashSet<EventId> = versions.iter().map(|v| v.id).collect();
+        let missing: Vec<EventId> = listings
+            .iter()
+            .map(|l| l.version)
+            .filter(|id| !have.contains(id))
+            .collect();
+        if !missing.is_empty() {
+            let more = self
+                .fetch(Filter::new().kind(mod_version_kind()).ids(missing))
+                .await?;
+            versions.extend(
+                more.iter()
+                    .filter_map(ModVersion::from_event)
+                    .filter(|v| wanted(&v.author)),
+            );
+        }
+        Ok((listings, versions))
+    }
+
+    /// Every version event with one of `digests`. Those by `first` are asked for on their own,
+    /// so that a flood of events by others can't crowd them out.
+    pub async fn mod_versions(
+        &self,
+        digests: &[Digest],
+        first: &[PublicKey],
+    ) -> Result<Vec<ModVersion>> {
+        if digests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let any = Filter::new()
+            .kind(mod_version_kind())
+            .hashtag(MOD_TAG)
+            .custom_tags(
+                SingleLetterTag::LOWERCASE_X,
+                digests.iter().map(Digest::to_string),
+            )
+            .limit(MODS_FETCH_MAX);
+        let mut events = self.fetch(any.clone()).await?;
+        if !first.is_empty() {
+            events.extend(self.fetch(any.authors(first.iter().copied())).await?);
+        }
+        let mut seen = HashSet::new();
+        Ok(events
+            .iter()
+            .filter(|e| seen.insert(e.id))
+            .filter_map(ModVersion::from_event)
+            .filter(|v| digests.contains(&v.digest))
+            .collect())
+    }
+
+    /// The Blossom servers (kind 10063, BUD-03) of each key that lists some.
+    pub async fn blossom_servers(
+        &self,
+        authors: &[PublicKey],
+    ) -> Result<HashMap<PublicKey, Vec<Url>>> {
+        if authors.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let filter = Filter::new()
+            .kind(Kind::BlossomServerList)
+            .authors(authors.iter().copied());
+        Ok(newest_by_author(self.fetch(filter).await?)
+            .into_iter()
+            .map(|(pubkey, event)| {
+                let servers = event
+                    .tags
+                    .iter()
+                    .filter(|t| t.kind() == "server")
+                    .filter_map(|t| source_url(t.content()?))
+                    .take(BLOSSOM_SERVERS_MAX)
+                    .collect();
+                (pubkey, servers)
+            })
+            .collect())
+    }
+
+    /// Publishes a version of a mod, then the listing that points at it.
+    pub async fn publish_mod(&self, draft: &ModDraft) -> Result<()> {
+        let filter = Filter::new()
+            .kind(mod_listing_kind())
+            .author(self.public_key())
+            .identifier(draft.mod_id.as_str());
+        let now = Timestamp::now();
+        // relays keep the listing with the later created_at, as with the follow list
+        let listing_at = self
+            .fetch(filter)
+            .await?
+            .iter()
+            .map(|e| e.created_at + 1)
+            .fold(now, Ord::max);
+        let (version, listing) = draft.to_events(&self.keys, now, listing_at)?;
+        self.publish(&version).await?;
+        self.publish(&listing).await
     }
 
     /// Asks every connected relay once, waiting for each one's EOSE up to [`FETCH_TIMEOUT`].

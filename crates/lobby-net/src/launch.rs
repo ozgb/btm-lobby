@@ -43,6 +43,52 @@ pub struct Seat {
     pub ai: bool,
 }
 
+/// The mods of a match (docs/DESIGN.md 7.8); with none, btm gets no mod flags.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModSet {
+    pub store: PathBuf,
+    /// In load order.
+    pub mods: Vec<ModArg>,
+}
+
+/// One mod of a [`ModSet`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModArg {
+    /// The manifest's digest, 64 hex digits.
+    pub digest: String,
+    /// Names and values, the values as text.
+    pub settings: Vec<(String, String)>,
+}
+
+impl ModSet {
+    fn args(&self) -> Result<Vec<OsString>, Error> {
+        if self.mods.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.mods.len() > 64 {
+            return Err(bad("a match has at most 64 mods"));
+        }
+        let mut digests = Vec::new();
+        let mut settings: Vec<OsString> = Vec::new();
+        for (i, m) in self.mods.iter().enumerate() {
+            if m.digest.len() != 64 || !m.digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(bad(format!("mod {}: not a digest", i + 1)));
+            }
+            digests.push(m.digest.as_str());
+            for (name, value) in &m.settings {
+                check_line("mod setting's name", name)?;
+                check_line("mod setting's value", value)?;
+                settings.push("--mod-setting".into());
+                settings.push(format!("{}:{name}={value}", i + 1).into());
+            }
+        }
+        let mut a: Vec<OsString> = vec!["--mod-set".into(), digests.join(",").into()];
+        a.extend(settings);
+        a.extend(["--mod-store".into(), self.store.clone().into()]);
+        Ok(a)
+    }
+}
+
 /// A host's btm (docs/DESIGN.md 3.1). The secret goes to btm's stdin, which stays open while btm runs.
 #[derive(Clone, Debug)]
 pub struct HostLaunch {
@@ -57,6 +103,7 @@ pub struct HostLaunch {
     /// Every slot, people and computers, in slot order: 2 to 10.
     pub seats: Vec<Seat>,
     pub commander_death: bool,
+    pub mods: ModSet,
     pub name: String,
     pub net_out: PathBuf,
 }
@@ -69,6 +116,7 @@ pub struct GuestLaunch {
     pub game_dir: PathBuf,
     pub port: u16,
     pub slot: u8,
+    pub mods: ModSet,
     pub name: String,
     pub net_out: PathBuf,
     pub invite: String,
@@ -163,6 +211,7 @@ impl HostLaunch {
             "--net-out".into(),
             self.net_out.clone().into(),
         ]);
+        a.extend(self.mods.args()?);
         Ok(a)
     }
 
@@ -185,7 +234,7 @@ impl GuestLaunch {
         if self.slot > 9 {
             return Err(bad(format!("slot {} is not 0 to 9", self.slot)));
         }
-        Ok(vec![
+        let mut a: Vec<OsString> = vec![
             "--game".into(),
             self.game_dir.clone().into(),
             "--join".into(),
@@ -198,7 +247,9 @@ impl GuestLaunch {
             self.name.clone().into(),
             "--net-out".into(),
             self.net_out.clone().into(),
-        ])
+        ];
+        a.extend(self.mods.args()?);
+        Ok(a)
     }
 
     /// Starts btm. Returns once it is started and has the invite code.
@@ -416,6 +467,7 @@ mod tests {
                 seat(Side::Arm, 0, 9, true),
             ],
             commander_death: true,
+            mods: ModSet::default(),
             name: "oscar".into(),
             net_out: "/runs/abc".into(),
         }
@@ -486,6 +538,7 @@ mod tests {
             game_dir: "/games/ta".into(),
             port: 51000,
             slot: 2,
+            mods: ModSet::default(),
             name: "guest".into(),
             net_out: "/runs/x".into(),
             invite: "BTM-0000".into(),
@@ -497,6 +550,45 @@ mod tests {
         let mut g3 = g;
         g3.name = String::new();
         assert!(g3.args().is_err());
+    }
+
+    #[test]
+    fn mods_come_after_the_other_arguments() {
+        let digest = |c: &str| c.repeat(64);
+        let arg = |c, settings: &[(&str, &str)]| ModArg {
+            digest: digest(c),
+            settings: settings
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect(),
+        };
+        let mut h = host();
+        let plain = strs(h.args().unwrap());
+        h.mods = ModSet {
+            store: "/s t".into(),
+            mods: vec![arg("a", &[]), arg("b", &[("mode", "a=b c"), ("snow", "0")])],
+        };
+        let all = strs(h.args().unwrap());
+        assert_eq!(all[..plain.len()], plain);
+        assert_eq!(
+            all[plain.len()..],
+            [
+                "--mod-set",
+                &format!("{},{}", digest("a"), digest("b")),
+                "--mod-setting",
+                "2:mode=a=b c",
+                "--mod-setting",
+                "2:snow=0",
+                "--mod-store",
+                "/s t",
+            ]
+        );
+        h.mods.mods = vec![arg("x", &[])];
+        assert!(h.args().is_err());
+        h.mods.mods = vec![arg("a", &[("n", "1\n2")])];
+        assert!(h.args().is_err());
+        h.mods.mods = (0..65).map(|_| arg("a", &[])).collect();
+        assert!(h.args().is_err());
     }
 
     #[test]

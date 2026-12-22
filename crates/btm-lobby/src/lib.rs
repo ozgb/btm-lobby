@@ -4,11 +4,15 @@
 //! [`services::Services`] runs the effects and subscriptions; [`driver::Driver`] ties the two
 //! together without a window, the way the iced app does with one.
 
+pub mod btm_config;
 pub mod builds;
 pub mod driver;
+pub mod fetch;
 pub mod lobby;
+pub mod manifest;
 pub mod maps;
 pub mod services;
+pub mod store;
 
 pub use lobby::{Effect, Lobby, Msg, Page, Sub};
 pub use services::Services;

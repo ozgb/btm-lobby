@@ -2,7 +2,7 @@
 //! first line of its stdin in the `--net-out` directory and exits with the code in `<net-out>/fake-exit`.
 use lobby_net::{
     EXTRA_ARGS_ENV, Error, GuestLaunch, HostLaunch, LOCKSTEP_FILE, Outcome, Seat, Secret, Side,
-    btm_version,
+    btm_config_schema, btm_has_mods, btm_version,
 };
 use std::io::{BufRead, Read};
 use std::net::Ipv4Addr;
@@ -14,6 +14,15 @@ fn main() {
     if args == ["--version"] {
         println!("btm-playtest 0.1.3 (a7e3c43+dirty)");
         return;
+    }
+    if args == ["--config-schema"] {
+        // more than a pipe holds
+        println!("{}", "x".repeat(100_000));
+        return;
+    }
+    if args == ["--mod-store"] {
+        eprintln!("btm-playtest: --mod-store needs a value\nusage: ...");
+        std::process::exit(1);
     }
     if let Some(at) = args.iter().position(|a| a == "--net-out") {
         fake_btm(&args, Path::new(&args[at + 1]));
@@ -118,6 +127,7 @@ fn host(net_out: PathBuf) -> HostLaunch {
             },
         ],
         commander_death: false,
+        mods: Default::default(),
         name: "host".into(),
         net_out,
     }
@@ -129,6 +139,7 @@ fn guest(net_out: PathBuf) -> GuestLaunch {
         game_dir: "/games/ta".into(),
         port: 41000,
         slot: 1,
+        mods: Default::default(),
         name: "guest".into(),
         net_out,
         invite: " BTM-AAAA-BBBB \n".into(),
@@ -254,6 +265,9 @@ fn the_version_is_read_from_btm() {
         ("0.1.3", "a7e3c43", true)
     );
     assert_eq!(v.label(), "0.1.3 (a7e3c43+dirty)");
+    assert_eq!(btm_config_schema(&me()).unwrap().len(), 100_001);
+    assert!(btm_has_mods(&me()).unwrap());
+    assert!(btm_has_mods(Path::new("/nonexistent/btm-playtest")).is_err());
     assert!(matches!(
         btm_version(Path::new("/nonexistent/btm-playtest")),
         Err(Error::Io(_))

@@ -1,0 +1,1052 @@
+//! The lobby's mods: the store's, those on the relays, a room's, the download prompt and
+//! publishing (docs/DESIGN.md 7).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+
+use lobby_core::PublicKey;
+use lobby_core::mods::{
+    Digest, GithubRelease, ModDraft, ModListing, ModVersion, PartSources, RoomMod, base_url,
+    check_room_mods, is_mod_id, source_url,
+};
+use lobby_core::text::clean_text;
+use lobby_net::{ModArg, ModSet};
+
+use super::{Effect, HostPhase, Lobby, Page, Session, Sub, send};
+use crate::fetch::{ModFetch, Progress, PublishRequest, SourceLine, check_pinned};
+use crate::manifest::SettingKind;
+use crate::store::InstalledMod;
+
+/// Shown wherever mods by keys the player doesn't follow are (docs/DESIGN.md 7.5).
+pub const WARNING: &str = "Anyone can publish a mod under any name, including the name of a mod you know. A mod changes the game and runs its code in it. Only install mods from people you trust.";
+pub const NOT_FOLLOWED: &str = "Not from someone you follow";
+
+/// What the store holds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModScan {
+    pub store: PathBuf,
+    pub mods: Vec<InstalledMod>,
+}
+
+/// Work on mods' files that reports as it goes, through `Sub::Mods`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModJob {
+    /// Downloads each; `ModMsg::Progress` and `ModMsg::Fetched`.
+    Fetch(Vec<ModFetch>),
+    /// Checks a mod before it is published; `ModMsg::Progress` and `ModMsg::Checked`.
+    Check(Box<PublishRequest>),
+}
+
+/// Work for the outside world about mods.
+#[derive(Debug)]
+pub enum ModEffect {
+    /// Reads the store; answered by `ModMsg::Scanned`.
+    Scan,
+    /// Asks the relays for the mods of `authors`, and of everyone too if `everyone`; answered by
+    /// `ModMsg::Catalog`.
+    Catalog {
+        authors: Vec<PublicKey>,
+        everyone: bool,
+    },
+    /// Asks the relays who published these; answered by `ModMsg::Found`.
+    Find {
+        digests: Vec<Digest>,
+        followed: Vec<PublicKey>,
+    },
+    /// Finds every source of these for the download prompt; answered by `ModMsg::LookedUp`.
+    LookUp {
+        token: u64,
+        digests: Vec<Digest>,
+        followed: Vec<PublicKey>,
+        /// The player's own Blossom servers.
+        blossom: Vec<String>,
+    },
+    Run {
+        token: u64,
+        job: ModJob,
+    },
+    /// Answered by `ModMsg::Published`.
+    Publish(Box<ModDraft>),
+    /// Asks a btm whether it can play mods; answered by `ModMsg::Support`.
+    Support(PathBuf),
+}
+
+/// What happens to the lobby's mods.
+#[derive(Debug, Clone)]
+pub enum ModMsg {
+    /// Shows mods by keys the player doesn't follow too.
+    Everyone(bool),
+    Refresh,
+    /// Opens the download prompt for a mod of the list.
+    Install(Digest),
+    /// Opens the download prompt for the room's missing mods.
+    Download,
+    /// Starts the download the prompt shows.
+    Confirm,
+    ClosePrompt,
+
+    /// Adds a mod of the store to the host form or the hosted room.
+    Add(Digest),
+    Remove(usize),
+    MoveUp(usize),
+    MoveDown(usize),
+    /// Text typed for a setting that isn't set yet.
+    Draft(usize, String, String),
+    /// Gives a setting of the mod at this place a value.
+    Set(usize, String, String),
+
+    OpenPublish,
+    ClosePublish,
+    PublishUrl(String),
+    PublishId(String),
+    PublishDescription(String),
+    PublishBase(String),
+    PublishRepo(String),
+    PublishTag(String),
+    Publish,
+
+    Scanned(Result<ModScan, String>),
+    Catalog(Result<(Vec<ModListing>, Vec<ModVersion>), String>),
+    Found {
+        digests: Vec<Digest>,
+        versions: Vec<ModVersion>,
+    },
+    LookedUp {
+        token: u64,
+        result: Result<Vec<ModFetch>, String>,
+    },
+    Progress {
+        token: u64,
+        /// `None` while a mod is checked for publishing.
+        digest: Option<Digest>,
+        progress: Progress,
+    },
+    Fetched {
+        token: u64,
+        digest: Digest,
+        result: Result<InstalledMod, String>,
+    },
+    Checked {
+        token: u64,
+        result: Result<Box<ModDraft>, String>,
+    },
+    Published(Result<(), String>),
+    Support {
+        program: PathBuf,
+        result: Result<bool, String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModState {
+    /// Every file is in the store.
+    Downloaded,
+    Waiting,
+    Fetching(Progress),
+    Failed(String),
+    /// Nobody the relays know of publishes it.
+    NoSource,
+}
+
+/// A mod in the download prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptMod {
+    pub fetch: ModFetch,
+    pub state: ModState,
+}
+
+impl PromptMod {
+    pub fn sources(&self) -> Vec<SourceLine> {
+        self.fetch.sources()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptStage {
+    LookingUp,
+    /// Waiting for the player to say yes.
+    Asking,
+    Fetching,
+    /// Ended with a mod that failed.
+    Failed,
+}
+
+/// The download prompt (docs/DESIGN.md 7.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModPrompt {
+    token: u64,
+    pub stage: PromptStage,
+    pub mods: Vec<PromptMod>,
+}
+
+impl ModPrompt {
+    /// The mods Download would fetch.
+    pub fn to_fetch(&self) -> impl Iterator<Item = &PromptMod> {
+        self.mods.iter().filter(|m| m.state == ModState::Waiting)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishStage {
+    Editing,
+    Checking { token: u64, progress: Progress },
+    Publishing,
+}
+
+/// The "publish mod" form (docs/DESIGN.md 7.7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishForm {
+    pub url: String,
+    pub mod_id: String,
+    pub description: String,
+    pub base: String,
+    /// The player typed a `base`, so it no longer follows the URL.
+    base_typed: bool,
+    pub repo: String,
+    pub tag: String,
+    pub stage: PublishStage,
+}
+
+impl PublishForm {
+    fn new() -> Self {
+        Self {
+            url: String::new(),
+            mod_id: String::new(),
+            description: String::new(),
+            base: String::new(),
+            base_typed: false,
+            repo: String::new(),
+            tag: String::new(),
+            stage: PublishStage::Editing,
+        }
+    }
+
+    fn request(&self) -> Result<PublishRequest, String> {
+        let url = source_url(self.url.trim()).ok_or("Enter the https:// URL of the manifest.")?;
+        check_pinned(&url)?;
+        let mod_id = self.mod_id.trim().to_string();
+        if !is_mod_id(&mod_id) {
+            return Err("A mod id is 1 to 64 of a-z, 0-9, _ and -.".into());
+        }
+        let base = match self.base.trim() {
+            "" => None,
+            b => {
+                let base = base_url(b).ok_or("The folder must be an https:// URL ending in /.")?;
+                check_pinned(&base)?;
+                Some(base)
+            }
+        };
+        let github = match (self.repo.trim(), self.tag.trim()) {
+            ("", "") => None,
+            (repo, tag) => Some(
+                GithubRelease::new(repo, tag)
+                    .ok_or("A GitHub release is owner/repo and a tag, or neither.")?,
+            ),
+        };
+        Ok(PublishRequest {
+            url,
+            mod_id,
+            description: self.description.trim().to_string(),
+            sources: PartSources {
+                base,
+                github,
+                parts: Vec::new(),
+            },
+        })
+    }
+}
+
+/// A mod as a screen shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModLabel {
+    pub digest: Digest,
+    pub name: String,
+    pub version: String,
+    /// `None` when no version event for it is known.
+    pub author: Option<PublicKey>,
+    /// A key the player follows, or the player, publishes it.
+    pub followed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    Installed,
+    Install,
+    /// The store has another version of this mod.
+    Update,
+}
+
+/// A mod of the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModRow {
+    pub label: ModLabel,
+    pub description: String,
+    pub offer: Offer,
+}
+
+/// A setting of a mod in a room.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingRow {
+    pub name: String,
+    pub kind: SettingKind,
+    /// The value it has in the room.
+    pub value: String,
+    /// What is typed for it, when that isn't set yet.
+    pub draft: Option<String>,
+}
+
+/// A mod of the host form or a room, in load order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoomModRow {
+    pub label: ModLabel,
+    pub installed: bool,
+    pub settings: Vec<SettingRow>,
+}
+
+/// What the lobby knows about mods.
+#[derive(Debug, Default)]
+pub(super) struct Mods {
+    store: Option<PathBuf>,
+    installed: Vec<InstalledMod>,
+    /// The store has been read since the room's mods last changed.
+    fresh: bool,
+    problem: Option<String>,
+    everyone: bool,
+    listings: Vec<ModListing>,
+    listed: Vec<ModVersion>,
+    fetching: bool,
+    /// Who published a digest, for those asked about.
+    found: HashMap<Digest, Vec<ModVersion>>,
+    prompt: Option<ModPrompt>,
+    publish: Option<PublishForm>,
+    drafts: HashMap<(Digest, String), String>,
+    support: Option<(PathBuf, Result<bool, String>)>,
+}
+
+impl Lobby {
+    /// A digest's mod, when the store has all of it.
+    pub fn installed_mod(&self, d: &Digest) -> Option<&InstalledMod> {
+        self.mods.installed.iter().find(|m| m.digest == *d)
+    }
+
+    /// Every mod the store has all of.
+    pub fn installed_mods(&self) -> Vec<ModLabel> {
+        let digests = self.mods.installed.iter().map(|m| m.digest);
+        digests.map(|d| self.mod_label(&d)).collect()
+    }
+
+    /// Why the store can't be read.
+    pub fn mods_problem(&self) -> Option<&str> {
+        self.mods.problem.as_deref()
+    }
+
+    pub fn shows_everyones_mods(&self) -> bool {
+        self.mods.everyone
+    }
+
+    pub fn is_fetching_mods(&self) -> bool {
+        self.mods.fetching
+    }
+
+    /// The download prompt, on the pages it opens over.
+    pub fn mod_prompt(&self) -> Option<&ModPrompt> {
+        let over = matches!(self.page, Page::Mods | Page::Room);
+        self.mods.prompt.as_ref().filter(|_| over)
+    }
+
+    pub fn publish_form(&self) -> Option<&PublishForm> {
+        self.mods.publish.as_ref()
+    }
+
+    /// Whether the player vouches for a key's mods: a key it follows, or its own.
+    fn follows_author(&self, pk: &PublicKey) -> bool {
+        *pk == self.me || self.is_following(pk)
+    }
+
+    fn followed_authors(&self) -> Vec<PublicKey> {
+        let mut keys = self.follows.clone();
+        if !keys.contains(&self.me) {
+            keys.push(self.me);
+        }
+        keys
+    }
+
+    /// The version events known for a digest, those by followed keys first, then the oldest.
+    fn versions_of(&self, d: &Digest) -> Vec<&ModVersion> {
+        let found = self.mods.found.get(d).into_iter().flatten();
+        let mut out: Vec<&ModVersion> = found
+            .chain(self.mods.listed.iter().filter(|v| v.digest == *d))
+            .collect();
+        out.sort_by_key(|v| (!self.follows_author(&v.author), v.created_at, v.id));
+        out
+    }
+
+    /// How a mod is shown. The name is the manifest's own once it is in the store, before that
+    /// what its publisher says.
+    pub fn mod_label(&self, d: &Digest) -> ModLabel {
+        let first = self.versions_of(d).first().copied();
+        let (name, version) = match (self.installed_mod(d), first) {
+            (Some(m), _) => (
+                clean_text(&m.manifest.name, 64),
+                clean_text(&m.manifest.version, 32),
+            ),
+            (None, Some(v)) => (v.shown_name(), v.shown_version()),
+            (None, None) => (format!("Unknown mod {}", d.short()), String::new()),
+        };
+        ModLabel {
+            digest: *d,
+            name,
+            version,
+            author: first.map(|v| v.author),
+            followed: first.is_some_and(|v| self.follows_author(&v.author)),
+        }
+    }
+
+    /// The mod list: each listing's latest version, then versions with no listing, those by
+    /// followed keys first.
+    pub fn mod_rows(&self) -> Vec<ModRow> {
+        let shown = |pk: &PublicKey| self.mods.everyone || self.follows_author(pk);
+        let listed = |v: &ModVersion| {
+            v.mod_id.as_ref().is_some_and(|id| {
+                self.mods
+                    .listings
+                    .iter()
+                    .any(|l| l.author == v.author && l.mod_id == *id)
+            })
+        };
+        let latest = self.mods.listings.iter().filter_map(|l| {
+            let mut versions = self.mods.listed.iter();
+            versions.find(|v| v.id == l.version && v.author == l.author && v.digest == l.digest)
+        });
+        let mut seen = HashSet::new();
+        let mut rows: Vec<ModRow> = latest
+            .chain(self.mods.listed.iter().filter(|v| !listed(v)))
+            .filter(|v| shown(&v.author) && seen.insert((v.author, v.digest)))
+            .map(|v| ModRow {
+                label: ModLabel {
+                    digest: v.digest,
+                    name: v.shown_name(),
+                    version: v.shown_version(),
+                    author: Some(v.author),
+                    followed: self.follows_author(&v.author),
+                },
+                description: v.description.clone(),
+                offer: if self.installed_mod(&v.digest).is_some() {
+                    Offer::Installed
+                } else if v.mod_id.is_some()
+                    && self.mods.listed.iter().any(|o| {
+                        o.author == v.author
+                            && o.mod_id == v.mod_id
+                            && self.installed_mod(&o.digest).is_some()
+                    })
+                {
+                    Offer::Update
+                } else {
+                    Offer::Install
+                },
+            })
+            .collect();
+        rows.sort_by_key(|r| (!r.label.followed, r.label.name.to_lowercase()));
+        rows
+    }
+
+    /// The mods of the room, or of the host form; `None` when this lobby can't read them.
+    pub fn room_mods(&self) -> Option<&[RoomMod]> {
+        match (&self.session, &self.host_form) {
+            (Session::Host(h), _) => Some(h.room.as_ref().map_or(&h.form.mods, |r| r.mods())),
+            (Session::Guest(g), _) => g.view.mods(),
+            (Session::None, Some(f)) => Some(&f.mods),
+            (Session::None, None) => Some(&[]),
+        }
+    }
+
+    /// Whether this player can change those mods now.
+    pub fn can_edit_mods(&self) -> bool {
+        match &self.session {
+            Session::Host(h) => h.phase == HostPhase::Open && h.room.is_some(),
+            Session::Guest(_) => false,
+            Session::None => self.host_form.is_some(),
+        }
+    }
+
+    /// The mods of the room, or of the host form, as the screen shows them.
+    pub fn room_mod_rows(&self) -> Vec<RoomModRow> {
+        let mods = self.room_mods().unwrap_or_default();
+        mods.iter()
+            .map(|m| {
+                let known = self.installed_mod(&m.digest);
+                let settings = known.map_or(&[][..], |k| &k.manifest.settings);
+                RoomModRow {
+                    label: self.mod_label(&m.digest),
+                    installed: known.is_some(),
+                    settings: settings
+                        .iter()
+                        .map(|s| SettingRow {
+                            name: s.name.clone(),
+                            kind: s.kind.clone(),
+                            value: m
+                                .settings
+                                .get(&s.name)
+                                .cloned()
+                                .unwrap_or_else(|| s.kind.default_text()),
+                            draft: self.mods.drafts.get(&(m.digest, s.name.clone())).cloned(),
+                        })
+                        .collect(),
+                }
+            })
+            .collect()
+    }
+
+    fn missing_mods(&self) -> Vec<Digest> {
+        let mods = self.room_mods().unwrap_or_default();
+        mods.iter()
+            .map(|m| m.digest)
+            .filter(|d| self.installed_mod(d).is_none())
+            .collect()
+    }
+
+    /// Whether Download mods has something to do.
+    pub fn can_download_mods(&self) -> bool {
+        self.mods.fresh && self.mods.prompt.is_none() && !self.missing_mods().is_empty()
+    }
+
+    /// Why this player's btm can't play the room's mods yet, if it can't.
+    pub fn room_mods_problem(&self) -> Option<String> {
+        let build = match &self.session {
+            Session::Host(h) => &h.build,
+            Session::Guest(g) => &g.build,
+            Session::None => return None,
+        };
+        let Some(mods) = self.room_mods() else {
+            return Some("This lobby can't read the room's mods. Update btm-lobby.".into());
+        };
+        if mods.is_empty() {
+            return None;
+        }
+        match &self.mods.support {
+            Some((p, Ok(true))) if *p == build.program => {}
+            Some((p, Ok(false))) if *p == build.program => {
+                return Some(format!("btm {} can't play mods.", build.build.wire()));
+            }
+            Some((p, Err(e))) if *p == build.program => {
+                return Some(format!("Could not ask btm whether it can play mods: {e}"));
+            }
+            _ => return Some("Checking whether btm can play mods…".into()),
+        }
+        if let Some(e) = &self.mods.problem {
+            return Some(e.clone());
+        }
+        if !self.mods.fresh {
+            return Some("Checking your mods…".into());
+        }
+        match self.missing_mods().len() {
+            0 => {}
+            1 => return Some("You don't have one of the mods.".into()),
+            n => return Some(format!("You don't have {n} of the mods.")),
+        }
+        mods.iter().find_map(|m| {
+            let e = self
+                .installed_mod(&m.digest)?
+                .manifest
+                .check_settings(&m.settings)
+                .err()?;
+            let name = self.mod_label(&m.digest).name;
+            Some(format!("btm would refuse {name}: {e}."))
+        })
+    }
+
+    /// btm's flags for a room's mods.
+    pub(super) fn mod_set(&self, mods: &[RoomMod]) -> ModSet {
+        ModSet {
+            store: self.mods.store.clone().unwrap_or_default(),
+            mods: mods
+                .iter()
+                .map(|m| ModArg {
+                    digest: m.digest.to_string(),
+                    settings: m.settings.clone().into_iter().collect(),
+                })
+                .collect(),
+        }
+    }
+
+    pub(super) fn mod_subscriptions(&self) -> Option<Sub> {
+        if let Some(p) = &self.mods.prompt
+            && p.stage == PromptStage::Fetching
+        {
+            return Some(Sub::Mods(p.token));
+        }
+        match self.mods.publish.as_ref()?.stage {
+            PublishStage::Checking { token, .. } => Some(Sub::Mods(token)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn close_mod_prompt(&mut self) {
+        self.mods.prompt = None;
+        self.mods.drafts.clear();
+    }
+
+    /// What to find out when the mods page opens.
+    pub(super) fn refresh_mods(&mut self) -> Vec<Effect> {
+        let mut fx = vec![Effect::Mods(ModEffect::Scan)];
+        fx.extend(self.fetch_catalog());
+        fx
+    }
+
+    pub(super) fn fetch_catalog(&mut self) -> Option<Effect> {
+        if !matches!(self.connection, super::Connection::Online(_)) {
+            return None;
+        }
+        self.mods.fetching = true;
+        Some(Effect::Mods(ModEffect::Catalog {
+            authors: self.followed_authors(),
+            everyone: self.mods.everyone,
+        }))
+    }
+
+    fn find(&self, digests: impl IntoIterator<Item = Digest>) -> Option<Effect> {
+        let digests: Vec<Digest> = digests
+            .into_iter()
+            .filter(|d| self.mods.found.get(d).is_none_or(Vec::is_empty))
+            .collect();
+        (!digests.is_empty()).then(|| {
+            Effect::Mods(ModEffect::Find {
+                digests,
+                followed: self.followed_authors(),
+            })
+        })
+    }
+
+    /// The room's mods are new or have changed: looks at the store, at btm and at who published
+    /// them. A guest answers the host once that is in, or now when there are no mods.
+    pub(super) fn room_mods_changed(&mut self) -> Vec<Effect> {
+        if let Session::Guest(g) = &mut self.session {
+            g.mods_seen = Some(g.view.mods_rev());
+        }
+        let mods = self.room_mods().unwrap_or_default();
+        if mods.is_empty() {
+            return self.tell_mods_ready();
+        }
+        let digests: Vec<Digest> = mods.iter().map(|m| m.digest).collect();
+        let program = match &self.session {
+            Session::Host(h) => h.build.program.clone(),
+            Session::Guest(g) => g.build.program.clone(),
+            Session::None => return Vec::new(),
+        };
+        self.mods.fresh = false;
+        let mut fx = vec![Effect::Mods(ModEffect::Scan)];
+        fx.extend(self.find(digests));
+        if !matches!(&self.mods.support, Some((p, Ok(_))) if *p == program) {
+            fx.push(Effect::Mods(ModEffect::Support(program)));
+        }
+        fx
+    }
+
+    /// Forgets what is only true of one session: the build at a path may be another one next time.
+    pub(super) fn forget_mod_support(&mut self) {
+        self.mods.support = None;
+    }
+
+    /// Tells the host, once per change of the mods, that this guest can play them.
+    pub(super) fn tell_mods_ready(&mut self) -> Vec<Effect> {
+        if self.room_mods_problem().is_some() {
+            return Vec::new();
+        }
+        let Session::Guest(g) = &mut self.session else {
+            return Vec::new();
+        };
+        send(g.view.set_mods_ready().into_iter().collect())
+    }
+
+    /// Changes the mods of the hosted room, or of the host form.
+    fn edit_mods(&mut self, f: impl FnOnce(&mut Vec<RoomMod>)) -> Vec<Effect> {
+        if !self.can_edit_mods() {
+            return Vec::new();
+        }
+        let Some(mut mods) = self.room_mods().map(<[RoomMod]>::to_vec) else {
+            return Vec::new();
+        };
+        let before = mods.clone();
+        f(&mut mods);
+        if mods == before {
+            return Vec::new();
+        }
+        if matches!(self.session, Session::None) {
+            if let Err(e) = check_room_mods(&mods) {
+                return self.fail(&format!("Those mods can't be used: {e}"));
+            }
+            self.edit_host_form(|form| form.mods = mods);
+            return Vec::new();
+        }
+        let mut fx = self.with_room(|r| r.set_mods(mods));
+        if self.room_mods() != Some(&before[..]) {
+            fx.extend(self.room_mods_changed());
+        }
+        fx
+    }
+
+    fn set_mod_setting(&mut self, at: usize, name: String, text: &str) -> Vec<Effect> {
+        let Some(digest) = self.room_mods().and_then(|m| m.get(at)).map(|m| m.digest) else {
+            return Vec::new();
+        };
+        let kind = self.installed_mod(&digest).and_then(|m| {
+            let mut all = m.manifest.settings.iter();
+            all.find(|s| s.name == name).map(|s| s.kind.clone())
+        });
+        let Some(kind) = kind else {
+            return Vec::new();
+        };
+        let text = text.trim();
+        if !kind.accepts(text) {
+            return self.fail(&format!("{name} can't be {text:?}."));
+        }
+        // one text per number, so that the default is known as such
+        let value = match (&kind, text.parse::<i32>()) {
+            (SettingKind::Int { .. }, Ok(n)) => n.to_string(),
+            _ => text.to_string(),
+        };
+        self.mods.drafts.remove(&(digest, name.clone()));
+        self.edit_mods(|mods| {
+            let settings: &mut BTreeMap<_, _> = &mut mods[at].settings;
+            if value == kind.default_text() {
+                settings.remove(&name);
+            } else {
+                settings.insert(name, value);
+            }
+        })
+    }
+
+    fn open_prompt(&mut self, digests: Vec<Digest>) -> Vec<Effect> {
+        if self.mods.prompt.is_some() || digests.is_empty() {
+            return Vec::new();
+        }
+        if !matches!(self.connection, super::Connection::Online(_)) {
+            return self.fail("Finding mods needs a relay connection.");
+        }
+        let token = self.next_token();
+        self.mods.prompt = Some(ModPrompt {
+            token,
+            stage: PromptStage::LookingUp,
+            mods: Vec::new(),
+        });
+        vec![Effect::Mods(ModEffect::LookUp {
+            token,
+            digests,
+            followed: self.followed_authors(),
+            blossom: self.settings.blossom_servers.clone(),
+        })]
+    }
+
+    fn looked_up(&mut self, token: u64, result: Result<Vec<ModFetch>, String>) -> Vec<Effect> {
+        let installed: HashSet<Digest> = self.mods.installed.iter().map(|m| m.digest).collect();
+        let Some(p) = self.mods.prompt.as_mut().filter(|p| p.token == token) else {
+            return Vec::new();
+        };
+        let found = match result {
+            Ok(f) => f,
+            Err(e) => {
+                self.mods.prompt = None;
+                return self.fail(&format!("Could not look up the mods: {e}"));
+            }
+        };
+        p.stage = PromptStage::Asking;
+        p.mods = found
+            .into_iter()
+            .map(|fetch| PromptMod {
+                state: if installed.contains(&fetch.digest) {
+                    ModState::Downloaded
+                } else if fetch.versions.is_empty() {
+                    ModState::NoSource
+                } else {
+                    ModState::Waiting
+                },
+                fetch,
+            })
+            .collect();
+        let authors = p.mods.iter().flat_map(|m| &m.fetch.versions);
+        let authors: Vec<PublicKey> = authors.map(|v| v.author).collect();
+        for m in &p.mods {
+            let d = m.fetch.digest;
+            self.mods.found.insert(d, m.fetch.versions.clone());
+        }
+        self.fetch_unknown_profiles(authors).into_iter().collect()
+    }
+
+    pub(super) fn fetch_unknown_profiles(
+        &self,
+        keys: impl IntoIterator<Item = PublicKey>,
+    ) -> Option<Effect> {
+        let mut unknown: Vec<PublicKey> = keys
+            .into_iter()
+            .filter(|pk| *pk != self.me && !self.profiles.contains_key(pk))
+            .collect();
+        unknown.sort();
+        unknown.dedup();
+        (!unknown.is_empty()).then_some(Effect::FetchProfiles(unknown))
+    }
+
+    fn fetched(
+        &mut self,
+        token: u64,
+        digest: Digest,
+        result: Result<InstalledMod, String>,
+    ) -> Vec<Effect> {
+        let ok = result.is_ok();
+        let state = match result {
+            Ok(m) => {
+                self.mods.installed.retain(|i| i.digest != m.digest);
+                self.mods.installed.push(m);
+                ModState::Downloaded
+            }
+            Err(e) => ModState::Failed(e),
+        };
+        let mut fx = Vec::new();
+        if let Some(p) = self.mods.prompt.as_mut().filter(|p| p.token == token) {
+            if let Some(m) = p.mods.iter_mut().find(|m| m.fetch.digest == digest) {
+                m.state = state;
+            }
+            let ended = !p
+                .mods
+                .iter()
+                .any(|m| matches!(m.state, ModState::Waiting | ModState::Fetching(_)));
+            if ended {
+                let failed = p
+                    .mods
+                    .iter()
+                    .any(|m| matches!(m.state, ModState::Failed(_) | ModState::NoSource));
+                p.stage = PromptStage::Failed;
+                if !failed {
+                    self.mods.prompt = None;
+                }
+            }
+        }
+        if ok {
+            fx.push(Effect::Mods(ModEffect::Scan));
+            fx.extend(self.tell_mods_ready());
+        }
+        fx
+    }
+
+    fn edit_publish(&mut self, f: impl FnOnce(&mut PublishForm)) {
+        if let Some(form) = &mut self.mods.publish
+            && form.stage == PublishStage::Editing
+        {
+            f(form);
+        }
+    }
+
+    fn publish(&mut self) -> Vec<Effect> {
+        let Some(form) = &self.mods.publish else {
+            return Vec::new();
+        };
+        if form.stage != PublishStage::Editing {
+            return Vec::new();
+        }
+        if !matches!(self.connection, super::Connection::Online(_)) {
+            return self.fail("Publishing needs a relay connection.");
+        }
+        let request = match form.request() {
+            Ok(r) => r,
+            Err(e) => return self.fail(&e),
+        };
+        let token = self.next_token();
+        self.edit_publish(|f| {
+            f.stage = PublishStage::Checking {
+                token,
+                progress: Progress::default(),
+            };
+        });
+        vec![Effect::Mods(ModEffect::Run {
+            token,
+            job: ModJob::Check(Box::new(request)),
+        })]
+    }
+
+    fn checked(&mut self, token: u64, result: Result<Box<ModDraft>, String>) -> Vec<Effect> {
+        let Some(form) =
+            self.mods.publish.as_mut().filter(
+                |f| matches!(f.stage, PublishStage::Checking { token: t, .. } if t == token),
+            )
+        else {
+            return Vec::new();
+        };
+        match result {
+            Ok(draft) => {
+                form.stage = PublishStage::Publishing;
+                vec![Effect::Mods(ModEffect::Publish(draft))]
+            }
+            Err(e) => {
+                form.stage = PublishStage::Editing;
+                self.fail(&format!("Not published: {e}"))
+            }
+        }
+    }
+
+    pub(super) fn update_mods(&mut self, msg: ModMsg) -> Vec<Effect> {
+        match msg {
+            ModMsg::Everyone(on) => {
+                self.mods.everyone = on;
+                if on {
+                    return self.fetch_catalog().into_iter().collect();
+                }
+            }
+            ModMsg::Refresh => return self.refresh_mods(),
+            ModMsg::Install(d) => return self.open_prompt(vec![d]),
+            ModMsg::Download => {
+                let missing = self.missing_mods();
+                // the prompt says which of the room's mods are there already
+                let mods = self.room_mods().unwrap_or_default();
+                let all = mods.iter().map(|m| m.digest).collect();
+                return self.open_prompt(if missing.is_empty() { missing } else { all });
+            }
+            ModMsg::Confirm => {
+                let Some(p) = &mut self.mods.prompt else {
+                    return Vec::new();
+                };
+                let list: Vec<ModFetch> = p.to_fetch().map(|m| m.fetch.clone()).collect();
+                if p.stage != PromptStage::Asking || list.is_empty() {
+                    return Vec::new();
+                }
+                p.stage = PromptStage::Fetching;
+                return vec![Effect::Mods(ModEffect::Run {
+                    token: p.token,
+                    job: ModJob::Fetch(list),
+                })];
+            }
+            ModMsg::ClosePrompt => self.mods.prompt = None,
+
+            ModMsg::Add(d) => {
+                if self.installed_mod(&d).is_none() {
+                    return Vec::new();
+                }
+                return self.edit_mods(|mods| {
+                    if !mods.iter().any(|m| m.digest == d) {
+                        mods.push(RoomMod::new(d));
+                    }
+                });
+            }
+            ModMsg::Remove(i) => {
+                return self.edit_mods(|mods| {
+                    if i < mods.len() {
+                        mods.remove(i);
+                    }
+                });
+            }
+            ModMsg::MoveUp(i) => {
+                return self.edit_mods(|mods| {
+                    if i > 0 && i < mods.len() {
+                        mods.swap(i - 1, i);
+                    }
+                });
+            }
+            ModMsg::MoveDown(i) => {
+                return self.edit_mods(|mods| {
+                    if i + 1 < mods.len() {
+                        mods.swap(i, i + 1);
+                    }
+                });
+            }
+            ModMsg::Draft(i, name, text) => {
+                let digest = self.room_mods().and_then(|m| m.get(i)).map(|m| m.digest);
+                if let Some(d) = digest {
+                    self.mods.drafts.insert((d, name), text);
+                }
+            }
+            ModMsg::Set(i, name, text) => return self.set_mod_setting(i, name, &text),
+
+            ModMsg::OpenPublish => {
+                self.mods.publish.get_or_insert_with(PublishForm::new);
+            }
+            ModMsg::ClosePublish => self.mods.publish = None,
+            ModMsg::PublishUrl(v) => self.edit_publish(|f| {
+                if !f.base_typed {
+                    let folder = source_url(v.trim()).and_then(|u| u.join(".").ok());
+                    f.base = folder.map(|u| u.to_string()).unwrap_or_default();
+                }
+                f.url = v;
+            }),
+            ModMsg::PublishId(v) => self.edit_publish(|f| f.mod_id = v),
+            ModMsg::PublishDescription(v) => self.edit_publish(|f| f.description = v),
+            ModMsg::PublishBase(v) => self.edit_publish(|f| {
+                f.base = v;
+                f.base_typed = true;
+            }),
+            ModMsg::PublishRepo(v) => self.edit_publish(|f| f.repo = v),
+            ModMsg::PublishTag(v) => self.edit_publish(|f| f.tag = v),
+            ModMsg::Publish => return self.publish(),
+
+            ModMsg::Scanned(Ok(scan)) => {
+                self.mods.store = Some(scan.store);
+                self.mods.installed = scan.mods;
+                self.mods.problem = None;
+                self.mods.fresh = true;
+                return self.tell_mods_ready();
+            }
+            ModMsg::Scanned(Err(e)) => self.mods.problem = Some(e),
+            ModMsg::Catalog(result) => {
+                self.mods.fetching = false;
+                match result {
+                    Ok((listings, versions)) => {
+                        self.mods.listings = listings;
+                        self.mods.listed = versions;
+                        let authors: Vec<PublicKey> = self
+                            .mod_rows()
+                            .iter()
+                            .filter_map(|r| r.label.author)
+                            .collect();
+                        return self.fetch_unknown_profiles(authors).into_iter().collect();
+                    }
+                    Err(e) => return self.fail(&format!("Could not list mods: {e}")),
+                }
+            }
+            ModMsg::Found { digests, versions } => {
+                let authors: Vec<PublicKey> = versions.iter().map(|v| v.author).collect();
+                for d in digests {
+                    let of = versions.iter().filter(|v| v.digest == d).cloned();
+                    self.mods.found.insert(d, of.collect());
+                }
+                return self.fetch_unknown_profiles(authors).into_iter().collect();
+            }
+            ModMsg::LookedUp { token, result } => return self.looked_up(token, result),
+            ModMsg::Progress {
+                token,
+                digest,
+                progress: now,
+            } => {
+                if let Some(form) = &mut self.mods.publish
+                    && let PublishStage::Checking { token: t, progress } = &mut form.stage
+                    && *t == token
+                {
+                    *progress = now;
+                }
+                if let Some(p) = self.mods.prompt.as_mut().filter(|p| p.token == token)
+                    && let Some(m) = p.mods.iter_mut().find(|m| Some(m.fetch.digest) == digest)
+                {
+                    m.state = ModState::Fetching(now);
+                }
+            }
+            ModMsg::Fetched {
+                token,
+                digest,
+                result,
+            } => return self.fetched(token, digest, result),
+            ModMsg::Checked { token, result } => return self.checked(token, result),
+            ModMsg::Published(Ok(())) => {
+                self.mods.publish = None;
+                self.notice = Some("Mod published.".into());
+                return self.refresh_mods();
+            }
+            ModMsg::Published(Err(e)) => {
+                if let Some(f) = &mut self.mods.publish {
+                    f.stage = PublishStage::Editing;
+                }
+                return self.fail(&format!("Could not publish the mod: {e}"));
+            }
+            ModMsg::Support { program, result } => {
+                self.mods.support = Some((program, result));
+                return self.tell_mods_ready();
+            }
+        }
+        Vec::new()
+    }
+}
