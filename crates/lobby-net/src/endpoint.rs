@@ -312,6 +312,18 @@ impl Keepalive {
     }
 }
 
+/// This machine's address on its own network: the one it would send to the internet from. None
+/// when that isn't a private address.
+pub fn lan_address() -> Option<Ipv4Addr> {
+    let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    // connecting a UDP socket only picks the route: nothing is sent
+    sock.connect((Ipv4Addr::new(8, 8, 8, 8), 53)).ok()?;
+    match sock.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_private() => Some(ip),
+        _ => None,
+    }
+}
+
 /// Whether `ip` is a public (global unicast) address: not loopback, private, link-local,
 /// shared (100.64/10), documentation, benchmarking, multicast, reserved, broadcast or unspecified.
 pub fn is_public(ip: Ipv4Addr) -> bool {

@@ -3,7 +3,7 @@
 //! Both are pure: they take messages in and hand back the messages to send, with no I/O.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::SocketAddrV4;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 use nostr::prelude::PublicKey;
 
@@ -208,6 +208,14 @@ impl LaunchPlan {
             .filter_map(|p| Some((p.pubkey?, p.addr.clone()?)))
             .collect()
     }
+}
+
+/// Where the guests behind the host's own router find the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Near {
+    /// The host's address from outside, which such a guest shares.
+    pub outside: Ipv4Addr,
+    pub lan: SocketAddrV4,
 }
 
 /// The host's room.
@@ -668,12 +676,26 @@ impl Room {
         Ok((plan, out))
     }
 
-    /// `launch` to every guest, once the host's btm is running.
-    pub fn launch(&self) -> Result<Vec<Outgoing>, RoomError> {
+    /// `launch` to every guest, once the host's btm is running. A guest seen from outside at
+    /// the host's own address is behind the same router, and gets `near`'s address as well.
+    pub fn launch(&self, near: Option<Near>) -> Result<Vec<Outgoing>, RoomError> {
         if self.state != RoomState::Started {
             return Err(RoomError::NotStarted);
         }
-        Ok(self.to_all(Body::Launch))
+        let is_near = |pk: &PublicKey| {
+            let addr = self.guests.get(pk).and_then(|g| g.addr.as_deref());
+            near.is_some_and(|n| {
+                addr.and_then(|a| a.parse::<SocketAddrV4>().ok())
+                    .is_some_and(|a| *a.ip() == n.outside)
+            })
+        };
+        let (close, far): (Vec<_>, Vec<_>) = self.guest_keys().into_iter().partition(is_near);
+        let lan = near.map(|n| n.lan.to_string());
+        Ok([(close, lan), (far, None)]
+            .into_iter()
+            .filter(|(to, _)| !to.is_empty())
+            .map(|(to, lan)| self.to(to, Body::Launch { lan }))
+            .collect())
     }
 
     /// Closes the room, telling every guest and requester.
@@ -704,7 +726,7 @@ impl Room {
             return self.join(from, name, btm);
         }
         let Some(i) = self.seat_of(&from) else {
-            if message.body == Body::Leave {
+            if matches!(message.body, Body::Leave { .. }) {
                 self.requests.retain(|r| r.pubkey != from);
             }
             return Vec::new();
@@ -751,7 +773,7 @@ impl Room {
                 }
                 Vec::new()
             }
-            Body::Leave => {
+            Body::Leave { .. } => {
                 self.guests.remove(&from);
                 self.clear_seat(i);
                 self.room_to_all()
@@ -985,15 +1007,6 @@ impl Room {
         }
     }
 
-    fn to_all(&self, body: Body) -> Vec<Outgoing> {
-        let to = self.guest_keys();
-        if to.is_empty() {
-            Vec::new()
-        } else {
-            vec![self.to(to, body)]
-        }
-    }
-
     fn room_to_all(&mut self) -> Vec<Outgoing> {
         let to = self.guest_keys();
         self.room_to(to)
@@ -1087,6 +1100,8 @@ pub enum GuestEvent {
     Launch {
         slot: u8,
         invite: String,
+        /// The host's address on its own network, as the host gave it.
+        lan: Option<SocketAddrV4>,
     },
     Closed,
 }
@@ -1258,8 +1273,13 @@ impl GuestView {
     }
 
     pub fn leave(&mut self) -> Outgoing {
+        self.leave_because(None)
+    }
+
+    /// Leaves, telling the host why this guest's btm never played.
+    pub fn leave_because(&mut self, why: Option<String>) -> Outgoing {
         self.status = GuestStatus::Left;
-        self.to_host(Body::Leave)
+        self.to_host(Body::Leave { why })
     }
 
     /// Takes in a message; anything not from the host of this game is dropped.
@@ -1337,14 +1357,18 @@ impl GuestView {
                 self.log(line.from, line.text.clone());
                 Some(GuestEvent::Chat(line))
             }
-            Body::Launch => {
+            Body::Launch { lan } => {
                 if self.status != GuestStatus::Seated {
                     return None;
                 }
                 let slot = self.my_slot()?;
                 let invite = self.invite.clone()?;
                 self.status = GuestStatus::Launched;
-                Some(GuestEvent::Launch { slot, invite })
+                Some(GuestEvent::Launch {
+                    slot,
+                    invite,
+                    lan: lan.as_deref().and_then(|a| a.parse().ok()),
+                })
             }
             Body::Closed => {
                 self.status = GuestStatus::Closed;

@@ -245,7 +245,7 @@ fn leave_frees_the_seat() {
     let (mut r, _) = room(3);
     let (a, _) = join(&mut r, "alice");
     let (b, _) = join(&mut r, "bob");
-    let out = r.handle(a, &msg(Body::Leave), 0);
+    let out = r.handle(a, &msg(Body::Leave { why: None }), 0);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].to, vec![b]);
     assert_eq!(r.seats()[1].kind, SeatKind::Open);
@@ -263,7 +263,7 @@ fn strangers_and_other_games_are_dropped() {
     let (a, _) = join(&mut r, "alice");
     let stranger = key();
     for body in [
-        Body::Leave,
+        Body::Leave { why: None },
         Body::Chat {
             text: "hi".into(),
             from: None,
@@ -277,7 +277,7 @@ fn strangers_and_other_games_are_dropped() {
     ] {
         assert!(r.handle(stranger, &msg(body), 0).is_empty());
     }
-    let other = Message::new("ffffffffffffffff", Body::Leave);
+    let other = Message::new("ffffffffffffffff", Body::Leave { why: None });
     assert!(r.handle(a, &other, 0).is_empty());
     assert_eq!(r.seats()[1].pubkey, Some(a));
     let other_join = Message::new(
@@ -297,7 +297,7 @@ fn host_only_messages_from_guests_are_dropped() {
     let before = r.seats().to_vec();
     for body in [
         Body::Kick,
-        Body::Launch,
+        Body::Launch { lan: None },
         Body::Closed,
         Body::Accept {
             slot: 0,
@@ -684,12 +684,12 @@ fn start_compacts_seats_and_builds_the_plan() {
     )
     .unwrap();
     // seats: 0 host, 1 alice, 2 bob, 3 AI, 4 and 5 open; free slot 1 to leave a gap.
-    r.handle(a, &msg(Body::Leave), 0);
+    r.handle(a, &msg(Body::Leave { why: None }), 0);
     let (c, _) = join(&mut r, "carol");
     r.handle(a, &join_body("alice"), 0);
     get_ready(&mut r, a);
     assert_eq!(r.seats()[4].pubkey, Some(a));
-    r.handle(c, &msg(Body::Leave), 0);
+    r.handle(c, &msg(Body::Leave { why: None }), 0);
 
     let (plan, out) = r.start().unwrap();
     assert_eq!(r.state(), RoomState::Started);
@@ -735,16 +735,45 @@ fn start_compacts_seats_and_builds_the_plan() {
     assert_eq!(r.listing().state, ListingState::Started);
     assert_eq!(r.listing().seats.len(), 4);
 
-    let launch = r.launch().unwrap();
-    assert_eq!(launch[0].message.body, Body::Launch);
+    let launch = r.launch(None).unwrap();
+    assert_eq!(launch[0].message.body, Body::Launch { lan: None });
     assert_eq!(launch[0].to, vec![b, a]);
+}
+
+#[test]
+fn only_guests_at_the_hosts_outside_address_get_its_lan_address() {
+    let (mut r, _) = room(4);
+    let (a, _) = join(&mut r, "alice");
+    let (b, _) = join(&mut r, "bob");
+    for (pk, addr) in [(a, "203.0.113.5:50000"), (b, "198.51.100.7:50000")] {
+        r.handle(pk, &msg(Body::Addr { addr: addr.into() }), 0);
+    }
+    r.start().unwrap();
+    let near = Near {
+        outside: "203.0.113.5".parse().unwrap(),
+        lan: "192.168.1.5:40000".parse().unwrap(),
+    };
+    let got: Vec<_> = r
+        .launch(Some(near))
+        .unwrap()
+        .into_iter()
+        .map(|o| (o.to, o.message.body))
+        .collect();
+    let lan = Some("192.168.1.5:40000".to_string());
+    assert_eq!(
+        got,
+        [
+            (vec![a], Body::Launch { lan }),
+            (vec![b], Body::Launch { lan: None }),
+        ]
+    );
 }
 
 #[test]
 fn started_room_is_frozen() {
     let (mut r, _) = room(3);
     let (a, _) = join(&mut r, "alice");
-    assert_eq!(r.launch().unwrap_err(), RoomError::NotStarted);
+    assert_eq!(r.launch(None).unwrap_err(), RoomError::NotStarted);
     r.start().unwrap();
     assert_eq!(r.start().unwrap_err(), RoomError::NotOpen);
     assert_eq!(r.add_ai(1).unwrap_err(), RoomError::NotOpen);
@@ -765,7 +794,7 @@ fn started_room_is_frozen() {
     );
     assert_eq!(r.seats(), &before[..]);
     // A guest whose btm failed still says so.
-    r.handle(a, &msg(Body::Leave), 0);
+    r.handle(a, &msg(Body::Leave { why: None }), 0);
     assert!(r.guest(&a).is_none());
 }
 
@@ -898,7 +927,7 @@ fn guest_view_follows_the_host() {
     let (plan, out) = r.start().unwrap();
     deliver(&mut r, host, &mut [&mut ga, &mut gb], out);
     assert_eq!(ga.seats().len(), 3);
-    let launch = r.launch().unwrap();
+    let launch = r.launch(None).unwrap();
     let mut got = None;
     for o in launch {
         got = ga.handle(host, &o.message);
@@ -907,7 +936,8 @@ fn guest_view_follows_the_host() {
         got,
         Some(GuestEvent::Launch {
             slot: 1,
-            invite: "INVITE".into()
+            invite: "INVITE".into(),
+            lan: None,
         })
     );
     assert_eq!(ga.status(), GuestStatus::Launched);
@@ -928,12 +958,13 @@ fn guest_slot_follows_compaction() {
     let (_, out) = r.start().unwrap();
     deliver(&mut r, host, &mut [&mut ga], out);
     assert_eq!(ga.my_slot(), Some(2));
-    let launch = r.launch().unwrap();
+    let launch = r.launch(None).unwrap();
     assert_eq!(
         ga.handle(host, &launch[0].message),
         Some(GuestEvent::Launch {
             slot: 2,
-            invite: "INVITE".into()
+            invite: "INVITE".into(),
+            lan: None,
         })
     );
 }
@@ -1002,11 +1033,11 @@ fn guest_refused_kicked_and_closed() {
     );
     assert_eq!(g.handle(host, &refuse), None);
     assert_eq!(g.handle(host, &msg(Body::Kick)), Some(GuestEvent::Kicked));
-    assert_eq!(g.handle(host, &msg(Body::Launch)), None);
+    assert_eq!(g.handle(host, &msg(Body::Launch { lan: None })), None);
     assert_eq!(g.status(), GuestStatus::Kicked);
 
     let mut g = GuestView::new(GAME, host, me);
-    assert_eq!(g.handle(host, &msg(Body::Launch)), None);
+    assert_eq!(g.handle(host, &msg(Body::Launch { lan: None })), None);
     assert_eq!(g.handle(host, &msg(Body::Closed)), Some(GuestEvent::Closed));
     assert_eq!(g.status(), GuestStatus::Closed);
 }
@@ -1037,7 +1068,7 @@ fn guest_messages_are_addressed_to_the_host() {
     );
     assert!(g.set_addr("1.2.3.4:6").is_some());
     let l = g.leave();
-    assert_eq!(l.message.body, Body::Leave);
+    assert_eq!(l.message.body, Body::Leave { why: None });
     assert!(g.set_addr("1.2.3.4:7").is_none());
 }
 
@@ -1102,7 +1133,7 @@ fn a_guest_past_its_burst_is_dropped_until_its_bucket_refills() {
         "each key has its own bucket"
     );
 
-    let left = r.handle(a, &msg(Body::Leave), 4);
+    let left = r.handle(a, &msg(Body::Leave { why: None }), 4);
     assert!(!left.is_empty(), "leave is never dropped");
     assert!(r.guest(&a).is_none());
 }
@@ -1162,7 +1193,7 @@ fn one_message_makes_at_most_one_room_per_guest() {
     for pk in [a, b, c] {
         assert_eq!(rooms(&out, &pk), 1);
     }
-    let out = r.handle(c, &msg(Body::Leave), 0);
+    let out = r.handle(c, &msg(Body::Leave { why: None }), 0);
     for pk in [a, b] {
         assert_eq!(rooms(&out, &pk), 1);
     }
@@ -1203,7 +1234,7 @@ fn a_kick_gives_only_the_guests_left_the_new_invite() {
 
     let (_, out) = r.start().unwrap();
     deliver(&mut r, host, &mut [&mut ga, &mut gb], out);
-    let launch = r.launch().unwrap();
+    let launch = r.launch(None).unwrap();
     let got = launch.iter().find_map(|o| ga.handle(host, &o.message));
     assert!(matches!(got, Some(GuestEvent::Launch { invite, .. }) if invite == "NEW"));
 }
@@ -1484,7 +1515,7 @@ fn a_requester_that_leaves_takes_its_request_with_it() {
     let (a, _) = join_with(&mut r, Admit::Everyone, "alice");
     let (s, _) = ask(&mut r, "sam");
     let (t, _) = ask(&mut r, "tia");
-    let out = r.handle(s, &msg(Body::Leave), 0);
+    let out = r.handle(s, &msg(Body::Leave { why: None }), 0);
     assert!(out.is_empty(), "nothing changed for the seated guests");
     assert_eq!(requesters(&r), vec![t]);
     assert_eq!(r.seats()[1].pubkey, Some(a));
@@ -1509,7 +1540,7 @@ fn asking_is_rate_limited_like_joining() {
     assert!(!r.handle(eve, &join_body("eve"), 8).is_empty());
     assert_eq!(requesters(&r), vec![eve]);
     assert!(
-        r.handle(eve, &msg(Body::Leave), 8).is_empty() && r.requests().count() == 0,
+        r.handle(eve, &msg(Body::Leave { why: None }), 8).is_empty() && r.requests().count() == 0,
         "leave is never dropped"
     );
 }

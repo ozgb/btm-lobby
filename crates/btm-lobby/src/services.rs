@@ -620,6 +620,7 @@ impl Services {
                             let net = NetInfo {
                                 port: ep.port(),
                                 outside,
+                                lan: lobby_net::lan_address(),
                                 loopback: ep.is_loopback(),
                             };
                             let unwanted = s.inner.endpoint.lock().unwrap().offer(token, ep);

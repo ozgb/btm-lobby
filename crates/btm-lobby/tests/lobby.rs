@@ -61,6 +61,7 @@ fn net(port: u16) -> NetInfo {
             symmetric: false,
             forwarded: false,
         },
+        lan: None,
         loopback: true,
     }
 }
@@ -75,6 +76,7 @@ fn internet(addr: &str) -> NetInfo {
             symmetric: false,
             forwarded: false,
         },
+        lan: None,
         loopback: false,
     }
 }
@@ -864,7 +866,7 @@ fn a_guest_whose_btm_never_joined_makes_the_host_stop_its_btm() {
         Msg::BtmEnded(Ok(Ended {
             outcome: Outcome::NeverStarted,
             code: Some(2),
-            lockstep: None,
+            lockstep: Some("lockstep: no answer from the host's address\n".into()),
         })),
     );
     assert!(kinds(&w.take(&gk)).contains(&"send"));
@@ -878,9 +880,12 @@ fn a_guest_whose_btm_never_joined_makes_the_host_stop_its_btm() {
             lockstep: None,
         })),
     );
+    let f = w.get(&hk).outcome().unwrap();
+    assert_eq!(f.outcome, Some(Outcome::Stopped));
+    assert_eq!(f.text, "The match never started: Guest's btm didn't join.");
     assert_eq!(
-        w.get(&hk).outcome().unwrap().outcome,
-        Some(Outcome::Stopped)
+        f.lockstep.as_deref(),
+        Some("lockstep: no answer from the host's address")
     );
 }
 
@@ -1625,6 +1630,91 @@ fn a_guest_starts_btm_only_for_a_public_host_address() {
     );
 }
 
+fn behind(outside: &str, lan: &str) -> NetInfo {
+    NetInfo {
+        lan: Some(lan.parse().unwrap()),
+        ..internet(outside)
+    }
+}
+
+/// The address the guest's btm is started with.
+fn joined_at(host_net: NetInfo, guest_net: NetInfo) -> String {
+    let (mut w, _, gk) = launch_from_host_at(host_net, guest_net);
+    match &w.take(&gk)[..] {
+        [Effect::StartGuest { launch, .. }] => {
+            lobby_net::invite_addr(&launch.invite).unwrap().to_string()
+        }
+        fx => panic!("{fx:?}"),
+    }
+}
+
+#[test]
+fn a_guest_behind_the_hosts_router_joins_at_its_lan_address() {
+    let mut host = behind("93.184.216.34:61000", "192.168.1.5");
+    host.port = 40000;
+    assert_eq!(
+        joined_at(host, behind("93.184.216.34:50000", "192.168.1.9")),
+        "192.168.1.5:40000",
+        "the port the host's btm binds, not the router's"
+    );
+    for (guest, why) in [
+        (behind("8.8.4.4:50000", "192.168.1.9"), "another router"),
+        (
+            behind("93.184.216.34:50000", "192.168.7.9"),
+            "another network",
+        ),
+        (
+            behind("93.184.216.34:50000", "192.168.1.5"),
+            "its own address",
+        ),
+        (internet("93.184.216.34:50000"), "no network of its own"),
+    ] {
+        assert_eq!(joined_at(host, guest), "93.184.216.34:61000", "{why}");
+    }
+}
+
+#[test]
+fn a_guest_ignores_a_lan_address_from_a_host_elsewhere() {
+    for (outside, lan) in [
+        ("8.8.4.4:50000", "192.168.1.5:40000"),
+        ("93.184.216.34:50000", "8.8.8.8:40000"),
+        ("93.184.216.34:50000", "127.0.0.1:40000"),
+        ("93.184.216.34:50000", "192.168.1.5:0"),
+        ("93.184.216.34:50000", "junk"),
+    ] {
+        let (mut w, hk, gk) = seated_on(
+            internet("93.184.216.34:40000"),
+            behind(outside, "192.168.1.9"),
+        );
+        let game = match w.get(&gk).session() {
+            Session::Guest(g) => g.view.game().to_string(),
+            s => panic!("{s:?}"),
+        };
+        w.take(&gk);
+        w.send(
+            gk,
+            Msg::Incoming(Incoming {
+                sender: hk,
+                created_at: NOW,
+                message: lobby_core::protocol::Message::new(
+                    game,
+                    lobby_core::protocol::Body::Launch {
+                        lan: Some(lan.into()),
+                    },
+                ),
+            }),
+        );
+        match &w.take(&gk)[..] {
+            [Effect::StartGuest { launch, .. }] => assert_eq!(
+                lobby_net::invite_addr(&launch.invite).unwrap().to_string(),
+                "93.184.216.34:40000",
+                "{outside} {lan}"
+            ),
+            fx => panic!("{fx:?}"),
+        }
+    }
+}
+
 #[test]
 fn a_guest_does_not_start_btm_with_an_invite_it_cannot_read() {
     let (mut w, hk, gk) = seated();
@@ -1652,7 +1742,10 @@ fn a_guest_does_not_start_btm_with_an_invite_it_cannot_read() {
         }),
     );
     w.take(&gk);
-    w.send(gk, from_host(lobby_core::protocol::Body::Launch));
+    w.send(
+        gk,
+        from_host(lobby_core::protocol::Body::Launch { lan: None }),
+    );
     assert!(!kinds(&w.take(&gk)).contains(&"start-guest"));
     assert!(w.get(&gk).notice().unwrap().contains("can't be read"));
 }
@@ -2377,7 +2470,7 @@ fn a_guest_without_the_mods_leaves_instead_of_starting_btm() {
         Msg::Incoming(Incoming {
             sender: hk,
             created_at: NOW,
-            message: Message::new(game, Body::Launch),
+            message: Message::new(game, Body::Launch { lan: None }),
         }),
     );
     assert!(!kinds(&w.take(&gk)).contains(&"start-guest"));

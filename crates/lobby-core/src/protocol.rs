@@ -42,6 +42,8 @@ pub const MESSAGE_TTL: Duration = Duration::from_secs(3600);
 pub const WRAP_BACKDATE_MAX: Duration = Duration::from_secs(2 * 24 * 3600);
 /// The longest chat line, in characters.
 pub const CHAT_MAX: usize = 500;
+/// Longest reason in a `leave`, in characters.
+pub const WHY_MAX: usize = 200;
 pub const MIN_SEATS: usize = 2;
 pub const MAX_SEATS: usize = 10;
 pub const MAX_COLOR: u8 = 9;
@@ -301,7 +303,11 @@ pub enum Body {
     Addr {
         addr: String,
     },
-    Leave,
+    Leave {
+        /// Why the guest's btm never played, for the host to show.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
+    },
     Kick,
     Chat {
         text: String,
@@ -309,7 +315,11 @@ pub enum Body {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<PublicKey>,
     },
-    Launch,
+    Launch {
+        /// The host's address on its own network, `ip:port`, for a guest behind the same router.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lan: Option<String>,
+    },
     Closed,
 }
 
@@ -323,6 +333,12 @@ impl Body {
                 *map = clean_text(map, MAP_MAX);
             }
             Body::Chat { text, .. } => *text = clean_text(text, CHAT_MAX),
+            Body::Leave { why } => {
+                *why = why
+                    .take()
+                    .map(|w| clean_text(&w, WHY_MAX))
+                    .filter(|w| !w.is_empty());
+            }
             _ => {}
         }
     }
@@ -814,10 +830,10 @@ mod tests {
                 .finalize(&keys)
                 .unwrap();
             assert!(Listing::from_event(&event, NOW).is_err(), "{bad:?}");
-            let json = Message::new(bad, Body::Leave).to_json();
+            let json = Message::new(bad, Body::Leave { why: None }).to_json();
             assert!(Message::from_json(&json).is_err(), "{bad:?}");
             assert!(
-                Message::new(bad, Body::Leave)
+                Message::new(bad, Body::Leave { why: None })
                     .wrap(&keys, &[keys.public_key()], now)
                     .is_err()
             );
@@ -952,7 +968,10 @@ mod tests {
             Body::Addr {
                 addr: "203.0.113.5:40001".into(),
             },
-            Body::Leave,
+            Body::Leave { why: None },
+            Body::Leave {
+                why: Some("no answer from the host's address".into()),
+            },
             Body::Kick,
             Body::Chat {
                 text: "gl hf".into(),
@@ -962,7 +981,10 @@ mod tests {
                 text: "relayed".into(),
                 from: Some(pk),
             },
-            Body::Launch,
+            Body::Launch { lan: None },
+            Body::Launch {
+                lan: Some("192.168.1.5:40000".into()),
+            },
             Body::Closed,
         ]
     }
@@ -982,7 +1004,7 @@ mod tests {
 
     #[test]
     fn message_wire_names() {
-        let json = Message::new(G, Body::Leave).to_json();
+        let json = Message::new(G, Body::Leave { why: None }).to_json();
         assert_eq!(json, r#"{"v":1,"game":"0123456789abcdef","type":"leave"}"#);
         let json = Message::new(
             G,
@@ -1089,7 +1111,7 @@ mod tests {
             Message::from_json(r#"{"v":1,"game":"0123456789abcdef","type":"leave","extra":true}"#)
                 .unwrap()
                 .unwrap();
-        assert_eq!(m.body, Body::Leave);
+        assert_eq!(m.body, Body::Leave { why: None });
         let m = Message::from_json(
             r#"{"v":1,"game":"0123456789abcdef","type":"refuse","reason":"bored"}"#,
         )
