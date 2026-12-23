@@ -48,8 +48,14 @@ fn view(app: &App) -> iced::Element<'_, Msg> {
 }
 
 fn update(app: &mut App, msg: Msg) -> Task<Msg> {
+    // Pressing Send takes the focus from the input.
+    let refocus = if matches!(msg, Msg::SendChat) {
+        iced::widget::operation::focus(ui::CHAT_INPUT)
+    } else {
+        Task::none()
+    };
     let effects = app.lobby.update(msg);
-    run(&app.services, effects)
+    Task::batch([run(&app.services, effects), refocus])
 }
 
 /// A subscription's identity is its `Sub`; the services only build its stream.
