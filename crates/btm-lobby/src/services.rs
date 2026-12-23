@@ -23,8 +23,10 @@ use crate::btm_config;
 use crate::builds::{self, Release};
 use crate::fetch::{Fetcher, ModFetch};
 use crate::find_game::{self, Places};
+use crate::install::{self, Layout};
 use crate::interfaces::{self, Interfaces};
 use crate::lobby::bans::BanMsg;
+use crate::lobby::install::{InstallEffect, InstallMsg};
 use crate::lobby::mods::{ModEffect, ModJob, ModMsg, ModScan};
 use crate::lobby::{Effect, Msg, NetInfo, Sub};
 use crate::store::Store;
@@ -32,6 +34,8 @@ use crate::store::Store;
 /// How long the host punches towards its guests before starting btm.
 pub const PUNCH_TIME: Duration = Duration::from_millis(1000);
 const WAIT_POLL: Duration = Duration::from_millis(100);
+/// How long a restart waits for the relays to take what was still to be sent.
+const LAST_WRITES: Duration = Duration::from_secs(5);
 
 /// The result of an effect, when it has one.
 pub type Pending = Pin<Box<dyn Future<Output = Option<Msg>> + Send>>;
@@ -73,6 +77,10 @@ struct Inner {
     downloads: Mutex<HashMap<u64, Release>>,
     /// Work on mods started by `ModEffect::Run`, until `Sub::Mods` takes it.
     mod_jobs: Mutex<HashMap<u64, ModJob>>,
+    /// Where the lobby itself is installed, on systems where it can be.
+    layout: Option<Layout>,
+    /// Updates of the lobby started by `InstallEffect::Update`, until `Sub::Update` takes them.
+    updates: Mutex<HashMap<u64, Release>>,
     btm_files: BtmFiles,
     mode: Mode,
     client: Mutex<Newest<LobbyClient>>,
@@ -213,6 +221,8 @@ impl Services {
                 versions: data_dir.join(VERSIONS_DIR),
                 downloads: Mutex::new(HashMap::new()),
                 mod_jobs: Mutex::new(HashMap::new()),
+                layout: Layout::locate(),
+                updates: Mutex::new(HashMap::new()),
                 btm_files,
                 mode,
                 client: Mutex::new(Newest::default()),
@@ -252,6 +262,7 @@ impl Services {
             .boxed(),
             Sub::Download(token) => self.download(token),
             Sub::Mods(token) => self.work_on_mods(token),
+            Sub::Update(token) => self.update_lobby(token),
         }
     }
 
@@ -275,6 +286,69 @@ impl Services {
             let _ = tx.send(Msg::Downloaded { token, result });
         });
         stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|m| (m, rx)) }).boxed()
+    }
+
+    /// Runs the update `InstallEffect::Update` registered under `token`; dropping the stream stops it,
+    /// as in `download`.
+    fn update_lobby(&self, token: u64) -> BoxStream<'static, Msg> {
+        let release = self.inner.updates.lock().unwrap().remove(&token);
+        let (Some(release), Some(layout)) = (release, self.inner.layout.clone()) else {
+            return stream::empty().boxed();
+        };
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::task::spawn_blocking(move || {
+            let result = install::update(&layout, &release, |received, total| {
+                tx.send(Msg::Install(InstallMsg::Progress {
+                    token,
+                    received,
+                    total,
+                }))
+                .is_ok()
+            });
+            let _ = tx.send(Msg::Install(InstallMsg::Updated { token, result }));
+        });
+        stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|m| (m, rx)) }).boxed()
+    }
+
+    fn run_install(&self, effect: InstallEffect) -> Pending {
+        let layout = self.inner.layout.clone();
+        let msg = |m| Some(Msg::Install(m));
+        match effect {
+            InstallEffect::Look => Box::pin(async move {
+                let copy = blocking(move || {
+                    let running = std::env::current_exe().map_err(|e| e.to_string())?;
+                    Ok(layout.map(|l| install::look(&l, &running, install::VERSION)))
+                });
+                msg(InstallMsg::Looked(copy.await.ok().flatten()))
+            }),
+            InstallEffect::Install => Box::pin(async move {
+                let result = blocking(move || {
+                    let layout = layout.ok_or("the lobby can't install itself on this system")?;
+                    // the running program itself, even when its file was replaced or deleted since
+                    let source = Path::new("/proc/self/exe");
+                    let path = std::env::var_os("PATH");
+                    install::install(&layout, source, install::VERSION, path.as_deref())
+                });
+                msg(InstallMsg::Installed(result.await))
+            }),
+            InstallEffect::Check => Box::pin(async move {
+                let found = blocking(|| install::find_update(install::VERSION));
+                msg(InstallMsg::Checked(found.await))
+            }),
+            InstallEffect::Update { token, release } => {
+                self.inner.updates.lock().unwrap().insert(token, *release);
+                nothing()
+            }
+            InstallEffect::Restart(program) => {
+                let s = self.clone();
+                Box::pin(async move {
+                    // a room just left still has to be closed for the others
+                    let _ = tokio::time::timeout(LAST_WRITES, s.write(Vec::new())).await;
+                    let e = become_program(&program);
+                    Some(Msg::Failed(format!("Could not restart the lobby: {e}")))
+                })
+            }
+        }
     }
 
     fn store(&self) -> Result<Store, String> {
@@ -541,6 +615,7 @@ impl Services {
                 Some(Msg::BtmSettingsSaved(result))
             }),
             Effect::Mods(e) => self.run_mods(e),
+            Effect::Install(e) => self.run_install(e),
             Effect::FetchReleases => Box::pin(async move {
                 let result = blocking(builds::fetch_releases).await.map(Arc::new);
                 Some(Msg::Releases(result))
@@ -863,6 +938,19 @@ impl Services {
             }
         }
     }
+}
+
+/// Replaces this process with `program`; returns only if that fails. Leaving by the window instead
+/// would wait for every blocking thread, a stalled download's too.
+#[cfg(unix)]
+fn become_program(program: &Path) -> std::io::Error {
+    use std::os::unix::process::CommandExt;
+    std::process::Command::new(program).exec()
+}
+
+#[cfg(not(unix))]
+fn become_program(_: &Path) -> std::io::Error {
+    std::io::ErrorKind::Unsupported.into()
 }
 
 /// Which mods a btm plays, as it says itself; `None` from one built without them.

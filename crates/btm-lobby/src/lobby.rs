@@ -29,9 +29,11 @@ use crate::colors::{self, PlayerColors};
 use crate::maps::{self, MapInfo};
 
 pub mod bans;
+pub mod install;
 pub mod mods;
 
 use bans::{BanMsg, Bans};
+use install::{InstallEffect, InstallMsg, Own};
 use mods::{ModEffect, ModMsg, Mods};
 
 /// Seconds between `join`s while the host hasn't answered.
@@ -121,6 +123,8 @@ pub enum Sub {
     Download(u64),
     /// The progress and end of the work on mods `ModEffect::Run` with this token started.
     Mods(u64),
+    /// The progress and end of the update `InstallEffect::Update` with this token started.
+    Update(u64),
 }
 
 /// Work for the outside world; its result, if any, comes back as a `Msg`.
@@ -136,6 +140,8 @@ pub enum Effect {
     /// Changes values in btm's settings file; answered by `Msg::BtmSettingsSaved`.
     SaveBtmSettings(Vec<btm_config::Change>),
     Mods(ModEffect),
+    /// Installing and updating the lobby itself.
+    Install(InstallEffect),
     /// Runs a local build's `--version`; answered by `Msg::VersionChecked`.
     CheckBtm(PathBuf),
     /// Asks GitHub for btm's releases; answered by `Msg::Releases`.
@@ -225,6 +231,7 @@ pub enum Msg {
     SaveBtmSettings,
     Mods(ModMsg),
     Bans(BanMsg),
+    Install(InstallMsg),
     ShowPrereleases(bool),
     /// Asks GitHub for btm's releases again.
     RefreshReleases,
@@ -681,6 +688,7 @@ pub struct Lobby {
     btm_changes: BTreeMap<String, Option<btm_config::Value>>,
     /// Those being saved now.
     btm_saving: Vec<btm_config::Change>,
+    own: Own,
 }
 
 impl Lobby {
@@ -733,6 +741,7 @@ impl Lobby {
             btm_settings: BtmSettingsState::NoBtm,
             btm_changes: BTreeMap::new(),
             btm_saving: Vec::new(),
+            own: Own::default(),
         };
         let mut fx = vec![Effect::ScanBuilds];
         if complete {
@@ -741,6 +750,7 @@ impl Lobby {
             fx.push(Effect::ReadBtmConfig);
         }
         fx.extend(lobby.load_maps());
+        fx.push(Effect::Install(InstallEffect::Look));
         (lobby, fx)
     }
 
@@ -1323,6 +1333,7 @@ impl Lobby {
             subs.push(Sub::Download(token));
         }
         subs.extend(self.mod_subscriptions());
+        subs.extend(self.update_subscription());
         subs
     }
 
@@ -1350,6 +1361,7 @@ impl Lobby {
             Msg::SaveBtmSettings => return self.save_btm_settings(),
             Msg::Mods(m) => return self.update_mods(m),
             Msg::Bans(m) => return self.update_bans(m),
+            Msg::Install(m) => return self.update_install(m),
             Msg::ShowPrereleases(on) => {
                 self.settings.show_prereleases = on;
                 let hidden = match self.host_form.as_ref().and_then(|f| f.btm.as_ref()) {
