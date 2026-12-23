@@ -19,7 +19,6 @@ use btm_lobby::lobby::{
 };
 use btm_lobby::maps::MapInfo;
 use btm_lobby::store::{InstalledMod, sha256};
-use lobby_core::client::RelayState;
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources};
 use lobby_core::protocol::{
     Body, Build, Incoming, Listing, ListingContent, ListingState, Message, SeatKind, Side,
@@ -2610,12 +2609,11 @@ fn a_link_fills_in_the_publish_form() {
             result: Ok((vec![], vec![])),
         })
     };
-    l.update(nothing(&fx));
-    assert!(l.update(Msg::Mods(ModMsg::Publish)).is_empty(), "no relay");
-    l.update(Msg::Relays(vec![RelayState {
-        url: "wss://relay.example".into(),
-        connected: true,
-    }]));
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token: catalog_of(&fx),
+        result: Err("no relay answered".into()),
+    }));
+    assert!(l.update(Msg::Mods(ModMsg::Publish)).is_empty());
     let fx = l.update(Msg::Mods(ModMsg::Refresh));
     l.update(nothing(&fx));
     match &l.update(Msg::Mods(ModMsg::Publish))[..] {
@@ -2689,7 +2687,7 @@ fn a_link_to_a_new_version_keeps_the_mods_id() {
     let f = l.publish_form().unwrap();
     assert_eq!(f.mod_id, "keys", "the relays answered after the look-up");
     assert_eq!(f.description, "Keys for all");
-    assert_eq!(l.publish_updates(), Some(&v));
+    assert_eq!(l.publish_updates().unwrap().title, "Renamed Keys 1");
 
     let token = look_up(&mut l, LINK);
     l.update(link_read(token, linked("Cobs")));
@@ -2706,6 +2704,49 @@ fn a_link_to_a_new_version_keeps_the_mods_id() {
     }));
     let f = l.publish_form().unwrap();
     assert!(f.linked.is_none() && !f.can_check(), "nothing old is left");
+}
+
+#[test]
+fn what_was_filled_in_goes_with_the_manifest_it_was_for() {
+    let (mut l, me) = ready("Me");
+    let fx = l.update(Msg::Tab(Tab::Mods));
+    l.update(Msg::Mods(ModMsg::OpenPublish));
+    let token = look_up(&mut l, LINK);
+    l.update(link_read(token, linked("Keys")));
+    l.update(Msg::Mods(ModMsg::PublishByHand(true)));
+    l.update(Msg::Mods(ModMsg::PublishBase(
+        "https://mods.example/".into(),
+    )));
+    assert!(l.update(Msg::Mods(ModMsg::Publish)).is_empty(), "a guess");
+
+    let (mut list, _) = published(&Identity::generate(), &a_mod("Keys", "1"), NOW);
+    (list.author, list.mod_id) = (me, "old-keys".into());
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token: catalog_of(&fx),
+        result: Ok((vec![list.clone()], vec![])),
+    }));
+    let f = l.publish_form().unwrap();
+    assert_eq!(f.mod_id, "old-keys", "its version is lost, not its listing");
+    assert_eq!(f.base, "https://mods.example/");
+    assert_eq!(l.publish_updates().unwrap().title, "Keys");
+
+    l.update(Msg::Mods(ModMsg::PublishDescription(String::new())));
+    l.update(Msg::Mods(ModMsg::PublishId("k".into())));
+    let fx = l.update(Msg::Mods(ModMsg::Refresh));
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token: catalog_of(&fx),
+        result: Ok((vec![list], vec![])),
+    }));
+    let f = l.publish_form().unwrap();
+    assert_eq!((f.mod_id.as_str(), f.description.as_str()), ("k", ""));
+    assert!(f.changes_id, "the field stays while it is typed in");
+
+    let token = look_up(&mut l, LINK);
+    l.update(link_read(token, linked("Keys")));
+    let url = "https://mods.example/other/mod.json";
+    l.update(Msg::Mods(ModMsg::PublishUrl(url.into())));
+    let f = l.publish_form().unwrap();
+    assert_eq!((f.mod_id.as_str(), f.description.as_str()), ("k", ""));
 }
 
 #[test]

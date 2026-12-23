@@ -243,7 +243,7 @@ pub enum PublishStage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishForm {
     pub link: String,
-    /// What the link led to, while the form still says the same.
+    /// What the link led to, until the manifest's URL changes.
     pub linked: Option<LinkedMod>,
     pub by_hand: bool,
     pub url: String,
@@ -289,6 +289,9 @@ impl PublishForm {
 
     /// Fills in where `linked` says the mod is.
     fn fill(&mut self, linked: LinkedMod) {
+        // a field cleared before this look-up may be filled in again
+        self.id_typed &= !self.mod_id.is_empty();
+        self.description_typed &= !self.description.is_empty();
         self.url = linked.url.to_string();
         let sources = &linked.sources;
         self.base = sources
@@ -350,6 +353,15 @@ impl PublishForm {
             },
         })
     }
+}
+
+/// A mod the player published.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnMod {
+    pub id: String,
+    /// Its name and version, for showing.
+    pub title: String,
+    pub description: String,
 }
 
 /// A mod id made of a name, empty when nothing of the name can be in one.
@@ -479,10 +491,10 @@ impl Lobby {
         self.mods.publish.as_ref()
     }
 
-    /// The player's newest version of the mod the form would update.
-    pub fn publish_updates(&self) -> Option<&ModVersion> {
+    /// The player's mod that the form would update.
+    pub fn publish_updates(&self) -> Option<OwnMod> {
         let id = self.mods.publish.as_ref()?.mod_id.trim();
-        self.own_newest(|v| v.mod_id.as_deref() == Some(id))
+        self.own_mod(|own, _| own == id)
     }
 
     /// Whether the relays have said which mods the player published.
@@ -490,10 +502,27 @@ impl Lobby {
         self.mods.own_known
     }
 
-    fn own_newest(&self, which: impl Fn(&ModVersion) -> bool) -> Option<&ModVersion> {
-        let own = self.mods.listed.iter().filter(|v| v.author == self.me);
-        own.filter(|v| which(v))
-            .max_by_key(|v| (v.created_at, v.id))
+    /// The player's mod whose id and name `which` takes, as its newest version has it.
+    fn own_mod(&self, which: impl Fn(&str, &str) -> bool) -> Option<OwnMod> {
+        let versions = self.mods.listed.iter().filter(|v| v.author == self.me);
+        let version = versions
+            .filter_map(|v| Some((v, v.mod_id.as_deref()?)))
+            .filter(|(v, id)| which(id, &v.name))
+            .max_by_key(|(v, _)| (v.created_at, v.id))
+            .map(|(v, id)| OwnMod {
+                id: id.to_string(),
+                title: format!("{} {}", v.shown_name(), v.shown_version()),
+                description: v.description.clone(),
+            });
+        // the relays may have lost the versions
+        version.or_else(|| {
+            let mut own = self.mods.listings.iter().filter(|l| l.author == self.me);
+            own.find(|l| which(&l.mod_id, &l.name)).map(|l| OwnMod {
+                id: l.mod_id.clone(),
+                title: l.shown_name(),
+                description: String::new(),
+            })
+        })
     }
 
     /// Whether the player vouches for a key's mods: a key it follows, or its own.
@@ -1220,12 +1249,13 @@ impl Lobby {
         let Some(linked) = form.and_then(|f| f.linked.as_ref()) else {
             return;
         };
-        let before = self.own_newest(|v| v.mod_id.is_some() && v.name == linked.name);
-        let id = before
-            .and_then(|v| v.mod_id.clone())
-            .unwrap_or_else(|| self.new_id(linked));
+        let before = self.own_mod(|_, name| name == linked.name);
+        let (id, last) = match before {
+            Some(own) => (own.id, own.description),
+            None => (self.new_id(linked), String::new()),
+        };
         let description = if linked.description.is_empty() {
-            before.map(|v| v.description.clone()).unwrap_or_default()
+            last
         } else {
             linked.description.clone()
         };
@@ -1238,13 +1268,7 @@ impl Lobby {
         if id.is_empty() {
             id = id_from(linked.repo.rsplit('/').next().unwrap_or_default());
         }
-        let taken = |id: &str| {
-            let mut listings = self.mods.listings.iter();
-            listings.any(|l| l.author == self.me && l.mod_id == id)
-                || self
-                    .own_newest(|v| v.mod_id.as_deref() == Some(id))
-                    .is_some()
-        };
+        let taken = |id: &str| self.own_mod(|own, _| own == id).is_some();
         if id.is_empty() || !taken(&id) {
             return id;
         }
@@ -1264,7 +1288,7 @@ impl Lobby {
         if !matches!(self.connection, super::Connection::Online(_)) {
             return self.fail("Publishing needs a relay connection.");
         }
-        if form.linked.is_some() && !form.id_typed && !self.mods.own_known {
+        if !form.mod_id.is_empty() && !form.id_typed && !self.mods.own_known {
             return self.fail(
                 "The relays haven't said yet which mods you published, so this may be an update under another id. Press Refresh and try again, or change the mod id yourself.",
             );
@@ -1390,7 +1414,9 @@ impl Lobby {
             ModMsg::PublishChangeId => self.edit_publish(|f| f.changes_id = true),
             ModMsg::PublishByHand(on) => self.edit_publish(|f| f.by_hand = on),
             ModMsg::PublishUrl(v) => self.edit_publish(|f| {
+                // what was suggested is for the mod at the old URL
                 f.linked = None;
+                f.suggest(String::new(), String::new());
                 if !f.base_typed {
                     let folder = source_url(v.trim()).and_then(|u| u.join(".").ok());
                     f.base = folder.map(|u| u.to_string()).unwrap_or_default();
@@ -1398,26 +1424,20 @@ impl Lobby {
                 f.url = v;
             }),
             ModMsg::PublishId(v) => self.edit_publish(|f| {
-                f.id_typed = !v.is_empty();
+                f.id_typed = true;
+                f.changes_id = true;
                 f.mod_id = v;
             }),
             ModMsg::PublishDescription(v) => self.edit_publish(|f| {
-                f.description_typed = !v.is_empty();
+                f.description_typed = true;
                 f.description = v;
             }),
             ModMsg::PublishBase(v) => self.edit_publish(|f| {
                 f.base = v;
                 f.base_typed = true;
-                f.linked = None;
             }),
-            ModMsg::PublishRepo(v) => self.edit_publish(|f| {
-                f.repo = v;
-                f.linked = None;
-            }),
-            ModMsg::PublishTag(v) => self.edit_publish(|f| {
-                f.tag = v;
-                f.linked = None;
-            }),
+            ModMsg::PublishRepo(v) => self.edit_publish(|f| f.repo = v),
+            ModMsg::PublishTag(v) => self.edit_publish(|f| f.tag = v),
             ModMsg::Publish => return self.publish(),
 
             ModMsg::Scanned(Ok(scan)) => {
@@ -1437,8 +1457,7 @@ impl Lobby {
                     Ok((listings, versions)) => {
                         self.mods.listings = listings;
                         self.mods.listed = versions;
-                        // without a relay the answer is empty too
-                        self.mods.own_known |= self.relays.iter().any(|r| r.connected);
+                        self.mods.own_known = true;
                         self.suggest_publish();
                         let authors: Vec<PublicKey> = self
                             .mod_rows()
