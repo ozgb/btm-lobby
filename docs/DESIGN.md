@@ -302,8 +302,9 @@ btm has no option for this, so the lobby makes a mod of the list, and every btm 
 
 - The mod is the last entry of the room's `mods`, with the units in `bans`: the base names of their files, 1 to 31 of `A-Z 0-9 _ -`, sorted, none twice. It has no settings. Last in the load order, it also bans a unit that another mod changes. (The manifest's `hides` can't do that: it only leaves out the game's own files.) A room's `mods` that break this can't be read (2.1).
 - Nobody publishes or downloads this mod: each lobby writes it to its store from `bans`. So every lobby must make the same bytes; `btm_lobby::units::ban_manifest` says which, and a test holds the digest of one list. When the digest isn't the one in the room, the guest isn't ready and the room says why.
+- The store keeps the 32 newest of these mods besides the room's own, and a list has at most 1000 units, so that a host can't fill a guest's disk.
 - A lobby from before this ignores `bans` and shows an unknown mod it can't download, so its player is never ready.
-- The picker lists the units of the player's game directory (`units\*.fbi`), but not the commanders that `gamedata\sidedata.tdf` names, since btm can't start a match without them. Units that only a mod adds aren't in it. The list goes out once, when the host presses "Use this list". A guest sees the names from its own game files, or else the ids.
+- The picker lists the units of the player's game directory (`units\*.fbi`), but not the commanders that `gamedata\sidedata.tdf` names, since btm can't start a match without them. Units that only a mod adds aren't in it. When one of the room's mods brings its own `sidedata.tdf` and a commander it names is banned, the room says so and can't start. The list goes out once, when the host presses "Use this list". A guest sees the names from its own game files, or else the ids.
 - Everything else is as for other mods: `mods_rev`, `mods_ready`, btm's check and the launch (7.8). A btm built without mods can't play a room with banned units.
 
 Code: `btm_lobby::units` and `btm_lobby::lobby::bans`.

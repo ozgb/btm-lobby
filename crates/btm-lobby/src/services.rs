@@ -355,8 +355,16 @@ impl Services {
                     let store = s.store()?;
                     blocking(move || {
                         crate::units::keep_ban_mod(&store, &bans)?;
+                        let mut mods = store.scan();
+                        crate::units::drop_old_ban_mods(&store, &mut mods, &bans);
+                        let commanders = mods
+                            .iter()
+                            .map(|m| (m.digest, crate::units::mod_commanders(&store, m)))
+                            .filter(|(_, c)| !c.is_empty())
+                            .collect();
                         Ok(ModScan {
-                            mods: store.scan(),
+                            mods,
+                            commanders,
                             store: store.root().to_path_buf(),
                         })
                     })

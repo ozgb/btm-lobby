@@ -1,20 +1,24 @@
 //! The units of the game directory, and the mod that bans some of them (docs/DESIGN.md 7.9).
 
+use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::path::Path;
 
 use btm_files::tdf::Document;
-use btm_files::vfs::{GameFiles, LoadOutcome};
+use btm_files::vfs::LoadOutcome;
 use lobby_core::mods::{Digest, RoomMod, is_unit_name};
 
 use crate::manifest::{Manifest, PartKind};
 use crate::maps::{decode, mounted};
-use crate::store::{Store, sha256};
+use crate::store::{InstalledMod, Store, sha256};
 
 /// A unit file from a later version of the game than btm plays: btm leaves its unit out of the
 /// match (btm's specs/units.md, LoadUnitTypes, step 2).
 const NO_UNIT: &[u8] = b"[UNITINFO]\n\t{\n\tVersion=9;\n\t}\n";
 const BAN_MOD_NAME: &str = "Banned units";
+/// The lists of banned units the store keeps, so that a host who keeps changing its list can't
+/// fill a guest's disk.
+const BAN_MODS_KEPT: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnitInfo {
@@ -39,7 +43,10 @@ impl UnitInfo {
 /// can't: without it btm can't start the match.
 pub fn scan(game_dir: &Path) -> Result<Vec<UnitInfo>, String> {
     let files = mounted(game_dir)?;
-    let commanders = commanders(&files);
+    let commanders = match files.load(b"gamedata\\sidedata.tdf") {
+        LoadOutcome::Data(d) => commanders(&d),
+        _ => BTreeSet::new(),
+    };
     let mut seen = BTreeSet::new();
     let mut units: Vec<UnitInfo> = files
         .list(b"units\\*.fbi", false)
@@ -50,7 +57,7 @@ pub fn scan(game_dir: &Path) -> Result<Vec<UnitInfo>, String> {
                 return None;
             }
             match files.load(&[b"units\\".as_slice(), file].concat()) {
-                LoadOutcome::Data(fbi) => unit_info(id, &fbi),
+                LoadOutcome::Data(fbi) => unit_info(id, &fbi, &commanders),
                 _ => None,
             }
         })
@@ -59,11 +66,9 @@ pub fn scan(game_dir: &Path) -> Result<Vec<UnitInfo>, String> {
     Ok(units)
 }
 
-fn commanders(files: &GameFiles) -> BTreeSet<String> {
-    let LoadOutcome::Data(data) = files.load(b"gamedata\\sidedata.tdf") else {
-        return BTreeSet::new();
-    };
-    let Ok(doc) = Document::parse(&data) else {
+/// The sides' commanders, by a `sidedata.tdf`.
+fn commanders(sidedata: &[u8]) -> BTreeSet<String> {
+    let Ok(doc) = Document::parse(sidedata) else {
         return BTreeSet::new();
     };
     let sides = doc.root().sections();
@@ -73,10 +78,26 @@ fn commanders(files: &GameFiles) -> BTreeSet<String> {
         .collect()
 }
 
-fn unit_info(id: String, fbi: &[u8]) -> Option<UnitInfo> {
+/// The commanders a mod of the store gives the sides, when it changes them.
+pub fn mod_commanders(store: &Store, m: &InstalledMod) -> BTreeSet<String> {
+    let sidedata = m.manifest.parts.iter().find(|p| {
+        matches!(&p.kind, PartKind::Data { path, .. }
+            if path.eq_ignore_ascii_case("gamedata/sidedata.tdf"))
+    });
+    sidedata
+        .and_then(|p| store.small_file(&p.digest))
+        .map(|d| commanders(&d))
+        .unwrap_or_default()
+}
+
+fn unit_info(id: String, fbi: &[u8], commanders: &BTreeSet<String>) -> Option<UnitInfo> {
     let doc = Document::parse(fbi).ok()?;
     let info = doc.root().section("UNITINFO")?;
     let text = |key: &str| info.last_value(key).map(decode).unwrap_or_default();
+    // btm goes by this name, which a file may not share
+    if commanders.contains(&text("unitname").to_ascii_uppercase()) {
+        return None;
+    }
     let name = text("name");
     Some(UnitInfo {
         name: if name.is_empty() { id.clone() } else { name },
@@ -128,6 +149,21 @@ pub fn is_ban_mod(m: &Manifest) -> bool {
             .all(|p| p.digest == blob && matches!(p.kind, PartKind::Data { .. }))
 }
 
+/// Takes the oldest lists of banned units out of the store, but never the one of `bans`.
+pub fn drop_old_ban_mods(store: &Store, mods: &mut Vec<InstalledMod>, bans: &[String]) {
+    let current = ban_digest(bans);
+    let old = mods.iter().map(|m| (m.digest, &m.manifest));
+    let mut old: Vec<Digest> = old
+        .filter(|(d, m)| *d != current && is_ban_mod(m))
+        .map(|(d, _)| d)
+        .collect();
+    old.sort_by_cached_key(|d| Reverse(store.kept_at(d)));
+    for d in old.iter().skip(BAN_MODS_KEPT) {
+        store.remove(d);
+        mods.retain(|m| m.digest != *d);
+    }
+}
+
 /// Puts the mod that bans these units in the store.
 pub fn keep_ban_mod(store: &Store, bans: &[String]) -> Result<(), String> {
     if bans.is_empty() || store.installed(&ban_digest(bans)).is_some() {
@@ -173,6 +209,28 @@ mod tests {
         let kept = store.installed(&m.digest).unwrap();
         assert!(is_ban_mod(&kept.manifest));
         assert_eq!(kept.manifest.parts.len(), 2);
+
+        for n in 0..BAN_MODS_KEPT + 5 {
+            keep_ban_mod(&store, &[format!("U{n}")]).unwrap();
+        }
+        let mut mods = store.scan();
+        drop_old_ban_mods(&store, &mut mods, &m.bans);
+        assert_eq!(mods.len(), BAN_MODS_KEPT + 1);
+        assert_eq!(store.scan(), mods);
+        assert!(mods.iter().any(|i| i.digest == m.digest), "the room's own");
+    }
+
+    #[test]
+    fn a_mod_can_name_other_commanders() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path());
+        let side = store.put(b"[SIDE0]{commander=armfark;}").unwrap();
+        let json = format!(
+            r#"{{"format": 1, "name": "Sides", "version": "1", "parts": [
+                {{"kind": "data", "digest": "{side}", "path": "GameData/SideData.tdf"}}]}}"#
+        );
+        let sides = store.installed(&store.put(json.as_bytes()).unwrap());
+        assert_eq!(mod_commanders(&store, &sides.unwrap()), set(&["ARMFARK"]));
     }
 
     #[test]
@@ -194,6 +252,7 @@ mod tests {
         put("units/corlab.fbi", &unit("Kbot Lab", "CORE"));
         put("units/armsolar.fbi", &unit("Solar Collector", "ARM"));
         put("units/armllt.fbi", &unit("L.L.T.", "ARM"));
+        put("units/other.fbi", "[UNITINFO]{UnitName=ARMCOM;}");
         put("units/broken.fbi", "nothing");
         let units = scan(dir.path()).unwrap();
         let ids: Vec<&str> = units.iter().map(|u| u.id.as_str()).collect();

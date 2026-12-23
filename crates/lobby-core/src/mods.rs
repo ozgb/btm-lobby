@@ -25,6 +25,8 @@ pub const MODS_JSON_MAX: usize = 16 << 10;
 pub const DESCRIPTION_MAX: usize = 500;
 /// The longest mod id, setting name and setting value, in bytes.
 pub const MOD_WORD_MAX: usize = 64;
+/// The most units a room can ban: a guest's lobby writes a file that grows with them.
+pub const BANS_MAX: usize = 1000;
 /// The longest unit name btm keeps, in bytes.
 const UNIT_NAME_MAX: usize = 31;
 const URL_MAX: usize = 2048;
@@ -154,6 +156,7 @@ pub fn check_room_mods(mods: &[RoomMod]) -> Result<()> {
         m.bans.is_empty()
             || (i + 1 == mods.len()
                 && m.settings.is_empty()
+                && m.bans.len() <= BANS_MAX
                 && m.bans.iter().all(|u| is_unit_name(u))
                 && m.bans.is_sorted_by(|a, b| a < b))
     });
@@ -612,6 +615,10 @@ mod tests {
         ] {
             assert!(check_room_mods(&[ban(bad)]).is_err(), "{bad:?}");
         }
+        let many: Vec<String> = (0..=BANS_MAX).map(|n| format!("U{n:04}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(check_room_mods(&[ban(&many[..BANS_MAX])]).is_ok());
+        assert!(check_room_mods(&[ban(&many)]).is_err());
     }
 
     #[test]

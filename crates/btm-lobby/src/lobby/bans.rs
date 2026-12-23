@@ -94,6 +94,15 @@ impl Lobby {
         Some(Effect::LoadUnits(dir))
     }
 
+    /// Forgets the units of the game directory the player no longer uses.
+    pub(super) fn units_moved(&mut self) -> Option<Effect> {
+        self.bans = Bans::default();
+        if self.banned_units().is_empty() {
+            return None;
+        }
+        self.load_units()
+    }
+
     pub(super) fn update_bans(&mut self, msg: BanMsg) -> Vec<Effect> {
         match msg {
             BanMsg::Open => {

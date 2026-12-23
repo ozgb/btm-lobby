@@ -19,8 +19,8 @@ use btm_lobby::lobby::{
     WAIT_MAX, short_npub,
 };
 use btm_lobby::maps::MapInfo;
-use btm_lobby::store::{InstalledMod, sha256};
-use btm_lobby::units::UnitInfo;
+use btm_lobby::store::{InstalledMod, Store, sha256};
+use btm_lobby::units::{UnitInfo, keep_ban_mod};
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources};
 use lobby_core::protocol::{
     Body, Build, Incoming, Listing, ListingContent, ListingState, Message, SeatKind, Side,
@@ -2309,7 +2309,17 @@ fn scanned(mods: &[&InstalledMod]) -> Msg {
     Msg::Mods(ModMsg::Scanned(Ok(ModScan {
         store: "/store".into(),
         mods: mods.iter().map(|m| (*m).clone()).collect(),
+        commanders: HashMap::new(),
     })))
+}
+
+/// The mod a lobby makes of these banned units.
+fn banning(units: &[&str]) -> InstalledMod {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let bans: Vec<String> = units.iter().map(|u| u.to_string()).collect();
+    keep_ban_mod(&store, &bans).unwrap();
+    store.scan().remove(0)
 }
 
 /// A btm that lists what mods may ask of it, and which of its modules they may replace.
@@ -2585,9 +2595,16 @@ fn banned_units_reach_the_guests_and_both_btms() {
     let last = w.get(&gk).room_mods().unwrap()[2].clone();
     assert_eq!(last.bans, ["ARMLLT", "ARMSOLAR"]);
 
+    let ban = banning(&["ARMLLT", "ARMSOLAR"]);
+    assert_eq!(last.digest, ban.digest);
     for pk in [hk, gk] {
         w.send(pk, plays_mods());
-        w.send(pk, scanned(&[&keys, &cobs]));
+        w.send(pk, scanned(&[&keys, &cobs, &ban]));
+        assert_eq!(
+            w.get(&pk).installed_mods().len(),
+            2,
+            "a ban is no mod to add"
+        );
         assert!(!w.get(&pk).can_download_mods(), "a ban isn't downloaded");
         takes_mods(&mut w, pk);
     }
@@ -2612,18 +2629,63 @@ fn a_change_of_the_banned_units_asks_the_guests_again() {
     ban(&mut w, "ARMLLT", true);
     for pk in [hk, gk] {
         w.send(pk, plays_mods());
-        w.send(pk, scanned(&[]));
+        w.send(pk, scanned(&[&banning(&["ARMLLT"])]));
         takes_mods(&mut w, pk);
     }
     assert_eq!(w.get(&hk).check_start(), Ok(()));
     ban(&mut w, "ARMSOLAR", true);
-    w.send(hk, scanned(&[]));
+    w.take(&hk);
+    w.send(hk, scanned(&[&banning(&["ARMLLT"])]));
+    let fx = w.take(&hk);
+    assert!(
+        sets_to_check(&fx).is_empty(),
+        "a scan from before the change"
+    );
+    assert_eq!(bans_kept(&fx), ["ARMLLT", "ARMSOLAR"]);
+    w.send(hk, scanned(&[&banning(&["ARMLLT", "ARMSOLAR"])]));
     takes_mods(&mut w, hk);
     assert!(w.get(&hk).check_start().is_err());
     ban(&mut w, "ARMSOLAR", false);
     ban(&mut w, "ARMLLT", false);
     assert!(w.get(&gk).room_mods().unwrap().is_empty());
     assert_eq!(w.get(&hk).check_start(), Ok(()));
+}
+
+#[test]
+fn a_commander_of_one_of_the_mods_is_not_banned() {
+    let (mut w, hk, _) = seated();
+    let sides = a_mod("Sides", "1");
+    let ban = banning(&["ARMFARK"]);
+    w.send(hk, plays_mods());
+    w.send(hk, scanned(&[&sides]));
+    w.send(hk, Msg::Mods(ModMsg::Add(sides.digest)));
+    w.send(hk, bans(BanMsg::Open));
+    w.send(hk, bans(BanMsg::Ban("ARMFARK".into(), true)));
+    w.send(hk, bans(BanMsg::Use));
+    w.send(
+        hk,
+        Msg::Mods(ModMsg::Scanned(Ok(ModScan {
+            store: "/store".into(),
+            commanders: [(sides.digest, ["ARMFARK".to_string()].into())].into(),
+            mods: vec![sides, ban],
+        }))),
+    );
+    let why = w.get(&hk).room_mods_problem().unwrap();
+    assert!(why.contains("commander in Sides"), "{why}");
+    assert!(w.get(&hk).check_start().is_err());
+}
+
+#[test]
+fn a_new_game_directory_closes_the_picker_of_banned_units() {
+    let (mut l, _) = ready("Hostess");
+    l.update(Msg::OpenHostForm);
+    l.update(bans(BanMsg::Open));
+    l.update(Msg::Tab(Tab::Settings));
+    l.update(Msg::FormGameDir("/games/new".into()));
+    assert!(!kinds(&l.update(Msg::SaveSettings)).contains(&"units"));
+    l.update(Msg::Tab(Tab::Games));
+    assert!(l.ban_picker().is_none());
+    assert_eq!(kinds(&l.update(bans(BanMsg::Open))), ["units"]);
 }
 
 #[test]

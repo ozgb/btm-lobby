@@ -1696,6 +1696,9 @@ impl Lobby {
         if old.game_dir != settings.game_dir || matches!(self.maps, MapList::Failed(..)) {
             fx.extend(self.load_maps());
         }
+        if old.game_dir != settings.game_dir {
+            fx.extend(self.units_moved());
+        }
         self.notice = Some("Settings saved.".into());
         fx
     }

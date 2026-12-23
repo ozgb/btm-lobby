@@ -1,7 +1,7 @@
 //! The lobby's mods: the store's, those on the relays, a room's, the download prompt and
 //! publishing (docs/DESIGN.md 7).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::builds::Release;
@@ -35,6 +35,8 @@ pub const NOT_FOLLOWED: &str = "Not from someone you follow";
 pub struct ModScan {
     pub store: PathBuf,
     pub mods: Vec<InstalledMod>,
+    /// The commanders of the mods that change them: btm can't start without them.
+    pub commanders: HashMap<Digest, BTreeSet<String>>,
 }
 
 /// Work on mods' files that reports as it goes, through `Sub::Mods`.
@@ -428,6 +430,7 @@ pub struct RoomModRow {
 pub(super) struct Mods {
     store: Option<PathBuf>,
     installed: Vec<InstalledMod>,
+    commanders: HashMap<Digest, BTreeSet<String>>,
     /// The store has been read since the room's mods last changed.
     fresh: bool,
     problem: Option<String>,
@@ -842,6 +845,9 @@ impl Lobby {
         if !mods.iter().all(bans_as_said) {
             return Some("This lobby can't ban the room's units. Update btm-lobby.".into());
         }
+        if let Some(why) = self.banned_commander(mods) {
+            return Some(why);
+        }
         match self.missing_mods().len() {
             0 => {}
             1 => return Some("You don't have one of the mods.".into()),
@@ -874,6 +880,19 @@ impl Lobby {
                 .err()?;
             let name = self.mod_label(&m.digest).name;
             Some(format!("btm would refuse {name}: {e}."))
+        })
+    }
+
+    fn banned_commander(&self, mods: &[RoomMod]) -> Option<String> {
+        let banned = self.banned_units();
+        mods.iter().find_map(|m| {
+            let of = self.mods.commanders.get(&m.digest)?;
+            let unit = banned.iter().find(|u| of.contains(*u))?;
+            let name = self.mod_label(&m.digest).name;
+            Some(format!(
+                "{} is a commander in {name}, so it can't be banned.",
+                self.unit_label(unit)
+            ))
         })
     }
 
@@ -1480,7 +1499,15 @@ impl Lobby {
             ModMsg::Scanned(Ok(scan)) => {
                 self.mods.store = Some(scan.store);
                 self.mods.installed = scan.mods;
+                self.mods.commanders = scan.commanders;
                 self.mods.problem = None;
+                // an answer to a scan from before the banned units last changed
+                let bans = self.room_mods().and_then(|mods| mods.last());
+                let bans = bans.filter(|m| !m.bans.is_empty() && bans_as_said(m));
+                if bans.is_some_and(|m| self.installed_mod(&m.digest).is_none()) {
+                    self.mods.fresh = false;
+                    return vec![self.scan_mods()];
+                }
                 self.mods.fresh = true;
                 return self.tell_mods_ready();
             }
