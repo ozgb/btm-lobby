@@ -22,6 +22,7 @@ use iced::widget::{
 use iced::{Alignment, ContentFit, Element, Fill, Length};
 use lobby_core::protocol::{Build, Listing, MAP_MAX, MAX_COLOR, MAX_TEAM, SeatKind, Side};
 use lobby_core::room::DECLINES_MAX;
+use lobby_net::BtmLog;
 
 const GAP: f32 = 8.0;
 const PAD: f32 = 12.0;
@@ -1053,9 +1054,38 @@ fn outcome(lobby: &Lobby) -> Element<'_, Msg> {
                     .style(container::rounded_box),
             );
         }
+        if f.outcome.is_some() {
+            col = col.push(btm_log(f.log.as_ref()));
+        }
     }
     col.push(button("Back to games").on_press(Msg::CloseOutcome))
         .into()
+}
+
+fn btm_log(log: Option<&BtmLog>) -> Element<'_, Msg> {
+    let Some(log) = log else {
+        return text("btm's log could not be saved.").size(14).into();
+    };
+    let count = |n: usize, what: &str| match n {
+        0 => format!("no {what}s"),
+        1 => format!("1 {what}"),
+        n => format!("{n} {what}s"),
+    };
+    column![
+        text(format!(
+            "btm's log has {} and {}.",
+            count(log.errors, "error"),
+            count(log.warnings, "warning")
+        )),
+        row![
+            text(log.path.display().to_string()).size(13).width(Fill),
+            button("Copy path").on_press(Msg::CopyLogPath)
+        ]
+        .spacing(GAP)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(4.0)
+    .into()
 }
 
 fn friends(lobby: &Lobby) -> Element<'_, Msg> {

@@ -18,7 +18,7 @@ Making a mod? [docs/MOD_AUTHORS.md](docs/MOD_AUTHORS.md) says how to get it read
 
 A local relay: `dev/relay.sh start` runs strfry in Docker on `ws://127.0.0.1:7777`; `dev/relay.sh stop` stops it.
 
-Run the app: `cargo run -p btm-lobby`. Two lobbies on one machine: give each its own `BTM_LOBBY_CONFIG_DIR` (and `BTM_LOBBY_DATA_DIR`, where downloaded btm releases are kept, and `BTM_MOD_STORE`, btm's mod store, if they shouldn't share them), and set `BTM_LOBBY_RELAYS=ws://127.0.0.1:7777` and `BTM_LOBBY_NET=loopback`.
+Run the app: `cargo run -p btm-lobby`. Two lobbies on one machine: give each its own `BTM_LOBBY_CONFIG_DIR` (and `BTM_LOBBY_DATA_DIR`, where downloaded btm releases and the logs of btm are kept, and `BTM_MOD_STORE`, btm's mod store, if they shouldn't share them), and set `BTM_LOBBY_RELAYS=ws://127.0.0.1:7777` and `BTM_LOBBY_NET=loopback`.
 
 The end-to-end test plays a real match between two lobbies (skipped unless `BTM_LOBBY_E2E_BTM` is set):
 

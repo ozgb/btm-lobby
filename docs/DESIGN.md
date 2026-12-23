@@ -10,7 +10,7 @@ MVP: internet play, friends, room chat, mods (7). Not in the MVP: logging in wit
 - `identity.nsec`: the player's Nostr secret key, bech32 `nsec1…`, one line. Made on first run; mode 0600 on Unix. Never logged.
 - `settings.toml`: `name` (shown in btm, at most 12 characters), `game_dir`, `relays` (list of `ws://` or `wss://` URLs), `local_btm` (the local build last used, 6), `release` (the release last hosted with), `show_prereleases`, `blossom_servers` (list of URLs where mods are looked for too, 7.4; empty by default and only set in the file). `BTM_LOBBY_RELAYS` (comma-separated) replaces `relays`. An older file's `btm` (the path of `btm-playtest`) is read as `local_btm`. There is no default build: each room says which build it runs (6).
 - `runs/<game id>/`: the `--net-out` directory of each match.
-- Data directory: `dirs::data_dir()/btm-lobby` (`~/.local/share/btm-lobby` on Linux, `$XDG_DATA_HOME`). `BTM_LOBBY_DATA_DIR` replaces it. `versions/<release id>/` holds one downloaded release (6): `btm-playtest` (`btm-playtest.exe` on Windows) and the archive's `LICENSE*` files from the archive, and `published`, the release's publish date (RFC 3339), which the lobby writes to sort by.
+- Data directory: `dirs::data_dir()/btm-lobby` (`~/.local/share/btm-lobby` on Linux, `$XDG_DATA_HOME`). `BTM_LOBBY_DATA_DIR` replaces it. `versions/<release id>/` holds one downloaded release (6): `btm-playtest` (`btm-playtest.exe` on Windows) and the archive's `LICENSE*` files from the archive, and `published`, the release's publish date (RFC 3339), which the lobby writes to sort by. `logs/` holds what btm printed in the last matches (3.8).
 - btm's own settings, `dirs::config_dir()/btm/btm-config.toml` (3.5). The settings page shows and writes them. The first-run page offers the file's `game_dir` as the default when it has one.
 - btm's mod store (7.1).
 
@@ -166,6 +166,15 @@ Code: `lobby_net::{btm_mods, btm_check_mods}` and `btm_lobby::interfaces`.
 ### 3.7 Development knob
 
 Not part of the contract. `BTM_LOBBY_EXTRA_ARGS` (whitespace-separated) is appended to btm's command line by both launch builders, so automated runs can play a match that ends by itself, for example `--headless --realtime --frames 900`.
+
+### 3.8 btm's log
+
+Not part of the contract. The lobby keeps what btm prints, stdout and stderr in the order they came, in `logs/btm-<UTC date and time>.log` under its data directory (1), one file per run of btm, and keeps the newest 20. btm no longer prints to the terminal the lobby was started from.
+
+- btm writes to a file, not a pipe: btm never waits for the lobby, and doesn't fail at its next line when the lobby is gone. The lobby removes that file's name before btm starts, and copies from it into the log while btm runs and once more after it ends, so a btm that crashed or was stopped has all its lines in the log. When the lobby itself is killed, the log stops there.
+- A host's btm prints the invite code. The copy replaces every invite or reply code with `BTM-[hidden]`, and the invite code and the secret the lobby gave btm with `[hidden]`. The log still has the players' names and addresses.
+- The outcome page shows how many lines are errors and warnings, and the log's path. btm has no log levels, so the lobby goes by how its lines read (`lobby_net::btm_log`). A line is a *warning* when it has the word `warning:` (any case), or says that a player's order was dropped or refused. Else it is an *error* when it starts with `btm-playtest:` (what btm ends with exit code 1 for), `mods:` or `engine:` (both print only failures), `crash: fault`, or btm's words for a desync or for a window or graphics adapter it can't use; when it is a Rust panic or stack overflow; or when it has the word `error:` (graphics drivers). What a client mod prints is not told apart from its errors, so neither counts.
+- A log that can't be written is no reason not to play: btm starts anyway, and the outcome page says there is no log.
 
 ## 4. Network setup (lobby-net)
 

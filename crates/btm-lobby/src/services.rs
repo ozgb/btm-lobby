@@ -15,7 +15,7 @@ use lobby_core::client::HostedListing;
 use lobby_core::mods::{Digest, source_url};
 use lobby_core::protocol::ListingContent;
 use lobby_core::room::Outgoing;
-use lobby_core::settings::{BtmConfig, VERSIONS_DIR};
+use lobby_core::settings::{BtmConfig, LOGS_DIR, VERSIONS_DIR};
 use lobby_core::{Identity, LobbyClient, PublicKey};
 use lobby_net::{Endpoint, Mode, PortMapping, Running};
 
@@ -67,6 +67,7 @@ struct Inner {
     identity: Identity,
     config_dir: PathBuf,
     versions: PathBuf,
+    logs: PathBuf,
     /// Downloads started by `Effect::Download`, until `Sub::Download` takes them.
     downloads: Mutex<HashMap<u64, Release>>,
     /// Work on mods started by `ModEffect::Run`, until `Sub::Mods` takes it.
@@ -196,7 +197,7 @@ async fn blocking<T: Send + 'static>(
 
 impl Services {
     /// `mode` is how endpoints learn their outside address (`Mode::from_env` in the app);
-    /// releases are kept under `data_dir`.
+    /// releases and btm's logs are kept under `data_dir`.
     pub fn new(
         identity: Identity,
         config_dir: PathBuf,
@@ -209,6 +210,7 @@ impl Services {
                 identity,
                 config_dir,
                 versions: data_dir.join(VERSIONS_DIR),
+                logs: data_dir.join(LOGS_DIR),
                 downloads: Mutex::new(HashMap::new()),
                 mod_jobs: Mutex::new(HashMap::new()),
                 btm_files,
@@ -686,7 +688,7 @@ impl Services {
                     ep.punch(&punch, PUNCH_TIME);
                     let released = ep.release();
                     *s2.inner.mapping.lock().unwrap() = released.mapping;
-                    let running = launch.spawn().map_err(|e| e.to_string())?;
+                    let running = launch.spawn(&s2.inner.logs).map_err(|e| e.to_string())?;
                     *s2.inner.btm.lock().unwrap() = Some(Arc::new(Mutex::new(running)));
                     Ok(())
                 })
@@ -703,7 +705,7 @@ impl Services {
                     let ep = ep.ok_or("the network port is gone")?;
                     let released = ep.release();
                     *s2.inner.mapping.lock().unwrap() = released.mapping;
-                    let running = launch.spawn().map_err(|e| e.to_string())?;
+                    let running = launch.spawn(&s2.inner.logs).map_err(|e| e.to_string())?;
                     *s2.inner.btm.lock().unwrap() = Some(Arc::new(Mutex::new(running)));
                     Ok(())
                 })
@@ -713,7 +715,7 @@ impl Services {
             Effect::RestartGuest(launch) => Box::pin(async move {
                 let s2 = s.clone();
                 let result = blocking(move || {
-                    let running = launch.spawn().map_err(|e| e.to_string())?;
+                    let running = launch.spawn(&s2.inner.logs).map_err(|e| e.to_string())?;
                     *s2.inner.btm.lock().unwrap() = Some(Arc::new(Mutex::new(running)));
                     Ok(())
                 })
