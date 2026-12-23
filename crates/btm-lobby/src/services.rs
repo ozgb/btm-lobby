@@ -22,6 +22,7 @@ use lobby_net::{Endpoint, Mode, PortMapping, Running};
 use crate::btm_config;
 use crate::builds::{self, Release};
 use crate::fetch::{Fetcher, ModFetch};
+use crate::find_game::{self, Places};
 use crate::interfaces::{self, Interfaces};
 use crate::lobby::mods::{ModEffect, ModJob, ModMsg, ModScan};
 use crate::lobby::{Effect, Msg, NetInfo, Sub};
@@ -505,6 +506,10 @@ impl Services {
                     .flatten()
                     .unwrap_or_default();
                 Some(Msg::BtmDefaults(config))
+            }),
+            Effect::FindGameDir => Box::pin(async move {
+                let found = blocking(|| Ok(find_game::find(&Places::of_this_computer()))).await;
+                Some(Msg::GameDirsFound(found.unwrap_or_default()))
             }),
             Effect::ReadBtmSettings(program) => Box::pin(async move {
                 let path = s.inner.btm_files.config.clone();

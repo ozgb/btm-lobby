@@ -10,9 +10,9 @@ use btm_lobby::lobby::mods::{
     PublishStage, RoomModRow, SettingRow, WARNING,
 };
 use btm_lobby::lobby::{
-    AfterDownload, BtmChoice, BtmSettingsState, BtmState, Connection, GuestPhase, HostForm,
-    JoinPrompt, JoinRule, Lobby, MapList, MapPicker, Msg, Page, ReleaseList, ReleaseOption,
-    RequestRow, SeatRow, Session, Tab, Trust, VersionCheck, short_npub,
+    AfterDownload, BtmChoice, BtmSettingsState, BtmState, Connection, GameSearch, GuestPhase,
+    HostForm, JoinPrompt, JoinRule, Lobby, MapList, MapPicker, Msg, Page, ReleaseList,
+    ReleaseOption, RequestRow, SeatRow, Session, Tab, Trust, VersionCheck, short_npub,
 };
 use btm_lobby::manifest::SettingKind;
 use btm_lobby::maps::MapInfo;
@@ -210,6 +210,54 @@ fn field<'a>(label: &'a str, value: &'a str, on: fn(String) -> Msg) -> Element<'
         .into()
 }
 
+fn game_dir_field<'a>(lobby: &'a Lobby, label: &'a str) -> Element<'a, Msg> {
+    let current = &lobby.form().game_dir;
+    let search = lobby.game_search();
+    let find = (*search != GameSearch::Running).then_some(Msg::FindGameDir);
+    let mut col = column![
+        text(label).size(14),
+        row![
+            text_input(label, current).on_input(Msg::FormGameDir),
+            button("Find it").on_press_maybe(find),
+        ]
+        .spacing(GAP)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(4.0);
+    let found = match search {
+        GameSearch::NotRun => return col.into(),
+        GameSearch::Running => return col.push(text("Looking for the game…").size(13)).into(),
+        GameSearch::Done(found) => found,
+    };
+    let is_current = |dir: &str| dir == current.trim();
+    let line = match found.as_slice() {
+        [] => {
+            "Total Annihilation 3.1 is not in the usual places. Enter the directory that has totala1.hpi and rev31.gp3."
+        }
+        [dir] if is_current(&dir.display().to_string()) => {
+            return col.push(text("Found the game.").size(13)).into();
+        }
+        [_] => "Found a copy of the game:",
+        _ => "Found more than one copy of the game. Choose one:",
+    };
+    col = col.push(text(line).size(13));
+    for dir in found {
+        let dir = dir.display().to_string();
+        let chosen = is_current(&dir);
+        col = col.push(
+            row![
+                text(dir.clone()).size(13).width(Fill),
+                button(text(if chosen { "Chosen" } else { "Use" }).size(13))
+                    .style(button::secondary)
+                    .on_press_maybe((!chosen).then_some(Msg::FormGameDir(dir))),
+            ]
+            .spacing(GAP)
+            .align_y(Alignment::Center),
+        );
+    }
+    col.into()
+}
+
 fn version_line(lobby: &Lobby) -> Element<'_, Msg> {
     let t = match lobby.version() {
         VersionCheck::NotChecked => "Not checked yet.".to_string(),
@@ -246,11 +294,7 @@ fn setup(lobby: &Lobby) -> Element<'_, Msg> {
         text("Welcome to btm-lobby").size(24),
         text("Pick a name and tell the lobby where the game is. Your Nostr key was made for you; btm is chosen for each game."),
         field("Name (at most 12 characters)", &f.name, Msg::FormName),
-        field(
-            "Game directory (Total Annihilation 3.1c)",
-            &f.game_dir,
-            Msg::FormGameDir
-        ),
+        game_dir_field(lobby, "Game directory (Total Annihilation 3.1c)"),
         npub_line(lobby),
         button("Continue").on_press_maybe(ready.then_some(Msg::FinishSetup)),
     ]
@@ -1255,7 +1299,7 @@ fn settings(lobby: &Lobby) -> Element<'_, Msg> {
     });
     column![
         field("Name (at most 12 characters)", &f.name, Msg::FormName),
-        field("Game directory", &f.game_dir, Msg::FormGameDir),
+        game_dir_field(lobby, "Game directory"),
         relays,
         button("Save").on_press(Msg::SaveSettings),
         builds,
