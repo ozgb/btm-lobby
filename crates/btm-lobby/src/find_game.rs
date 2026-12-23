@@ -10,8 +10,6 @@ use serde::Deserialize;
 
 const STEAM_APP: &str = "298030";
 const GOG_ID: &str = "1207658880";
-/// The most entries looked at in a directory of Wine prefixes or games.
-const CHILDREN_MAX: usize = 256;
 
 /// Where installers put the game on a C: drive, real or Wine's.
 const ON_DRIVE: &[&str] = &[
@@ -245,7 +243,6 @@ fn children(dir: &Path) -> Vec<PathBuf> {
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.is_dir())
-        .take(CHILDREN_MAX)
         .collect();
     all.sort();
     all
@@ -466,6 +463,21 @@ mod tests {
             let game = install(&home.path().join(place));
             assert_eq!(find(&linux(home.path())), [game], "{place}");
         }
+    }
+
+    #[test]
+    fn looks_in_every_prefix_of_a_big_steam_library() {
+        let home = tempfile::tempdir().unwrap();
+        let prefixes = home.path().join(".local/share/Steam/steamapps/compatdata");
+        let mut games = Vec::new();
+        for i in 1000..1300 {
+            let pfx = prefixes.join(i.to_string()).join("pfx");
+            fs::create_dir_all(&pfx).unwrap();
+            if i % 100 == 0 {
+                games.push(install(&pfx.join("drive_c/GOG Games/Total Annihilation")));
+            }
+        }
+        assert_eq!(find(&linux(home.path())), games);
     }
 
     #[test]
