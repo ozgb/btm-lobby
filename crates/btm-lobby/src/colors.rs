@@ -26,18 +26,18 @@ pub const NAMES: [&str; COLORS] = [
     "Tan",
 ];
 
-/// Shades that fit `NAMES`, not the game's exact ones: for when its files can't be read.
+/// The standard game's colours, for when the player's files can't be read.
 pub const FALLBACK: PlayerColors = [
-    [40, 90, 230],
-    [210, 30, 30],
-    [235, 235, 235],
-    [40, 160, 50],
-    [25, 35, 120],
-    [130, 50, 170],
-    [240, 220, 50],
-    [20, 20, 20],
-    [120, 195, 240],
-    [200, 160, 110],
+    [23, 71, 231],
+    [211, 43, 0],
+    [255, 255, 255],
+    [27, 159, 19],
+    [7, 31, 123],
+    [155, 119, 191],
+    [255, 255, 0],
+    [0, 0, 0],
+    [131, 183, 207],
+    [171, 171, 131],
 ];
 
 /// The colours in the game's own `fx.gaf`, or `None` when it lacks any of them.
