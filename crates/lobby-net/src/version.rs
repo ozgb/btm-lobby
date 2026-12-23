@@ -1,12 +1,19 @@
 use crate::error::{Error, io};
+use crate::launch::ModSet;
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// btm compiles its modules on the first check.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 /// The longest label; matches the cap on the listing's `btm` field (docs/DESIGN.md 2.1).
 const LABEL_MAX: usize = 64;
+/// The most output read from btm, in bytes: a check of mods that share thousands of files names each.
+const OUTPUT_MAX: u64 = 16 << 20;
 const UNKNOWN: &str = "unknown";
 
 /// What `btm-playtest --version` prints (docs/DESIGN.md 3.4).
@@ -75,38 +82,7 @@ impl BtmVersion {
 
 /// Runs `btm --version` and reads it. Blocks up to 10 s.
 pub fn btm_version(btm: &Path) -> Result<BtmVersion, Error> {
-    let mut child = Command::new(btm)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| io(format_args!("cannot start {}", btm.display()), e))?;
-    let deadline = Instant::now() + TIMEOUT;
-    let status = loop {
-        if let Some(s) = child
-            .try_wait()
-            .map_err(|e| io("cannot ask whether btm ended", e))?
-        {
-            break s;
-        }
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(Error::Version(format!(
-                "{} --version did not exit within {} s",
-                btm.display(),
-                TIMEOUT.as_secs()
-            )));
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    let mut out = String::new();
-    if let Some(s) = child.stdout.take() {
-        s.take(4096)
-            .read_to_string(&mut out)
-            .map_err(|e| io("cannot read btm's version", e))?;
-    }
+    let (out, status) = ask(btm, &["--version".into()], Stream::Stdout, TIMEOUT)?;
     if !status.success() {
         return Err(Error::Version(format!(
             "{} --version exited with {status}",
@@ -114,6 +90,140 @@ pub fn btm_version(btm: &Path) -> Result<BtmVersion, Error> {
         )));
     }
     BtmVersion::parse(&out)
+}
+
+/// What `btm --config-schema` prints. Blocks up to 10 s.
+pub fn btm_config_schema(btm: &Path) -> Result<String, Error> {
+    let (out, status) = ask(btm, &["--config-schema".into()], Stream::Stdout, TIMEOUT)?;
+    if !status.success() {
+        return Err(Error::Version(format!(
+            "{} has no --config-schema",
+            btm.display()
+        )));
+    }
+    Ok(out)
+}
+
+/// What `btm --mod-interfaces` prints, `None` when btm is built without mods (docs/DESIGN.md 3.6).
+/// Blocks up to 20 s.
+pub fn btm_mods(btm: &Path) -> Result<Option<String>, Error> {
+    let (out, status) = ask(btm, &["--mod-interfaces".into()], Stream::Stdout, TIMEOUT)?;
+    if status.success() {
+        return Ok(Some(out));
+    }
+    // a btm with mods may fail too, for example when it is killed
+    let (err, _) = ask(btm, &["--mod-interfaces".into()], Stream::Stderr, TIMEOUT)?;
+    if err.contains("unknown argument --mod-interfaces") {
+        return Ok(None);
+    }
+    Err(Error::Version(format!(
+        "{} --mod-interfaces exited with {status}",
+        btm.display()
+    )))
+}
+
+/// Has btm resolve and load these mods as for a match, and returns the JSON it answers with.
+/// Blocks up to 60 s, or until `cancel` is set.
+pub fn btm_check_mods(btm: &Path, mods: &ModSet, cancel: &AtomicBool) -> Result<String, Error> {
+    let mut args: Vec<OsString> = vec!["--check-mods".into()];
+    args.extend(mods.args()?);
+    args.push("--json".into());
+    let (out, status) = ask_until(btm, &args, Stream::Stdout, CHECK_TIMEOUT, cancel)?;
+    if out.is_empty() {
+        return Err(Error::Version(format!(
+            "{} --check-mods exited with {status} and no answer",
+            btm.display()
+        )));
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stream {
+    Stdout,
+    Stderr,
+}
+
+fn ask(
+    btm: &Path,
+    args: &[OsString],
+    from: Stream,
+    timeout: Duration,
+) -> Result<(String, ExitStatus), Error> {
+    ask_until(btm, args, from, timeout, &AtomicBool::new(false))
+}
+
+/// Runs btm and reads one of its streams; the other goes nowhere. Kills it once `cancel` is set.
+fn ask_until(
+    btm: &Path,
+    args: &[OsString],
+    from: Stream,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<(String, ExitStatus), Error> {
+    let pipe = |s| {
+        if s == from {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        }
+    };
+    let mut child = Command::new(btm)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(pipe(Stream::Stdout))
+        .stderr(pipe(Stream::Stderr))
+        .spawn()
+        .map_err(|e| io(format_args!("cannot start {}", btm.display()), e))?;
+    let mut text = Vec::new();
+    // read while it runs: a full pipe would keep btm from ending
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut pipe: Box<dyn Read + Send> = match (child.stderr.take(), child.stdout.take()) {
+        (Some(e), _) => Box::new(e),
+        (None, Some(o)) => Box::new(o),
+        (None, None) => Box::new(std::io::empty()),
+    };
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let r = pipe.by_ref().take(OUTPUT_MAX).read_to_end(&mut buf);
+        let _ = tx.send(r.map(|_| buf));
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(s) = child
+            .try_wait()
+            .map_err(|e| io("cannot ask whether btm ended", e))?
+        {
+            break s;
+        }
+        let cancelled = cancel.load(Ordering::Relaxed);
+        if cancelled || Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            if cancelled {
+                return Err(Error::Version("cancelled".into()));
+            }
+            return Err(Error::Version(format!(
+                "{} {} did not exit within {} s",
+                btm.display(),
+                args.first()
+                    .map(|a| a.to_string_lossy())
+                    .unwrap_or_default(),
+                timeout.as_secs()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    if let Ok(read) = rx.recv_timeout(TIMEOUT) {
+        text = read.map_err(|e| io("cannot read what btm printed", e))?;
+    }
+    if text.len() as u64 == OUTPUT_MAX {
+        return Err(Error::Version(format!(
+            "{} printed more than the lobby reads",
+            btm.display()
+        )));
+    }
+    Ok((String::from_utf8_lossy(&text).into_owned(), status))
 }
 
 #[cfg(test)]

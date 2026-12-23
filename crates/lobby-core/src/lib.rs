@@ -3,6 +3,7 @@
 pub mod client;
 mod error;
 pub mod identity;
+pub mod mods;
 pub mod protocol;
 pub mod room;
 pub mod settings;

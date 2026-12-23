@@ -12,6 +12,7 @@ use nostr::prelude::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::mods::{self, RoomMod};
 use crate::settings::{NAME_MAX, clean_name};
 use crate::text::clean_text;
 
@@ -122,6 +123,16 @@ pub struct ListingContent {
     pub ask: bool,
     /// The host's build, as [`Build::wire`] writes it.
     pub btm: String,
+    /// In load order; `None` when this lobby can't read them, so the room can't be joined.
+    #[serde(
+        default = "mods::field::empty",
+        deserialize_with = "mods::field::deserialize",
+        skip_serializing_if = "mods::field::is_empty"
+    )]
+    pub mods: Option<Vec<RoomMod>>,
+    /// Counts up with every change of `mods`.
+    #[serde(default)]
+    pub mods_rev: u64,
     pub seats: Vec<Seat>,
     pub state: ListingState,
 }
@@ -265,6 +276,19 @@ pub enum Body {
         /// The btm invite code as it is now; it changes when a guest is kicked.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         invite: Option<String>,
+        #[serde(
+            default = "mods::field::empty",
+            deserialize_with = "mods::field::deserialize",
+            skip_serializing_if = "mods::field::is_empty"
+        )]
+        mods: Option<Vec<RoomMod>>,
+        #[serde(default)]
+        mods_rev: u64,
+    },
+    /// The guest has every file of the room's mods as they were at `rev`.
+    #[serde(rename = "mods_ready")]
+    ModsReady {
+        rev: u64,
     },
     Seat {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -305,8 +329,19 @@ impl Body {
 }
 
 const TYPES: &[&str] = &[
-    "join", "waiting", "accept", "refuse", "room", "seat", "addr", "leave", "kick", "chat",
-    "launch", "closed",
+    "join",
+    "waiting",
+    "accept",
+    "refuse",
+    "room",
+    "seat",
+    "addr",
+    "leave",
+    "kick",
+    "chat",
+    "launch",
+    "closed",
+    "mods_ready",
 ];
 
 /// One message between lobbies.
@@ -475,7 +510,7 @@ pub fn is_game_id(game: &str) -> bool {
 /// The btm a room runs, as the `btm` field of a listing or `join` carries it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Build {
-    /// A release from btm's releases page: its tag, or `<date>-<commit>` for a nightly.
+    /// A release from btm's releases page: its tag.
     Release(String),
     /// A build the player made, by its version label.
     Local(String),
@@ -713,8 +748,33 @@ mod tests {
                     ..seat(2, SeatKind::Ai)
                 },
             ],
+            mods: Some(vec![RoomMod::new(crate::mods::Digest([7; 32]))]),
+            mods_rev: 3,
             state: ListingState::Open,
         }
+    }
+
+    #[test]
+    fn mods_that_cannot_be_read_leave_the_listing_readable() {
+        let digest = "07".repeat(32);
+        let c = content();
+        let mut v: serde_json::Value = serde_json::to_value(&c).unwrap();
+        assert_eq!(v["mods"], serde_json::json!([{ "digest": digest }]));
+        for bad in [
+            serde_json::json!("x"),
+            serde_json::Value::Null,
+            serde_json::json!([{ "digest": "07" }]),
+            serde_json::json!([{ "digest": digest }, { "digest": digest }]),
+            serde_json::json!([{ "digest": digest, "settings": { "a b": "1" } }]),
+        ] {
+            v["mods"] = bad;
+            let got: ListingContent = serde_json::from_value(v.clone()).unwrap();
+            assert_eq!(got.mods, None);
+        }
+        v.as_object_mut().unwrap().remove("mods");
+        v.as_object_mut().unwrap().remove("mods_rev");
+        let got: ListingContent = serde_json::from_value(v).unwrap();
+        assert_eq!((got.mods, got.mods_rev), (Some(Vec::new()), 0));
     }
 
     #[test]
@@ -872,6 +932,8 @@ mod tests {
                 commander_death: false,
                 seq: 7,
                 invite: Some("INVITE-CODE".into()),
+                mods: Some(Vec::new()),
+                mods_rev: 0,
             },
             Body::Room {
                 seats: vec![],
@@ -879,6 +941,8 @@ mod tests {
                 commander_death: true,
                 seq: 8,
                 invite: None,
+                mods: Some(Vec::new()),
+                mods_rev: 0,
             },
             Body::Seat {
                 side: Some(Side::Core),
@@ -1274,6 +1338,8 @@ mod tests {
             commander_death: false,
             seq: 1,
             invite: None,
+            mods: Some(Vec::new()),
+            mods_rev: 0,
         }) {
             Body::Room { seats, map, .. } => {
                 assert_eq!(seats[1].name.as_deref(), Some("xy"));
@@ -1293,6 +1359,8 @@ mod tests {
             commander_death: false,
             seq: 1,
             invite: None,
+            mods: Some(Vec::new()),
+            mods_rev: 0,
         };
         assert!(Message::from_json(&Message::new(G, body).to_json()).is_err());
         let mut c = content();

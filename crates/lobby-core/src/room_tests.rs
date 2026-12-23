@@ -1,6 +1,7 @@
 use nostr::prelude::Keys;
 
 use super::*;
+use crate::mods::Digest;
 
 const GAME: &str = "0123456789abcdef";
 const BTM: &str = "0.1.3 (a7e3c43)";
@@ -15,6 +16,7 @@ fn setup(seats: usize) -> RoomSetup {
         title: "test".into(),
         map: "Lava Run".into(),
         commander_death: true,
+        mods: Vec::new(),
         btm: BTM.into(),
         seats,
         invite: "INVITE".into(),
@@ -44,11 +46,18 @@ fn send_addr(room: &mut Room, pk: PublicKey) {
     room.handle(pk, &msg(Body::Addr { addr: ADDR.into() }), 0);
 }
 
-/// A new key's `join`, and its `addr` once seated; returns what the `join` brought.
+/// The guest has an address and says it has the mods.
+fn get_ready(room: &mut Room, pk: PublicKey) {
+    send_addr(room, pk);
+    let rev = room.mods_rev();
+    room.handle(pk, &msg(Body::ModsReady { rev }), 0);
+}
+
+/// A new key's `join`, and once seated its `addr` and `mods_ready`; returns what the `join` brought.
 fn join(room: &mut Room, name: &str) -> (PublicKey, Vec<Outgoing>) {
     let pk = key();
     let out = room.handle(pk, &join_body(name), 0);
-    send_addr(room, pk);
+    get_ready(room, pk);
     (pk, out)
 }
 
@@ -300,6 +309,8 @@ fn host_only_messages_from_guests_are_dropped() {
             commander_death: false,
             seq: 99,
             invite: None,
+            mods: Some(Vec::new()),
+            mods_rev: 0,
         },
     ] {
         assert!(r.handle(a, &msg(body), 0).is_empty());
@@ -676,7 +687,7 @@ fn start_compacts_seats_and_builds_the_plan() {
     r.handle(a, &msg(Body::Leave), 0);
     let (c, _) = join(&mut r, "carol");
     r.handle(a, &join_body("alice"), 0);
-    send_addr(&mut r, a);
+    get_ready(&mut r, a);
     assert_eq!(r.seats()[4].pubkey, Some(a));
     r.handle(c, &msg(Body::Leave), 0);
 
@@ -808,7 +819,7 @@ fn room_seq_counts_up() {
 }
 
 /// Runs messages between a host room and guest views like the network would; a guest sends
-/// its address once accepted, as the lobby does.
+/// its address and that it has the mods once accepted, as the lobby does.
 fn deliver(r: &mut Room, from: PublicKey, guests: &mut [&mut GuestView], out: Vec<Outgoing>) {
     let host = r.host();
     let mut queue: VecDeque<(PublicKey, Outgoing)> = out.into_iter().map(|o| (from, o)).collect();
@@ -823,6 +834,7 @@ fn deliver(r: &mut Room, from: PublicKey, guests: &mut [&mut GuestView], out: Ve
                 && let Some(addr) = g.set_addr(ADDR)
             {
                 queue.push_back((g.me, addr));
+                queue.extend(g.set_mods_ready().map(|m| (g.me, m)));
             }
         }
     }
@@ -946,6 +958,8 @@ fn guest_ignores_strangers_and_stale_rooms() {
             commander_death: false,
             seq,
             invite: None,
+            mods: Some(Vec::new()),
+            mods_rev: 0,
         })
     };
     assert_eq!(
@@ -1238,6 +1252,8 @@ fn an_accept_that_a_room_overtook_keeps_the_newer_invite() {
         commander_death: false,
         seq: 3,
         invite: Some("NEWER".into()),
+        mods: Some(Vec::new()),
+        mods_rev: 0,
     });
     assert_eq!(g.handle(host, &room), Some(GuestEvent::RoomChanged));
     let accept = msg(Body::Accept {
@@ -1534,7 +1550,8 @@ fn start_waits_for_every_guests_address() {
     assert_eq!(r.check_start().unwrap_err(), RoomError::NoAddress);
     assert_eq!(r.start().unwrap_err(), RoomError::NoAddress);
     assert_eq!(r.state(), RoomState::Open);
-    send_addr(&mut r, a);
+    get_ready(&mut r, a);
+    mods_ready(&mut r, b, 0);
     assert_eq!(r.guests_without_addr(), vec![b]);
     assert_eq!(r.check_start().unwrap_err(), RoomError::NoAddress);
     r.handle(
@@ -1591,4 +1608,81 @@ fn a_waiting_guest_is_accepted_or_refused_and_can_cancel() {
     assert_eq!(g.status(), GuestStatus::Left);
     r.handle(third, &leave.message, 0);
     assert!(!r.is_requesting(&third));
+}
+
+fn mods_ready(room: &mut Room, pk: PublicKey, rev: u64) {
+    assert!(room.handle(pk, &msg(Body::ModsReady { rev }), 0).is_empty());
+}
+
+fn a_mod(n: u8) -> RoomMod {
+    RoomMod::new(Digest([n; 32]))
+}
+
+#[test]
+fn the_start_waits_for_every_guests_mods() {
+    let (mut r, _) = room(3);
+    let a = key();
+    r.handle(a, &join_body("alice"), 0);
+    send_addr(&mut r, a);
+    assert!(r.check_start().is_ok(), "no mods, nothing to have");
+
+    let out = r.set_mods(vec![a_mod(1), a_mod(2)]).unwrap();
+    assert!(matches!(
+        &bodies_to(&out, &a)[..],
+        [Body::Room { mods: Some(m), mods_rev: 1, .. }] if m.len() == 2
+    ));
+    assert_eq!(r.listing().mods_rev, 1);
+    assert_eq!(r.guests_without_mods(), vec![a]);
+    for old in [0, 2] {
+        mods_ready(&mut r, a, old);
+        assert_eq!(r.check_start().unwrap_err(), RoomError::ModsNotReady);
+    }
+    mods_ready(&mut r, a, 1);
+    assert!(r.check_start().is_ok());
+    r.handle(a, &join_body("alice"), 0);
+    assert_eq!(
+        r.check_start().unwrap_err(),
+        RoomError::ModsNotReady,
+        "a guest that joins again starts over"
+    );
+    mods_ready(&mut r, a, 1);
+    // the same mods again change nothing
+    assert!(r.set_mods(vec![a_mod(1), a_mod(2)]).unwrap().is_empty());
+    let (plan, _) = r.start().unwrap();
+    assert_eq!(plan.mods, vec![a_mod(1), a_mod(2)]);
+    assert_eq!(r.set_mods(vec![]).unwrap_err(), RoomError::NotOpen);
+}
+
+#[test]
+fn mods_a_room_cannot_send_are_refused() {
+    let (mut r, _) = room(2);
+    assert_eq!(
+        r.set_mods(vec![a_mod(1), a_mod(1)]).unwrap_err(),
+        RoomError::BadMods
+    );
+    assert_eq!((r.mods().len(), r.mods_rev()), (0, 0));
+}
+
+#[test]
+fn a_guest_says_once_per_change_that_it_has_the_mods() {
+    let (mut r, host) = room(2);
+    let a = key();
+    let mut view = GuestView::new(GAME, host, a);
+    assert_eq!(view.set_mods_ready(), None);
+    for m in r.handle(a, &join_body("alice"), 0) {
+        view.handle(host, &m.message);
+    }
+    assert_eq!(view.set_mods_ready(), None, "no mods");
+    assert_eq!(view.mods_ready_again(), None);
+    for m in r.set_mods(vec![a_mod(3)]).unwrap() {
+        view.handle(host, &m.message);
+    }
+    assert_eq!(view.mods(), Some(&[a_mod(3)][..]));
+    assert!(!view.is_mods_ready());
+    assert_eq!(view.mods_ready_again(), None, "not said yet");
+    let ready = view.set_mods_ready().unwrap();
+    assert_eq!(view.set_mods_ready(), None);
+    assert_eq!(view.mods_ready_again(), Some(ready.clone()));
+    r.handle(a, &ready.message, 0);
+    assert!(r.guests_without_mods().is_empty());
 }

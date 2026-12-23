@@ -1,12 +1,14 @@
 //! The launch handles end to end, against a fake btm: this test binary, started with btm's arguments, records its argv and the
 //! first line of its stdin in the `--net-out` directory and exits with the code in `<net-out>/fake-exit`.
 use lobby_net::{
-    EXTRA_ARGS_ENV, Error, GuestLaunch, HostLaunch, LOCKSTEP_FILE, Outcome, Seat, Secret, Side,
-    btm_version,
+    EXTRA_ARGS_ENV, Error, GuestLaunch, HostLaunch, LOCKSTEP_FILE, ModArg, ModSet, Outcome, Seat,
+    Secret, Side, btm_check_mods, btm_config_schema, btm_mods, btm_version,
 };
 use std::io::{BufRead, Read};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 fn main() {
@@ -14,6 +16,27 @@ fn main() {
     if args == ["--version"] {
         println!("btm-playtest 0.1.3 (a7e3c43+dirty)");
         return;
+    }
+    if args == ["--config-schema"] {
+        // more than a pipe holds
+        println!("{}", "x".repeat(100_000));
+        return;
+    }
+    if args == ["--mod-interfaces"] {
+        println!("{{}}");
+        return;
+    }
+    if args.first().is_some_and(|a| a == "--check-mods") {
+        assert_eq!((&args[1][..], &args[3][..]), ("--mod-set", "--mod-store"));
+        assert_eq!(args[5], "--json");
+        if args[4] == "slow" {
+            std::thread::sleep(Duration::from_secs(50));
+        }
+        if args[4] == "silent" {
+            std::process::exit(1);
+        }
+        println!("{{\"ok\": false}}");
+        std::process::exit(1);
     }
     if let Some(at) = args.iter().position(|a| a == "--net-out") {
         fake_btm(&args, Path::new(&args[at + 1]));
@@ -118,6 +141,7 @@ fn host(net_out: PathBuf) -> HostLaunch {
             },
         ],
         commander_death: false,
+        mods: Default::default(),
         name: "host".into(),
         net_out,
     }
@@ -129,6 +153,7 @@ fn guest(net_out: PathBuf) -> GuestLaunch {
         game_dir: "/games/ta".into(),
         port: 41000,
         slot: 1,
+        mods: Default::default(),
         name: "guest".into(),
         net_out,
         invite: " BTM-AAAA-BBBB \n".into(),
@@ -254,6 +279,31 @@ fn the_version_is_read_from_btm() {
         ("0.1.3", "a7e3c43", true)
     );
     assert_eq!(v.label(), "0.1.3 (a7e3c43+dirty)");
+    assert_eq!(btm_config_schema(&me()).unwrap().len(), 100_001);
+    assert_eq!(btm_mods(&me()).unwrap(), Some("{}\n".into()));
+    assert!(btm_mods(Path::new("/nonexistent/btm-playtest")).is_err());
+    let check = |store: &str| {
+        let mods = vec![ModArg {
+            digest: "a".repeat(64),
+            settings: Vec::new(),
+        }];
+        let store = store.into();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            c.store(true, Ordering::Relaxed);
+        });
+        btm_check_mods(&me(), &ModSet { store, mods }, &cancel)
+    };
+    let began = std::time::Instant::now();
+    assert!(check("slow").is_err());
+    assert!(
+        began.elapsed() < Duration::from_secs(20),
+        "killed when cancelled"
+    );
+    assert_eq!(check("store").unwrap(), "{\"ok\": false}\n");
+    assert!(check("silent").is_err());
     assert!(matches!(
         btm_version(Path::new("/nonexistent/btm-playtest")),
         Err(Error::Io(_))

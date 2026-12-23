@@ -4,6 +4,8 @@ The lobby program for [btm](https://github.com/ozgb/btm): internet play, friends
 
 Design: [#1](https://github.com/ozgb/btm-lobby/issues/1) and [docs/DESIGN.md](docs/DESIGN.md).
 
+Making a mod? [docs/MOD_AUTHORS.md](docs/MOD_AUTHORS.md) says how to get it ready and publish it.
+
 ## Layout
 
 | Crate | What |
@@ -16,7 +18,7 @@ Design: [#1](https://github.com/ozgb/btm-lobby/issues/1) and [docs/DESIGN.md](do
 
 A local relay: `dev/relay.sh start` runs strfry in Docker on `ws://127.0.0.1:7777`; `dev/relay.sh stop` stops it.
 
-Run the app: `cargo run -p btm-lobby`. Two lobbies on one machine: give each its own `BTM_LOBBY_CONFIG_DIR` (and `BTM_LOBBY_DATA_DIR`, where downloaded btm releases are kept, if they shouldn't share them), and set `BTM_LOBBY_RELAYS=ws://127.0.0.1:7777` and `BTM_LOBBY_NET=loopback`.
+Run the app: `cargo run -p btm-lobby`. Two lobbies on one machine: give each its own `BTM_LOBBY_CONFIG_DIR` (and `BTM_LOBBY_DATA_DIR`, where downloaded btm releases are kept, and `BTM_MOD_STORE`, btm's mod store, if they shouldn't share them), and set `BTM_LOBBY_RELAYS=ws://127.0.0.1:7777` and `BTM_LOBBY_NET=loopback`.
 
 The end-to-end test plays a real match between two lobbies (skipped unless `BTM_LOBBY_E2E_BTM` is set):
 
@@ -27,7 +29,7 @@ BTM_LOBBY_EXTRA_ARGS="--headless --realtime --frames 900" \
 cargo test -p btm-lobby --test e2e -- --nocapture
 ```
 
-Both lobbies in it host and join with that `btm-playtest` as a local build. Downloading a real release from GitHub is an ignored test: `cargo test -p btm-lobby --lib -- --ignored`.
+Both lobbies in it host and join with that `btm-playtest` as a local build. To play the match with a mod, set `BTM_LOBBY_E2E_MOD` to the path of its manifest, with its Lua files beside it (for example btm's `mods/examples/cob-values/manifest.json`); a btm you build yourself needs `--features mods`. Downloading a real release from GitHub is an ignored test: `cargo test -p btm-lobby --lib -- --ignored`.
 
 CI (`.github/workflows/ci.yml`) runs rustfmt, clippy and the tests on Linux, macOS and Windows; the relay tests run on Linux only, against `dev/relay.sh`.
 

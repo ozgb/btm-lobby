@@ -7,6 +7,7 @@ use std::net::SocketAddrV4;
 
 use nostr::prelude::PublicKey;
 
+use crate::mods::{RoomMod, check_room_mods};
 use crate::protocol::{
     Body, CHAT_MAX, ListingContent, ListingState, MAP_MAX, MAX_COLOR, MAX_SEATS, MAX_TEAM,
     MIN_SEATS, Message, RefuseReason, Seat, SeatKind, Side, TITLE_MAX,
@@ -86,6 +87,10 @@ pub enum RoomError {
     SameColor,
     #[error("waiting for a guest's network address")]
     NoAddress,
+    #[error("waiting for a guest to get the mods")]
+    ModsNotReady,
+    #[error("a room can't carry those mods and settings: too many, one twice, or too large")]
+    BadMods,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +109,8 @@ pub struct Guest {
     pub btm: String,
     /// Outside UDP address, `ip:port`, from the guest's first usable `addr` after its `accept`.
     pub addr: Option<String>,
+    /// The `mods_rev` of the guest's last `mods_ready`.
+    pub mods_ready: Option<u64>,
 }
 
 /// Who the room seats on `join` without asking the host.
@@ -141,6 +148,8 @@ pub struct RoomSetup {
     pub title: String,
     pub map: String,
     pub commander_death: bool,
+    /// In load order.
+    pub mods: Vec<RoomMod>,
     /// The host's btm version label.
     pub btm: String,
     /// Number of seats, the host's included.
@@ -178,6 +187,7 @@ pub struct LaunchPlan {
     pub game: String,
     pub map: String,
     pub commander_death: bool,
+    pub mods: Vec<RoomMod>,
     pub players: Vec<PlanSlot>,
 }
 
@@ -208,6 +218,8 @@ pub struct Room {
     title: String,
     map: String,
     commander_death: bool,
+    mods: Vec<RoomMod>,
+    mods_rev: u64,
     btm: String,
     invite: String,
     seats: Vec<Seat>,
@@ -246,6 +258,7 @@ impl Room {
         if !(MIN_SEATS..=MAX_SEATS).contains(&setup.seats) {
             return Err(RoomError::SeatCount);
         }
+        check_room_mods(&setup.mods).map_err(|_| RoomError::BadMods)?;
         let mut seats: Vec<Seat> = (0..setup.seats).map(open_seat).collect();
         seats[0].kind = SeatKind::Human;
         seats[0].name = Some(name_or_default(host_name));
@@ -256,6 +269,8 @@ impl Room {
             title: clean_text(&setup.title, TITLE_MAX),
             map: clean_text(&setup.map, MAP_MAX),
             commander_death: setup.commander_death,
+            mods: setup.mods,
+            mods_rev: 0,
             btm: setup.btm,
             invite: setup.invite,
             seats,
@@ -289,6 +304,15 @@ impl Room {
 
     pub fn commander_death(&self) -> bool {
         self.commander_death
+    }
+
+    /// The mods, in load order.
+    pub fn mods(&self) -> &[RoomMod] {
+        &self.mods
+    }
+
+    pub fn mods_rev(&self) -> u64 {
+        self.mods_rev
     }
 
     pub fn btm(&self) -> &str {
@@ -347,6 +371,19 @@ impl Room {
             .collect()
     }
 
+    /// Seated guests that haven't said they have the mods as they are now, in slot order.
+    /// None when the room has no mods.
+    pub fn guests_without_mods(&self) -> Vec<PublicKey> {
+        if self.mods.is_empty() {
+            return Vec::new();
+        }
+        self.guests()
+            .into_iter()
+            .filter(|g| g.mods_ready != Some(self.mods_rev))
+            .map(|g| g.pubkey)
+            .collect()
+    }
+
     /// Seated guests whose btm version label differs from the host's, to warn about.
     pub fn btm_mismatches(&self) -> Vec<PublicKey> {
         self.guests()
@@ -368,6 +405,8 @@ impl Room {
             commander_death: self.commander_death,
             ask: self.admit != Admit::Everyone,
             btm: self.btm.clone(),
+            mods: Some(self.mods.clone()),
+            mods_rev: self.mods_rev,
             seats: self.seats.clone(),
             state: match self.state {
                 RoomState::Open => ListingState::Open,
@@ -404,6 +443,19 @@ impl Room {
     pub fn set_commander_death(&mut self, on: bool) -> Result<Vec<Outgoing>, RoomError> {
         self.require_open()?;
         self.commander_death = on;
+        Ok(self.room_to_all())
+    }
+
+    /// Replaces the mods, their order and their settings. Every guest must then say again that
+    /// it has them.
+    pub fn set_mods(&mut self, mods: Vec<RoomMod>) -> Result<Vec<Outgoing>, RoomError> {
+        self.require_open()?;
+        check_room_mods(&mods).map_err(|_| RoomError::BadMods)?;
+        if mods == self.mods {
+            return Ok(Vec::new());
+        }
+        self.mods = mods;
+        self.mods_rev += 1;
         Ok(self.room_to_all())
     }
 
@@ -520,6 +572,9 @@ impl Room {
         if !self.guests_without_addr().is_empty() {
             return Err(RoomError::NoAddress);
         }
+        if !self.guests_without_mods().is_empty() {
+            return Err(RoomError::ModsNotReady);
+        }
         Ok(())
     }
 
@@ -598,6 +653,7 @@ impl Room {
             game: self.game.clone(),
             map: self.map.clone(),
             commander_death: self.commander_death,
+            mods: self.mods.clone(),
             players,
         };
         let mut out = self.room_to_all();
@@ -683,6 +739,15 @@ impl Room {
                     && let Some(g) = self.guests.get_mut(&from)
                 {
                     g.addr = Some(addr.clone());
+                }
+                Vec::new()
+            }
+            // no answer goes out, so it needs no limit; a dropped one would hold up the start
+            Body::ModsReady { rev } => {
+                if *rev == self.mods_rev
+                    && let Some(g) = self.guests.get_mut(&from)
+                {
+                    g.mods_ready = Some(*rev);
                 }
                 Vec::new()
             }
@@ -772,7 +837,8 @@ impl Room {
             self.seats[i].pubkey = Some(from);
         }
         self.seats[i].name = Some(name.clone());
-        let addr = self.guests.get(&from).and_then(|g| g.addr.clone());
+        let known = self.guests.get(&from);
+        let addr = known.and_then(|g| g.addr.clone());
         self.guests.insert(
             from,
             Guest {
@@ -780,6 +846,8 @@ impl Room {
                 name,
                 btm,
                 addr,
+                // the guest's lobby may have started anew and not know its mods yet
+                mods_ready: None,
             },
         );
         self.requests.retain(|r| r.pubkey != from);
@@ -942,6 +1010,8 @@ impl Room {
             commander_death: self.commander_death,
             seq: self.seq,
             invite: Some(self.invite.clone()),
+            mods: Some(self.mods.clone()),
+            mods_rev: self.mods_rev,
         };
         vec![self.to(to, body)]
     }
@@ -1033,6 +1103,11 @@ pub struct GuestView {
     seats: Vec<Seat>,
     map: String,
     commander_death: bool,
+    /// `None` when this lobby can't read them.
+    mods: Option<Vec<RoomMod>>,
+    mods_rev: u64,
+    /// The `mods_rev` this guest last said it has the mods of.
+    mods_ready: Option<u64>,
     seq: u64,
     chat: VecDeque<ChatLine>,
 }
@@ -1049,6 +1124,9 @@ impl GuestView {
             seats: Vec::new(),
             map: String::new(),
             commander_death: false,
+            mods: Some(Vec::new()),
+            mods_rev: 0,
+            mods_ready: None,
             seq: 0,
             chat: VecDeque::new(),
         }
@@ -1060,6 +1138,8 @@ impl GuestView {
         view.seats = listing.content.seats.clone();
         view.map = listing.content.map.clone();
         view.commander_death = listing.content.commander_death;
+        view.mods = listing.content.mods.clone();
+        view.mods_rev = listing.content.mods_rev;
         view
     }
 
@@ -1085,6 +1165,36 @@ impl GuestView {
 
     pub fn commander_death(&self) -> bool {
         self.commander_death
+    }
+
+    /// The room's mods in load order, or `None` when this lobby can't read them.
+    pub fn mods(&self) -> Option<&[RoomMod]> {
+        self.mods.as_deref()
+    }
+
+    pub fn mods_rev(&self) -> u64 {
+        self.mods_rev
+    }
+
+    /// Whether the host has been told that this guest has the mods as they are now. A room
+    /// without mods needs no telling.
+    pub fn is_mods_ready(&self) -> bool {
+        self.mods.as_ref().is_some_and(Vec::is_empty) || self.mods_ready == Some(self.mods_rev)
+    }
+
+    /// What `set_mods_ready` last sent, again, while it still holds: a relay may have lost it.
+    pub fn mods_ready_again(&self) -> Option<Outgoing> {
+        let told = self.status == GuestStatus::Seated && self.mods_ready == Some(self.mods_rev);
+        told.then(|| self.to_host(Body::ModsReady { rev: self.mods_rev }))
+    }
+
+    /// Tells the host, once for each `mods_rev`, that this guest has every file of the mods.
+    pub fn set_mods_ready(&mut self) -> Option<Outgoing> {
+        if self.status != GuestStatus::Seated || self.is_mods_ready() {
+            return None;
+        }
+        self.mods_ready = Some(self.mods_rev);
+        Some(self.to_host(Body::ModsReady { rev: self.mods_rev }))
     }
 
     pub fn invite(&self) -> Option<&str> {
@@ -1195,6 +1305,8 @@ impl GuestView {
                 commander_death,
                 seq,
                 invite,
+                mods,
+                mods_rev,
             } => {
                 if *seq != 0 && *seq <= self.seq {
                     return None;
@@ -1203,6 +1315,8 @@ impl GuestView {
                 self.seats = seats.clone();
                 self.map = map.clone();
                 self.commander_death = *commander_death;
+                self.mods.clone_from(mods);
+                self.mods_rev = *mods_rev;
                 if let Some(invite) = invite {
                     self.invite = Some(invite.clone());
                 }

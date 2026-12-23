@@ -18,7 +18,7 @@ pub const SETTINGS_FILE: &str = "settings.toml";
 pub const RUNS_DIR: &str = "runs";
 /// Under the data directory: one folder per downloaded btm release.
 pub const VERSIONS_DIR: &str = "versions";
-/// btm's own settings, under `<platform config dir>/btm`; read for first-run defaults, never written.
+/// btm's own settings, under `<platform config dir>/btm`.
 pub const BTM_CONFIG_FILE: &str = "btm-config.toml";
 /// The longest name btm shows, in characters.
 pub const NAME_MAX: usize = 12;
@@ -72,8 +72,10 @@ pub struct Settings {
     pub local_btm: Option<PathBuf>,
     /// The release last hosted with, to choose in the host form.
     pub release: Option<String>,
-    /// Offer prereleases (the nightly, release candidates, manual runs) in the host form.
+    /// Offer prereleases (release candidates) in the host form.
     pub show_prereleases: bool,
+    /// Blossom servers to look for mods' files on, after their authors' own (DESIGN 7.4).
+    pub blossom_servers: Vec<String>,
 }
 
 impl Default for Settings {
@@ -85,6 +87,7 @@ impl Default for Settings {
             local_btm: None,
             release: None,
             show_prereleases: false,
+            blossom_servers: Vec::new(),
         }
     }
 }
@@ -151,7 +154,6 @@ impl Settings {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct BtmConfig {
-    pub name: Option<String>,
     pub game_dir: Option<PathBuf>,
 }
 
@@ -208,6 +210,7 @@ mod tests {
         s.local_btm = Some("/opt/btm/btm-playtest".into());
         s.release = Some("v0.1.4".into());
         s.show_prereleases = true;
+        s.blossom_servers = vec!["https://cdn.example.com".into()];
         s.game_dir = Some("/games/ta".into());
         s.relays = vec!["ws://127.0.0.1:7777".into()];
         s.save(&sub).unwrap();
@@ -244,15 +247,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(BTM_CONFIG_FILE);
         assert_eq!(BtmConfig::load(&path), BtmConfig::default());
-        std::fs::write(
-            &path,
-            "name = \"Ann\"\ngame_dir = \"/ta\"\nsize = \"native\"\n",
-        )
-        .unwrap();
+        std::fs::write(&path, "game_dir = \"/ta\"\nsize = \"native\"\n").unwrap();
         let c = BtmConfig::load(&path);
-        assert_eq!(c.name.as_deref(), Some("Ann"));
         assert_eq!(c.game_dir.as_deref(), Some(Path::new("/ta")));
-        std::fs::write(&path, "name = [").unwrap();
+        std::fs::write(&path, "game_dir = [").unwrap();
         assert_eq!(BtmConfig::load(&path), BtmConfig::default());
     }
 

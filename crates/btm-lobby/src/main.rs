@@ -5,6 +5,7 @@ mod ui;
 use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 
+use btm_lobby::services::BtmFiles;
 use btm_lobby::{Effect, Lobby, Msg, Services, Sub};
 use iced::{Size, Subscription, Task, window};
 use lobby_core::{Identity, Settings, settings};
@@ -23,6 +24,7 @@ fn boot() -> Result<(App, Vec<Effect>), String> {
         identity.clone(),
         dir.clone(),
         &data,
+        BtmFiles::locate(),
         lobby_net::Mode::from_env(),
     );
     let (lobby, effects) = Lobby::new(

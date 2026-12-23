@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-btm-net = { git = "https://github.com/ozgb/btm", rev = "39c157258569fe5b974dd5556291ba57b320582a" }
+btm-net = { git = "https://github.com/ozgb/btm", tag = "v0.2.0" }
 getrandom = "0.4"
 log = "0.4"
 

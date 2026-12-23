@@ -3,13 +3,19 @@
 //! Skipped unless BTM_LOBBY_E2E_BTM names btm-playtest, which both lobbies use as a local build. Also set BTM_LOBBY_E2E_GAME (the game directory),
 //! BTM_LOBBY_RELAYS=ws://127.0.0.1:7777, BTM_LOBBY_NET=loopback, and BTM_LOBBY_EXTRA_ARGS so that the match
 //! ends by itself (for example "--headless --realtime --frames 900").
+//! With BTM_LOBBY_E2E_MOD, the path of a mod's manifest whose Lua files lie beside it, the host publishes
+//! that mod from a local web server and the match is played with it; btm must be built with mods.
 
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use btm_lobby::driver::Driver;
+use btm_lobby::lobby::mods::{ModMsg, PromptStage};
 use btm_lobby::lobby::{BtmChoice, Connection, GuestPhase, HostPhase, Lobby, Msg, Page, Session};
-use btm_lobby::services::{Services, now};
+use btm_lobby::services::{BtmFiles, Services, now};
+use btm_lobby::store::{Store, sha256};
 use lobby_core::protocol::SeatKind;
 use lobby_core::{Identity, Settings};
 use lobby_net::{Mode, Outcome};
@@ -23,6 +29,10 @@ fn player(dir: &Path) -> Driver {
         identity.clone(),
         dir.to_path_buf(),
         &dir.join("data"),
+        BtmFiles {
+            config: Some(dir.join("btm/btm-config.toml")),
+            store: Some(Store::at(dir.join("btm/mods"))),
+        },
         Mode::from_env(),
     );
     let (lobby, fx) = Lobby::new(
@@ -33,6 +43,73 @@ fn player(dir: &Path) -> Driver {
     );
     assert_eq!(lobby.page(), Page::Setup);
     Driver::new(lobby, services, fx)
+}
+
+/// Serves the files of `dir` on 127.0.0.1; returns the server's address.
+fn serve(dir: PathBuf) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for mut conn in listener.incoming().flatten() {
+            let mut lines = BufReader::new(conn.try_clone().unwrap()).lines();
+            let first = lines.next().unwrap().unwrap();
+            while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
+            let name = first.split(' ').nth(1).unwrap().rsplit('/').next().unwrap();
+            let (status, body) = match std::fs::read(dir.join(name)) {
+                Ok(b) => ("200 OK", b),
+                Err(_) => ("404 Not Found", Vec::new()),
+            };
+            let _ = write!(
+                conn,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = conn.write_all(&body);
+        }
+    });
+    addr
+}
+
+/// The host publishes the mod and puts it in the room, and the guest downloads it from there.
+async fn play_with_mod(clock: &Clock, host: &mut Driver, guest: &mut Driver, manifest: &Path) {
+    let addr = serve(manifest.parent().unwrap().to_path_buf());
+    let name = manifest.file_name().unwrap().to_str().unwrap();
+    let digest = sha256(&std::fs::read(manifest).unwrap());
+    host.send(Msg::Mods(ModMsg::OpenPublish));
+    host.send(Msg::Mods(ModMsg::PublishId("e2e".into())));
+    host.send(Msg::Mods(ModMsg::PublishUrl(format!(
+        "http://{addr}/1/{name}"
+    ))));
+    host.send(Msg::Mods(ModMsg::Publish));
+    until(clock, host, guest, 30, "the mod is published", |h, _| {
+        h.publish_form().is_none() && h.installed_mod(&digest).is_some()
+    })
+    .await;
+    host.send(Msg::Mods(ModMsg::Add(digest)));
+    until(
+        clock,
+        host,
+        guest,
+        30,
+        "the guest misses the mod",
+        |_, g| g.can_download_mods(),
+    )
+    .await;
+    assert!(host.lobby().check_start().is_err());
+    guest.send(Msg::Mods(ModMsg::Download));
+    until(clock, host, guest, 30, "the guest is asked", |_, g| {
+        g.mod_prompt()
+            .is_some_and(|p| p.stage == PromptStage::Asking)
+    })
+    .await;
+    for m in &guest.lobby().mod_prompt().unwrap().mods {
+        eprintln!("prompt: {:?}", m.sources());
+    }
+    guest.send(Msg::Mods(ModMsg::Confirm));
+    until(clock, host, guest, 30, "the guest has the mod", |_, g| {
+        g.installed_mod(&digest).is_some() && g.mod_prompt().is_none()
+    })
+    .await;
 }
 
 struct Clock(Instant);
@@ -252,6 +329,9 @@ fn two_lobbies_host_join_chat_and_play_a_match() {
             },
         )
         .await;
+        if let Ok(m) = std::env::var("BTM_LOBBY_E2E_MOD") {
+            play_with_mod(&clock, &mut host, &mut guest, Path::new(&m)).await;
+        }
         until(
             &clock,
             &mut host,

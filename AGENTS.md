@@ -14,3 +14,8 @@ Pick the review level to fit the diff:
 - `xhigh`: large or risky changes where a missed bug would be costly.
 
 Don't choose `max` or `ultra` yourself; use them only when the user asks.
+
+## Screenshots
+
+A PR that changes the UI includes at least one screenshot in its description. It doesn't need to cover
+every change, only give an idea of them.

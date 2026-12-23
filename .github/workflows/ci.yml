@@ -50,7 +50,7 @@ jobs:
       - name: Start the dev relay
         if: runner.os == 'Linux'
         run: |
-          image=ghcr.io/hoytech/strfry:latest
+          image=ghcr.io/hoytech/strfry@sha256:4773acf70ba58196ba9f5b3dcf73de59aaa500e1ce6460c97ed7d788683a72e4
           docker run --rm --entrypoint cat "$image" /app/strfry.conf | sed -f dev/strfry.conf.sed > "$RUNNER_TEMP/strfry.conf"
           chmod 644 "$RUNNER_TEMP/strfry.conf"
           docker run -d --name btm-lobby-strfry -p 127.0.0.1:7777:7777 -v "$RUNNER_TEMP/strfry.conf:/app/strfry.conf:ro" "$image"
