@@ -3326,8 +3326,8 @@ fn a_copy_that_is_not_installed_can_be_and_never_asks_github() {
     assert!(!l.can_restart());
     assert_eq!(kinds(&l.update(install())), ["install"]);
     l.update(Msg::Install(InstallMsg::Installed(Ok(Report {
-        kept: Vec::new(),
         path_line: Some("export".into()),
+        ..Report::default()
     }))));
     let fx = l.update(Msg::Install(InstallMsg::CopyPathLine));
     assert!(matches!(&fx[..], [Effect::Copy(t)] if t == "export"));
@@ -3424,4 +3424,11 @@ fn the_lobby_does_not_restart_out_of_a_room() {
     assert!(l.update(Msg::Install(InstallMsg::Restart)).is_empty());
     l.update(Msg::Leave);
     assert!(l.can_restart());
+
+    let link = "https://github.com/ann/m/blob/main/mod.json";
+    l.update(Msg::Mods(ModMsg::OpenPublish));
+    l.update(Msg::Mods(ModMsg::PublishLink(link.into())));
+    assert!(l.can_restart());
+    l.update(Msg::Mods(ModMsg::ReadLink));
+    assert!(!l.can_restart(), "nor while a mod is being published");
 }

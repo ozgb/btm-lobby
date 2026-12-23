@@ -1275,11 +1275,7 @@ fn install_offer(lobby: &Lobby) -> Option<Element<'_, Msg>> {
     let small = |s: String| text(s).size(13).style(text::secondary);
     if let InstallState::Done(report) = lobby.install_state() {
         let on = lobby.can_restart().then_some(InstallMsg::Restart);
-        let in_menu = !report
-            .kept
-            .iter()
-            .any(|p| p.extension() == Some("desktop".as_ref()));
-        let what = if in_menu {
+        let what = if report.in_menu {
             "btm-lobby is installed: it is in your applications menu."
         } else {
             "btm-lobby is installed."
@@ -1294,6 +1290,13 @@ fn install_offer(lobby: &Lobby) -> Option<Element<'_, Msg>> {
                 ))
                 .size(13)
                 .style(text::warning),
+            );
+        }
+        for e in &report.failed {
+            col = col.push(
+                text(format!("Could not be written: {e}"))
+                    .size(13)
+                    .style(text::warning),
             );
         }
         if let Some(line) = &report.path_line {

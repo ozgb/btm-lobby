@@ -481,6 +481,12 @@ impl Lobby {
         p.is_some_and(|p| p.stage == PromptStage::Fetching)
     }
 
+    /// Whether a mod is being read, checked or published.
+    pub(super) fn is_publishing_mod(&self) -> bool {
+        let f = self.mods.publish.as_ref();
+        f.is_some_and(|f| f.stage != PublishStage::Editing)
+    }
+
     /// The download prompt, on the pages it opens over.
     pub fn mod_prompt(&self) -> Option<&ModPrompt> {
         let over = matches!(self.page, Page::Mods | Page::Room);

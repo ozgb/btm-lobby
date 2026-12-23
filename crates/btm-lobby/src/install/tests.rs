@@ -1,21 +1,5 @@
 use super::*;
-use crate::builds::{Asset, parse_list};
-
-fn release(id: &str) -> Release {
-    Release {
-        id: id.into(),
-        prerelease: false,
-        published: "2026-12-23T20:00:00Z".into(),
-        asset: Some(Asset {
-            name: format!("btm-lobby-{id}-linux-x86_64.tar.gz"),
-            // refused before any network: only https is asked
-            url: "http://127.0.0.1:9/btm-lobby.tar.gz".into(),
-            size: 10,
-            sha256: [0; 32],
-        }),
-        mods: None,
-    }
-}
+use crate::builds::parse_list;
 
 fn ids(list: &[Release]) -> Vec<&str> {
     list.iter().map(|r| r.id.as_str()).collect()
@@ -82,6 +66,23 @@ fn the_path_line_is_only_for_a_folder_not_on_path() {
 #[cfg(unix)]
 mod on_disk {
     use super::*;
+    use crate::builds::Asset;
+
+    fn release(id: &str) -> Release {
+        Release {
+            id: id.into(),
+            prerelease: false,
+            published: "2026-12-23T20:00:00Z".into(),
+            asset: Some(Asset {
+                name: format!("btm-lobby-{id}-linux-x86_64.tar.gz"),
+                // refused before any network: only https is asked
+                url: "http://127.0.0.1:9/btm-lobby.tar.gz".into(),
+                size: 10,
+                sha256: [0; 32],
+            }),
+            mods: None,
+        }
+    }
 
     struct Home {
         dir: tempfile::TempDir,
@@ -126,7 +127,7 @@ mod on_disk {
         let copy = h.program("0.2.1");
         assert_eq!(look(&h.layout, &copy, "0.2.1").place, Place::NotInstalled);
         let report = h.install("0.2.1").unwrap();
-        assert_eq!(report.kept, Vec::<PathBuf>::new());
+        assert!(report.in_menu && report.kept.is_empty() && report.failed.is_empty());
         assert!(report.path_line.unwrap().contains("/bin:$PATH"));
         assert_eq!(version_of(&h.layout.command).unwrap(), "0.2.1");
         assert_eq!(fs::read_to_string(&h.layout.icon).unwrap(), ICON);
@@ -164,6 +165,17 @@ mod on_disk {
             assert_eq!(fs::read_to_string(p).unwrap(), "mine");
         }
         assert_eq!(h.installed(), "0.2.1");
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_written_stops_only_its_own_file() {
+        let h = Home::new();
+        fs::create_dir_all(h.dir.path().join("share")).unwrap();
+        fs::write(h.dir.path().join("share/icons"), "not a folder").unwrap();
+        let report = h.install("0.2.1").unwrap();
+        assert_eq!(report.failed.len(), 1, "{report:?}");
+        assert!(report.in_menu && report.kept.is_empty());
+        assert_eq!(version_of(&h.layout.command).unwrap(), "0.2.1");
     }
 
     #[test]

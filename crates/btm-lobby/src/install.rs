@@ -57,8 +57,12 @@ pub enum Place {
 /// What an install left for the player to know.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Report {
+    /// The lobby is in the applications menu.
+    pub in_menu: bool,
     /// Files that were there already and aren't the lobby's, so they were left alone.
     pub kept: Vec<PathBuf>,
+    /// What could not be written beside the program, and why.
+    pub failed: Vec<String>,
     /// The line that puts the command on `PATH`, when it isn't.
     pub path_line: Option<String>,
 }
@@ -165,22 +169,31 @@ pub fn install(
     }
     placed?;
 
-    let mut kept = Vec::new();
-    for (path, text) in [
-        (&layout.icon, ICON.to_string()),
-        (&layout.entry, menu_entry(&layout.program)?),
-    ] {
-        if !write_own(path, &text)? {
-            kept.push(path.clone());
+    // the program is installed by now, so the rest goes as far as it can
+    let mut report = Report::default();
+    let icon = write_own(&layout.icon, ICON);
+    report.add(&layout.icon, icon);
+    let entry = menu_entry(&layout.program).and_then(|text| write_own(&layout.entry, &text));
+    report.in_menu = report.add(&layout.entry, entry);
+    let linked = link(&layout.command, &layout.program);
+    if report.add(&layout.command, linked)
+        && let Some(bin) = layout.command.parent()
+    {
+        report.path_line = path_line_for(bin, path);
+    }
+    Ok(report)
+}
+
+impl Report {
+    /// Notes how `file` went: written, left to its owner, or failed. Returns whether it was written.
+    fn add(&mut self, file: &Path, result: Result<bool, String>) -> bool {
+        match result {
+            Ok(true) => return true,
+            Ok(false) => self.kept.push(file.to_path_buf()),
+            Err(e) => self.failed.push(e),
         }
+        false
     }
-    let mut path_line = None;
-    if link(&layout.command, &layout.program)? {
-        path_line = path_line_for(folder(&layout.command)?, path);
-    } else {
-        kept.push(layout.command.clone());
-    }
-    Ok(Report { kept, path_line })
 }
 
 /// The folder of `file`, made if it isn't there.

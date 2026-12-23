@@ -32,6 +32,8 @@ use crate::store::Store;
 /// How long the host punches towards its guests before starting btm.
 pub const PUNCH_TIME: Duration = Duration::from_millis(1000);
 const WAIT_POLL: Duration = Duration::from_millis(100);
+/// How long a restart waits for the relays to take what was still to be sent.
+const LAST_WRITES: Duration = Duration::from_secs(5);
 
 /// The result of an effect, when it has one.
 pub type Pending = Pin<Box<dyn Future<Output = Option<Msg>> + Send>>;
@@ -335,7 +337,15 @@ impl Services {
                 self.inner.updates.lock().unwrap().insert(token, *release);
                 nothing()
             }
-            InstallEffect::Restart(_) => nothing(),
+            InstallEffect::Restart(program) => {
+                let s = self.clone();
+                Box::pin(async move {
+                    // a room just left still has to be closed for the others
+                    let _ = tokio::time::timeout(LAST_WRITES, s.write(Vec::new())).await;
+                    let e = become_program(&program);
+                    Some(Msg::Failed(format!("Could not restart the lobby: {e}")))
+                })
+            }
         }
     }
 
@@ -548,8 +558,7 @@ impl Services {
     }
 
     /// Starts an effect. The synchronous part (queueing relay writes in order) happens now; the
-    /// returned future does the rest. `Effect::Copy` and `InstallEffect::Restart` are the UI's and
-    /// do nothing here.
+    /// returned future does the rest. `Effect::Copy` is the UI's and does nothing here.
     pub fn run(&self, effect: Effect) -> Pending {
         let s = self.clone();
         match effect {
@@ -903,6 +912,19 @@ impl Services {
             }
         }
     }
+}
+
+/// Replaces this process with `program`; returns only if that fails. Leaving by the window instead
+/// would wait for every blocking thread, a stalled download's too.
+#[cfg(unix)]
+fn become_program(program: &Path) -> std::io::Error {
+    use std::os::unix::process::CommandExt;
+    std::process::Command::new(program).exec()
+}
+
+#[cfg(not(unix))]
+fn become_program(_: &Path) -> std::io::Error {
+    std::io::ErrorKind::Unsupported.into()
 }
 
 /// Which mods a btm plays, as it says itself; `None` from one built without them.

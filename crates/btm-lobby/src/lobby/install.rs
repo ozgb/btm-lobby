@@ -17,7 +17,7 @@ pub enum InstallEffect {
     Check,
     /// Replaces the installed lobby; `Sub::Update(token)` carries its progress and end.
     Update { token: u64, release: Box<Release> },
-    /// Closes this lobby and starts the installed one.
+    /// Sends the relay writes still waiting, then becomes the installed lobby.
     Restart(PathBuf),
 }
 
@@ -123,6 +123,7 @@ impl Lobby {
             && self.btm == BtmState::Idle
             && self.download.is_none()
             && !self.is_downloading_mods()
+            && !self.is_publishing_mod()
     }
 
     pub(super) fn update_subscription(&self) -> Option<Sub> {
