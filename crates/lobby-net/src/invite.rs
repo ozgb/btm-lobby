@@ -62,6 +62,14 @@ pub fn invite_addr(code: &str) -> Option<SocketAddrV4> {
     Some(SocketAddrV4::new(invite.addr, invite.port))
 }
 
+/// `code` with the host at `lan`, for a guest on the host's network; `None` when the code can't be read.
+pub fn lan_invite(code: &str, lan: SocketAddrV4) -> Option<String> {
+    let mut invite = Invite::decode(code).ok()?;
+    invite.addr = *lan.ip();
+    invite.port = lan.port();
+    Some(invite.encode())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,6 +101,21 @@ mod tests {
         for bad in ["", "BTM-", "not a code", "BTM-ZZZZ-ZZZZ"] {
             assert_eq!(invite_addr(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_lan_invite_keeps_the_secret() {
+        let outside = Outside {
+            addr: "203.0.113.5:4711".parse().unwrap(),
+            symmetric: false,
+            forwarded: false,
+        };
+        let secret = Secret::random();
+        let lan = "192.168.1.5:40000".parse().unwrap();
+        let code = lan_invite(&invite_code(&outside, &secret), lan).unwrap();
+        assert_eq!(invite_addr(&code), Some(lan));
+        assert_eq!(Invite::decode(&code).unwrap().secret, secret.bytes());
+        assert_eq!(lan_invite("not a code", lan), None);
     }
 
     #[test]

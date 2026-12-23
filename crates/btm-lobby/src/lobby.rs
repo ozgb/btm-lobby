@@ -1,7 +1,7 @@
 //! The lobby's state machine: messages in, state and effects out. No I/O, no window, no clock.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,13 +14,13 @@ use lobby_core::protocol::{
     Seat, SeatKind, Side, new_game_id,
 };
 use lobby_core::room::{
-    Admit, ChatLine, GuestEvent, GuestStatus, GuestView, LaunchPlan, Outgoing, PlayerKind, Room,
-    RoomError, RoomSetup, SeatChange,
+    Admit, ChatLine, GuestEvent, GuestStatus, GuestView, LaunchPlan, Near, Outgoing, PlayerKind,
+    Room, RoomError, RoomSetup, SeatChange,
 };
 use lobby_core::settings::{BtmConfig, Settings, check_relay_url, clean_name, run_dir};
 use lobby_net::{
     BtmVersion, Ended, GuestLaunch, HostLaunch, ModSet, Outcome, Outside, Role, Secret,
-    invite_addr, invite_code,
+    invite_addr, invite_code, lan_invite,
 };
 
 use crate::btm_config::{self, BtmSettings};
@@ -99,6 +99,8 @@ pub enum Tab {
 pub struct NetInfo {
     pub port: u16,
     pub outside: Outside,
+    /// This machine's address on its own network.
+    pub lan: Option<Ipv4Addr>,
     /// Loopback mode (`BTM_LOBBY_NET=loopback`): every peer is on this machine.
     pub loopback: bool,
 }
@@ -189,6 +191,8 @@ pub enum Effect {
         token: u64,
         launch: GuestLaunch,
     },
+    /// Starts btm again on the port `StartGuest` released; answered by `Msg::BtmStarted`.
+    RestartGuest(GuestLaunch),
     /// Answered by `Msg::BtmEnded`.
     WaitBtm,
     KillBtm,
@@ -305,6 +309,7 @@ pub enum Msg {
     Outside {
         token: u64,
         outside: Option<Outside>,
+        lan: Option<Ipv4Addr>,
     },
     BtmStarted(Result<(), String>),
     BtmEnded(Result<Ended, String>),
@@ -549,6 +554,8 @@ pub struct GuestSession {
     pub build: RoomBuild,
     /// The room's `mods_rev` this lobby last looked at.
     mods_seen: Option<u64>,
+    /// The launch with the invite as it came, while btm tries the host's LAN address.
+    fallback: Option<GuestLaunch>,
 }
 
 #[derive(Debug)]
@@ -625,6 +632,8 @@ pub struct Lobby {
     token: u64,
     btm: BtmState,
     kill_requested: bool,
+    /// The guest whose `leave` made the host stop its btm, and the reason it gave.
+    left: Option<(String, Option<String>)>,
     outcome: Option<Finished>,
     chat_input: String,
     notice: Option<String>,
@@ -674,6 +683,7 @@ impl Lobby {
             token: 0,
             btm: BtmState::Idle,
             kill_requested: false,
+            left: None,
             outcome: None,
             chat_input: String::new(),
             notice: None,
@@ -1537,7 +1547,11 @@ impl Lobby {
                 return fx;
             }
             Msg::Discovered { token, result } => return self.discovered(token, result),
-            Msg::Outside { token, outside } => return self.outside_changed(token, outside),
+            Msg::Outside {
+                token,
+                outside,
+                lan,
+            } => return self.outside_changed(token, outside, lan),
             Msg::BtmStarted(result) => return self.btm_started(result),
             Msg::BtmEnded(result) => return self.btm_ended(result),
             Msg::Follows(Ok(keys)) => {
@@ -2179,6 +2193,7 @@ impl Lobby {
             net: None,
             build,
             mods_seen: None,
+            fallback: None,
         }));
         self.join_prompt = None;
         self.host_form = None;
@@ -2389,7 +2404,7 @@ impl Lobby {
             Err(e) => return self.fail(&e.to_string()),
         };
         h.phase = HostPhase::Started;
-        let punch = punch_targets(&plan, net.loopback);
+        let punch = punch_targets(&plan, &net);
         let btm = h.build.program.clone();
         let secret = h.secret.clone();
         let launch = host_launch(&plan, btm, game_dir, net, secret, mods, name, net_out);
@@ -2402,6 +2417,7 @@ impl Lobby {
         });
         self.btm = BtmState::Starting;
         self.kill_requested = false;
+        self.left = None;
         self.page = Page::Match;
         fx
     }
@@ -2438,15 +2454,23 @@ impl Lobby {
                     return Vec::new();
                 };
                 // btm has no timeout of its own while waiting for players
-                let guest_left = matches!(m.message.body, lobby_core::protocol::Body::Leave)
-                    && m.message.game == room.game()
-                    && room.guest(&m.sender).is_some();
+                let left = match (&m.message.body, room.guest(&m.sender)) {
+                    (lobby_core::protocol::Body::Leave { why }, Some(g))
+                        if m.message.game == room.game() =>
+                    {
+                        Some((g.name.clone(), why.clone()))
+                    }
+                    _ => None,
+                };
                 let was_requesting = room.is_requesting(&m.sender);
                 let before = room.listing();
                 let out = room.handle(m.sender, &m.message, now);
                 let new_request = !was_requesting && room.is_requesting(&m.sender);
                 let mut fx = host_changes(h.room.as_ref(), before, out);
-                if guest_left && btm_busy {
+                if let Some(left) = left
+                    && btm_busy
+                {
+                    self.left.get_or_insert(left);
                     self.kill_requested = true;
                     fx.push(Effect::KillBtm);
                 }
@@ -2492,9 +2516,7 @@ impl Lobby {
             }
             GuestEvent::Accepted { .. } => {
                 g.phase = GuestPhase::Seated;
-                let addr = g
-                    .net
-                    .and_then(|net| g.view.set_addr(&net.outside.addr.to_string()));
+                let addr = g.net.and_then(|net| my_addr(&g.view, &net));
                 send(addr.into_iter().collect())
             }
             GuestEvent::Refused(reason) => {
@@ -2524,13 +2546,14 @@ impl Lobby {
                 self.notice = Some("The host closed the room.".into());
                 fx
             }
-            GuestEvent::Launch { slot, invite } => {
+            GuestEvent::Launch { slot, invite, lan } => {
                 let (Some(net), Some(game_dir)) = (g.net, game_dir) else {
                     return Vec::new();
                 };
                 let btm = g.build.program.clone();
                 if !g.view.is_mods_ready() {
-                    let mut fx = vec![Effect::Send(vec![g.view.leave()])];
+                    let why = "the host started before the room's mods were here";
+                    let mut fx = vec![Effect::Send(vec![g.view.leave_because(Some(why.into()))])];
                     fx.extend(self.end_session());
                     self.notice = Some(
                         "Not starting btm: the host started before you had the room's mods.".into(),
@@ -2545,11 +2568,15 @@ impl Lobby {
                         Some(a) => format!("its address {a} isn't a public one"),
                         None => "its invite code can't be read".into(),
                     };
-                    let mut fx = vec![Effect::Send(vec![g.view.leave()])];
+                    let told = format!("btm wasn't started with this host: {why}");
+                    let mut fx = vec![Effect::Send(vec![g.view.leave_because(Some(told))])];
                     fx.extend(self.end_session());
                     self.notice = Some(format!("Not starting btm with this host: {why}."));
                     return fx;
                 }
+                let near_invite = lan
+                    .filter(|a| host_addr.is_some_and(|h| is_near(&net, h, *a)))
+                    .and_then(|a| lan_invite(&invite, a));
                 let net_out = match run_dir(&config_dir, g.view.game()) {
                     Ok(dir) => dir,
                     Err(e) => {
@@ -2559,7 +2586,7 @@ impl Lobby {
                     }
                 };
                 g.phase = GuestPhase::Launched;
-                let launch = GuestLaunch {
+                let mut launch = GuestLaunch {
                     btm,
                     game_dir,
                     port: net.port,
@@ -2569,9 +2596,14 @@ impl Lobby {
                     net_out,
                     invite,
                 };
+                if let Some(near) = near_invite {
+                    g.fallback = Some(launch.clone());
+                    launch.invite = near;
+                }
                 let token = g.token;
                 self.btm = BtmState::Starting;
                 self.kill_requested = false;
+                self.left = None;
                 self.page = Page::Match;
                 vec![Effect::StartGuest { token, launch }]
             }
@@ -2637,29 +2669,32 @@ impl Lobby {
         }
     }
 
-    fn outside_changed(&mut self, token: u64, outside: Option<Outside>) -> Vec<Effect> {
+    fn outside_changed(
+        &mut self,
+        token: u64,
+        outside: Option<Outside>,
+        lan: Option<Ipv4Addr>,
+    ) -> Vec<Effect> {
         let Some(outside) = outside else {
             return Vec::new();
         };
         match &mut self.session {
             Session::Host(h) if h.token == token => {
-                if let (Some(net), Some(room)) = (h.net.as_mut(), h.room.as_mut())
-                    && net.outside != outside
-                {
+                if let (Some(net), Some(room)) = (h.net.as_mut(), h.room.as_mut()) {
+                    net.lan = lan;
+                    if net.outside == outside {
+                        return Vec::new();
+                    }
                     net.outside = outside;
                     return send(room.set_invite(invite_code(&outside, &h.secret)));
                 }
                 Vec::new()
             }
             Session::Guest(g) if g.token == token => match g.net.as_mut() {
-                Some(net) if net.outside.addr != outside.addr => {
+                Some(net) if (net.outside.addr, net.lan) != (outside.addr, lan) => {
                     net.outside = outside;
-                    send(
-                        g.view
-                            .set_addr(&outside.addr.to_string())
-                            .into_iter()
-                            .collect(),
-                    )
+                    net.lan = lan;
+                    send(my_addr(&g.view, net).into_iter().collect())
                 }
                 _ => Vec::new(),
             },
@@ -2678,7 +2713,7 @@ impl Lobby {
                 }
                 if let Session::Host(h) = &self.session
                     && let Some(room) = &h.room
-                    && let Ok(out) = room.launch()
+                    && let Ok(out) = room.launch(h.net.as_ref().and_then(near))
                 {
                     fx.insert(0, Effect::Send(out));
                 }
@@ -2686,6 +2721,7 @@ impl Lobby {
             }
             Err(e) => {
                 self.btm = BtmState::Idle;
+                self.left = None;
                 self.finish(Finished {
                     outcome: None,
                     text: format!("btm could not start: {e}"),
@@ -2697,9 +2733,29 @@ impl Lobby {
     }
 
     fn btm_ended(&mut self, result: Result<Ended, String>) -> Vec<Effect> {
+        // the same outside IP and /24 don't prove one network: two homes behind a carrier's NAT
+        // can share both
+        if let Session::Guest(g) = &mut self.session
+            && let Some(launch) = g.fallback.take()
+            && !self.kill_requested
+            && matches!(&result, Ok(e) if e.outcome == Outcome::NeverStarted)
+        {
+            self.btm = BtmState::Starting;
+            return vec![Effect::RestartGuest(launch)];
+        }
         self.btm = BtmState::Idle;
         self.kill_requested = false;
+        let left = self.left.take();
         let finished = match result {
+            Ok(e) if e.outcome == Outcome::Stopped && left.is_some() => {
+                let (name, why) = left.unwrap_or_default();
+                Finished {
+                    outcome: Some(e.outcome),
+                    text: format!("The match never started: {name}'s btm didn't join."),
+                    code: e.code,
+                    lockstep: e.lockstep.or(why),
+                }
+            }
             Ok(e) => Finished {
                 outcome: Some(e.outcome),
                 text: e.outcome.text(),
@@ -2733,7 +2789,9 @@ impl Lobby {
                     None | Some(Outcome::Error) | Some(Outcome::NeverStarted)
                 );
                 if never_played {
-                    fx.push(Effect::Send(vec![g.view.leave()]));
+                    fx.push(Effect::Send(vec![
+                        g.view.leave_because(Some(why_never_played(&finished))),
+                    ]));
                 }
             }
             Session::None => {}
@@ -2777,14 +2835,62 @@ fn usable_peer(addr: SocketAddrV4, loopback: bool) -> bool {
     addr.port() != 0 && (loopback || lobby_net::is_public(*addr.ip()))
 }
 
-/// Where the host punches to: each guest's address, if [`usable_peer`].
-fn punch_targets(plan: &LaunchPlan, loopback: bool) -> Vec<SocketAddr> {
-    plan.guest_addrs()
-        .iter()
-        .filter_map(|(_, a)| a.parse::<SocketAddrV4>().ok())
-        .filter(|a| usable_peer(*a, loopback))
-        .map(SocketAddr::V4)
-        .collect()
+/// Where guests behind this host's router find it; loopback peers use the invite as it is.
+fn near(net: &NetInfo) -> Option<Near> {
+    let lan = net.lan.filter(|_| !net.loopback)?;
+    Some(Near {
+        outside: *net.outside.addr.ip(),
+        lan: SocketAddrV4::new(lan, net.port),
+    })
+}
+
+/// A guest's `addr`. Its LAN address goes only to a host that names the same outside IP.
+fn my_addr(view: &GuestView, net: &NetInfo) -> Option<Outgoing> {
+    let host = view.invite().and_then(invite_addr);
+    let lan = near(net)
+        .filter(|n| host.is_some_and(|h| *h.ip() == n.outside))
+        .map(|n| n.lan);
+    view.set_addr(&net.outside.addr.to_string(), lan)
+}
+
+/// Whether to send to `lan`, the address on this machine's network that a peer at `peer` gave.
+/// Each side knows the other's outside address, so a matching one proves little: this keeps to
+/// unprivileged ports of other machines in this one's own /24, and a peer could still name those.
+fn is_near(net: &NetInfo, peer: SocketAddrV4, lan: SocketAddrV4) -> bool {
+    let Some(me) = net.lan.filter(|_| !net.loopback) else {
+        return false;
+    };
+    peer.ip() == net.outside.addr.ip()
+        && lan.port() >= 1024
+        && lan.ip().is_private()
+        && *lan.ip() != me
+        && lan.ip().octets()[..3] == me.octets()[..3]
+}
+
+/// What a guest tells the host. Only btm's line on a failed join is passed on: other errors can
+/// name paths on this machine.
+fn why_never_played(f: &Finished) -> String {
+    match (f.outcome, &f.lockstep) {
+        (Some(Outcome::NeverStarted), Some(l)) => l.trim().to_string(),
+        (Some(o), _) => o.text(),
+        (None, _) => "btm could not start".into(),
+    }
+}
+
+/// Where the host punches to: each guest's address, if [`usable_peer`], and its LAN address, if
+/// [`is_near`], so that the host's own firewall lets the guest's btm in.
+fn punch_targets(plan: &LaunchPlan, net: &NetInfo) -> Vec<SocketAddr> {
+    let mut targets = Vec::new();
+    for p in &plan.players {
+        let Some(addr) = p.addr.as_ref().and_then(|a| a.parse().ok()) else {
+            continue;
+        };
+        if usable_peer(addr, net.loopback) {
+            targets.push(SocketAddr::V4(addr));
+        }
+        targets.extend(p.lan.filter(|a| is_near(net, addr, *a)).map(SocketAddr::V4));
+    }
+    targets
 }
 
 const MODS_FIRST: &str = "Mods are still downloading: wait, or cancel them on the Mods page.";

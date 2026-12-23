@@ -12,9 +12,11 @@ mod portmap;
 mod stun;
 mod version;
 
-pub use endpoint::{Config, DEFAULT_STUN, Endpoint, Mode, Outside, Released, Role, is_public};
+pub use endpoint::{
+    Config, DEFAULT_STUN, Endpoint, Mode, Outside, Released, Role, is_public, lan_address,
+};
 pub use error::Error;
-pub use invite::{Secret, invite_addr, invite_code};
+pub use invite::{Secret, invite_addr, invite_code, lan_invite};
 pub use launch::{
     EXTRA_ARGS_ENV, Ended, GuestLaunch, HostLaunch, LOCKSTEP_FILE, ModArg, ModSet, Outcome,
     Running, Seat, Side,

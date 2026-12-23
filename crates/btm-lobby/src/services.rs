@@ -620,6 +620,7 @@ impl Services {
                             let net = NetInfo {
                                 port: ep.port(),
                                 outside,
+                                lan: lobby_net::lan_address(),
                                 loopback: ep.is_loopback(),
                             };
                             let unwanted = s.inner.endpoint.lock().unwrap().offer(token, ep);
@@ -641,7 +642,11 @@ impl Services {
                     .unwrap()
                     .get(token)
                     .and_then(Endpoint::outside);
-                done(Msg::Outside { token, outside })
+                done(Msg::Outside {
+                    token,
+                    outside,
+                    lan: lobby_net::lan_address(),
+                })
             }
             Effect::CloseEndpoint { token } => {
                 let taken = self.inner.endpoint.lock().unwrap().take(token);
@@ -689,6 +694,16 @@ impl Services {
                     let ep = ep.ok_or("the network port is gone")?;
                     let released = ep.release();
                     *s2.inner.mapping.lock().unwrap() = released.mapping;
+                    let running = launch.spawn().map_err(|e| e.to_string())?;
+                    *s2.inner.btm.lock().unwrap() = Some(Arc::new(Mutex::new(running)));
+                    Ok(())
+                })
+                .await;
+                Some(Msg::BtmStarted(result))
+            }),
+            Effect::RestartGuest(launch) => Box::pin(async move {
+                let s2 = s.clone();
+                let result = blocking(move || {
                     let running = launch.spawn().map_err(|e| e.to_string())?;
                     *s2.inner.btm.lock().unwrap() = Some(Arc::new(Mutex::new(running)));
                     Ok(())
