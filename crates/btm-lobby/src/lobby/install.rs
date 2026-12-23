@@ -122,6 +122,7 @@ impl Lobby {
             && !self.is_in_session()
             && self.btm == BtmState::Idle
             && self.download.is_none()
+            && !self.finding_newest
             && !self.is_downloading_mods()
             && !self.is_publishing_mod()
     }
