@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "btm-lobby"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "btm-files",
  "flate2",
@@ -2224,7 +2224,7 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "lobby-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dirs",
  "futures",
@@ -2243,7 +2243,7 @@ dependencies = [
 
 [[package]]
 name = "lobby-net"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "btm-net",
  "getrandom 0.4.4",
