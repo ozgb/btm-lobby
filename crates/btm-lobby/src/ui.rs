@@ -27,6 +27,8 @@ use lobby_core::room::DECLINES_MAX;
 const GAP: f32 = 8.0;
 const PAD: f32 = 12.0;
 const CHAT_SHOWN: usize = 60;
+pub const CHAT_INPUT: &str = "chat-input";
+pub const PAGE: &str = "page";
 const TILE: f32 = 96.0;
 const CARD_PICTURE: f32 = 128.0;
 const BIG_PICTURE: f32 = 252.0;
@@ -151,14 +153,18 @@ pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
         );
     }
     page = page.push(rule::horizontal(1));
-    page = page.push(if picking {
+    let body = if picking {
         Element::from(container(body).padding(PAD).width(Fill).height(Fill))
     } else {
         scrollable(container(body).padding(PAD).width(Fill))
+            .id(PAGE)
             .height(Fill)
             .into()
-    });
-    container(page).padding(PAD).into()
+    };
+    // iced keeps focus and scrolling by position in the tree, which a notice must not move.
+    container(column![page, body].spacing(GAP))
+        .padding(PAD)
+        .into()
 }
 
 fn header(lobby: &Lobby) -> Element<'_, Msg> {
@@ -888,16 +894,16 @@ fn room(lobby: &Lobby) -> Element<'_, Msg> {
         Session::Guest(g) => g.phase == GuestPhase::Seated,
         Session::None => false,
     };
-    chat = chat.push(
-        row![
-            text_input("Say something", lobby.chat_input())
-                .on_input(Msg::ChatInput)
-                .on_submit_maybe(can_chat.then_some(Msg::SendChat)),
-            button("Send").on_press_maybe(can_chat.then_some(Msg::SendChat)),
-        ]
-        .spacing(GAP),
-    );
-    col = col.push(chat);
+    let input = row![
+        text_input("Say something", lobby.chat_input())
+            .id(CHAT_INPUT)
+            .on_input(Msg::ChatInput)
+            .on_submit_maybe(can_chat.then_some(Msg::SendChat)),
+        button("Send").on_press_maybe(can_chat.then_some(Msg::SendChat)),
+    ]
+    .spacing(GAP);
+    // Lines and sections come and go inside their own columns, so the input keeps its position and focus.
+    col = column![col, column![chat, input].spacing(4.0)].spacing(GAP * 2.0);
 
     let mut actions = row![].spacing(GAP).align_y(Alignment::Center);
     if host {
