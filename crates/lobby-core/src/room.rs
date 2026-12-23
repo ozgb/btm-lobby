@@ -109,6 +109,8 @@ pub struct Guest {
     pub btm: String,
     /// Outside UDP address, `ip:port`, from the guest's first usable `addr` after its `accept`.
     pub addr: Option<String>,
+    /// Address on the guest's own network, from the same message.
+    pub lan: Option<SocketAddrV4>,
     /// The `mods_rev` of the guest's last `mods_ready`.
     pub mods_ready: Option<u64>,
 }
@@ -175,6 +177,8 @@ pub struct PlanSlot {
     pub pubkey: Option<PublicKey>,
     /// A guest's outside address, for the punch.
     pub addr: Option<String>,
+    /// A guest's address on its own network, for the punch when that is the host's too.
+    pub lan: Option<SocketAddrV4>,
     pub side: Side,
     pub color: u8,
     /// 0 = no team, 1 to 4.
@@ -651,6 +655,10 @@ impl Room {
                         .pubkey
                         .and_then(|pk| self.guests.get(&pk))
                         .and_then(|g| g.addr.clone()),
+                    lan: s
+                        .pubkey
+                        .and_then(|pk| self.guests.get(&pk))
+                        .and_then(|g| g.lan),
                     side: s.side,
                     color: s.color,
                     team: s.team,
@@ -756,11 +764,12 @@ impl Room {
                     self.room_to_all()
                 }
             }
-            Body::Addr { addr } => {
+            Body::Addr { addr, lan } => {
                 if is_punch_addr(addr)
                     && let Some(g) = self.guests.get_mut(&from)
                 {
                     g.addr = Some(addr.clone());
+                    g.lan = lan.as_deref().and_then(|a| a.parse().ok());
                 }
                 Vec::new()
             }
@@ -861,6 +870,7 @@ impl Room {
         self.seats[i].name = Some(name.clone());
         let known = self.guests.get(&from);
         let addr = known.and_then(|g| g.addr.clone());
+        let lan = known.and_then(|g| g.lan);
         self.guests.insert(
             from,
             Guest {
@@ -868,6 +878,7 @@ impl Room {
                 name,
                 btm,
                 addr,
+                lan,
                 // the guest's lobby may have started anew and not know its mods yet
                 mods_ready: None,
             },
@@ -1253,11 +1264,13 @@ impl GuestView {
         })
     }
 
-    /// My outside address, which the host gets only once it has seated me.
-    pub fn set_addr(&self, addr: &str) -> Option<Outgoing> {
+    /// My outside address, and mine on the host's network if I may be on it, which the host
+    /// gets only once it has seated me.
+    pub fn set_addr(&self, addr: &str, lan: Option<SocketAddrV4>) -> Option<Outgoing> {
         (self.status == GuestStatus::Seated).then(|| {
             self.to_host(Body::Addr {
                 addr: addr.to_string(),
+                lan: lan.map(|a| a.to_string()),
             })
         })
     }

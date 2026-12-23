@@ -183,7 +183,7 @@ async fn join_accept_and_chat_as_gift_wraps_unreadable_by_a_third_key() {
     assert_eq!(view.invite(), Some("INVITE-CODE"));
     guest
         .client
-        .send(&view.set_addr("203.0.113.7:4000").unwrap())
+        .send(&view.set_addr("203.0.113.7:4000", None).unwrap())
         .await
         .unwrap();
     let addr = next_where(&mut host_in, |m| {

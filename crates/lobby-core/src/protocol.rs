@@ -302,6 +302,9 @@ pub enum Body {
     },
     Addr {
         addr: String,
+        /// The guest's address on its own network, `ip:port`, for a host behind the same router.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lan: Option<String>,
     },
     Leave {
         /// Why the guest's btm never played, for the host to show.
@@ -967,6 +970,11 @@ mod tests {
             },
             Body::Addr {
                 addr: "203.0.113.5:40001".into(),
+                lan: None,
+            },
+            Body::Addr {
+                addr: "203.0.113.5:40001".into(),
+                lan: Some("192.168.1.9:40001".into()),
             },
             Body::Leave { why: None },
             Body::Leave {

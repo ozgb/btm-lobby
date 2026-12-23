@@ -147,6 +147,7 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
             Effect::CloseListing => "close-listing",
             Effect::StartHost { .. } => "start-host",
             Effect::StartGuest { .. } => "start-guest",
+            Effect::RestartGuest(_) => "restart-guest",
             Effect::WaitBtm => "wait",
             Effect::KillBtm => "kill",
             Effect::Copy(_) => "copy",
@@ -564,6 +565,7 @@ fn a_seated_guest_gets_the_invite_for_the_hosts_new_address() {
         Msg::Outside {
             token,
             outside: Some(moved),
+            lan: None,
         },
     );
     assert_ne!(invite_of(&w, &gk).unwrap(), old);
@@ -573,6 +575,7 @@ fn a_seated_guest_gets_the_invite_for_the_hosts_new_address() {
         Msg::Outside {
             token,
             outside: Some(moved),
+            lan: None,
         },
     );
     assert!(w.take(&hk).is_empty(), "the same address sends nothing");
@@ -1087,6 +1090,7 @@ fn outside_address_changes_reach_the_host() {
         Msg::Outside {
             token,
             outside: Some(moved),
+            lan: None,
         },
     );
     match w.get(&hk).session() {
@@ -1584,6 +1588,7 @@ fn the_start_waits_for_the_guests_address() {
     );
     host.update(from_guest(lobby_core::protocol::Body::Addr {
         addr: "127.0.0.1:0".into(),
+        lan: None,
     }));
     assert!(
         host.check_start().is_err(),
@@ -1591,6 +1596,7 @@ fn the_start_waits_for_the_guests_address() {
     );
     host.update(from_guest(lobby_core::protocol::Body::Addr {
         addr: "127.0.0.1:50000".into(),
+        lan: None,
     }));
     assert_eq!(host.check_start(), Ok(()));
     assert!(kinds(&host.update(Msg::Start)).contains(&"start-host"));
@@ -1674,12 +1680,88 @@ fn a_guest_behind_the_hosts_router_joins_at_its_lan_address() {
 }
 
 #[test]
+fn a_guest_with_no_answer_at_the_lan_address_tries_the_outside_one() {
+    let (mut w, hk, gk) = launch_from_host_at(
+        behind("93.184.216.34:40000", "192.168.1.5"),
+        behind("93.184.216.34:50000", "192.168.1.9"),
+    );
+    let never = || {
+        Msg::BtmEnded(Ok(Ended {
+            outcome: Outcome::NeverStarted,
+            code: Some(2),
+            lockstep: None,
+        }))
+    };
+    w.send(gk, Msg::BtmStarted(Ok(())));
+    w.take(&gk);
+    w.take(&hk);
+    w.send(gk, never());
+    match &w.take(&gk)[..] {
+        [Effect::RestartGuest(launch)] => assert_eq!(
+            lobby_net::invite_addr(&launch.invite).unwrap().to_string(),
+            "93.184.216.34:40000"
+        ),
+        fx => panic!("{fx:?}"),
+    }
+    assert!(w.take(&hk).is_empty(), "the host's btm goes on waiting");
+    w.send(gk, Msg::BtmStarted(Ok(())));
+    w.send(gk, never());
+    assert_eq!(w.get(&gk).page(), Page::Outcome);
+    assert!(kinds(&w.take(&hk)).contains(&"kill"));
+}
+
+#[test]
+fn the_host_punches_to_a_near_guests_lan_address_too() {
+    let host = behind("93.184.216.34:40000", "192.168.1.5");
+    let to = |guest| -> Vec<String> {
+        let targets = punch_list(host, guest);
+        targets.iter().map(ToString::to_string).collect()
+    };
+    assert_eq!(
+        to(behind("93.184.216.34:50000", "192.168.1.9")),
+        ["93.184.216.34:50000", "192.168.1.9:50000"]
+    );
+    assert_eq!(
+        to(behind("8.8.4.4:50000", "192.168.1.9")),
+        ["8.8.4.4:50000"]
+    );
+}
+
+#[test]
+fn a_host_that_changes_network_gives_its_new_lan_address() {
+    let host = behind("93.184.216.34:40000", "192.168.1.5");
+    let (mut w, hk, gk) = seated_on(host, behind("93.184.216.34:50000", "192.168.1.9"));
+    let token = match w.get(&hk).session() {
+        Session::Host(h) => h.token,
+        s => panic!("{s:?}"),
+    };
+    w.send(
+        hk,
+        Msg::Outside {
+            token,
+            outside: Some(host.outside),
+            lan: Some("192.168.1.20".parse().unwrap()),
+        },
+    );
+    w.send(hk, Msg::Start);
+    w.take(&gk);
+    w.send(hk, Msg::BtmStarted(Ok(())));
+    match &w.take(&gk)[..] {
+        [Effect::StartGuest { launch, .. }] => assert_eq!(
+            lobby_net::invite_addr(&launch.invite).unwrap().to_string(),
+            "192.168.1.20:40000"
+        ),
+        fx => panic!("{fx:?}"),
+    }
+}
+
+#[test]
 fn a_guest_ignores_a_lan_address_from_a_host_elsewhere() {
     for (outside, lan) in [
         ("8.8.4.4:50000", "192.168.1.5:40000"),
         ("93.184.216.34:50000", "8.8.8.8:40000"),
         ("93.184.216.34:50000", "127.0.0.1:40000"),
-        ("93.184.216.34:50000", "192.168.1.5:0"),
+        ("93.184.216.34:50000", "192.168.1.1:53"),
         ("93.184.216.34:50000", "junk"),
     ] {
         let (mut w, hk, gk) = seated_on(

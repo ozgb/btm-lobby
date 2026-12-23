@@ -43,7 +43,14 @@ fn join_body(name: &str) -> Message {
 }
 
 fn send_addr(room: &mut Room, pk: PublicKey) {
-    room.handle(pk, &msg(Body::Addr { addr: ADDR.into() }), 0);
+    room.handle(
+        pk,
+        &msg(Body::Addr {
+            addr: ADDR.into(),
+            lan: None,
+        }),
+        0,
+    );
 }
 
 /// The guest has an address and says it has the mods.
@@ -273,7 +280,10 @@ fn strangers_and_other_games_are_dropped() {
             color: Some(5),
             team: None,
         },
-        Body::Addr { addr: "x".into() },
+        Body::Addr {
+            addr: "x".into(),
+            lan: None,
+        },
     ] {
         assert!(r.handle(stranger, &msg(body), 0).is_empty());
     }
@@ -563,6 +573,7 @@ fn addr_updates_the_guest() {
         a,
         &msg(Body::Addr {
             addr: "192.0.2.1:9".into(),
+            lan: None,
         }),
         0,
     );
@@ -587,7 +598,14 @@ fn a_guest_has_no_address_until_it_sends_a_usable_addr() {
         "localhost:4000",
         "203.0.113.9:4000 ",
     ] {
-        r.handle(a, &msg(Body::Addr { addr: bad.into() }), 100);
+        r.handle(
+            a,
+            &msg(Body::Addr {
+                addr: bad.into(),
+                lan: None,
+            }),
+            100,
+        );
         assert_eq!(r.guest(&a).unwrap().addr, None, "{bad:?}");
     }
     assert_eq!(r.guests_without_addr(), vec![a]);
@@ -600,7 +618,14 @@ fn an_addr_without_an_ipv4_address_and_port_is_ignored() {
     let (mut r, _) = room(3);
     let (a, _) = join(&mut r, "alice");
     for bad in ["x", "203.0.113.9:0", "[::1]:4000", "203.0.113.9"] {
-        let out = r.handle(a, &msg(Body::Addr { addr: bad.into() }), 0);
+        let out = r.handle(
+            a,
+            &msg(Body::Addr {
+                addr: bad.into(),
+                lan: None,
+            }),
+            0,
+        );
         assert!(out.is_empty());
         assert_eq!(r.guest(&a).unwrap().addr.as_deref(), Some(ADDR), "{bad:?}");
     }
@@ -746,7 +771,14 @@ fn only_guests_at_the_hosts_outside_address_get_its_lan_address() {
     let (a, _) = join(&mut r, "alice");
     let (b, _) = join(&mut r, "bob");
     for (pk, addr) in [(a, "203.0.113.5:50000"), (b, "198.51.100.7:50000")] {
-        r.handle(pk, &msg(Body::Addr { addr: addr.into() }), 0);
+        r.handle(
+            pk,
+            &msg(Body::Addr {
+                addr: addr.into(),
+                lan: None,
+            }),
+            0,
+        );
     }
     r.start().unwrap();
     let near = Near {
@@ -860,7 +892,7 @@ fn deliver(r: &mut Room, from: PublicKey, guests: &mut [&mut GuestView], out: Ve
                 }
             } else if let Some(g) = guests.iter_mut().find(|g| g.me == *to)
                 && let Some(GuestEvent::Accepted { .. }) = g.handle(from, &o.message)
-                && let Some(addr) = g.set_addr(ADDR)
+                && let Some(addr) = g.set_addr(ADDR, None)
             {
                 queue.push_back((g.me, addr));
                 queue.extend(g.set_mods_ready().map(|m| (g.me, m)));
@@ -1056,9 +1088,12 @@ fn guest_messages_are_addressed_to_the_host() {
             btm: "b".into(),
         })
     );
-    assert!(g.set_addr("1.2.3.4:6").is_none(), "not before the accept");
+    assert!(
+        g.set_addr("1.2.3.4:6", None).is_none(),
+        "not before the accept"
+    );
     g.handle(host, &msg(Body::Waiting));
-    assert!(g.set_addr("1.2.3.4:6").is_none(), "not while waiting");
+    assert!(g.set_addr("1.2.3.4:6", None).is_none(), "not while waiting");
     g.handle(
         host,
         &msg(Body::Accept {
@@ -1066,10 +1101,10 @@ fn guest_messages_are_addressed_to_the_host() {
             invite: "i".into(),
         }),
     );
-    assert!(g.set_addr("1.2.3.4:6").is_some());
+    assert!(g.set_addr("1.2.3.4:6", None).is_some());
     let l = g.leave();
     assert_eq!(l.message.body, Body::Leave { why: None });
-    assert!(g.set_addr("1.2.3.4:7").is_none());
+    assert!(g.set_addr("1.2.3.4:7", None).is_none());
 }
 
 #[test]
@@ -1357,7 +1392,10 @@ fn a_key_the_room_does_not_let_in_waits_on_the_request_list() {
             color: Some(5),
             team: None,
         },
-        Body::Addr { addr: ADDR.into() },
+        Body::Addr {
+            addr: ADDR.into(),
+            lan: None,
+        },
     ] {
         assert!(r.handle(s, &msg(body), 2).is_empty());
     }
@@ -1589,6 +1627,7 @@ fn start_waits_for_every_guests_address() {
         b,
         &msg(Body::Addr {
             addr: "198.51.100.7:5000".into(),
+            lan: None,
         }),
         0,
     );
@@ -1617,7 +1656,7 @@ fn a_waiting_guest_is_accepted_or_refused_and_can_cancel() {
     }
     assert_eq!(g.status(), GuestStatus::Seated);
     assert_eq!(g.my_slot(), Some(1));
-    let addr = g.set_addr(ADDR).unwrap();
+    let addr = g.set_addr(ADDR, None).unwrap();
     r.handle(me, &addr.message, 0);
     assert_eq!(r.guest(&me).unwrap().addr.as_deref(), Some(ADDR));
 
