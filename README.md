@@ -4,6 +4,8 @@ The lobby program for [btm](https://github.com/ozgb/btm): internet play, friends
 
 Design: [#1](https://github.com/ozgb/btm-lobby/issues/1) and [docs/DESIGN.md](docs/DESIGN.md).
 
+Making a mod? [docs/MOD_AUTHORS.md](docs/MOD_AUTHORS.md) says how to get it ready and publish it.
+
 ## Layout
 
 | Crate | What |
@@ -27,7 +29,7 @@ BTM_LOBBY_EXTRA_ARGS="--headless --realtime --frames 900" \
 cargo test -p btm-lobby --test e2e -- --nocapture
 ```
 
-Both lobbies in it host and join with that `btm-playtest` as a local build. To play the match with a mod, set `BTM_LOBBY_E2E_MOD` to the path of its manifest, with its Lua files beside it (for example btm's `mods/examples/cob-values/manifest.json`), and use a btm built with `--features mods`. Downloading a real release from GitHub is an ignored test: `cargo test -p btm-lobby --lib -- --ignored`.
+Both lobbies in it host and join with that `btm-playtest` as a local build. To play the match with a mod, set `BTM_LOBBY_E2E_MOD` to the path of its manifest, with its Lua files beside it (for example btm's `mods/examples/cob-values/manifest.json`); a btm you build yourself needs `--features mods`. Downloading a real release from GitHub is an ignored test: `cargo test -p btm-lobby --lib -- --ignored`.
 
 CI (`.github/workflows/ci.yml`) runs rustfmt, clippy and the tests on Linux, macOS and Windows; the relay tests run on Linux only, against `dev/relay.sh`.
 
