@@ -72,7 +72,7 @@ pub struct Settings {
     pub local_btm: Option<PathBuf>,
     /// The release last hosted with, to choose in the host form.
     pub release: Option<String>,
-    /// Offer prereleases (the nightly, release candidates, manual runs) in the host form.
+    /// Offer prereleases (release candidates) in the host form.
     pub show_prereleases: bool,
     /// Blossom servers to look for mods' files on, after their authors' own (DESIGN 7.4).
     pub blossom_servers: Vec<String>,

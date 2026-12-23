@@ -11,7 +11,6 @@ use btm_lobby::fetch::ModFetch;
 use btm_lobby::interfaces::Interfaces;
 use btm_lobby::lobby::mods::{
     ModEffect, ModJob, ModMsg, ModScan, ModState, Offer, PromptStage, PublishStage, SetAnswer,
-    Support,
 };
 use btm_lobby::lobby::{
     BtmChoice, BtmSettingsState, BtmState, Connection, Effect, GuestPhase, HostPhase, JOIN_TRIES,
@@ -1679,7 +1678,7 @@ fn open_room(w: &mut World, hk: PublicKey) -> String {
 fn release(id: &str) -> Release {
     let published = match id {
         "v0.1.4" => "2026-12-19T12:28:19Z",
-        "20261220-607dc22" => "2026-12-20T09:28:02Z",
+        "v0.2.0-rc.1" => "2026-12-20T09:28:02Z",
         "v0.1.5" => "2026-12-21T10:00:00Z",
         _ => "2026-12-22T10:00:00Z",
     };
@@ -1724,7 +1723,7 @@ fn the_host_form_offers_kept_releases_first_and_downloads_before_the_room_opens(
         Some(BtmChoice::Release(RELEASE.into())),
         "the release last hosted with"
     );
-    l.update(releases(&["v0.1.5", RELEASE, "20261220-607dc22"]));
+    l.update(releases(&["v0.1.5", RELEASE, "v0.2.0-rc.1"]));
     let options = |l: &Lobby| -> Vec<(String, bool)> {
         l.release_options()
             .into_iter()
@@ -1737,17 +1736,17 @@ fn the_host_form_offers_kept_releases_first_and_downloads_before_the_room_opens(
         "newest published first, and no prerelease unless asked for"
     );
     assert_eq!(kinds(&l.update(Msg::RefreshReleases)), ["releases"]);
-    l.update(releases(&["v0.1.5", RELEASE, "20261220-607dc22"]));
+    l.update(releases(&["v0.1.5", RELEASE, "v0.2.0-rc.1"]));
     assert_eq!(kinds(&l.update(Msg::ShowPrereleases(true))), ["save"]);
     assert_eq!(
         options(&l),
         [
             ("v0.1.5".into(), false),
-            ("20261220-607dc22".into(), false),
+            ("v0.2.0-rc.1".into(), false),
             (RELEASE.into(), true)
         ]
     );
-    l.update(Msg::HostBtm(BtmChoice::Release("20261220-607dc22".into())));
+    l.update(Msg::HostBtm(BtmChoice::Release("v0.2.0-rc.1".into())));
     l.update(Msg::ShowPrereleases(false));
     assert_eq!(
         l.host_form().unwrap().btm,
@@ -2135,26 +2134,25 @@ fn scanned(mods: &[&InstalledMod]) -> Msg {
     })))
 }
 
-fn plays_mods(on: bool) -> Msg {
+/// A btm that lists what mods may ask of it, and which of its modules they may replace.
+fn lists_mods(replaces: &str) -> Msg {
+    let json = format!(
+        r#"{{"schema": 1, "format": 1, "requires": {{"hooks": 1}}, "options": {{}}, "keys": ["format", "name", "version", "parts", "requires", "settings"], "imports": [], "hooks": [], "replaces": {replaces}}}"#
+    );
     Msg::Mods(ModMsg::Support {
         program: BTM.into(),
-        result: Ok(on.then(|| Support {
-            interfaces: Interfaces::unlisted(),
-            checks: false,
-        })),
+        result: Ok(Some(Interfaces::parse(&json).unwrap())),
     })
 }
 
-/// A btm that lists what mods may ask of it, with the one module they may replace.
-fn lists_mods(checks: bool) -> Msg {
-    let json = r#"{"schema": 1, "format": 1, "requires": {"hooks": 1}, "options": {}, "keys": ["format", "name", "version", "parts", "requires", "settings"], "imports": [], "hooks": [], "replaces": ["targeting"]}"#;
-    Msg::Mods(ModMsg::Support {
-        program: BTM.into(),
-        result: Ok(Some(Support {
-            interfaces: Interfaces::parse(json).unwrap(),
-            checks,
-        })),
-    })
+fn plays_mods() -> Msg {
+    lists_mods("[]")
+}
+
+/// Answers the check a lobby asked of its btm: it plays the mods.
+fn takes_mods(w: &mut World, pk: PublicKey) {
+    let set = sets_to_check(&w.take(&pk)).pop().expect("a check");
+    w.send(pk, set_checked(&set, Ok(Ok(()))));
 }
 
 /// The events of a mod `author` publishes, its listing and its version.
@@ -2232,14 +2230,15 @@ fn a_rooms_mods_are_set_downloaded_and_reach_both_btms() {
 
     assert!(!guest_ready(&w, &gk));
     assert!(w.get(&hk).check_start().is_err());
-    w.send(hk, plays_mods(true));
+    w.send(hk, plays_mods());
     w.send(hk, scanned(&[&keys, &cobs]));
+    takes_mods(&mut w, hk);
     assert_eq!(
         w.get(&hk).check_start(),
         Err("Waiting for the mods of Guest.".into())
     );
 
-    w.send(gk, plays_mods(true));
+    w.send(gk, plays_mods());
     w.send(gk, scanned(&[&cobs]));
     assert!(!guest_ready(&w, &gk));
     assert!(w.get(&gk).can_download_mods());
@@ -2290,6 +2289,7 @@ fn a_rooms_mods_are_set_downloaded_and_reach_both_btms() {
         }),
     );
     assert!(w.get(&gk).mod_prompt().is_none(), "done");
+    takes_mods(&mut w, gk);
     assert!(guest_ready(&w, &gk));
     assert_eq!(w.get(&hk).check_start(), Ok(()));
 
@@ -2322,16 +2322,19 @@ fn a_change_of_the_mods_asks_the_guests_again() {
     w.send(hk, scanned(&[&keys]));
     w.send(hk, Msg::Mods(ModMsg::Add(keys.digest)));
     for pk in [hk, gk] {
-        w.send(pk, plays_mods(true));
+        w.send(pk, plays_mods());
         w.send(pk, scanned(&[&keys]));
+        takes_mods(&mut w, pk);
     }
     assert_eq!(w.get(&hk).check_start(), Ok(()));
     w.take(&gk);
     w.send(hk, Msg::Mods(ModMsg::Set(0, "speed".into(), "9".into())));
     w.send(hk, scanned(&[&keys]));
+    takes_mods(&mut w, hk);
     assert!(w.get(&hk).check_start().is_err());
     assert!(kinds(&w.take(&gk)).contains(&"mods"));
     w.send(gk, scanned(&[&keys]));
+    takes_mods(&mut w, gk);
     assert_eq!(w.get(&hk).check_start(), Ok(()));
     w.send(hk, Msg::Mods(ModMsg::Remove(0)));
     assert_eq!(w.get(&hk).check_start(), Ok(()), "no mods, nothing to have");
@@ -2344,7 +2347,13 @@ fn a_btm_without_mod_support_does_not_play_a_room_with_mods() {
     w.send(hk, scanned(&[&keys]));
     w.send(hk, Msg::Mods(ModMsg::Add(keys.digest)));
     for pk in [hk, gk] {
-        w.send(pk, plays_mods(false));
+        w.send(
+            pk,
+            Msg::Mods(ModMsg::Support {
+                program: BTM.into(),
+                result: Ok(None),
+            }),
+        );
         w.send(pk, scanned(&[&keys]));
     }
     assert!(!guest_ready(&w, &gk));
@@ -2576,22 +2585,6 @@ fn btms_settings_are_read_checked_and_saved() {
 }
 
 #[test]
-fn hidden_prereleases_are_mentioned_when_there_is_nothing_else() {
-    let (mut l, _) = bare("Me");
-    l.update(Msg::OpenHostForm);
-    let list = match releases(&["btm-playtest-dc86f11"]) {
-        Msg::Releases(Ok(l)) => l,
-        other => panic!("{other:?}"),
-    };
-    let mut list = list.to_vec();
-    list[0].prerelease = true;
-    l.update(Msg::Releases(Ok(list.into())));
-    assert!(l.only_prereleases());
-    l.update(Msg::ShowPrereleases(true));
-    assert!(!l.only_prereleases());
-}
-
-#[test]
 fn a_guest_says_again_that_it_has_the_mods_and_asks_a_silent_btm_again() {
     let (mut w, hk, gk) = seated();
     let keys = a_mod("Keys", "0.2");
@@ -2608,7 +2601,8 @@ fn a_guest_says_again_that_it_has_the_mods_and_asks_a_silent_btm_again() {
     w.take(&gk);
     w.send(gk, Msg::Tick(NOW + 100));
     assert!(kinds(&w.take(&gk)).contains(&"mod-support"));
-    w.send(gk, plays_mods(true));
+    w.send(gk, plays_mods());
+    takes_mods(&mut w, gk);
     assert!(guest_ready(&w, &gk));
     w.take(&gk);
     w.send(gk, Msg::Tick(NOW + 101));
@@ -2641,7 +2635,8 @@ fn a_waiting_guest_already_looks_at_the_rooms_mods() {
     assert_eq!(kinds(&fx), ["open", "mods", "mod-find", "mod-support"]);
     w.send(gk, found(token_of(&fx), 50000));
     w.send(gk, scanned(&[&keys]));
-    w.send(gk, plays_mods(true));
+    w.send(gk, plays_mods());
+    takes_mods(&mut w, gk);
     assert!(!guest_ready(&w, &gk), "not before it has a seat");
     w.send(hk, Msg::AcceptRequest(gk));
     assert!(guest_ready(&w, &gk));
@@ -2665,11 +2660,11 @@ fn mods_that_replace_the_same_module_are_reported() {
     w.send(hk, scanned(&[&a, &b]));
     w.send(hk, Msg::Mods(ModMsg::Add(a.digest)));
     w.send(hk, Msg::Mods(ModMsg::Add(b.digest)));
-    w.send(hk, lists_mods(false));
+    w.send(hk, lists_mods(r#"["targeting"]"#));
     w.send(hk, scanned(&[&a, &b]));
     let why = w.get(&hk).room_mods_problem().unwrap();
     assert!(why.contains("A and B both replace"), "{why}");
-    w.send(hk, plays_mods(true));
+    w.send(hk, plays_mods());
     let why = w.get(&hk).room_mods_problem().unwrap();
     assert!(why.contains("refuse A: it replaces"), "{why}");
 }
@@ -2708,7 +2703,7 @@ fn a_guest_is_ready_once_its_own_btm_takes_the_mods() {
     w.send(hk, scanned(&[&keys, &cobs]));
     w.send(hk, Msg::Mods(ModMsg::Add(keys.digest)));
     w.take(&gk);
-    w.send(gk, lists_mods(true));
+    w.send(gk, plays_mods());
     assert!(
         sets_to_check(&w.take(&gk)).is_empty(),
         "the files come first"
@@ -2753,7 +2748,7 @@ fn a_mod_is_judged_by_the_rooms_btm() {
     w.send(hk, scanned(&[&later]));
     w.send(hk, Msg::Mods(ModMsg::Add(later.digest)));
     w.send(hk, scanned(&[&later]));
-    w.send(hk, lists_mods(true));
+    w.send(hk, plays_mods());
     let why = w.get(&hk).room_mods_problem().unwrap();
     assert!(
         why.contains("Later") && why.contains("no client_lua"),

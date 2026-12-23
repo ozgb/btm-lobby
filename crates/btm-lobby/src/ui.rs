@@ -80,9 +80,7 @@ impl fmt::Display for BtmOpt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             BtmOpt::Release(r) => {
-                if btm_lobby::builds::is_nightly_id(&r.id) {
-                    write!(f, "Nightly {}", r.id)?;
-                } else if r.prerelease {
+                if r.prerelease {
                     write!(f, "{} (prerelease)", r.id)?;
                 } else {
                     f.write_str(&r.id)?;
@@ -381,13 +379,6 @@ fn btm_chooser<'a>(lobby: &'a Lobby, form: &'a HostForm) -> Element<'a, Msg> {
     };
     if let Some(s) = status {
         col = col.push(text(s).size(13).style(text::secondary));
-    }
-    if lobby.only_prereleases() {
-        col = col.push(
-            text("Only prereleases of btm work with this lobby so far: tick Show prereleases.")
-                .size(13)
-                .style(text::warning),
-        );
     }
     match &form.btm {
         Some(BtmChoice::Local) => col = col.push(local_build_field(lobby)),

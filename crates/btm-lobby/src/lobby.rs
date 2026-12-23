@@ -879,14 +879,6 @@ impl Lobby {
         !self.btm_changes.is_empty()
     }
 
-    /// Whether every release GitHub lists for this computer is a prerelease the player hasn't
-    /// asked to see, which would otherwise look like there being none.
-    pub fn only_prereleases(&self) -> bool {
-        matches!(&self.releases, ReleaseList::Ready(list)
-            if list.iter().any(|r| r.asset.is_some()))
-            && self.release_options().is_empty()
-    }
-
     pub fn join_prompt(&self) -> Option<&JoinPrompt> {
         self.join_prompt.as_ref()
     }

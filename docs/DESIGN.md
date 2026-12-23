@@ -11,7 +11,7 @@ MVP: internet play, friends, room chat, mods (7). Not in the MVP: logging in wit
 - `settings.toml`: `name` (shown in btm, at most 12 characters), `game_dir`, `relays` (list of `ws://` or `wss://` URLs), `local_btm` (the local build last used, 6), `release` (the release last hosted with), `show_prereleases`, `blossom_servers` (list of URLs where mods are looked for too, 7.4; empty by default and only set in the file). `BTM_LOBBY_RELAYS` (comma-separated) replaces `relays`. An older file's `btm` (the path of `btm-playtest`) is read as `local_btm`. There is no default build: each room says which build it runs (6).
 - `runs/<game id>/`: the `--net-out` directory of each match.
 - Data directory: `dirs::data_dir()/btm-lobby` (`~/.local/share/btm-lobby` on Linux, `$XDG_DATA_HOME`). `BTM_LOBBY_DATA_DIR` replaces it. `versions/<release id>/` holds one downloaded release (6): `btm-playtest` (`btm-playtest.exe` on Windows) and the archive's `LICENSE*` files from the archive, and `published`, the release's publish date (RFC 3339), which the lobby writes to sort by.
-- btm's own settings, `dirs::config_dir()/btm/btm-config.toml` (3.5). The settings page shows and writes them. The first-run page offers the file's `game_dir` as the default when it has one (planned in btm).
+- btm's own settings, `dirs::config_dir()/btm/btm-config.toml` (3.5). The settings page shows and writes them. The first-run page offers the file's `game_dir` as the default when it has one.
 - btm's mod store (7.1).
 
 ## 2. Nostr protocol (lobby-core)
@@ -24,7 +24,7 @@ Text another player wrote (seat and `join` names, titles, maps, chat, profile na
 
 - Tags: `["d", <game id: 16 random lowercase hex digits>]`, `["t", "btm-lobby"]`, `["expiration", <now + 120 s>]` (NIP-40).
 - Content: `{"v":1, "title", "map", "commander_death": 0|1, "ask": 0|1, "btm": <the room's build, below>, "seats": [{"slot", "kind": "open"|"human"|"ai", "name"?, "pubkey"? (hex), "side": "ARM"|"CORE", "color": 0-9, "team": 0-4}], "state": "open"|"started"|"closed", "mods"?, "mods_rev"?}`.
-- `btm`: the build the room runs (6). A release is its release id: the tag (`v0.1.4`), or `<date>-<commit>` for a nightly (`20261219-9efdd87`); 1 to 64 of `A-Z a-z 0-9 . _ -`, starting with a letter or digit. A local build is `local ` and its version label (3.4): `local 0.1.4 (f37c4f5+dirty)`. A lobby that can't read the field shows the game but can't join it.
+- `btm`: the build the room runs (6). A release is its release id: the tag (`v0.2.0`); 1 to 64 of `A-Z a-z 0-9 . _ -`, starting with a letter or digit. A local build is `local ` and its version label (3.4): `local 0.2.0 (5da2922+dirty)`. A lobby that can't read the field shows the game but can't join it.
 - `ask`: 1 when some keys must ask the host before they get a seat (2.5), that is when the room's join rule isn't Everyone. A listing without it is read as 0. The games list shows "Ask to join" on its rows.
 - `mods`: the room's mods in load order, `[{"digest": <mod digest, 7>, "settings"?: {<name>: <value as text>}}]`. At most 64, no digest twice, setting names and values at most 64 characters, 16 KiB of JSON in all. Without it the room plays the base game. `mods_rev` (0 without it) counts the changes of `mods`. A lobby that can't read `mods` shows the game but can't join it. The games list shows how many mods a room has.
 - The game id names a directory on disk (`runs/<game id>/`), so a listing or message (2.2) whose id is anything else is an error.
@@ -88,7 +88,7 @@ Why: the invite code carries the host's IP address and `addr` the guest's. Neith
 
 ## 3. btm launch contract (ozgb/btm#237)
 
-The lobby supports btm from [btm-playtest-dc86f11](https://github.com/ozgb/btm/releases/tag/btm-playtest-dc86f11) on, with no fallback for older builds.
+The lobby supports btm from [v0.2.0](https://github.com/ozgb/btm/releases/tag/v0.2.0) on, with no fallback for older builds.
 
 btm only takes input. The lobby has done STUN, port mapping and the punch, and built the invite code; btm returns an exit code.
 
@@ -140,7 +140,7 @@ The *version label* is the line without `btm-playtest `: `0.1.3 (a7e3c43)`, at m
 
 ### 3.5 btm's settings
 
-`btm-playtest --config-schema` prints JSON and exits 0: `{"schema": 1, "settings": [{"key", "label", "help", "type": "bool"|"size", "default", "min"?, "max"?, "choices"?}]}`. The lobby knows no setting by name: the settings page asks the room's btm in a room, else the newest release kept, else the local build, and shows what it answers. A setting of an unknown type isn't shown; another `schema` number is an error.
+`btm-playtest --config-schema` prints JSON and exits 0: `{"schema": 1, "settings": [{"key", "label", "help", "type": "bool"|"size"|"dir", "default", "min"?, "max"?, "choices"?}]}`. The lobby knows no setting by name: the settings page asks the room's btm in a room, else the newest release kept, else the local build, and shows what it answers. A setting of another type than `bool` or `size` isn't shown: btm's `game_dir` (a `dir`) has no effect in a room, since the lobby passes its own `--game`; another `schema` number is an error.
 
 The values are in btm's `btm-config.toml` (1), one top-level key each. btm reads the file itself, so the lobby passes none of them on the command line. Saving changes only the keys the player changed: comments, other keys and a symlink stay, and the new file replaces the old one in one step. A file that isn't TOML is an error and is left alone.
 
@@ -148,12 +148,12 @@ A room has a Settings tab too, until the match starts. There the page has only b
 
 ### 3.6 Mods support
 
-btm plays mods only when it is built with its `mods` feature, and builds differ in what a mod may ask of them (spec 4.19). The lobby asks the room's btm, never a list of its own:
+btm plays mods only when it is built with its `mods` feature, as its releases are, and builds differ in what a mod may ask of them (spec 4.19). The lobby asks the room's btm, never a list of its own:
 
 - `btm-playtest --mod-interfaces`: JSON with the manifest's keys, the versions of `requires`, the options and their limits, the hooks, the imports of a handler module, and the base modules a mod may replace. Asked once per room, and only when the room has mods. The lobby compares each manifest with it, which names what is missing without starting btm again. A `schema` other than 1 isn't guessed at: the room says the lobby is too old.
 - `btm-playtest --check-mods --mod-set ... --mod-store ... --json`: btm resolves and loads the set as for a match and answers `ok`, or not and the `error`. A `match_text` warning, a set too long for a match between people, counts as a refusal too. Run for the host and for each guest, once every file is there and nothing above is wrong, and again after each change of the mods. What btm says decides (7.8). It gets 60 s, since btm compiles its modules on the first run, and one check runs at a time: when the mods change meanwhile, the next starts after it. Quitting the lobby stops it.
 
-A btm from before the two commands is asked with `btm-playtest --mod-store` and no value: one with mods answers `--mod-store needs a value`, one without `unknown argument --mod-store` (both exit 1 and do nothing else). One with mods is held to what btm-playtest-dc86f11 has (`Interfaces::unlisted`), and only btm's own start checks the rest. The release btm-playtest-dc86f11 is built without the feature: on it, a room with mods can't start, and the room says so.
+A local build without the feature refuses `--mod-interfaces` as an `unknown argument`: on it, a room with mods can't start, and the room says so.
 
 A release publishes the output of `--mod-interfaces` beside each archive, as `<archive's name without its ending>-mods.json`. When the host form has mods and a release that isn't kept, the lobby reads that file, checked against its GitHub digest and at most 256 KiB, and doesn't download a build that would refuse the mods; a download asked for meanwhile waits for the answer. A release without the file, or one that can't be read, is not held back: the room asks the build itself. It is read once per release, and again after Refresh if it failed.
 
@@ -184,17 +184,17 @@ iced (0.14). Background work maps onto iced: Nostr streams become `Subscription`
 
 The host chooses btm when it opens a room: a release from [btm's releases page](https://github.com/ozgb/btm/releases), which the lobby downloads and keeps, or a local build (a path to a `btm-playtest` the player built). btm doesn't install itself. Code: `btm_lobby::builds`.
 
-- **Releases:** `GET https://api.github.com/repos/ozgb/btm/releases?per_page=100`, unauthenticated. Offered: releases published since btm-playtest-dc86f11 was (`builds::CONTRACT_SINCE`), the first with everything in 3; a tag doesn't say what a build can do, so the date decides. They are tagged releases (`v<major>.<minor>.<patch>`) and prereleases: the `nightly` (its tag moves every night, so its id is the last word of its release name: `Nightly 20261219-9efdd87` → `20261219-9efdd87`), release candidates (`v0.2.0-rc.1`) and manual runs (`btm-playtest-<7 hex digits>`). Drafts, and releases without a publish date, are hidden. A release kept from before that date isn't offered or listed either. Releases are sorted by publish date, newest first. The asset for this platform ends in `-linux-x86_64.tar.gz`, `-macos-universal.tar.gz` or `-windows-x86_64.zip`; one without a `sha256:` `digest` isn't offered. Beside it may be the build's `-mods.json` (3.6).
+- **Releases:** `GET https://api.github.com/repos/ozgb/btm/releases?per_page=100`, unauthenticated. Offered: version tags from `v0.2.0` (`builds::OLDEST`) on, `v<major>.<minor>.<patch>`, and as prereleases their release candidates (`v0.3.0-rc.1`). Any other tag, such as a manual run's `btm-playtest-<7 hex digits>`, a draft, and a release without a publish date are hidden. A kept release that is older or has another tag isn't offered or listed either. Releases are sorted by publish date, newest first. The asset for this platform ends in `-linux-x86_64.tar.gz`, `-macos-universal.tar.gz` or `-windows-x86_64.zip`; one without a `sha256:` `digest` isn't offered. Beside it may be the build's `-mods.json` (3.6).
 - **When GitHub is asked:** only when the player opens the host form or presses Refresh next to its list, or joins a game on a release it lacks; never on a timer. Talking to GitHub tells GitHub the player's IP address.
 - **Downloading:** at most 256 MiB, checked against the asset's digest, unpacked (`.tar.gz` or `.zip`) keeping only `btm-playtest` and `LICENSE*` from the archive's top folder, made executable, `com.apple.quarantine` cleared on macOS, then renamed into `versions/<id>/`. Unfinished work lives in `versions/.<id>.<pid>-<n>.download` and `.unpack`, its own for each attempt (a cancelled one runs on until its next progress report), and is removed when the attempt ends. A body that takes over 30 minutes fails. Progress comes back on `Sub::Download`; dropping the subscription cancels the download.
-- **The host form** offers the releases kept and those GitHub lists, in one list by publish date, newest first (prereleases only with "Show prereleases", a checkbox next to the list; one kept stays offered; when prereleases are all there is, the form says to tick it), and "Local build…" with a path field and Check (`--version`). It starts on the release last hosted with. Opening the room with a release not yet kept downloads it first, with progress; the build can't be changed meanwhile, and the room opens on that release when it is kept. A local build's `--version` runs again each time the host form or join prompt opens, since the build at a path may have been rebuilt.
+- **The host form** offers the releases kept and those GitHub lists, in one list by publish date, newest first (prereleases only with "Show prereleases", a checkbox next to the list; one kept stays offered), and "Local build…" with a path field and Check (`--version`). It starts on the release last hosted with. Opening the room with a release not yet kept downloads it first, with progress; the build can't be changed meanwhile, and the room opens on that release when it is kept. A local build's `--version` runs again each time the host form or join prompt opens, since the build at a path may have been rebuilt.
 - **Joining:** the game's row shows its build. A release the guest has: Join. A release it lacks: "Download and join"; when GitHub's list from earlier this session lacks it, GitHub is asked again once before the lobby says it is gone. A host on a local build: Join opens the join prompt, which asks for the path of a local build, runs its `--version` and joins only if the label is the host's; the path is remembered.
 - **Settings** lists the releases kept, with Remove (refused for the release of the current room).
 - **After the MVP:** release signatures beyond GitHub's digest (for example the digests signed by the maintainer's npub); removing old releases automatically.
 
 ## 7. Mods
 
-btm's side is [specs/mods.md](https://github.com/ozgb/btm/blob/dc86f11fd111cf4b87308772aac080420bf7b743/specs/mods.md) (ozgb/btm#249): btm reads mods only from a local store, by digest, and never fetches one. Finding, fetching and publishing mods, and choosing a match's mods and their order, are the lobby's. Code: `lobby_core::mods` (the events), `btm_lobby::store`, `btm_lobby::manifest` (btm's manifest rules), `btm_lobby::fetch` and `btm_lobby::lobby::mods`.
+btm's side is [specs/mods.md](https://github.com/ozgb/btm/blob/v0.2.0/specs/mods.md) (ozgb/btm#249): btm reads mods only from a local store, by digest, and never fetches one. Finding, fetching and publishing mods, and choosing a match's mods and their order, are the lobby's. Code: `lobby_core::mods` (the events), `btm_lobby::store`, `btm_lobby::manifest` (btm's manifest rules), `btm_lobby::fetch` and `btm_lobby::lobby::mods`.
 
 A **digest** is what the spec calls one: the SHA-256 of a file's bytes, 64 lowercase hex digits. The same hash names a file in NIP-94's `x` tag, on a Blossom server and in a GitHub release asset's `digest` (`sha256:<hex>`), so one name finds a file in all three. A mod is one manifest file; the **mod digest** is the manifest's digest, and the manifest names every other file of the mod, its **parts**, by digest. Where a file can be downloaded is never in the manifest: moving a file would change the mod digest.
 
@@ -267,6 +267,8 @@ Each source shows its host name first and most visibly, since the host is what l
 Download fetches the listed mods, with progress per mod, and Cancel fetches nothing. The prompt is a promise: the lobby contacts only the hosts it listed. The parts aren't known until the manifest is in, so a part that none of the listed sources has fails, naming the mod and the part's short digest, and the lobby never tries another host for it. A redirect to a host the prompt didn't list for that source isn't followed: that source counts as not having the file.
 
 ### 7.7 Publishing
+
+The guide for mod authors is [MOD_AUTHORS.md](MOD_AUTHORS.md).
 
 "Publish mod", on the mods screen, asks for the manifest's URL, a mod id, a description, and optionally `base` (offered as the manifest URL's folder) and a GitHub release (`owner/repo` and a tag). Before signing, the lobby does all a player's lobby would. It fetches the manifest and checks it (7.4), finds every part from the given sources alone, without Blossom, and checks every digest. It refuses a `raw.githubusercontent.com` or `github.com/.../raw/` URL whose ref isn't a 40-digit commit, since a branch breaks on the next push. Then it publishes the 1063, then the 30778 that points at it. Publishing a new manifest under a mod id the author already has is an update.
 

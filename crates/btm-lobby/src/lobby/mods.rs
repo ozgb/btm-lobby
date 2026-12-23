@@ -149,7 +149,7 @@ pub enum ModMsg {
     Support {
         program: PathBuf,
         /// `None` when it plays no mods.
-        result: Result<Option<Support>, String>,
+        result: Result<Option<Interfaces>, String>,
     },
     SetChecked {
         program: PathBuf,
@@ -164,14 +164,6 @@ pub enum ModMsg {
 
 /// btm's reason to refuse a room's mods, if it has one; or why it couldn't be asked.
 pub type SetAnswer = Result<Result<(), String>, String>;
-
-/// The mods a btm plays.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Support {
-    pub interfaces: Interfaces,
-    /// It has `--check-mods`.
-    pub checks: bool,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModState {
@@ -357,7 +349,7 @@ pub(super) struct Mods {
     prompt: Option<ModPrompt>,
     publish: Option<PublishForm>,
     drafts: HashMap<(Digest, String), String>,
-    support: Option<(PathBuf, Result<Option<Support>, String>)>,
+    support: Option<(PathBuf, Result<Option<Interfaces>, String>)>,
     /// What the room's btm says of these mods.
     checked: Option<(PathBuf, ModSet, SetAnswer)>,
     checking: Option<(PathBuf, ModSet)>,
@@ -655,7 +647,7 @@ impl Lobby {
         })
     }
 
-    /// The build and the mods of the session, when that btm can check them.
+    /// The build and the mods of the session, when that btm plays mods.
     fn set_to_check(&self) -> Option<(PathBuf, ModSet)> {
         let program = match &self.session {
             Session::Host(h) => &h.build.program,
@@ -664,9 +656,7 @@ impl Lobby {
         };
         let mods = self.room_mods().filter(|m| !m.is_empty())?;
         match &self.mods.support {
-            Some((p, Ok(Some(s)))) if p == program && s.checks => {
-                Some((program.clone(), self.mod_set(mods)))
-            }
+            Some((p, Ok(Some(_)))) if p == program => Some((program.clone(), self.mod_set(mods))),
             _ => None,
         }
     }
@@ -721,7 +711,7 @@ impl Lobby {
             1 => return Some("You don't have one of the mods.".into()),
             n => return Some(format!("You don't have {n} of the mods.")),
         }
-        if let Some(e) = self.refusal(&support.interfaces, mods) {
+        if let Some(e) = self.refusal(support, mods) {
             return Some(e);
         }
         let mut replaced: HashMap<&str, Digest> = HashMap::new();

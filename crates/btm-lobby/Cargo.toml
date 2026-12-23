@@ -15,7 +15,7 @@ serde_json = "1"
 tar = "0.4"
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
-btm-files = { git = "https://github.com/ozgb/btm", rev = "dc86f11fd111cf4b87308772aac080420bf7b743" }
+btm-files = { git = "https://github.com/ozgb/btm", tag = "v0.2.0" }
 futures = "0.3"
 iced = { version = "0.14", features = ["tokio", "image-without-codecs"] }
 lobby-core = { path = "../lobby-core" }

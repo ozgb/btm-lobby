@@ -17,13 +17,13 @@ use lobby_core::protocol::ListingContent;
 use lobby_core::room::Outgoing;
 use lobby_core::settings::{BtmConfig, VERSIONS_DIR};
 use lobby_core::{Identity, LobbyClient, PublicKey};
-use lobby_net::{BtmMods, Endpoint, Mode, PortMapping, Running};
+use lobby_net::{Endpoint, Mode, PortMapping, Running};
 
 use crate::btm_config;
 use crate::builds::{self, Release};
 use crate::fetch::{Fetcher, ModFetch};
 use crate::interfaces::{self, Interfaces};
-use crate::lobby::mods::{ModEffect, ModJob, ModMsg, ModScan, Support};
+use crate::lobby::mods::{ModEffect, ModJob, ModMsg, ModScan};
 use crate::lobby::{Effect, Msg, NetInfo, Sub};
 use crate::store::Store;
 
@@ -815,21 +815,12 @@ impl Services {
     }
 }
 
-/// Which mods a btm plays, as it says itself.
-fn mod_support(program: &Path) -> Result<Option<Support>, String> {
-    Ok(
-        match lobby_net::btm_mods(program).map_err(|e| e.to_string())? {
-            BtmMods::None => None,
-            BtmMods::Unlisted => Some(Support {
-                interfaces: Interfaces::unlisted(),
-                checks: false,
-            }),
-            BtmMods::Listed(json) => Some(Support {
-                interfaces: Interfaces::parse(&json)?,
-                checks: true,
-            }),
-        },
-    )
+/// Which mods a btm plays, as it says itself; `None` from one built without them.
+fn mod_support(program: &Path) -> Result<Option<Interfaces>, String> {
+    lobby_net::btm_mods(program)
+        .map_err(|e| e.to_string())?
+        .map(|json| Interfaces::parse(&json))
+        .transpose()
 }
 
 #[cfg(test)]

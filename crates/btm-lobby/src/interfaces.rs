@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use crate::manifest::{HOOKS, IMPORTS, Manifest, PartKind, TOP};
+use crate::manifest::{Manifest, PartKind};
 
 const SCHEMA: u32 = 1;
 
@@ -39,21 +39,6 @@ impl Interfaces {
             return Err("this lobby is too old to read which mods btm plays".into());
         }
         serde_json::from_str(json).map_err(bad)
-    }
-
-    /// Those of btm-playtest-dc86f11 built with mods, for builds that don't say.
-    pub fn unlisted() -> Self {
-        let one = |k: &str| (k.to_string(), 1);
-        Self {
-            schema: SCHEMA,
-            format: 1,
-            requires: ["layout", "hooks", "lua", "options"].map(one).into(),
-            options: [("cob_value_sets".to_string(), Limits { min: 1, max: 2 })].into(),
-            keys: TOP.map(String::from).into(),
-            hooks: HOOKS.iter().map(|h| h.0.to_string()).collect(),
-            imports: IMPORTS.map(String::from).into(),
-            replaces: Vec::new(),
-        }
     }
 
     /// Why this btm would refuse a mod, going by its manifest alone.
@@ -171,20 +156,17 @@ mod tests {
     }
 
     #[test]
-    fn each_build_is_asked_about_what_it_has() {
-        let (new, old) = (Interfaces::parse(MAIN).unwrap(), Interfaces::unlisted());
+    fn a_mod_may_ask_for_what_btm_has() {
+        let btm = Interfaces::parse(MAIN).unwrap();
         for more in [
             r#""requires": {"client_lua": 1}"#,
             r#""options": {"sizes": {"max_units": 3200}}"#,
             r#""options": {"search_steps": 5000}"#,
             r#""hooks": [{"hook": "ResourceIncome", "part": "m"}]"#,
+            r#""requires": {"hooks": 1}, "options": {"cob_value_sets": [1, 2]}"#,
         ] {
-            let m = a_mod(more);
-            assert_eq!(new.refusal(&m), None, "{more}");
-            assert!(old.refusal(&m).is_some(), "{more}");
+            assert_eq!(btm.refusal(&a_mod(more)), None, "{more}");
         }
-        let both = a_mod(r#""requires": {"hooks": 1}, "options": {"cob_value_sets": [1, 2]}"#);
-        assert_eq!((new.refusal(&both), old.refusal(&both)), (None, None));
     }
 
     #[test]

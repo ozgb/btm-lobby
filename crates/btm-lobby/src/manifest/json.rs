@@ -1,5 +1,5 @@
 //! A strict JSON reader for the mod manifest (RFC 8259): objects keep their key order, and a key held twice is an error.
-//! From btm's core/src/mods/json.rs at dc86f11, so that the lobby reads exactly what btm does.
+//! From btm's core/src/mods/json.rs at v0.2.0, so that the lobby reads exactly what btm does.
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Json {

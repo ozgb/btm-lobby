@@ -1,5 +1,5 @@
 //! The mod manifest (btm's `specs/mods.md`, section 2): reading and checking it. From btm's core/src/mods/manifest.rs at
-//! dc86f11, so that the lobby takes and refuses the same manifests as the btm that will load them.
+//! v0.2.0, so that the lobby takes and refuses the same manifests as the btm that will load them.
 mod json;
 
 use std::collections::BTreeMap;
@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 use json::{Json, JsonError};
 use lobby_core::mods::Digest;
 
-/// The hook points of the `hooks` group, version 1.1 (`specs/hooks.md`, sections 3.5 and 4.9): name, id, the range of the
+/// The hook points of the `hooks` group, version 1.3 (`specs/hooks.md`, sections 3.5 and 4.9): name, id, the range of the
 /// subject, and whether the subject has custom keys.
-pub const HOOKS: [(&str, u32, u32, bool); 17] = [
+const HOOKS: [(&str, u32, u32, bool); 19] = [
     ("CanTarget", 1, 256, true),
     ("CobGetValue", 2, 65536, false),
     ("CobSetValue", 3, 65536, false),
@@ -27,6 +27,8 @@ pub const HOOKS: [(&str, u32, u32, bool); 17] = [
     ("UnitDamaged", 15, 65536, true),
     ("DamageAmount", 16, 65536, true),
     ("WeaponFired", 17, 256, true),
+    ("WeaponSlotsForOrder", 18, 65536, true),
+    ("ResourceIncome", 19, 32, false),
 ];
 
 /// A name folded for the data namespace (section 4.4): `\\` becomes `/` and ASCII letters upper case.
@@ -123,6 +125,8 @@ pub struct Manifest {
     /// depends on the build of btm.
     pub options: Vec<(String, Option<Vec<i64>>)>,
     pub data_keys: Option<(Vec<String>, Vec<String>)>,
+    /// The files and directories of the game's own data that the set doesn't see.
+    pub hides: Vec<String>,
     pub hooks: Vec<Handler>,
     /// The settings of scope `synced`: the only ones the set's encoding, the match text and the region hold.
     pub settings: Vec<Setting>,
@@ -141,17 +145,6 @@ pub struct Bad {
     pub who: Option<(String, String)>,
     pub what: String,
 }
-
-pub const IMPORTS: [&str; 8] = [
-    "Random",
-    "Send",
-    "Outcome",
-    "Self",
-    "FindMod",
-    "Store",
-    "StoreSize",
-    "StoreWrite",
-];
 
 fn people_text(s: &str, max: usize) -> bool {
     (1..=max).contains(&s.len()) && s.bytes().all(|b| b >= 0x20 && b != 0x7f)
@@ -304,21 +297,6 @@ fn integers(v: &Json) -> Option<Vec<i64>> {
     }
 }
 
-pub const TOP: [&str; 12] = [
-    "format",
-    "name",
-    "version",
-    "parts",
-    "requires",
-    "options",
-    "data_keys",
-    "hooks",
-    "settings",
-    "sends",
-    "store",
-    "lua_memory",
-];
-
 fn check(v: &Json) -> Result<Manifest, String> {
     let Json::Obj(fields) = v else {
         return Err("the manifest is not a JSON object".to_string());
@@ -404,6 +382,17 @@ fn check(v: &Json) -> Result<Manifest, String> {
             }
         }
         m.data_keys = Some(lists);
+    }
+    if let Some(h) = o.get("hides") {
+        for (i, x) in o.arr_of("hides", h, 256)?.iter().enumerate() {
+            let p = o.str_of("hides", x)?;
+            if !data_path(p) {
+                return Err(format!(
+                    "key hides[{i}] is not a path of the game's namespace"
+                ));
+            }
+            m.hides.push(p.to_string());
+        }
     }
     if let Some(h) = o.get("hooks") {
         for (i, x) in o.arr_of("hooks", h, usize::MAX)?.iter().enumerate() {
@@ -765,6 +754,19 @@ impl Manifest {
                 return Err(format!("has two data parts at the path {path}"));
             }
         }
+        // a player without the unsynced part would have neither the game's file nor the mod's
+        for (path, _) in folded
+            .iter()
+            .filter(|(p, synced)| !synced && !folded.contains(&(p.clone(), true)))
+        {
+            let hides = |h: &&String| {
+                path.strip_prefix(&fold(h.as_bytes())[..])
+                    .is_some_and(|rest| rest.first().is_none_or(|b| *b == b'/'))
+            };
+            if let Some(h) = self.hides.iter().find(hides) {
+                return Err(format!("hides {h}, where it has an unsynced part"));
+            }
+        }
         for h in &self.hooks {
             // a hook of a later btm: its subjects aren't known here
             let known = HOOKS.iter().find(|(n, ..)| *n == h.hook);
@@ -1018,6 +1020,33 @@ mod tests {
         let m =
             ok(r#"{"format": 1, "name": "x", "version": "1", "parts": [], "lua_memory": 1048576}"#);
         assert!(m.check_rest().unwrap_err().contains("no synced lua part"));
+    }
+
+    #[test]
+    fn hidden_paths() {
+        let hides = |list: &str| {
+            format!(r#"{{"format": 1, "name": "x", "version": "1", "parts": [], "hides": {list}}}"#)
+        };
+        assert_eq!(
+            ok(&hides(r#"["download", "weapons/a b.tdf"]"#)).hides,
+            ["download", "weapons/a b.tdf"]
+        );
+        assert_eq!(
+            bad(&hides(r#"["download", "../x"]"#)),
+            "key hides[1] is not a path of the game's namespace"
+        );
+        assert_eq!(bad(&hides(r#""download""#)), "key hides is not an array");
+
+        let unsynced = |path: &str, more: &str| {
+            ok(&format!(r#"{{"format": 1, "name": "x", "version": "1", "parts": [{{"kind": "data", "digest": "{D}", "path": "{path}", "synced": false}}{more}], "hides": ["Music"]}}"#)).check_rest()
+        };
+        assert_eq!(
+            unsynced("music/1.mp3", "").unwrap_err(),
+            "hides Music, where it has an unsynced part"
+        );
+        assert_eq!(unsynced("musical/1.mp3", ""), Ok(()));
+        let synced = format!(r#", {{"kind": "data", "digest": "{D}", "path": "music/1.mp3"}}"#);
+        assert_eq!(unsynced("music/1.mp3", &synced), Ok(()));
     }
 
     #[test]

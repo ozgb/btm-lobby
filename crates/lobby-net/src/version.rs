@@ -104,37 +104,22 @@ pub fn btm_config_schema(btm: &Path) -> Result<String, Error> {
     Ok(out)
 }
 
-/// What a btm says of the mods it plays (docs/DESIGN.md 3.6).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BtmMods {
-    /// Built without mods.
-    None,
-    /// Plays mods, and is from before `--mod-interfaces` and `--check-mods`.
-    Unlisted,
-    /// What `--mod-interfaces` prints.
-    Listed(String),
-}
-
-/// Asks btm which mods it plays. Blocks up to 30 s.
-pub fn btm_mods(btm: &Path) -> Result<BtmMods, Error> {
+/// What `btm --mod-interfaces` prints, `None` when btm is built without mods (docs/DESIGN.md 3.6).
+/// Blocks up to 20 s.
+pub fn btm_mods(btm: &Path) -> Result<Option<String>, Error> {
     let (out, status) = ask(btm, &["--mod-interfaces".into()], Stream::Stdout, TIMEOUT)?;
     if status.success() {
-        return Ok(BtmMods::Listed(out));
+        return Ok(Some(out));
     }
-    // only a btm that doesn't know the flag is an older one: this one may have been killed
+    // a btm with mods may fail too, for example when it is killed
     let (err, _) = ask(btm, &["--mod-interfaces".into()], Stream::Stderr, TIMEOUT)?;
-    if !err.contains("unknown argument --mod-interfaces") {
-        return Err(Error::Version(format!(
-            "{} --mod-interfaces exited with {status}",
-            btm.display()
-        )));
+    if err.contains("unknown argument --mod-interfaces") {
+        return Ok(None);
     }
-    let (err, _) = ask(btm, &["--mod-store".into()], Stream::Stderr, TIMEOUT)?;
-    Ok(if err.contains("--mod-store needs a value") {
-        BtmMods::Unlisted
-    } else {
-        BtmMods::None
-    })
+    Err(Error::Version(format!(
+        "{} --mod-interfaces exited with {status}",
+        btm.display()
+    )))
 }
 
 /// Has btm resolve and load these mods as for a match, and returns the JSON it answers with.

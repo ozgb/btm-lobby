@@ -510,7 +510,7 @@ pub fn is_game_id(game: &str) -> bool {
 /// The btm a room runs, as the `btm` field of a listing or `join` carries it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Build {
-    /// A release from btm's releases page: its tag, or `<date>-<commit>` for a nightly.
+    /// A release from btm's releases page: its tag.
     Release(String),
     /// A build the player made, by its version label.
     Local(String),

@@ -1,8 +1,8 @@
 //! The launch handles end to end, against a fake btm: this test binary, started with btm's arguments, records its argv and the
 //! first line of its stdin in the `--net-out` directory and exits with the code in `<net-out>/fake-exit`.
 use lobby_net::{
-    BtmMods, EXTRA_ARGS_ENV, Error, GuestLaunch, HostLaunch, LOCKSTEP_FILE, ModArg, ModSet,
-    Outcome, Seat, Secret, Side, btm_check_mods, btm_config_schema, btm_mods, btm_version,
+    EXTRA_ARGS_ENV, Error, GuestLaunch, HostLaunch, LOCKSTEP_FILE, ModArg, ModSet, Outcome, Seat,
+    Secret, Side, btm_check_mods, btm_config_schema, btm_mods, btm_version,
 };
 use std::io::{BufRead, Read};
 use std::net::Ipv4Addr;
@@ -36,10 +36,6 @@ fn main() {
             std::process::exit(1);
         }
         println!("{{\"ok\": false}}");
-        std::process::exit(1);
-    }
-    if args == ["--mod-store"] {
-        eprintln!("btm-playtest: --mod-store needs a value\nusage: ...");
         std::process::exit(1);
     }
     if let Some(at) = args.iter().position(|a| a == "--net-out") {
@@ -284,7 +280,7 @@ fn the_version_is_read_from_btm() {
     );
     assert_eq!(v.label(), "0.1.3 (a7e3c43+dirty)");
     assert_eq!(btm_config_schema(&me()).unwrap().len(), 100_001);
-    assert_eq!(btm_mods(&me()).unwrap(), BtmMods::Listed("{}\n".into()));
+    assert_eq!(btm_mods(&me()).unwrap(), Some("{}\n".into()));
     assert!(btm_mods(Path::new("/nonexistent/btm-playtest")).is_err());
     let check = |store: &str| {
         let mods = vec![ModArg {

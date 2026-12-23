@@ -467,8 +467,8 @@ dependencies = [
 
 [[package]]
 name = "btm-files"
-version = "0.1.4"
-source = "git+https://github.com/ozgb/btm?rev=dc86f11fd111cf4b87308772aac080420bf7b743#dc86f11fd111cf4b87308772aac080420bf7b743"
+version = "0.2.0"
+source = "git+https://github.com/ozgb/btm?tag=v0.2.0#5da292291b128bccbd20b3191ec551e5cfdba4d6"
 dependencies = [
  "miniz_oxide 0.8.9",
  "sha2",
@@ -499,8 +499,8 @@ dependencies = [
 
 [[package]]
 name = "btm-net"
-version = "0.1.4"
-source = "git+https://github.com/ozgb/btm?rev=dc86f11fd111cf4b87308772aac080420bf7b743#dc86f11fd111cf4b87308772aac080420bf7b743"
+version = "0.2.0"
+source = "git+https://github.com/ozgb/btm?tag=v0.2.0#5da292291b128bccbd20b3191ec551e5cfdba4d6"
 dependencies = [
  "blake3",
  "x25519-dalek",
