@@ -3011,6 +3011,14 @@ fn a_btm_setting_is_reset_to_its_default() {
     l.update(Msg::ResetBtmSetting("sound".into()));
     l.update(Msg::BtmSettingsSaved(Ok(())));
     assert!(l.has_btm_changes(), "the save put it in the file");
+    l.update(Msg::SaveBtmSettings);
+    l.update(Msg::BtmSettingsSaved(Ok(())));
+
+    l.update(Msg::BtmSetting("sound".into(), Value::Bool(false)));
+    l.update(Msg::SaveBtmSettings);
+    l.update(Msg::BtmSettingsSaved(Ok(())));
+    assert_eq!(l.btm_value(&settings[0]), Value::Bool(false));
+    assert!(l.can_reset_btm("sound"), "before btm is asked again");
 }
 
 #[test]
@@ -3058,8 +3066,47 @@ fn hosting_goes_before_a_newest_btm_still_looked_up() {
     l.update(Msg::Tab(Tab::Games));
     l.update(Msg::OpenHostForm);
     assert_eq!(kinds(&l.update(Msg::CreateRoom)), ["open"]);
+    l.update(Msg::Leave);
     assert!(l.update(releases(&["v0.1.5", RELEASE])).is_empty());
     assert!(l.download().is_none());
+}
+
+#[test]
+fn a_newest_btm_downloading_gives_way_to_a_game() {
+    let downloading = |l: &mut Lobby| {
+        l.update(Msg::DownloadNewest);
+        let token = download_token(&l.update(releases(&["v0.1.5", RELEASE])));
+        l.update(Msg::OpenHostForm);
+        l.update(releases(&["v0.1.5", RELEASE]));
+        token
+    };
+    let (mut l, _) = ready("Me");
+    let token = downloading(&mut l);
+    assert_eq!(kinds(&l.update(Msg::CreateRoom)), ["open"], "on a kept one");
+    l.update(Msg::Downloaded {
+        token,
+        result: Ok(kept("v0.1.5")),
+    });
+    assert_eq!(l.installed().len(), 2);
+    assert_eq!(l.page(), Page::Room);
+
+    let (mut l, _) = ready("Me");
+    let token = downloading(&mut l);
+    l.update(Msg::HostBtm(BtmChoice::Release("v0.1.5".into())));
+    assert!(l.update(Msg::CreateRoom).is_empty(), "it is coming already");
+    assert!(l.host_downloading());
+    let fx = l.update(Msg::Downloaded {
+        token,
+        result: Ok(kept("v0.1.5")),
+    });
+    assert_eq!(kinds(&fx), ["builds", "save", "open"]);
+
+    let (mut l, _) = bare("Me");
+    let token = downloading(&mut l);
+    l.update(Msg::HostBtm(BtmChoice::Release(RELEASE.into())));
+    let other = download_token(&l.update(Msg::CreateRoom));
+    assert_ne!(token, other);
+    assert_eq!(l.download().unwrap().id, RELEASE);
 }
 
 #[test]

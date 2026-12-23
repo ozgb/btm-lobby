@@ -1000,7 +1000,7 @@ impl Lobby {
             && listing.open_seats() > 0
             && listing.content.state == lobby_core::protocol::ListingState::Open
             && matches!(self.session, Session::None)
-            && self.download.is_none()
+            && !self.is_downloading_for_a_game()
             && Build::parse(&listing.content.btm).is_some()
             && listing.content.mods.is_some()
             && matches!(self.connection, Connection::Online(_))
@@ -1009,8 +1009,14 @@ impl Lobby {
     /// Whether this player can host now.
     pub fn can_host(&self) -> bool {
         matches!(self.session, Session::None)
-            && self.download.is_none()
+            && !self.is_downloading_for_a_game()
             && matches!(self.connection, Connection::Online(_))
+    }
+
+    fn is_downloading_for_a_game(&self) -> bool {
+        self.download
+            .as_ref()
+            .is_some_and(|d| d.then != AfterDownload::Keep)
     }
 
     /// A name for a key: its seat in the room, its profile, or a short npub.
@@ -1540,6 +1546,9 @@ impl Lobby {
                     if self.btm_changes.get(&key) == Some(&saved) {
                         self.btm_changes.remove(&key);
                     }
+                    if let BtmSettingsState::Ready(b) = &mut self.btm_settings {
+                        b.saved(key, saved);
+                    }
                 }
                 self.notice = Some("btm's settings saved.".into());
                 return self.read_btm_settings();
@@ -1907,10 +1916,6 @@ impl Lobby {
 
     /// Gets the newest release offered, now that GitHub has answered.
     fn download_newest(&mut self) -> Vec<Effect> {
-        // the player went on to host or join a game meanwhile
-        if self.download.is_some() || self.is_in_session() {
-            return Vec::new();
-        }
         if let ReleaseList::Failed(e) = &self.releases {
             let why = format!("Could not list btm's releases: {e}");
             return self.fail(&why);
@@ -1941,8 +1946,15 @@ impl Lobby {
 
     /// Gets release `id`, then carries on with `then`.
     fn begin_download(&mut self, id: String, then: AfterDownload) -> Vec<Effect> {
-        if self.download.is_some() {
-            return self.fail("Another btm is downloading.");
+        self.finding_newest = false;
+        if let Some(d) = &mut self.download {
+            if d.then != AfterDownload::Keep {
+                return self.fail("Another btm is downloading.");
+            }
+            if d.id == id {
+                d.then = then;
+                return Vec::new();
+            }
         }
         let cached = matches!(self.releases, ReleaseList::Ready(_));
         self.download = Some(Download {
@@ -2129,6 +2141,7 @@ impl Lobby {
         };
         let mut fx = self.remember_build(&build);
         let token = self.next_token();
+        self.finding_newest = false;
         self.session = Session::Host(Box::new(HostSession {
             phase: HostPhase::Preparing,
             map_draft: form.map.trim().to_string(),
@@ -2254,6 +2267,7 @@ impl Lobby {
         }
         let token = self.next_token();
         let view = GuestView::from_listing(&listing, self.me);
+        self.finding_newest = false;
         self.session = Session::Guest(Box::new(GuestSession {
             phase: GuestPhase::Discovering,
             listing,

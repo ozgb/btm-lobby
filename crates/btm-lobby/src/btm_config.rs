@@ -49,6 +49,22 @@ pub struct BtmSettings {
     pub in_file: BTreeSet<String>,
 }
 
+impl BtmSettings {
+    /// Takes in a change the file has now.
+    pub fn saved(&mut self, key: String, value: Option<Value>) {
+        match value {
+            Some(v) => {
+                self.in_file.insert(key.clone());
+                self.values.insert(key, v);
+            }
+            None => {
+                self.in_file.remove(&key);
+                self.values.remove(&key);
+            }
+        }
+    }
+}
+
 /// A new value for a setting, or `None` to take it out of the file.
 pub type Change = (String, Option<Value>);
 
