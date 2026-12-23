@@ -151,6 +151,7 @@ impl Case {
         let mut fetcher = Fetcher::new(&store, true, &mut report);
         fetcher.github = Github {
             api: format!("http://{}", self.server.addr),
+            raw: format!("http://{}/raw", self.server.addr),
             hosts: vec![self.server.addr.clone()],
         };
         f(&mut fetcher)
@@ -582,4 +583,225 @@ fn github_urls_may_go_to_the_hosts_the_prompt_names() {
     }
     let other = source_url("https://a.example/mod.json").unwrap();
     assert_eq!(hosts_for(&other), ["a.example"]);
+}
+
+const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn asset(url: &Url, body: &str) -> String {
+    format!(
+        r#"{{"browser_download_url": "{url}", "digest": "sha256:{}"}}"#,
+        sha256(body.as_bytes())
+    )
+}
+
+fn linked(c: &Case, link: &str) -> Result<LinkedMod, String> {
+    let link = GithubLink::parse(link).unwrap();
+    c.run(|f| f.read_link(&link))
+}
+
+#[test]
+fn links_are_read_as_github_shows_them() {
+    let file = |parts: &[&str]| {
+        Some(GithubLink::File {
+            repo: "o/r".into(),
+            ref_and_path: parts.iter().map(|p| p.to_string()).collect(),
+        })
+    };
+    let release = |tag: &str, file: Option<&str>| {
+        Some(GithubLink::Release {
+            release: GithubRelease::new("o/r", tag).unwrap(),
+            file: file.map(str::to_string),
+        })
+    };
+    for (link, want) in [
+        (
+            " https://github.com/o/r/blob/main/m/mod.json?plain=1#L3 ",
+            file(&["main", "m", "mod.json"]),
+        ),
+        ("github.com/o/r/raw/v1/mod.json", file(&["v1", "mod.json"])),
+        (
+            "https://raw.githubusercontent.com/o/r/refs/heads/main/a%20b/mod.json",
+            file(&["refs", "heads", "main", "a%20b", "mod.json"]),
+        ),
+        (
+            "https://github.com/o/r/releases/download/m%2Fv1%2B2/mod.json",
+            release("m/v1+2", Some("mod.json")),
+        ),
+        (
+            "https://github.com/o/r/releases/tag/m/v1",
+            release("m/v1", None),
+        ),
+        ("https://github.com/o/r", None),
+        ("https://github.com/o/r/blob/main", None),
+        ("https://github.com/o/r/releases/tag/", None),
+        ("https://example.com/o/r/blob/main/mod.json", None),
+        ("mod.json", None),
+        ("", None),
+    ] {
+        assert_eq!(GithubLink::parse(link), want, "{link}");
+    }
+}
+
+#[test]
+fn a_link_to_a_branch_is_pinned_to_its_commit() {
+    let c = Case::new();
+    let raw = format!("/raw/o/r/{COMMIT}/m/mod.json");
+    c.server
+        .put(
+            "/repos/o/r/commits?per_page=1&sha=feature/keys",
+            format!(r#"[{{"sha": "{COMMIT}"}}]"#),
+        )
+        .put(&raw, manifest())
+        .put("/repos/o/r/releases?per_page=30", "[]");
+    let got = linked(&c, "https://github.com/o/r/blob/feature/keys/m/mod.json").unwrap();
+    assert_eq!((got.name.as_str(), got.version.as_str()), ("Keys", "0.2"));
+    assert_eq!(got.url, c.server.url(&raw));
+    let base = c.server.url(&format!("/raw/o/r/{COMMIT}/m/"));
+    assert_eq!(got.sources.base, Some(base));
+    assert_eq!(got.sources.github, None);
+    assert_eq!(got.description, "");
+    let asked = c.server.asked();
+    assert_eq!(asked[0], "/repos/o/r/commits?per_page=1&sha=feature");
+
+    let pinned = format!("https://github.com/o/r/blob/{COMMIT}/m/mod.json");
+    assert_eq!(linked(&c, &pinned).unwrap(), got);
+    assert_eq!(c.server.asked()[0], raw, "a commit needs no asking");
+
+    let e = linked(&c, "https://github.com/o/r/blob/gone/mod.json").unwrap_err();
+    assert!(e.contains("is the repository public?"), "{e}");
+}
+
+#[test]
+fn a_tag_named_like_the_start_of_a_branch_does_not_hide_it() {
+    let c = Case::new();
+    let tag = "f".repeat(40);
+    c.server
+        .put(
+            "/repos/o/r/commits?per_page=1&sha=v2",
+            format!(r#"[{{"sha": "{tag}"}}]"#),
+        )
+        .put(
+            "/repos/o/r/commits?per_page=1&sha=v2/dev",
+            format!(r#"[{{"sha": "{COMMIT}"}}]"#),
+        )
+        .put(&format!("/raw/o/r/{COMMIT}/mod.json"), manifest());
+    let got = linked(&c, "https://github.com/o/r/blob/v2/dev/mod.json").unwrap();
+    assert_eq!(
+        got.url,
+        c.server.url(&format!("/raw/o/r/{COMMIT}/mod.json"))
+    );
+    assert!(got.unsearched.unwrap().contains("404"), "no releases");
+}
+
+#[test]
+fn a_manifest_in_a_repository_finds_the_release_with_its_parts() {
+    let c = Case::new();
+    let url = c.server.url("/x");
+    let release = |tag: &str, assets: &[String]| {
+        format!(
+            r#"{{"tag_name": "{tag}", "assets": [{}]}}"#,
+            assets.join(",")
+        )
+    };
+    let both = [asset(&url, SCRIPT), asset(&url, DATA)];
+    c.server
+        .put(&format!("/raw/o/r/{COMMIT}/mod.json"), manifest())
+        .put(
+            "/repos/o/r/releases?per_page=30",
+            format!(
+                "[{},{},{},{}]",
+                release("v4", &[asset(&url, "other")]),
+                release("v3", &both[..1]),
+                release("v2", &both),
+                release("v1", &both)
+            ),
+        );
+    let got = linked(&c, &format!("github.com/o/r/blob/{COMMIT}/mod.json")).unwrap();
+    assert_eq!(got.sources.github, GithubRelease::new("o/r", "v2"));
+    assert!(got.sources.base.is_some());
+}
+
+#[test]
+fn a_release_is_searched_for_the_parts_by_digest() {
+    let c = Case::new();
+    let (m, a, b) = (
+        c.server.url("/dl/mod.json"),
+        c.server.url("/dl/renamed.lua"),
+        c.server.url("/dl/unit.fbi"),
+    );
+    let put = |assets: &[String]| {
+        c.server.put(
+            "/repos/o/r/releases/tags/v1",
+            format!(r#"{{"assets": [{}]}}"#, assets.join(",")),
+        );
+    };
+    c.server
+        .put("/dl/mod.json", manifest())
+        .put("/dl/renamed.lua", SCRIPT)
+        .put("/dl/unit.fbi", DATA);
+    let link = "https://github.com/o/r/releases/download/v1/mod.json";
+
+    put(&[asset(&m, &manifest()), asset(&a, SCRIPT)]);
+    assert_eq!(linked(&c, link).unwrap().missing, ["units/A+B#1.fbi"]);
+
+    put(&[
+        asset(&m, &manifest()),
+        asset(&a, SCRIPT),
+        asset(&b, DATA),
+        asset(&c.server.url("/dl/other.json"), "{}"),
+    ]);
+    let got = linked(&c, link).unwrap();
+    assert_eq!(got.url, m);
+    assert!(got.missing.is_empty());
+    assert_eq!(got.sources.base, None);
+    let page = "https://github.com/o/r/releases/tag/v1";
+    assert_eq!(linked(&c, page).unwrap(), got);
+
+    let request = PublishRequest {
+        url: got.url,
+        mod_id: "keys".into(),
+        description: String::new(),
+        sources: got.sources,
+    };
+    assert!(c.run(|f| f.check(&request)).is_ok());
+
+    put(&[
+        asset(&m, &manifest()),
+        asset(&c.server.url("/dl/copy.json"), &manifest()),
+        format!(r#"{{"browser_download_url": "{a}", "digest": null}}"#),
+    ]);
+    let got = linked(&c, link).unwrap();
+    assert_eq!(got.url, m, "a copy doesn't hide it");
+    assert_eq!(got.missing.len(), 2);
+
+    put(&[asset(&a, SCRIPT)]);
+    let e = linked(&c, link).unwrap_err();
+    assert!(e.contains("has no file mod.json"), "{e}");
+}
+
+#[test]
+fn a_manifests_description_is_published_unless_another_is_given() {
+    let c = Case::new();
+    let json = r#"{"format": 1, "name": "Keys", "version": "1", "description": "Better keys", "parts": []}"#;
+    c.server
+        .put(&format!("/raw/o/r/{COMMIT}/mod.json"), json)
+        .put("/repos/o/r/releases?per_page=30", "[]");
+    let got = linked(&c, &format!("github.com/o/r/blob/{COMMIT}/mod.json")).unwrap();
+    assert_eq!(got.description, "Better keys");
+    let mut request = PublishRequest {
+        url: got.url,
+        mod_id: "keys".into(),
+        description: String::new(),
+        sources: got.sources,
+    };
+    let draft = c.run(|f| f.check(&request)).unwrap();
+    assert_eq!(draft.description, "Better keys");
+    request.description = "Mine".into();
+    let draft = c.run(|f| f.check(&request)).unwrap();
+    assert_eq!(draft.description, "Mine");
+
+    for bad in [String::new(), "a\\nb".into(), "x".repeat(501)] {
+        let json = json.replace("Better keys", &bad);
+        assert!(manifest::read_checked(json.as_bytes()).is_err(), "{bad}");
+    }
 }

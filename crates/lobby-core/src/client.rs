@@ -381,8 +381,8 @@ impl LobbyClient {
             }
         };
         let (listings, versions) = futures::try_join!(
-            self.fetch(of(mod_listing_kind())),
-            self.fetch(of(mod_version_kind()))
+            self.ask(of(mod_listing_kind())),
+            self.ask(of(mod_version_kind()))
         )?;
         let wanted = |pk: &PublicKey| authors.is_none_or(|a| a.contains(pk));
         let listings = ModListing::newest(
@@ -543,6 +543,18 @@ impl LobbyClient {
         })
         .await;
         answer
+    }
+
+    /// `fetch`, but an error when no relay answered, so that an empty list means there are none.
+    async fn ask(&self, filter: Filter) -> Result<Vec<Event>> {
+        let answer = self.query(filter).await;
+        if !answer.answered {
+            return Err(Error::NoAnswer);
+        }
+        let mut seen = HashSet::new();
+        let mut events = answer.events;
+        events.retain(|e| seen.insert(e.id) && e.verify().is_ok());
+        Ok(events)
     }
 
     async fn fetch(&self, filter: Filter) -> Result<Vec<Event>> {

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use btm_lobby::btm_config::{self, BtmSettings, Value};
 use btm_lobby::builds::{Asset, Installed, Release};
-use btm_lobby::fetch::ModFetch;
+use btm_lobby::fetch::{GithubLink, LinkedMod, ModFetch};
 use btm_lobby::interfaces::Interfaces;
 use btm_lobby::lobby::mods::{
     ModEffect, ModJob, ModMsg, ModScan, ModState, Offer, PromptStage, PublishStage, SetAnswer,
@@ -2711,6 +2711,217 @@ fn a_mod_is_checked_before_it_is_published() {
     }));
     assert!(l.notice().unwrap().contains("a part is missing"));
     assert_eq!(l.publish_form().unwrap().stage, PublishStage::Editing);
+}
+
+/// What a link to version 2 of a mod in `o/r` led to.
+fn linked(name: &str) -> LinkedMod {
+    let folder = "https://raw.githubusercontent.com/o/r/0123456789abcdef0123456789abcdef01234567/";
+    LinkedMod {
+        name: name.into(),
+        version: "2".into(),
+        url: format!("{folder}mod.json").parse().unwrap(),
+        sources: PartSources {
+            base: Some(folder.parse().unwrap()),
+            ..PartSources::default()
+        },
+        missing: Vec::new(),
+        unsearched: None,
+        repo: "o/r".into(),
+        description: "From mod.json".into(),
+    }
+}
+
+/// Types a link in the publish form and looks it up; returns the job's token.
+fn look_up(l: &mut Lobby, link: &str) -> u64 {
+    l.update(Msg::Mods(ModMsg::PublishLink(link.into())));
+    match &l.update(Msg::Mods(ModMsg::ReadLink))[..] {
+        [
+            Effect::Mods(ModEffect::Run {
+                token,
+                job: ModJob::ReadLink(read),
+            }),
+        ] => {
+            assert_eq!(Some(read), GithubLink::parse(link).as_ref());
+            *token
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+fn link_read(token: u64, linked: LinkedMod) -> Msg {
+    Msg::Mods(ModMsg::LinkRead {
+        token,
+        result: Ok(Box::new(linked)),
+    })
+}
+
+const LINK: &str = "https://github.com/o/r/blob/main/mod.json";
+
+#[test]
+fn a_link_fills_in_the_publish_form() {
+    let (mut l, _) = ready("Me");
+    let fx = l.update(Msg::Tab(Tab::Mods));
+    l.update(Msg::Mods(ModMsg::OpenPublish));
+    l.update(Msg::Mods(ModMsg::PublishLink("https://example.com".into())));
+    assert!(l.update(Msg::Mods(ModMsg::ReadLink)).is_empty());
+    assert!(l.notice().unwrap().contains("isn't a link"));
+
+    let token = look_up(&mut l, LINK);
+    assert!(l.subscriptions().contains(&Sub::Mods(token)));
+    l.update(link_read(token + 1, linked("Another")));
+    assert!(l.publish_form().unwrap().linked.is_none(), "not asked for");
+    l.update(link_read(token, linked("My  Keys (éasy)!")));
+    let f = l.publish_form().unwrap();
+    assert_eq!(f.mod_id, "my-keys-asy");
+    assert_eq!(f.description, "From mod.json");
+    assert!(f.can_check());
+    assert!(l.publish_updates().is_none());
+    assert!(l.update(Msg::Mods(ModMsg::Publish)).is_empty());
+    assert!(l.notice().unwrap().contains("which mods you published"));
+    let nothing = |fx: &[Effect]| {
+        Msg::Mods(ModMsg::Catalog {
+            token: catalog_of(fx),
+            result: Ok((vec![], vec![])),
+        })
+    };
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token: catalog_of(&fx),
+        result: Err("no relay answered".into()),
+    }));
+    assert!(l.update(Msg::Mods(ModMsg::Publish)).is_empty());
+    let fx = l.update(Msg::Mods(ModMsg::Refresh));
+    l.update(nothing(&fx));
+    match &l.update(Msg::Mods(ModMsg::Publish))[..] {
+        [
+            Effect::Mods(ModEffect::Run {
+                job: ModJob::Check(r),
+                ..
+            }),
+        ] => {
+            let want = linked("");
+            assert_eq!((&r.url, &r.sources), (&want.url, &want.sources));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn another_link_replaces_only_what_the_last_one_filled_in() {
+    let (mut l, _) = ready("Me");
+    l.update(Msg::Tab(Tab::Mods));
+    l.update(Msg::Mods(ModMsg::OpenPublish));
+    let undescribed = |name| LinkedMod {
+        description: String::new(),
+        ..linked(name)
+    };
+    let token = look_up(&mut l, LINK);
+    l.update(link_read(token, undescribed("Keys")));
+    l.update(Msg::Mods(ModMsg::PublishDescription("Mine".into())));
+    let token = look_up(&mut l, LINK);
+    assert!(!l.publish_form().unwrap().can_check(), "the link is new");
+    let missing = LinkedMod {
+        missing: vec!["main.lua".into()],
+        ..undescribed("Cobs")
+    };
+    l.update(link_read(token, missing));
+    let f = l.publish_form().unwrap();
+    assert_eq!(
+        (f.mod_id.as_str(), f.description.as_str()),
+        ("cobs", "Mine")
+    );
+    assert!(!f.can_check(), "a file is missing");
+    l.update(Msg::Mods(ModMsg::PublishByHand(true)));
+    let f = l.publish_form().unwrap();
+    assert!(f.can_check(), "the player may know where it is");
+    assert_eq!(f.url, linked("").url.as_str());
+    let token = look_up(&mut l, LINK);
+    l.update(link_read(token, linked("Cobs")));
+    let f = l.publish_form().unwrap();
+    assert_eq!(f.description, "From mod.json", "it is the author's too");
+}
+
+#[test]
+fn a_link_to_a_new_version_keeps_the_mods_id() {
+    let (mut l, me) = ready("Me");
+    let fx = l.update(Msg::Tab(Tab::Mods));
+    let (mut list, mut v) = published(&Identity::generate(), &a_mod("Renamed Keys", "1"), NOW);
+    (list.author, v.author) = (me, me);
+    let (other_list, other) = published(&Identity::generate(), &a_mod("Cobs", "1"), NOW);
+    l.update(Msg::Mods(ModMsg::OpenPublish));
+    let token = look_up(&mut l, LINK);
+    let undescribed = LinkedMod {
+        description: String::new(),
+        ..linked("Renamed Keys")
+    };
+    l.update(link_read(token, undescribed));
+    assert_eq!(l.publish_form().unwrap().mod_id, "renamed-keys");
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token: catalog_of(&fx),
+        result: Ok((vec![list, other_list], vec![v.clone(), other])),
+    }));
+    let f = l.publish_form().unwrap();
+    assert_eq!(f.mod_id, "keys", "the relays answered after the look-up");
+    assert_eq!(f.description, "Keys for all");
+    assert_eq!(l.publish_updates().unwrap().title, "Renamed Keys 1");
+
+    let token = look_up(&mut l, LINK);
+    l.update(link_read(token, linked("Cobs")));
+    assert_eq!(l.publish_form().unwrap().mod_id, "cobs", "another's mod");
+    let token = look_up(&mut l, LINK);
+    l.update(link_read(token, linked("Keys é")));
+    assert_eq!(l.publish_form().unwrap().mod_id, "keys-2", "keys is taken");
+    assert!(l.publish_updates().is_none());
+
+    let token = look_up(&mut l, LINK);
+    l.update(Msg::Mods(ModMsg::LinkRead {
+        token,
+        result: Err("HTTP 403".into()),
+    }));
+    let f = l.publish_form().unwrap();
+    assert!(f.linked.is_none() && !f.can_check(), "nothing old is left");
+}
+
+#[test]
+fn what_was_filled_in_goes_with_the_manifest_it_was_for() {
+    let (mut l, me) = ready("Me");
+    let fx = l.update(Msg::Tab(Tab::Mods));
+    l.update(Msg::Mods(ModMsg::OpenPublish));
+    let token = look_up(&mut l, LINK);
+    l.update(link_read(token, linked("Keys")));
+    l.update(Msg::Mods(ModMsg::PublishByHand(true)));
+    l.update(Msg::Mods(ModMsg::PublishBase(
+        "https://mods.example/".into(),
+    )));
+    assert!(l.update(Msg::Mods(ModMsg::Publish)).is_empty(), "a guess");
+
+    let (mut list, _) = published(&Identity::generate(), &a_mod("Keys", "1"), NOW);
+    (list.author, list.mod_id) = (me, "old-keys".into());
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token: catalog_of(&fx),
+        result: Ok((vec![list.clone()], vec![])),
+    }));
+    let f = l.publish_form().unwrap();
+    assert_eq!(f.mod_id, "old-keys", "its version is lost, not its listing");
+    assert_eq!(f.base, "https://mods.example/");
+    assert_eq!(l.publish_updates().unwrap().title, "Keys");
+
+    l.update(Msg::Mods(ModMsg::PublishDescription(String::new())));
+    l.update(Msg::Mods(ModMsg::PublishId("k".into())));
+    let fx = l.update(Msg::Mods(ModMsg::Refresh));
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token: catalog_of(&fx),
+        result: Ok((vec![list], vec![])),
+    }));
+    let f = l.publish_form().unwrap();
+    assert_eq!((f.mod_id.as_str(), f.description.as_str()), ("k", ""));
+    assert!(f.changes_id, "the field stays while it is typed in");
+
+    let token = look_up(&mut l, LINK);
+    l.update(link_read(token, linked("Keys")));
+    let url = "https://mods.example/other/mod.json";
+    l.update(Msg::Mods(ModMsg::PublishUrl(url.into())));
+    let f = l.publish_form().unwrap();
+    assert_eq!((f.mod_id.as_str(), f.description.as_str()), ("k", ""));
 }
 
 #[test]

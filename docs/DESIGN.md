@@ -274,7 +274,16 @@ Download fetches the listed mods, with progress per mod, and Cancel fetches noth
 
 The guide for mod authors is [MOD_AUTHORS.md](MOD_AUTHORS.md).
 
-"Publish mod", on the mods screen, asks for the manifest's URL, a mod id, a description, and optionally `base` (offered as the manifest URL's folder) and a GitHub release (`owner/repo` and a tag). Before signing, the lobby does all a player's lobby would. It fetches the manifest and checks it (7.4), finds every part from the given sources alone, without Blossom, and checks every digest. It refuses a `raw.githubusercontent.com` or `github.com/.../raw/` URL whose ref isn't a 40-digit commit, since a branch breaks on the next push. Then it publishes the 1063, then the 30778 that points at it. Publishing a new manifest under a mod id the author already has is an update.
+"Publish mod", on the mods screen, asks for a link to the manifest on GitHub, as copied from the browser, and "Look up" fills in the rest (`btm_lobby::fetch::GithubLink`):
+
+- **A file in a repository** (`github.com/.../blob/` or `/raw/`, or `raw.githubusercontent.com`): a branch, tag or short commit becomes the commit it names now (`GET /repos/<owner>/<repo>/commits?sha=<ref>`). A branch's name can have slashes, so up to 4 places to split the link are tried, until one has the file. `url` is the raw URL at that commit and `base` its folder. Of the repository's 30 newest releases, the one with the most of the manifest's parts by digest becomes `github`, if any has one; when they can't be listed the form says so and goes on without.
+- **A release** (`/releases/download/<tag>/<file>`, or its page `/releases/tag/<tag>`, where the manifest is `mod.json` or else the only JSON file): `url` is the file's download URL and `github` the release. Parts are matched by digest, and those the release doesn't have are named; the form can't go on until they are attached, or the player gives their folder by hand.
+
+The mod id is the one the player last published a mod of that name under, else made from the name, with a number when another of the player's mods has it. Until a relay has answered which mods the player published, the form doesn't publish under an id it suggested. The form says what the id does (a new mod, or an update of which one), with a button to change it. The description is the manifest's `description`, which the form shows as text; a mod without one gets that of the player's last version of it, in an optional field. The player can change both, and a later look-up doesn't replace what the player typed. The look-up reads the manifest and GitHub's API only, and downloads no parts.
+
+"Enter by hand" shows every field instead: the manifest's URL, a mod id, a description, and optionally `base` (offered as the manifest URL's folder) and a GitHub release (`owner/repo` and a tag). It is the way for mods that aren't on GitHub.
+
+Before signing, the lobby does all a player's lobby would. It fetches the manifest and checks it (7.4), finds every part from the given sources alone, without Blossom, and checks every digest. It refuses a `raw.githubusercontent.com` or `github.com/.../raw/` URL whose ref isn't a 40-digit commit, since a branch breaks on the next push. Then it publishes the 1063, then the 30778 that points at it. Publishing a new manifest under a mod id the author already has is an update.
 
 ### 7.8 Rooms
 

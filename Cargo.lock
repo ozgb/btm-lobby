@@ -484,6 +484,7 @@ dependencies = [
  "iced",
  "lobby-core",
  "lobby-net",
+ "percent-encoding",
  "ring",
  "rustls",
  "serde",

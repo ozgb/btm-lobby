@@ -3,6 +3,7 @@
 use std::fmt;
 
 use btm_lobby::btm_config::{Kind, Setting, Value};
+use btm_lobby::fetch::LinkedMod;
 use btm_lobby::lobby::mods::{
     ModLabel, ModMsg, ModPrompt, ModRow, ModState, NOT_FOLLOWED, Offer, PromptStage, PublishForm,
     PublishStage, RoomModRow, SettingRow, WARNING,
@@ -1306,7 +1307,7 @@ fn mods(lobby: &Lobby) -> Element<'_, Msg> {
     ]
     .spacing(GAP * 2.0);
     if let Some(f) = lobby.publish_form() {
-        col = col.push(publish_form(f));
+        col = col.push(publish_form(lobby, f));
     }
     if let Some(e) = lobby.mods_problem() {
         col = col.push(text(e).style(text::danger));
@@ -1360,7 +1361,7 @@ fn mod_row(lobby: &Lobby, r: ModRow) -> Element<'static, Msg> {
     .into()
 }
 
-fn publish_form(f: &PublishForm) -> Element<'_, Msg> {
+fn publish_form<'a>(lobby: &Lobby, f: &'a PublishForm) -> Element<'a, Msg> {
     let input = |label, value, on: fn(String) -> ModMsg| {
         column![
             text(label).size(14),
@@ -1369,54 +1370,179 @@ fn publish_form(f: &PublishForm) -> Element<'_, Msg> {
         .spacing(4.0)
     };
     let editing = f.stage == PublishStage::Editing;
+    let id = input(
+        "Mod id (a-z, 0-9, _ and -); the same id again is an update",
+        &f.mod_id,
+        ModMsg::PublishId,
+    );
+    let description = input(
+        if f.by_hand {
+            "Description (optional); empty takes the one in mod.json"
+        } else {
+            "Description (optional); mod.json has none"
+        },
+        &f.description,
+        ModMsg::PublishDescription,
+    );
+    let mut col = column![text("Publish a mod").size(18)].spacing(GAP);
+    if f.by_hand {
+        col = col
+            .push(input("URL of the manifest", &f.url, ModMsg::PublishUrl))
+            .push(id)
+            .push(description)
+            .push(input(
+                "Folder of the mod's files (optional, ends in /)",
+                &f.base,
+                ModMsg::PublishBase,
+            ))
+            .push(
+                row![
+                    input(
+                        "GitHub release (optional): owner/repo",
+                        &f.repo,
+                        ModMsg::PublishRepo
+                    ),
+                    input("Its tag", &f.tag, ModMsg::PublishTag),
+                ]
+                .spacing(GAP),
+            );
+    } else {
+        let read = editing && !f.link.trim().is_empty();
+        col = col.push(
+            column![
+                text("GitHub link to the mod's manifest (mod.json), in a repository or a release")
+                    .size(14),
+                row![
+                    text_input("https://github.com/…/mod.json", &f.link)
+                        .on_input(|v| act(ModMsg::PublishLink(v)))
+                        .on_submit(act(ModMsg::ReadLink)),
+                    button("Look up").on_press_maybe(read.then(|| act(ModMsg::ReadLink))),
+                ]
+                .spacing(GAP)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(4.0),
+        );
+        if let Some(l) = &f.linked {
+            col = col.push(linked_mod(l, f));
+            col = if f.changes_id || f.mod_id.is_empty() {
+                col.push(id)
+            } else {
+                col.push(publish_as(lobby, f))
+            };
+            if l.description.is_empty() {
+                col = col.push(description);
+            }
+        }
+    }
+    if let Some(old) = lobby
+        .publish_updates()
+        .filter(|_| f.by_hand || f.changes_id)
+    {
+        col = col.push(text(format!("This updates your mod {}.", old.title.trim_end())).size(13));
+    }
     let status = match f.stage {
-        PublishStage::Editing => {
+        PublishStage::Editing if f.by_hand || f.linked.is_some() => {
             "The lobby first downloads the mod from these places, as other players would.".into()
         }
+        PublishStage::Editing => "The lobby fills in the rest from the link.".to_string(),
+        PublishStage::ReadingLink { .. } => "Reading the manifest and finding its files…".into(),
         PublishStage::Checking { progress: p, .. } if p.files_total > 0 => {
             format!("Checking: {} of {} files", p.files, p.files_total)
         }
         PublishStage::Checking { .. } => "Checking the manifest…".to_string(),
         PublishStage::Publishing => "Publishing…".to_string(),
     };
+    let mut actions = row![].spacing(GAP);
+    if f.by_hand || f.linked.is_some() {
+        actions = actions.push(
+            button("Check and publish").on_press_maybe(f.can_check().then(|| act(ModMsg::Publish))),
+        );
+    }
+    let other = if f.by_hand {
+        "Use a GitHub link"
+    } else {
+        "Enter by hand"
+    };
+    actions = actions
+        .push(
+            button(other)
+                .style(button::secondary)
+                .on_press_maybe(editing.then(|| act(ModMsg::PublishByHand(!f.by_hand)))),
+        )
+        .push(button("Cancel").style(button::secondary).on_press_maybe(
+            (f.stage != PublishStage::Publishing).then(|| act(ModMsg::ClosePublish)),
+        ));
     container(
-        column![
-            text("Publish a mod").size(18),
-            input("URL of the manifest", &f.url, ModMsg::PublishUrl),
-            input(
-                "Mod id (a-z, 0-9, _ and -); the same id again is an update",
-                &f.mod_id,
-                ModMsg::PublishId
-            ),
-            input("Description", &f.description, ModMsg::PublishDescription),
-            input(
-                "Folder of the mod's files (optional, ends in /)",
-                &f.base,
-                ModMsg::PublishBase
-            ),
-            row![
-                input(
-                    "GitHub release (optional): owner/repo",
-                    &f.repo,
-                    ModMsg::PublishRepo
-                ),
-                input("Its tag", &f.tag, ModMsg::PublishTag),
-            ]
-            .spacing(GAP),
-            text(status).size(13).style(text::secondary),
-            row![
-                button("Check and publish").on_press_maybe(editing.then(|| act(ModMsg::Publish))),
-                button("Cancel").style(button::secondary).on_press_maybe(
-                    (f.stage != PublishStage::Publishing).then(|| act(ModMsg::ClosePublish))
-                ),
-            ]
-            .spacing(GAP),
-        ]
-        .spacing(GAP),
+        col.push(text(status).size(13).style(text::secondary))
+            .push(actions),
     )
     .padding(PAD)
     .style(container::rounded_box)
     .into()
+}
+
+/// What publishing does under the id the lobby chose.
+fn publish_as<'a>(lobby: &Lobby, f: &PublishForm) -> Element<'a, Msg> {
+    let id = &f.mod_id;
+    let says = match lobby.publish_updates() {
+        Some(old) => format!("Updates your mod {} (id {id})", old.title.trim_end()),
+        None if lobby.knows_own_mods() => format!("New mod, with the id {id}"),
+        None => format!("Published with the id {id}"),
+    };
+    let editing = f.stage == PublishStage::Editing;
+    row![
+        text(says).size(14),
+        button(text("Change").size(12))
+            .style(button::secondary)
+            .on_press_maybe(editing.then(|| act(ModMsg::PublishChangeId))),
+    ]
+    .spacing(GAP)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+/// What the link led to: the mod, and where players will get it.
+fn linked_mod<'a>(l: &'a LinkedMod, f: &'a PublishForm) -> Element<'a, Msg> {
+    let line = |s: String| text(s).size(12).style(text::secondary);
+    let mut col = column![text(format!("{} {}", l.name, l.version)).size(16)].spacing(4.0);
+    if !l.description.is_empty() {
+        col = col.push(text(&f.description).size(13));
+    }
+    col = col.push(line(format!("Manifest: {}", l.url)));
+    if !f.repo.is_empty() {
+        col = col.push(line(format!("Files: the release {} of {}", f.tag, f.repo)));
+    }
+    if !f.base.is_empty() {
+        col = col.push(line(format!("Files: {}", f.base)));
+    }
+    if let Some(e) = &l.unsearched {
+        col = col.push(
+            text(format!(
+                "Could not look for the files in the repository's releases ({e}). That only matters if some are not in the folder."
+            ))
+            .size(13)
+            .style(text::warning),
+        );
+    }
+    if !l.missing.is_empty() {
+        let mut names = l.missing[..l.missing.len().min(3)].join(", ");
+        if l.missing.len() > 3 {
+            names.push_str(&format!(" and {} more", l.missing.len() - 3));
+        }
+        col = col.push(
+            text(format!(
+                "The release has no file with the digest of: {names}. Attach the exact files the manifest was made with and look up again, or enter by hand the folder they are in."
+            ))
+            .size(13)
+            .style(text::danger),
+        );
+    }
+    container(col)
+        .padding(GAP)
+        .width(Fill)
+        .style(container::bordered_box)
+        .into()
 }
 
 fn mod_prompt<'a>(lobby: &'a Lobby, p: &'a ModPrompt) -> Element<'a, Msg> {

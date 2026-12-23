@@ -332,6 +332,8 @@ pub struct ModListing {
     pub author: PublicKey,
     pub created_at: u64,
     pub mod_id: String,
+    /// Not for showing as it is: see [`ModListing::shown_name`].
+    pub name: String,
     pub digest: Digest,
     /// The event of the latest version.
     pub version: EventId,
@@ -351,9 +353,14 @@ impl ModListing {
                 .identifier()
                 .filter(|d| is_mod_id(d))?
                 .to_string(),
+            name: first(event, "name").unwrap_or_default().to_string(),
             digest: first(event, "x")?.parse().ok()?,
             version: EventId::from_hex(first(event, "e")?).ok()?,
         })
+    }
+
+    pub fn shown_name(&self) -> String {
+        clean_text(&self.name, 64)
     }
 
     /// The newest listing of each mod.
@@ -515,6 +522,7 @@ mod tests {
     fn the_newest_listing_of_each_mod_counts() {
         let author = Keys::generate().public_key();
         let l = |id: &str, at, n| ModListing {
+            name: String::new(),
             author,
             created_at: at,
             mod_id: id.into(),

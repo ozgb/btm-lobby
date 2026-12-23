@@ -8,14 +8,18 @@ use crate::builds::Release;
 use crate::interfaces::Interfaces;
 use lobby_core::PublicKey;
 use lobby_core::mods::{
-    Digest, GithubRelease, ModDraft, ModListing, ModVersion, PartSources, RoomMod, base_url,
-    check_room_mods, is_mod_id, source_url,
+    Digest, GithubRelease, MOD_WORD_MAX, ModDraft, ModListing, ModVersion, PartSources, RoomMod,
+    base_url, check_room_mods, is_mod_id, source_url,
 };
 use lobby_core::text::clean_text;
 use lobby_net::{ModArg, ModSet};
 
+use url::Url;
+
 use super::{BtmChoice, Effect, GuestPhase, HostPhase, Lobby, Page, Session, Sub, send};
-use crate::fetch::{ModFetch, Progress, PublishRequest, SourceLine, check_pinned};
+use crate::fetch::{
+    GithubLink, LinkedMod, ModFetch, Progress, PublishRequest, SourceLine, check_pinned,
+};
 use crate::manifest::{PartKind, SettingKind};
 use crate::store::InstalledMod;
 
@@ -37,6 +41,8 @@ pub struct ModScan {
 pub enum ModJob {
     /// Downloads each; `ModMsg::Progress` and `ModMsg::Fetched`.
     Fetch(Vec<ModFetch>),
+    /// Finds what to fill in the publish form with; `ModMsg::LinkRead`.
+    ReadLink(GithubLink),
     /// Checks a mod before it is published; `ModMsg::Progress` and `ModMsg::Checked`.
     Check(Box<PublishRequest>),
 }
@@ -109,6 +115,13 @@ pub enum ModMsg {
 
     OpenPublish,
     ClosePublish,
+    PublishLink(String),
+    /// Fills in the form from the link.
+    ReadLink,
+    /// Shows the field for the mod id.
+    PublishChangeId,
+    /// Shows the fields to fill in by hand, or the link again.
+    PublishByHand(bool),
     PublishUrl(String),
     PublishId(String),
     PublishDescription(String),
@@ -140,6 +153,10 @@ pub enum ModMsg {
         token: u64,
         digest: Digest,
         result: Result<InstalledMod, String>,
+    },
+    LinkRead {
+        token: u64,
+        result: Result<Box<LinkedMod>, String>,
     },
     Checked {
         token: u64,
@@ -217,6 +234,7 @@ impl ModPrompt {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublishStage {
     Editing,
+    ReadingLink { token: u64 },
     Checking { token: u64, progress: Progress },
     Publishing,
 }
@@ -224,9 +242,17 @@ pub enum PublishStage {
 /// The "publish mod" form (docs/DESIGN.md 7.7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishForm {
+    pub link: String,
+    /// What the link led to, until the manifest's URL changes.
+    pub linked: Option<LinkedMod>,
+    pub by_hand: bool,
     pub url: String,
     pub mod_id: String,
+    /// The player typed it, so a link doesn't replace it.
+    id_typed: bool,
+    pub changes_id: bool,
     pub description: String,
+    description_typed: bool,
     pub base: String,
     /// The player typed a `base`, so it no longer follows the URL.
     base_typed: bool,
@@ -238,14 +264,59 @@ pub struct PublishForm {
 impl PublishForm {
     fn new() -> Self {
         Self {
+            link: String::new(),
+            linked: None,
+            by_hand: false,
             url: String::new(),
             mod_id: String::new(),
+            id_typed: false,
+            changes_id: false,
             description: String::new(),
+            description_typed: false,
             base: String::new(),
             base_typed: false,
             repo: String::new(),
             tag: String::new(),
             stage: PublishStage::Editing,
+        }
+    }
+
+    /// Whether there is enough to check: by hand always, so that the check can say what is wrong.
+    pub fn can_check(&self) -> bool {
+        self.stage == PublishStage::Editing
+            && (self.by_hand || self.linked.as_ref().is_some_and(|l| l.missing.is_empty()))
+    }
+
+    /// Fills in where `linked` says the mod is.
+    fn fill(&mut self, linked: LinkedMod) {
+        // a field cleared before this look-up may be filled in again
+        self.id_typed &= !self.mod_id.is_empty();
+        self.description_typed &= !self.description.is_empty();
+        self.url = linked.url.to_string();
+        let sources = &linked.sources;
+        self.base = sources
+            .base
+            .as_ref()
+            .map(Url::to_string)
+            .unwrap_or_default();
+        self.base_typed = false;
+        let github = sources.github.as_ref();
+        self.repo = github.map(GithubRelease::repo).unwrap_or_default();
+        self.tag = github.map(|g| g.tag.clone()).unwrap_or_default();
+        if !linked.description.is_empty() {
+            // the form shows it as the manifest's, so nothing typed before may stand in for it
+            self.description = linked.description.clone();
+            self.description_typed = false;
+        }
+        self.linked = Some(linked);
+    }
+
+    fn suggest(&mut self, mod_id: String, description: String) {
+        if !self.id_typed {
+            self.mod_id = mod_id;
+        }
+        if !self.description_typed {
+            self.description = description;
         }
     }
 
@@ -282,6 +353,25 @@ impl PublishForm {
             },
         })
     }
+}
+
+/// A mod the player published.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnMod {
+    pub id: String,
+    /// Its name and version, for showing.
+    pub title: String,
+    pub description: String,
+}
+
+/// A mod id made of a name, empty when nothing of the name can be in one.
+fn id_from(name: &str) -> String {
+    let words = name
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty());
+    let mut id = words.collect::<Vec<_>>().join("-").to_ascii_lowercase();
+    id.truncate(MOD_WORD_MAX);
+    id.trim_end_matches('-').to_string()
 }
 
 /// A mod as a screen shows it.
@@ -342,6 +432,8 @@ pub(super) struct Mods {
     everyone: bool,
     listings: Vec<ModListing>,
     listed: Vec<ModVersion>,
+    /// The relays have been asked for the player's own mods, and answered.
+    own_known: bool,
     /// The catalog query waited for; answers to older ones are dropped.
     fetching: Option<u64>,
     /// Who published a digest, for those asked about.
@@ -397,6 +489,40 @@ impl Lobby {
 
     pub fn publish_form(&self) -> Option<&PublishForm> {
         self.mods.publish.as_ref()
+    }
+
+    /// The player's mod that the form would update.
+    pub fn publish_updates(&self) -> Option<OwnMod> {
+        let id = self.mods.publish.as_ref()?.mod_id.trim();
+        self.own_mod(|own, _| own == id)
+    }
+
+    /// Whether the relays have said which mods the player published.
+    pub fn knows_own_mods(&self) -> bool {
+        self.mods.own_known
+    }
+
+    /// The player's mod whose id and name `which` takes, as its newest version has it.
+    fn own_mod(&self, which: impl Fn(&str, &str) -> bool) -> Option<OwnMod> {
+        let versions = self.mods.listed.iter().filter(|v| v.author == self.me);
+        let version = versions
+            .filter_map(|v| Some((v, v.mod_id.as_deref()?)))
+            .filter(|(v, id)| which(id, &v.name))
+            .max_by_key(|(v, _)| (v.created_at, v.id))
+            .map(|(v, id)| OwnMod {
+                id: id.to_string(),
+                title: format!("{} {}", v.shown_name(), v.shown_version()),
+                description: v.description.clone(),
+            });
+        // the relays may have lost the versions
+        version.or_else(|| {
+            let mut own = self.mods.listings.iter().filter(|l| l.author == self.me);
+            own.find(|l| which(&l.mod_id, &l.name)).map(|l| OwnMod {
+                id: l.mod_id.clone(),
+                title: l.shown_name(),
+                description: String::new(),
+            })
+        })
     }
 
     /// Whether the player vouches for a key's mods: a key it follows, or its own.
@@ -763,7 +889,8 @@ impl Lobby {
             subs.push(Sub::Mods(p.token));
         }
         if let Some(f) = &self.mods.publish
-            && let PublishStage::Checking { token, .. } = f.stage
+            && let PublishStage::ReadingLink { token } | PublishStage::Checking { token, .. } =
+                f.stage
         {
             subs.push(Sub::Mods(token));
         }
@@ -1069,6 +1196,88 @@ impl Lobby {
         }
     }
 
+    fn read_link(&mut self) -> Vec<Effect> {
+        let Some(form) = &self.mods.publish else {
+            return Vec::new();
+        };
+        if form.stage != PublishStage::Editing {
+            return Vec::new();
+        }
+        let Some(link) = GithubLink::parse(&form.link) else {
+            return self.fail(
+                "That isn't a link to a file or a release on GitHub. Open the mod's manifest there and copy the address, or enter the details by hand.",
+            );
+        };
+        let token = self.next_token();
+        self.edit_publish(|f| {
+            f.stage = PublishStage::ReadingLink { token };
+            f.linked = None;
+        });
+        vec![Effect::Mods(ModEffect::Run {
+            token,
+            job: ModJob::ReadLink(link),
+        })]
+    }
+
+    fn link_read(&mut self, token: u64, result: Result<Box<LinkedMod>, String>) -> Vec<Effect> {
+        let reading = PublishStage::ReadingLink { token };
+        if self
+            .mods
+            .publish
+            .as_ref()
+            .is_none_or(|f| f.stage != reading)
+        {
+            return Vec::new();
+        }
+        let Some(form) = &mut self.mods.publish else {
+            return Vec::new();
+        };
+        form.stage = PublishStage::Editing;
+        match result {
+            Ok(linked) => {
+                form.fill(*linked);
+                self.suggest_publish();
+                Vec::new()
+            }
+            Err(e) => self.fail(&format!("Could not read the mod: {e}")),
+        }
+    }
+
+    /// Suggests the id and description for the mod the link led to, going by the player's own mods.
+    fn suggest_publish(&mut self) {
+        let form = self.mods.publish.as_ref();
+        let Some(linked) = form.and_then(|f| f.linked.as_ref()) else {
+            return;
+        };
+        let before = self.own_mod(|_, name| name == linked.name);
+        let (id, last) = match before {
+            Some(own) => (own.id, own.description),
+            None => (self.new_id(linked), String::new()),
+        };
+        let description = if linked.description.is_empty() {
+            last
+        } else {
+            linked.description.clone()
+        };
+        self.edit_publish(|f| f.suggest(id, description));
+    }
+
+    /// An id for a mod the player hasn't published: none of the player's other mods has it.
+    fn new_id(&self, linked: &LinkedMod) -> String {
+        let mut id = id_from(&linked.name);
+        if id.is_empty() {
+            id = id_from(linked.repo.rsplit('/').next().unwrap_or_default());
+        }
+        let taken = |id: &str| self.own_mod(|own, _| own == id).is_some();
+        if id.is_empty() || !taken(&id) {
+            return id;
+        }
+        // room for the number
+        id.truncate(MOD_WORD_MAX - 8);
+        let mut numbered = (2u32..).map(|n| format!("{id}-{n}"));
+        numbered.find(|id| !taken(id)).unwrap_or_default()
+    }
+
     fn publish(&mut self) -> Vec<Effect> {
         let Some(form) = &self.mods.publish else {
             return Vec::new();
@@ -1078,6 +1287,11 @@ impl Lobby {
         }
         if !matches!(self.connection, super::Connection::Online(_)) {
             return self.fail("Publishing needs a relay connection.");
+        }
+        if !form.mod_id.is_empty() && !form.id_typed && !self.mods.own_known {
+            return self.fail(
+                "The relays haven't said yet which mods you published, so this may be an update under another id. Press Refresh and try again, or change the mod id yourself.",
+            );
         }
         let request = match form.request() {
             Ok(r) => r,
@@ -1192,15 +1406,32 @@ impl Lobby {
                 self.mods.publish.get_or_insert_with(PublishForm::new);
             }
             ModMsg::ClosePublish => self.mods.publish = None,
+            ModMsg::PublishLink(v) => self.edit_publish(|f| {
+                f.link = v;
+                f.linked = None;
+            }),
+            ModMsg::ReadLink => return self.read_link(),
+            ModMsg::PublishChangeId => self.edit_publish(|f| f.changes_id = true),
+            ModMsg::PublishByHand(on) => self.edit_publish(|f| f.by_hand = on),
             ModMsg::PublishUrl(v) => self.edit_publish(|f| {
+                // what was suggested is for the mod at the old URL
+                f.linked = None;
+                f.suggest(String::new(), String::new());
                 if !f.base_typed {
                     let folder = source_url(v.trim()).and_then(|u| u.join(".").ok());
                     f.base = folder.map(|u| u.to_string()).unwrap_or_default();
                 }
                 f.url = v;
             }),
-            ModMsg::PublishId(v) => self.edit_publish(|f| f.mod_id = v),
-            ModMsg::PublishDescription(v) => self.edit_publish(|f| f.description = v),
+            ModMsg::PublishId(v) => self.edit_publish(|f| {
+                f.id_typed = true;
+                f.changes_id = true;
+                f.mod_id = v;
+            }),
+            ModMsg::PublishDescription(v) => self.edit_publish(|f| {
+                f.description_typed = true;
+                f.description = v;
+            }),
             ModMsg::PublishBase(v) => self.edit_publish(|f| {
                 f.base = v;
                 f.base_typed = true;
@@ -1226,6 +1457,8 @@ impl Lobby {
                     Ok((listings, versions)) => {
                         self.mods.listings = listings;
                         self.mods.listed = versions;
+                        self.mods.own_known = true;
+                        self.suggest_publish();
                         let authors: Vec<PublicKey> = self
                             .mod_rows()
                             .iter()
@@ -1267,6 +1500,7 @@ impl Lobby {
                 digest,
                 result,
             } => return self.fetched(token, digest, result),
+            ModMsg::LinkRead { token, result } => return self.link_read(token, result),
             ModMsg::Checked { token, result } => return self.checked(token, result),
             ModMsg::Published(Ok(())) => {
                 self.mods.publish = None;

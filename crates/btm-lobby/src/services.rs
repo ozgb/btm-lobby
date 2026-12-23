@@ -322,6 +322,15 @@ impl Services {
                         }
                     }
                 }
+                ModJob::ReadLink(link) => {
+                    let result = store.and_then(|s| {
+                        Fetcher::new(&s, loopback, &mut report(None)).read_link(&link)
+                    });
+                    let _ = tx.send(Msg::Mods(ModMsg::LinkRead {
+                        token,
+                        result: result.map(Box::new),
+                    }));
+                }
                 ModJob::Check(request) => {
                     let result = store.and_then(|s| {
                         Fetcher::new(&s, loopback, &mut report(None)).check(&request)
