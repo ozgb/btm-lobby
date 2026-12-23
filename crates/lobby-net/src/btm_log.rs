@@ -1,14 +1,17 @@
 //! What btm prints, kept as a log file with the session's secret taken out (docs/DESIGN.md 3.8).
 use std::fs::{File, OpenOptions};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// How many logs are kept, the new one included.
 pub const LOGS_KEPT: usize = 20;
 /// The most one look at a running btm takes in, so that a btm that prints without end can still be stopped.
 const STEP: u64 = 4 << 20;
+/// A log over this has its middle left out, and what btm printed is dropped from the disk each time it reaches this.
+const LOG_MAX: u64 = 16 << 20;
+/// How much of the end is kept then: why btm ended is there.
+const TAIL: usize = 256 << 10;
 /// The letters and digits of an invite code after `BTM`; codes of older versions have more.
 const CODE_CHARS: usize = 20;
 
@@ -30,13 +33,16 @@ pub(crate) struct Recorder {
     out: File,
     /// The start of a line whose end btm hasn't written.
     partial: Vec<u8>,
+    written: u64,
+    /// The end of what came after the log was full.
+    tail: Vec<u8>,
     secrets: Vec<String>,
     log: BtmLog,
 }
 
 impl Recorder {
     /// A new log in `dir`, without the oldest ones there, and btm's stdout and stderr.
-    pub(crate) fn new(dir: &Path, secrets: Vec<String>) -> io::Result<(Recorder, Stdio, Stdio)> {
+    pub(crate) fn new(dir: &Path, secrets: Vec<String>) -> io::Result<(Recorder, File, File)> {
         std::fs::create_dir_all(dir)?;
         let (path, out) = create(dir)?;
         prune(dir, &path);
@@ -53,10 +59,12 @@ impl Recorder {
             raw,
             out,
             partial: Vec::new(),
+            written: 0,
+            tail: Vec::new(),
             secrets,
             log,
         };
-        Ok((recorder, stdout.into(), stderr.into()))
+        Ok((recorder, stdout, stderr))
     }
 
     /// Takes in what btm printed since the last call; returns whether there was anything.
@@ -68,6 +76,11 @@ impl Recorder {
             let lines = std::mem::replace(&mut self.partial, rest);
             self.write(&lines)?;
         }
+        // a line btm prints right here is lost, which only a log with a gap can suffer
+        if n == 0 && self.raw.stream_position()? >= LOG_MAX {
+            self.raw.set_len(0)?;
+            self.raw.rewind()?;
+        }
         Ok(n > 0)
     }
 
@@ -76,6 +89,17 @@ impl Recorder {
         while self.step()? {}
         let rest = std::mem::take(&mut self.partial);
         self.write(&rest)?;
+        if !self.tail.is_empty() {
+            let from = self
+                .tail
+                .iter()
+                .position(|b| *b == b'\n')
+                .map_or(0, |i| i + 1);
+            self.out.write_all(
+                b"\n[btm-lobby: lines are left out here, since the log is too long]\n",
+            )?;
+            self.out.write_all(&self.tail[from..])?;
+        }
         Ok(self.log)
     }
 
@@ -94,18 +118,30 @@ impl Recorder {
                 None => {}
             }
         }
-        self.out.write_all(text.as_bytes())
+        if self.written + text.len() as u64 <= LOG_MAX && self.tail.is_empty() {
+            self.written += text.len() as u64;
+            return self.out.write_all(text.as_bytes());
+        }
+        self.tail.extend_from_slice(text.as_bytes());
+        self.tail.drain(..self.tail.len().saturating_sub(TAIL));
+        Ok(())
     }
 }
 
-/// A file to append to and a reader of it, whose name is gone before btm writes the invite code there.
-fn nameless(path: &Path) -> io::Result<(File, File)> {
+/// Makes a file only this user can read: a log names the players' addresses.
+fn create_private(path: &Path) -> io::Result<File> {
     let mut o = OpenOptions::new();
     o.append(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    let w = o.open(path)?;
-    let r = File::open(path);
+    o.open(path)
+}
+
+/// A file to append to and a reader of it, whose name is gone before btm writes the invite code there.
+fn nameless(path: &Path) -> io::Result<(File, File)> {
+    let w = create_private(path)?;
+    // truncating takes write access
+    let r = OpenOptions::new().read(true).write(true).open(path);
     std::fs::remove_file(path)?;
     Ok((r?, w))
 }
@@ -122,7 +158,7 @@ fn create(dir: &Path) -> io::Result<(PathBuf, File)> {
             n => format!("{base}-{n}.log"),
         };
         let path = dir.join(name);
-        match File::create_new(&path) {
+        match create_private(&path) {
             Err(e) if e.kind() == ErrorKind::AlreadyExists && n < 100 => n += 1,
             r => return r.map(|f| (path, f)),
         }
@@ -324,6 +360,35 @@ mod tests {
         ] {
             assert_eq!(redact(text, &secrets), want);
         }
+    }
+
+    #[test]
+    fn a_log_that_is_too_long_keeps_its_start_its_end_and_the_counts() {
+        let dir = std::env::temp_dir().join(format!("btm-log-long-{}", std::process::id()));
+        let (mut r, mut btm, _) = Recorder::new(&dir, Vec::new()).unwrap();
+        writeln!(btm, "the start").unwrap();
+        let mebibyte = "mods: a: no\n".repeat((1 << 20) / 12);
+        for _ in 0..18 {
+            btm.write_all(mebibyte.as_bytes()).unwrap();
+            while r.step().unwrap() {}
+        }
+        assert!(r.raw.metadata().unwrap().len() < LOG_MAX);
+        writeln!(btm, "the end").unwrap();
+        let log = r.finish().unwrap();
+        assert_eq!(log.errors, 18 * ((1 << 20) / 12));
+        let text = std::fs::read_to_string(&log.path).unwrap();
+        #[cfg(unix)]
+        {
+            let m = std::fs::metadata(&log.path).unwrap();
+            assert_eq!(
+                std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o777,
+                0o600
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(text.starts_with("the start\nmods: a: no\n") && text.ends_with("no\nthe end\n"));
+        assert!(text.contains("no\n\n[btm-lobby: lines are left out here"));
+        assert!(text.len() as u64 <= LOG_MAX + TAIL as u64 + 100);
     }
 
     #[test]
