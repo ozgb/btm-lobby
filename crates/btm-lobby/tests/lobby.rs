@@ -19,6 +19,7 @@ use btm_lobby::lobby::{
 };
 use btm_lobby::maps::MapInfo;
 use btm_lobby::store::{InstalledMod, sha256};
+use lobby_core::client::RelayState;
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources};
 use lobby_core::protocol::{
     Body, Build, Incoming, Listing, ListingContent, ListingState, Message, SeatKind, Side,
@@ -2550,6 +2551,7 @@ fn linked(name: &str) -> LinkedMod {
             ..PartSources::default()
         },
         missing: Vec::new(),
+        unsearched: None,
         repo: "o/r".into(),
         about: "From GitHub".into(),
     }
@@ -2584,7 +2586,7 @@ const LINK: &str = "https://github.com/o/r/blob/main/mod.json";
 #[test]
 fn a_link_fills_in_the_publish_form() {
     let (mut l, _) = ready("Me");
-    l.update(Msg::Tab(Tab::Mods));
+    let fx = l.update(Msg::Tab(Tab::Mods));
     l.update(Msg::Mods(ModMsg::OpenPublish));
     l.update(Msg::Mods(ModMsg::PublishLink("https://example.com".into())));
     assert!(l.update(Msg::Mods(ModMsg::ReadLink)).is_empty());
@@ -2600,6 +2602,22 @@ fn a_link_fills_in_the_publish_form() {
     assert_eq!(f.description, "From GitHub");
     assert!(f.can_check());
     assert!(l.publish_updates().is_none());
+    assert!(l.update(Msg::Mods(ModMsg::Publish)).is_empty());
+    assert!(l.notice().unwrap().contains("which mods you published"));
+    let nothing = |fx: &[Effect]| {
+        Msg::Mods(ModMsg::Catalog {
+            token: catalog_of(fx),
+            result: Ok((vec![], vec![])),
+        })
+    };
+    l.update(nothing(&fx));
+    assert!(l.update(Msg::Mods(ModMsg::Publish)).is_empty(), "no relay");
+    l.update(Msg::Relays(vec![RelayState {
+        url: "wss://relay.example".into(),
+        connected: true,
+    }]));
+    let fx = l.update(Msg::Mods(ModMsg::Refresh));
+    l.update(nothing(&fx));
     match &l.update(Msg::Mods(ModMsg::Publish))[..] {
         [
             Effect::Mods(ModEffect::Run {
@@ -2648,21 +2666,34 @@ fn a_link_to_a_new_version_keeps_the_mods_id() {
     let (mut list, mut v) = published(&Identity::generate(), &a_mod("Renamed Keys", "1"), NOW);
     (list.author, v.author) = (me, me);
     let (other_list, other) = published(&Identity::generate(), &a_mod("Cobs", "1"), NOW);
+    l.update(Msg::Mods(ModMsg::OpenPublish));
+    let token = look_up(&mut l, LINK);
+    l.update(link_read(token, linked("Renamed Keys")));
+    assert_eq!(l.publish_form().unwrap().mod_id, "renamed-keys");
     l.update(Msg::Mods(ModMsg::Catalog {
         token: catalog_of(&fx),
         result: Ok((vec![list, other_list], vec![v.clone(), other])),
     }));
-    l.update(Msg::Mods(ModMsg::OpenPublish));
-    let token = look_up(&mut l, LINK);
-    l.update(link_read(token, linked("Renamed Keys")));
     let f = l.publish_form().unwrap();
-    assert_eq!(f.mod_id, "keys");
+    assert_eq!(f.mod_id, "keys", "the relays answered after the look-up");
     assert_eq!(f.description, "Keys for all");
     assert_eq!(l.publish_updates(), Some(&v));
+
     let token = look_up(&mut l, LINK);
     l.update(link_read(token, linked("Cobs")));
     assert_eq!(l.publish_form().unwrap().mod_id, "cobs", "another's mod");
+    let token = look_up(&mut l, LINK);
+    l.update(link_read(token, linked("Keys é")));
+    assert_eq!(l.publish_form().unwrap().mod_id, "keys-2", "keys is taken");
     assert!(l.publish_updates().is_none());
+
+    let token = look_up(&mut l, LINK);
+    l.update(Msg::Mods(ModMsg::LinkRead {
+        token,
+        result: Err("HTTP 403".into()),
+    }));
+    let f = l.publish_form().unwrap();
+    assert!(f.linked.is_none() && !f.can_check(), "nothing old is left");
 }
 
 #[test]

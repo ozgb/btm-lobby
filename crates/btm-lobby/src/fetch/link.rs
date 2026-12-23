@@ -88,6 +88,8 @@ pub struct LinkedMod {
     pub sources: PartSources,
     /// The files that the linked release doesn't have.
     pub missing: Vec<String>,
+    /// Why the repository's releases couldn't be searched for the files.
+    pub unsearched: Option<String>,
     /// `owner/repo`.
     pub repo: String,
     /// The repository's description, when it is likely to be the mod's.
@@ -121,13 +123,13 @@ fn file_of(url: &Url) -> Option<&str> {
 }
 
 /// The manifest among a release's files: the one named, else `mod.json`, else the only JSON file.
-fn pick_manifest(assets: &HashMap<Digest, Url>, name: Option<&str>) -> Option<Url> {
-    let find = |name| assets.values().find(|u| is_named(u, name));
+fn pick_manifest(assets: &[Url], name: Option<&str>) -> Option<Url> {
+    let find = |name| assets.iter().find(|u| is_named(u, name));
     if let Some(name) = name {
         return find(name).cloned();
     }
     let mut json = assets
-        .values()
+        .iter()
         .filter(|u| file_of(u).is_some_and(|f| f.ends_with(".json")));
     find(MANIFEST_NAME)
         .or_else(|| json.next().filter(|_| json.next().is_none()))
@@ -146,17 +148,8 @@ impl Fetcher<'_> {
             .map_err(|e| Miss::Source(format!("GitHub's answer can't be read: {e}")))
     }
 
-    /// The commit a link names now, and the path after it.
-    fn commit<'p>(
-        &mut self,
-        repo: &str,
-        ref_and_path: &'p [String],
-    ) -> Result<(String, &'p [String]), Miss> {
-        if let [commit, path @ ..] = ref_and_path
-            && is_commit(commit)
-        {
-            return Ok((commit.clone(), path));
-        }
+    /// The manifest of a link to a file: its URL at the commit the link names now, and its bytes.
+    fn pinned(&mut self, repo: &str, ref_and_path: &[String]) -> Result<(Url, Vec<u8>), Miss> {
         let first = match ref_and_path {
             [refs, kind, ..] if refs == "refs" && (kind == "heads" || kind == "tags") => 3,
             _ => 1,
@@ -164,25 +157,56 @@ impl Fetcher<'_> {
         let mut why = Vec::new();
         for n in (first..ref_and_path.len()).take(REFS_MAX) {
             let (name, path) = ref_and_path.split_at(n);
-            let Some(name) = decode(&name.join("/")) else {
-                continue;
-            };
-            let query = format!("repos/{repo}/commits?per_page=1&sha={}", encode_path(&name));
-            match self.api::<Vec<GhCommit>>(&query) {
-                Ok(c) => {
-                    if let Some(c) = c.into_iter().find(|c| is_commit(&c.sha)) {
-                        return Ok((c.sha, path));
-                    }
-                }
+            let got = self
+                .commit(repo, name)
+                .and_then(|commit| self.file_at(repo, &commit, path));
+            match got {
+                Ok(got) => return Ok(got),
                 Err(Miss::Source(e)) => why.push(e),
                 Err(stop) => return Err(stop),
+            }
+            if is_commit(&name[0]) {
+                break;
             }
         }
         why.dedup();
         Err(Miss::Stop(format!(
-            "can't find the link's branch, tag or commit in {repo}: is the repository public?{}",
+            "can't find the link's file in {repo}: is the repository public?{}",
             reasons(&why)
         )))
+    }
+
+    /// The commit a branch, tag or commit is at.
+    fn commit(&mut self, repo: &str, name: &[String]) -> Result<String, Miss> {
+        if let [commit] = name
+            && is_commit(commit)
+        {
+            return Ok(commit.clone());
+        }
+        let none = || Miss::Source("no such branch, tag or commit".into());
+        let name = decode(&name.join("/")).ok_or_else(none)?;
+        let query = format!("repos/{repo}/commits?per_page=1&sha={}", encode_path(&name));
+        let commits: Vec<GhCommit> = self.api(&query)?;
+        let sha = commits.into_iter().map(|c| c.sha).find(|c| is_commit(c));
+        sha.ok_or_else(none)
+    }
+
+    fn file_at(
+        &mut self,
+        repo: &str,
+        commit: &str,
+        path: &[String],
+    ) -> Result<(Url, Vec<u8>), Miss> {
+        let url = format!("{}/{repo}/{commit}/{}", self.github.raw, path.join("/"));
+        let url = source_url(&url).ok_or_else(|| Miss::Stop("the link is too long".into()))?;
+        let bytes = self.manifest_at(&url)?;
+        Ok((url, bytes))
+    }
+
+    fn manifest_at(&mut self, url: &Url) -> Result<Vec<u8>, Miss> {
+        let mut bytes = Vec::new();
+        self.get(url, &hosts_for(url), MANIFEST_MAX, &mut bytes)?;
+        Ok(bytes)
     }
 
     /// The release of `repo` with the most of the mod's parts, the newest of those.
@@ -221,18 +245,37 @@ impl Fetcher<'_> {
     }
 
     fn linked(&mut self, link: &GithubLink) -> Result<LinkedMod, Miss> {
-        let (repo, url, release, describes) = match link {
+        let mut missing = Vec::new();
+        let mut unsearched = None;
+        let (repo, url, m, sources, describes) = match link {
             GithubLink::File { repo, ref_and_path } => {
-                let (commit, path) = self.commit(repo, ref_and_path)?;
-                let url = format!("{}/{repo}/{commit}/{}", self.github.raw, path.join("/"));
-                let url = source_url(&url)
-                    .ok_or_else(|| Miss::Stop("the link is too long".to_string()))?;
+                let (url, bytes) = self.pinned(repo, ref_and_path)?;
+                let m = checked(&bytes)?;
+                let github = match self.release_with(repo, &m) {
+                    Ok(r) => r,
+                    // the files may all be in the repository
+                    Err(Miss::Source(e)) => {
+                        unsearched = Some(e);
+                        None
+                    }
+                    Err(stop) => return Err(stop),
+                };
+                let sources = PartSources {
+                    base: url.join(".").ok(),
+                    github,
+                    ..PartSources::default()
+                };
                 // a mod in a folder is one of several things in its repository
-                (repo.clone(), url, None, path.len() == 1)
+                let under = url
+                    .as_str()
+                    .strip_prefix(&self.github.raw)
+                    .unwrap_or_default();
+                let at_root = under.split('/').count() == 5;
+                (repo.clone(), url, m, sources, at_root)
             }
             GithubLink::Release { release, file } => {
                 let assets = self.release(release).map_err(Miss::Stop)?;
-                let url = pick_manifest(&assets, file.as_deref()).ok_or_else(|| {
+                let url = pick_manifest(&assets.all, file.as_deref()).ok_or_else(|| {
                     Miss::Stop(format!(
                         "the release {} of {} has no file {}",
                         release.tag,
@@ -240,28 +283,19 @@ impl Fetcher<'_> {
                         file.as_deref().unwrap_or(MANIFEST_NAME)
                     ))
                 })?;
-                (release.repo(), url, Some((release, assets)), true)
-            }
-        };
-        let mut bytes = Vec::new();
-        self.get(&url, &hosts_for(&url), MANIFEST_MAX, &mut bytes)?;
-        let m = checked(&bytes)?;
-        let (sources, missing) = match release {
-            Some((release, assets)) => {
+                let m = checked(&self.manifest_at(&url)?)?;
+                let lost = |p: &&Part| !assets.by_digest.contains_key(&p.digest);
+                missing.extend(
+                    m.parts
+                        .iter()
+                        .filter(lost)
+                        .map(|p| file_name(p).to_string()),
+                );
                 let sources = PartSources {
                     github: Some(release.clone()),
                     ..PartSources::default()
                 };
-                let missing = m.parts.iter().filter(|p| !assets.contains_key(&p.digest));
-                (sources, missing.map(|p| file_name(p).to_string()).collect())
-            }
-            None => {
-                let sources = PartSources {
-                    base: url.join(".").ok(),
-                    github: self.release_with(&repo, &m)?,
-                    ..PartSources::default()
-                };
-                (sources, Vec::new())
+                (release.repo(), url, m, sources, true)
             }
         };
         let about = if describes {
@@ -275,6 +309,7 @@ impl Fetcher<'_> {
             url,
             sources,
             missing,
+            unsearched,
             repo,
             about,
         })

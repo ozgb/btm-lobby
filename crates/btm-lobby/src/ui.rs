@@ -1486,6 +1486,15 @@ fn linked_mod(l: &LinkedMod) -> Element<'_, Msg> {
     if let Some(b) = &l.sources.base {
         col = col.push(line(format!("Files: {b}")));
     }
+    if let Some(e) = &l.unsearched {
+        col = col.push(
+            text(format!(
+                "Could not look for the files in the repository's releases ({e}). That only matters if some are not in the folder."
+            ))
+            .size(13)
+            .style(text::warning),
+        );
+    }
     if !l.missing.is_empty() {
         let mut names = l.missing[..l.missing.len().min(3)].join(", ");
         if l.missing.len() > 3 {

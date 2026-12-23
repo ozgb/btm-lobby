@@ -285,6 +285,14 @@ struct GhAsset {
 }
 
 impl GhRelease {
+    fn assets(&self) -> Assets {
+        let urls = self.assets.iter().map(|a| &a.browser_download_url);
+        Assets {
+            all: urls.filter_map(|u| Url::parse(u).ok()).collect(),
+            by_digest: self.by_digest(),
+        }
+    }
+
     /// The files GitHub gives a digest for.
     fn by_digest(&self) -> HashMap<Digest, Url> {
         self.assets
@@ -297,7 +305,12 @@ impl GhRelease {
     }
 }
 
-type Assets = Result<HashMap<Digest, Url>, String>;
+/// A release's files.
+#[derive(Debug, Clone)]
+struct Assets {
+    all: Vec<Url>,
+    by_digest: HashMap<Digest, Url>,
+}
 
 /// Downloads the files of one mod.
 pub struct Fetcher<'a> {
@@ -305,7 +318,7 @@ pub struct Fetcher<'a> {
     loopback: bool,
     github: Github,
     agent: ureq::Agent,
-    releases: HashMap<GithubRelease, Assets>,
+    releases: HashMap<GithubRelease, Result<Assets, String>>,
     progress: Progress,
     slow_after: Duration,
     report: &'a mut dyn FnMut(Progress) -> bool,
@@ -463,15 +476,15 @@ impl<'a> Fetcher<'a> {
         }
     }
 
-    /// The assets of a release by digest, asked for once.
-    fn release(&mut self, g: &GithubRelease) -> Assets {
+    /// The assets of a release, asked for once.
+    fn release(&mut self, g: &GithubRelease) -> Result<Assets, String> {
         if let Some(known) = self.releases.get(g) {
             return known.clone();
         }
         let path = format!("repos/{}/releases/tags/{}", g.repo(), encode_path(&g.tag));
         let answer = self
             .api::<GhRelease>(&path)
-            .map(|r| r.by_digest())
+            .map(|r| r.assets())
             .map_err(|m| m.to_string());
         self.releases.insert(g.clone(), answer.clone());
         answer
@@ -526,7 +539,7 @@ impl<'a> Fetcher<'a> {
         for g in sources.iter().filter_map(|s| s.github.as_ref()) {
             let assets = self.release(g);
             self.reported()?;
-            match assets.map(|a| a.get(d).cloned()) {
+            match assets.map(|a| a.by_digest.get(d).cloned()) {
                 Ok(Some(url)) => {
                     let hosts = self.github.hosts.clone();
                     if attempt(self, &url, &hosts)? {

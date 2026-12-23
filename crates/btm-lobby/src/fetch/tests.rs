@@ -673,6 +673,28 @@ fn a_link_to_a_branch_is_pinned_to_its_commit() {
 }
 
 #[test]
+fn a_tag_named_like_the_start_of_a_branch_does_not_hide_it() {
+    let c = Case::new();
+    let tag = "f".repeat(40);
+    c.server
+        .put(
+            "/repos/o/r/commits?per_page=1&sha=v2",
+            format!(r#"[{{"sha": "{tag}"}}]"#),
+        )
+        .put(
+            "/repos/o/r/commits?per_page=1&sha=v2/dev",
+            format!(r#"[{{"sha": "{COMMIT}"}}]"#),
+        )
+        .put(&format!("/raw/o/r/{COMMIT}/mod.json"), manifest());
+    let got = linked(&c, "https://github.com/o/r/blob/v2/dev/mod.json").unwrap();
+    assert_eq!(
+        got.url,
+        c.server.url(&format!("/raw/o/r/{COMMIT}/mod.json"))
+    );
+    assert!(got.unsearched.unwrap().contains("404"), "no releases");
+}
+
+#[test]
 fn a_manifest_in_a_repository_finds_the_release_with_its_parts() {
     let c = Case::new();
     let url = c.server.url("/x");
@@ -748,6 +770,15 @@ fn a_release_is_searched_for_the_parts_by_digest() {
         sources: got.sources,
     };
     assert!(c.run(|f| f.check(&request)).is_ok());
+
+    put(&[
+        asset(&m, &manifest()),
+        asset(&c.server.url("/dl/copy.json"), &manifest()),
+        format!(r#"{{"browser_download_url": "{a}", "digest": null}}"#),
+    ]);
+    let got = linked(&c, link).unwrap();
+    assert_eq!(got.url, m, "a copy doesn't hide it");
+    assert_eq!(got.missing.len(), 2);
 
     put(&[asset(&a, SCRIPT)]);
     let e = linked(&c, link).unwrap_err();

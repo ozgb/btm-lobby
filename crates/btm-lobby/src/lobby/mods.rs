@@ -283,8 +283,8 @@ impl PublishForm {
             && (self.by_hand || self.linked.as_ref().is_some_and(|l| l.missing.is_empty()))
     }
 
-    /// Fills in what `linked` says, and the id and description unless the player typed them.
-    fn fill(&mut self, linked: LinkedMod, mod_id: String, description: String) {
+    /// Fills in where `linked` says the mod is.
+    fn fill(&mut self, linked: LinkedMod) {
         self.url = linked.url.to_string();
         let sources = &linked.sources;
         self.base = sources
@@ -296,13 +296,16 @@ impl PublishForm {
         let github = sources.github.as_ref();
         self.repo = github.map(GithubRelease::repo).unwrap_or_default();
         self.tag = github.map(|g| g.tag.clone()).unwrap_or_default();
+        self.linked = Some(linked);
+    }
+
+    fn suggest(&mut self, mod_id: String, description: String) {
         if !self.id_typed {
             self.mod_id = mod_id;
         }
         if !self.description_typed {
             self.description = description;
         }
-        self.linked = Some(linked);
     }
 
     fn request(&self) -> Result<PublishRequest, String> {
@@ -408,6 +411,8 @@ pub(super) struct Mods {
     everyone: bool,
     listings: Vec<ModListing>,
     listed: Vec<ModVersion>,
+    /// The relays have been asked for the player's own mods, and answered.
+    own_known: bool,
     /// The catalog query waited for; answers to older ones are dropped.
     fetching: Option<u64>,
     /// Who published a digest, for those asked about.
@@ -1161,7 +1166,10 @@ impl Lobby {
             );
         };
         let token = self.next_token();
-        self.edit_publish(|f| f.stage = PublishStage::ReadingLink { token });
+        self.edit_publish(|f| {
+            f.stage = PublishStage::ReadingLink { token };
+            f.linked = None;
+        });
         vec![Effect::Mods(ModEffect::Run {
             token,
             job: ModJob::ReadLink(link),
@@ -1178,33 +1186,57 @@ impl Lobby {
         {
             return Vec::new();
         }
-        let filled = result.map(|linked| {
-            let before = self.own_newest(|v| v.mod_id.is_some() && v.name == linked.name);
-            let id = before.and_then(|v| v.mod_id.clone()).unwrap_or_else(|| {
-                let id = id_from(&linked.name);
-                if id.is_empty() {
-                    id_from(linked.repo.rsplit('/').next().unwrap_or_default())
-                } else {
-                    id
-                }
-            });
-            let description = before
-                .map(|v| v.description.clone())
-                .filter(|d| !d.is_empty())
-                .unwrap_or_else(|| linked.about.clone());
-            (*linked, id, description)
-        });
         let Some(form) = &mut self.mods.publish else {
             return Vec::new();
         };
         form.stage = PublishStage::Editing;
-        match filled {
-            Ok((linked, id, description)) => {
-                form.fill(linked, id, description);
+        match result {
+            Ok(linked) => {
+                form.fill(*linked);
+                self.suggest_publish();
                 Vec::new()
             }
             Err(e) => self.fail(&format!("Could not read the mod: {e}")),
         }
+    }
+
+    /// Suggests the id and description for the mod the link led to, going by the player's own mods.
+    fn suggest_publish(&mut self) {
+        let form = self.mods.publish.as_ref();
+        let Some(linked) = form.and_then(|f| f.linked.as_ref()) else {
+            return;
+        };
+        let before = self.own_newest(|v| v.mod_id.is_some() && v.name == linked.name);
+        let id = before
+            .and_then(|v| v.mod_id.clone())
+            .unwrap_or_else(|| self.new_id(linked));
+        let description = before
+            .map(|v| v.description.clone())
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| linked.about.clone());
+        self.edit_publish(|f| f.suggest(id, description));
+    }
+
+    /// An id for a mod the player hasn't published: none of the player's other mods has it.
+    fn new_id(&self, linked: &LinkedMod) -> String {
+        let mut id = id_from(&linked.name);
+        if id.is_empty() {
+            id = id_from(linked.repo.rsplit('/').next().unwrap_or_default());
+        }
+        let taken = |id: &str| {
+            let mut listings = self.mods.listings.iter();
+            listings.any(|l| l.author == self.me && l.mod_id == id)
+                || self
+                    .own_newest(|v| v.mod_id.as_deref() == Some(id))
+                    .is_some()
+        };
+        if id.is_empty() || !taken(&id) {
+            return id;
+        }
+        // room for the number
+        id.truncate(MOD_WORD_MAX - 8);
+        let mut numbered = (2u32..).map(|n| format!("{id}-{n}"));
+        numbered.find(|id| !taken(id)).unwrap_or_default()
     }
 
     fn publish(&mut self) -> Vec<Effect> {
@@ -1216,6 +1248,11 @@ impl Lobby {
         }
         if !matches!(self.connection, super::Connection::Online(_)) {
             return self.fail("Publishing needs a relay connection.");
+        }
+        if form.linked.is_some() && !form.id_typed && !self.mods.own_known {
+            return self.fail(
+                "The relays haven't said yet which mods you published, so this may be an update under another id. Press Refresh and try again, or type the mod id.",
+            );
         }
         let request = match form.request() {
             Ok(r) => r,
@@ -1384,6 +1421,9 @@ impl Lobby {
                     Ok((listings, versions)) => {
                         self.mods.listings = listings;
                         self.mods.listed = versions;
+                        // without a relay the answer is empty too
+                        self.mods.own_known |= self.relays.iter().any(|r| r.connected);
+                        self.suggest_publish();
                         let authors: Vec<PublicKey> = self
                             .mod_rows()
                             .iter()
