@@ -1,5 +1,6 @@
 //! btm-lobby: internet play, friends and room chat for btm, over Nostr.
 
+mod theme;
 mod ui;
 
 use std::hash::{Hash, Hasher};
@@ -111,6 +112,8 @@ fn main() -> iced::Result {
         view,
     )
     .title("btm-lobby")
+    .theme(|_: &App| theme::theme())
+    .font(theme::DISPLAY_FONT)
     .subscription(subscription)
     .window(window::Settings {
         size: Size::new(860.0, 640.0),
