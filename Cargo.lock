@@ -479,6 +479,7 @@ name = "btm-lobby"
 version = "0.2.1"
 dependencies = [
  "btm-files",
+ "dirs",
  "flate2",
  "futures",
  "iced",

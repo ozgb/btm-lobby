@@ -8,6 +8,7 @@ pub mod btm_config;
 pub mod builds;
 pub mod driver;
 pub mod fetch;
+pub mod install;
 pub mod interfaces;
 pub mod lobby;
 pub mod manifest;

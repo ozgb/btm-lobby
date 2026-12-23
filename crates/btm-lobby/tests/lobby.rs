@@ -8,7 +8,9 @@ use std::sync::Arc;
 use btm_lobby::btm_config::{self, BtmSettings, Value};
 use btm_lobby::builds::{Asset, Installed, Release};
 use btm_lobby::fetch::{GithubLink, LinkedMod, ModFetch};
+use btm_lobby::install::{Place, Report, ThisCopy};
 use btm_lobby::interfaces::Interfaces;
+use btm_lobby::lobby::install::{InstallEffect, InstallMsg, InstallState, UpdateState};
 use btm_lobby::lobby::mods::{
     ModEffect, ModJob, ModMsg, ModScan, ModState, Offer, PromptStage, PublishStage, SetAnswer,
 };
@@ -93,7 +95,7 @@ fn kept(id: &str) -> Installed {
 fn bare(name: &str) -> (Lobby, PublicKey) {
     let pk = Identity::generate().public_key();
     let (mut l, fx) = Lobby::new(PathBuf::from("/cfg").join(name), settings(name), pk, NOW);
-    assert_eq!(kinds(&fx), ["builds", "connect", "maps"]);
+    assert_eq!(kinds(&fx), ["builds", "connect", "maps", "look"]);
     l.update(Msg::Builds(Vec::new()));
     l.update(Msg::Connected(Ok(1)));
     (l, pk)
@@ -124,6 +126,13 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
                 ModEffect::Support(_) => "mod-support",
                 ModEffect::CheckSet(..) => "mod-check",
                 ModEffect::ReleaseMods(_) => "release-mods",
+            },
+            Effect::Install(i) => match i {
+                InstallEffect::Look => "look",
+                InstallEffect::Install => "install",
+                InstallEffect::Check => "check-update",
+                InstallEffect::Update { .. } => "update",
+                InstallEffect::Restart(_) => "restart",
             },
             Effect::CheckBtm(_) => "check",
             Effect::FetchReleases => "releases",
@@ -352,7 +361,7 @@ fn seated_on(host_net: NetInfo, guest_net: NetInfo) -> (World, PublicKey, Public
 fn first_run_needs_a_name_and_a_game_directory_and_reads_btms_defaults() {
     let pk = Identity::generate().public_key();
     let (mut l, fx) = Lobby::new("/cfg".into(), Settings::default(), pk, NOW);
-    assert_eq!(kinds(&fx), ["builds", "btm-config"]);
+    assert_eq!(kinds(&fx), ["builds", "btm-config", "look"]);
     assert_eq!(l.page(), Page::Setup);
     assert!(l.npub().starts_with("npub1"));
     assert_eq!(kinds(&l.update(Msg::CopyNpub)), ["copy"]);
@@ -586,7 +595,7 @@ fn a_complete_install_lists_its_builds_and_connects_at_once() {
     let pk = Identity::generate().public_key();
     let (l, fx) = Lobby::new("/cfg".into(), settings("x"), pk, NOW);
     assert_eq!(l.page(), Page::Games);
-    assert_eq!(kinds(&fx), ["builds", "connect", "maps"]);
+    assert_eq!(kinds(&fx), ["builds", "connect", "maps", "look"]);
     assert!(matches!(&fx[2], Effect::LoadMaps(d) if d == &PathBuf::from("/games/ta")));
 }
 
@@ -3278,4 +3287,141 @@ fn a_room_that_ends_leaves_the_settings_page_open() {
     assert_eq!(w.get(&gk).page(), Page::Settings);
     assert!(w.get(&gk).tabs().contains(&Tab::Games));
     assert!(w.get(&gk).notice().is_some());
+}
+
+const OWN: &str = "/home/me/.local/share/btm-lobby/app/btm-lobby";
+
+fn copy(place: Place) -> Msg {
+    Msg::Install(InstallMsg::Looked(Some(ThisCopy {
+        version: "0.2.1".into(),
+        updates: place == Place::Installed,
+        place,
+        program: OWN.into(),
+    })))
+}
+
+fn update_token(fx: &[Effect]) -> u64 {
+    match fx {
+        [Effect::Install(InstallEffect::Update { token, .. })] => *token,
+        _ => panic!("no update in {:?}", kinds(fx)),
+    }
+}
+
+#[test]
+fn a_copy_that_is_not_installed_can_be_and_never_asks_github() {
+    let (mut l, _) = ready("Ann");
+    let install = || Msg::Install(InstallMsg::Install);
+    assert!(l.update(install()).is_empty(), "not looked at yet");
+    assert!(
+        l.update(copy(Place::Other(Some("0.3.0".into()))))
+            .is_empty()
+    );
+    assert!(!l.can_install(), "a newer one is installed");
+    assert!(l.update(copy(Place::NotInstalled)).is_empty());
+    assert!(l.update(Msg::Install(InstallMsg::Check)).is_empty());
+    assert_eq!(kinds(&l.update(install())), ["install"]);
+    assert!(l.update(install()).is_empty(), "once at a time");
+    l.update(Msg::Install(InstallMsg::Installed(Err("disk full".into()))));
+    assert_eq!(l.install_state(), &InstallState::Failed("disk full".into()));
+    assert!(!l.can_restart());
+    assert_eq!(kinds(&l.update(install())), ["install"]);
+    l.update(Msg::Install(InstallMsg::Installed(Ok(Report {
+        kept: Vec::new(),
+        path_line: Some("export".into()),
+    }))));
+    let fx = l.update(Msg::Install(InstallMsg::CopyPathLine));
+    assert!(matches!(&fx[..], [Effect::Copy(t)] if t == "export"));
+    let fx = l.update(Msg::Install(InstallMsg::Restart));
+    assert!(
+        matches!(&fx[..], [Effect::Install(InstallEffect::Restart(p))] if p.as_os_str() == OWN)
+    );
+}
+
+#[test]
+fn an_installed_lobby_looks_once_and_updates_only_when_told() {
+    let (mut l, _) = ready("Ann");
+    assert_eq!(kinds(&l.update(copy(Place::Installed))), ["check-update"]);
+    assert!(!l.can_install());
+    for t in 1..600 {
+        assert!(!kinds(&l.update(Msg::Tick(NOW + t))).contains(&"check-update"));
+    }
+    let found = l.update(Msg::Install(InstallMsg::Checked(Ok(Some(release(
+        "v0.3.0",
+    ))))));
+    assert!(found.is_empty(), "nothing is downloaded by itself");
+    assert!(l.update(Msg::Install(InstallMsg::Restart)).is_empty());
+
+    let first = update_token(&l.update(Msg::Install(InstallMsg::Update)));
+    assert!(l.subscriptions().contains(&Sub::Update(first)));
+    l.update(Msg::Install(InstallMsg::CancelUpdate));
+    assert!(!l.subscriptions().contains(&Sub::Update(first)));
+    let token = update_token(&l.update(Msg::Install(InstallMsg::Update)));
+    l.update(Msg::Install(InstallMsg::Updated {
+        token: first,
+        result: Err("cancelled".into()),
+    }));
+    l.update(Msg::Install(InstallMsg::Progress {
+        token,
+        received: 5,
+        total: 9,
+    }));
+    assert!(matches!(
+        l.update_state(),
+        UpdateState::Downloading {
+            received: 5,
+            total: 9,
+            ..
+        }
+    ));
+    l.update(Msg::Install(InstallMsg::Updated {
+        token,
+        result: Err("bad digest".into()),
+    }));
+    assert!(matches!(l.update_state(), UpdateState::Offered(_, Some(e)) if e == "bad digest"));
+    let token = update_token(&l.update(Msg::Install(InstallMsg::Update)));
+    l.update(Msg::Install(InstallMsg::Updated {
+        token,
+        result: Ok("0.3.0".into()),
+    }));
+    assert_eq!(l.update_state(), &UpdateState::Ready("0.3.0".into()));
+    assert_eq!(
+        kinds(&l.update(Msg::Install(InstallMsg::Restart))),
+        ["restart"]
+    );
+}
+
+#[test]
+fn the_look_for_updates_can_be_turned_off() {
+    let (mut l, _) = ready("Ann");
+    let fx = l.update(Msg::Install(InstallMsg::CheckAtStart(false)));
+    assert!(matches!(&fx[..], [Effect::SaveSettings(s)] if !s.check_updates));
+    assert!(l.update(copy(Place::Installed)).is_empty());
+    assert_eq!(
+        kinds(&l.update(Msg::Install(InstallMsg::Check))),
+        ["check-update"],
+        "only when asked"
+    );
+    l.update(Msg::Install(InstallMsg::Checked(Err("offline".into()))));
+    assert_eq!(l.notice(), None, "a failed look disturbs nobody");
+    assert!(l.can_check_update());
+}
+
+#[test]
+fn the_lobby_does_not_restart_out_of_a_room() {
+    let (mut l, _) = ready("Ann");
+    l.update(copy(Place::Installed));
+    l.update(Msg::Install(InstallMsg::Checked(Ok(Some(release(
+        "v0.3.0",
+    ))))));
+    let token = update_token(&l.update(Msg::Install(InstallMsg::Update)));
+    l.update(Msg::Install(InstallMsg::Updated {
+        token,
+        result: Ok("0.3.0".into()),
+    }));
+    l.update(Msg::OpenHostForm);
+    l.update(Msg::CreateRoom);
+    assert!(l.is_in_session());
+    assert!(l.update(Msg::Install(InstallMsg::Restart)).is_empty());
+    l.update(Msg::Leave);
+    assert!(l.can_restart());
 }

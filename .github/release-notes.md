@@ -12,6 +12,8 @@ cd @NAME@-linux-x86_64
 ./btm-lobby
 ```
 
+"Install btm-lobby" on its first page then adds it to your applications menu; an installed btm-lobby can update itself.
+
 ### Windows
 
 64-bit x86, Windows 10 or later. Unpack `@NAME@-windows-x86_64.zip` and run `btm-lobby.exe` in the unpacked folder.

@@ -4,6 +4,8 @@ use std::fmt;
 
 use btm_lobby::btm_config::{Kind, Setting, Value};
 use btm_lobby::fetch::LinkedMod;
+use btm_lobby::install::Place;
+use btm_lobby::lobby::install::{InstallMsg, InstallState, UpdateState};
 use btm_lobby::lobby::mods::{
     ModLabel, ModMsg, ModPrompt, ModRow, ModState, NOT_FOLLOWED, Offer, PromptStage, PublishForm,
     PublishStage, RoomModRow, SettingRow, WARNING,
@@ -264,6 +266,12 @@ fn games(lobby: &Lobby) -> Element<'_, Msg> {
     }
     if let Some(d) = download_line(lobby, false) {
         col = col.push(d);
+    }
+    if lobby.host_form().is_none()
+        && lobby.join_prompt().is_none()
+        && let Some(own) = own_program(lobby)
+    {
+        col = col.push(own);
     }
     let list = lobby.games();
     if list.is_empty() {
@@ -1178,6 +1186,7 @@ fn settings(lobby: &Lobby) -> Element<'_, Msg> {
         button("Save").on_press(Msg::SaveSettings),
         builds,
         btm_settings(lobby),
+        update_settings(lobby),
         text(format!(
             "Config directory: {}",
             lobby.config_dir().display()
@@ -1187,6 +1196,187 @@ fn settings(lobby: &Lobby) -> Element<'_, Msg> {
     .spacing(GAP * 2.0)
     .max_width(720)
     .into()
+}
+
+/// An update of the lobby itself, or the offer to install it, when there is one.
+fn own_program(lobby: &Lobby) -> Option<Element<'_, Msg>> {
+    let col = match lobby.update_state() {
+        UpdateState::Offered(..) | UpdateState::Downloading { .. } | UpdateState::Ready(_) => {
+            update_offer(lobby)?
+        }
+        _ => install_offer(lobby)?,
+    };
+    Some(
+        container(col)
+            .padding(GAP)
+            .width(Fill)
+            .style(container::bordered_box)
+            .into(),
+    )
+}
+
+fn own_row<'a>(what: String, label: &'a str, on: Option<InstallMsg>) -> iced::widget::Row<'a, Msg> {
+    row![
+        text(what).width(Fill),
+        button(label).on_press_maybe(on.map(Msg::Install))
+    ]
+    .spacing(GAP)
+    .align_y(Alignment::Center)
+}
+
+fn update_offer(lobby: &Lobby) -> Option<Element<'_, Msg>> {
+    let mine = &lobby.this_copy()?.version;
+    Some(match lobby.update_state() {
+        UpdateState::Offered(r, failed) => {
+            let new = r.id.trim_start_matches('v');
+            let mb = r.asset.as_ref().map_or(0, |a| a.size) as f64 / 1e6;
+            let what = format!("btm-lobby {new} is out. You have {mine}.");
+            let mut col = column![
+                own_row(what, "Update", Some(InstallMsg::Update)),
+                text(format!("Downloads {mb:.1} MB from GitHub."))
+                    .size(13)
+                    .style(text::secondary),
+            ]
+            .spacing(4.0);
+            if let Some(e) = failed {
+                col = col.push(
+                    text(format!("Not updated, {mine} is still installed: {e}"))
+                        .size(13)
+                        .style(text::danger),
+                );
+            }
+            col.into()
+        }
+        UpdateState::Downloading {
+            release,
+            received,
+            total,
+            ..
+        } => {
+            let what = format!(
+                "Downloading btm-lobby {}: {:.1} of {:.1} MB",
+                release.id.trim_start_matches('v'),
+                *received as f64 / 1e6,
+                *total as f64 / 1e6
+            );
+            own_row(what, "Cancel", Some(InstallMsg::CancelUpdate)).into()
+        }
+        UpdateState::Ready(new) => {
+            let what = format!("btm-lobby {new} is installed. Restart the lobby to use it.");
+            let on = lobby.can_restart().then_some(InstallMsg::Restart);
+            own_row(what, "Restart", on).into()
+        }
+        _ => return None,
+    })
+}
+
+fn install_offer(lobby: &Lobby) -> Option<Element<'_, Msg>> {
+    let copy = lobby.this_copy()?;
+    let small = |s: String| text(s).size(13).style(text::secondary);
+    if let InstallState::Done(report) = lobby.install_state() {
+        let on = lobby.can_restart().then_some(InstallMsg::Restart);
+        let in_menu = !report
+            .kept
+            .iter()
+            .any(|p| p.extension() == Some("desktop".as_ref()));
+        let what = if in_menu {
+            "btm-lobby is installed: it is in your applications menu."
+        } else {
+            "btm-lobby is installed."
+        }
+        .to_string();
+        let mut col = column![own_row(what, "Start the installed one", on)].spacing(GAP);
+        for path in &report.kept {
+            col = col.push(
+                text(format!(
+                    "{} was there already and isn't btm-lobby's, so it was left as it is.",
+                    path.display()
+                ))
+                .size(13)
+                .style(text::warning),
+            );
+        }
+        if let Some(line) = &report.path_line {
+            col = col
+                .push(small(
+                    "To start it as btm-lobby in a terminal, log in again. If that isn't enough, add this line to ~/.profile:"
+                        .into(),
+                ))
+                .push(
+                    row![
+                        text(line).size(13).width(Fill),
+                        button("Copy")
+                            .style(button::secondary)
+                            .on_press(Msg::Install(InstallMsg::CopyPathLine)),
+                    ]
+                    .spacing(GAP)
+                    .align_y(Alignment::Center),
+                );
+        }
+        return Some(col.into());
+    }
+    if !lobby.can_install() {
+        return None;
+    }
+    let mine = &copy.version;
+    let what = match &copy.place {
+        Place::Other(Some(there)) => {
+            format!("btm-lobby {there} is installed. This is another copy, {mine}.")
+        }
+        Place::Other(None) => "The installed btm-lobby doesn't start.".to_string(),
+        _ => "This copy of btm-lobby isn't installed.".to_string(),
+    };
+    let label = match (&copy.place, lobby.install_state()) {
+        (_, InstallState::Installing) => "Installing…",
+        (Place::NotInstalled, _) => "Install btm-lobby",
+        _ => "Replace it with this one",
+    };
+    let ready = *lobby.install_state() != InstallState::Installing;
+    let mut col = column![
+        own_row(what, label, ready.then_some(InstallMsg::Install)),
+        small(
+            "Installing adds it to your applications menu and makes it a command, btm-lobby. An installed release asks GitHub for a newer one each time it starts, which shows GitHub your IP address. Settings turns that off."
+                .into()
+        ),
+    ]
+    .spacing(4.0);
+    if let InstallState::Failed(e) = lobby.install_state() {
+        col = col.push(
+            text(format!("Could not install: {e}"))
+                .size(13)
+                .style(text::danger),
+        );
+    }
+    Some(col.into())
+}
+
+fn update_settings(lobby: &Lobby) -> Option<Element<'_, Msg>> {
+    let copy = lobby.this_copy()?;
+    let mut col = column![
+        text(format!("btm-lobby {}", copy.version)).size(18),
+        checkbox(lobby.settings().check_updates)
+            .label("Ask GitHub for a newer btm-lobby when it starts (GitHub sees your IP address)")
+            .on_toggle(|on| Msg::Install(InstallMsg::CheckAtStart(on))),
+    ]
+    .spacing(GAP);
+    if !copy.updates {
+        let why = if copy.place == Place::Installed {
+            "This build isn't a release, so it isn't updated."
+        } else {
+            "Only an installed release does this. This copy isn't installed."
+        };
+        return Some(col.push(text(why).size(13)).into());
+    }
+    let status = match lobby.update_state() {
+        UpdateState::NotChecked => "Not checked since the lobby started.".to_string(),
+        UpdateState::Checking => "Asking GitHub…".to_string(),
+        UpdateState::CheckFailed(e) => format!("Could not check: {e}"),
+        UpdateState::UpToDate => "This is the newest version.".to_string(),
+        _ => return Some(col.push(update_offer(lobby)).into()),
+    };
+    let on = lobby.can_check_update().then_some(InstallMsg::Check);
+    col = col.push(own_row(status, "Check now", on));
+    Some(col.into())
 }
 
 /// btm's own settings, as the btm on this machine describes them.
