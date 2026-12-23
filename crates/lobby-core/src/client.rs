@@ -286,7 +286,7 @@ impl LobbyClient {
     /// Who `pubkey` follows, by its newest follow list (kind 3). An error when no relay answered.
     pub async fn follows_of(&self, pubkey: PublicKey) -> Result<FollowList> {
         let filter = Filter::new().kind(Kind::ContactList).author(pubkey);
-        let events = self.ask(filter).await?;
+        let (events, _) = self.ask_some(filter).await?;
         Ok(follow_list(pubkey, self.public_key(), events))
     }
 
@@ -297,8 +297,8 @@ impl LobbyClient {
             .kind(Kind::ContactList)
             .pubkey(pubkey)
             .limit(PEOPLE_MAX);
-        let mut events = self.ask(tagged).await?;
-        let more = events.len() >= PEOPLE_MAX;
+        let (mut events, all) = self.ask_some(tagged).await?;
+        let more = !all || events.len() >= PEOPLE_MAX;
         events.sort_by_key(|e| std::cmp::Reverse(e.created_at));
         events.truncate(PEOPLE_MAX);
         let mut keys = self.still_following(pubkey, events).await?;
@@ -597,14 +597,23 @@ impl LobbyClient {
 
     /// `fetch`, but an error when no relay answered, so that an empty list means there are none.
     async fn ask(&self, filter: Filter) -> Result<Vec<Event>> {
-        let answer = self.query(filter).await;
-        if !answer.answered {
-            return Err(Error::NoAnswer);
+        match self.ask_some(filter).await? {
+            (events, true) => Ok(events),
+            _ => Err(Error::NoAnswer),
         }
+    }
+
+    /// `ask`, but events that came without any relay finishing its answer are kept; the bool is
+    /// whether one did.
+    async fn ask_some(&self, filter: Filter) -> Result<(Vec<Event>, bool)> {
+        let answer = self.query(filter).await;
         let mut seen = HashSet::new();
         let mut events = answer.events;
         events.retain(|e| seen.insert(e.id) && e.verify().is_ok());
-        Ok(events)
+        if !answer.answered && events.is_empty() {
+            return Err(Error::NoAnswer);
+        }
+        Ok((events, answer.answered))
     }
 
     async fn fetch(&self, filter: Filter) -> Result<Vec<Event>> {

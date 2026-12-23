@@ -1,7 +1,7 @@
 //! The profile page of a person (docs/DESIGN.md 5).
 
 use lobby_core::PublicKey;
-use lobby_core::client::{FollowList, KeyList};
+use lobby_core::client::{FollowList, KeyList, PEOPLE_MAX};
 use lobby_core::identity::npub;
 use lobby_core::mods::{ModListing, ModVersion};
 
@@ -110,6 +110,11 @@ impl Lobby {
     pub fn profile(&self) -> Option<&Profile> {
         let last = self.trail.profiles.last();
         last.filter(|_| self.page == Page::Profile)
+    }
+
+    /// How many profiles Back goes through before the page.
+    pub fn profile_depth(&self) -> usize {
+        self.profile().map_or(0, |_| self.trail.profiles.len())
     }
 
     /// Whether Back can still lead to the profile with this token.
@@ -230,6 +235,21 @@ impl Lobby {
             }
         }
         Vec::new()
+    }
+
+    /// Shows the player's own follows as they are now.
+    pub(super) fn refresh_own_profile(&mut self) {
+        let people = KeyList {
+            keys: self.follows.iter().copied().take(PEOPLE_MAX).collect(),
+            more: self.follows.len() > PEOPLE_MAX,
+        };
+        for p in &mut self.trail.profiles {
+            if p.pubkey == self.me
+                && let Loaded::Ready(f) = &mut p.follows
+            {
+                f.people = people.clone();
+            }
+        }
     }
 
     fn waiting_profile(&mut self, token: u64) -> Option<&mut Profile> {

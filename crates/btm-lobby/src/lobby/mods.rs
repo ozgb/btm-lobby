@@ -492,6 +492,11 @@ impl Lobby {
         self.mods.prompt.as_ref().filter(shown)
     }
 
+    pub(super) fn is_prompt_over_profile(&self) -> bool {
+        let over = self.mods.prompt.as_ref().and_then(|p| p.over);
+        over.is_some_and(|token| self.has_profile(token))
+    }
+
     pub fn publish_form(&self) -> Option<&PublishForm> {
         self.mods.publish.as_ref()
     }

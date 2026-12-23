@@ -3557,3 +3557,47 @@ fn a_follow_from_a_profile_over_the_mods_page_lists_mods_again() {
         ["profiles", "mod-catalog"]
     );
 }
+
+#[test]
+fn a_mod_installed_from_a_profile_outlives_the_room_below() {
+    let (mut w, hk, gk) = seated();
+    let host = Identity::generate();
+    let keys = a_mod("Keys", "1");
+    let (_, version) = published(&host, &keys, NOW);
+    w.send(gk, open_profile(hk));
+    w.take(&gk);
+    w.send(gk, Msg::Mods(ModMsg::Install(keys.digest, Some(hk))));
+    let token = match &w.take(&gk)[..] {
+        [Effect::Mods(ModEffect::LookUp { token, .. })] => *token,
+        other => panic!("{other:?}"),
+    };
+    w.send(
+        gk,
+        Msg::Mods(ModMsg::LookedUp {
+            token,
+            result: Ok(vec![fetch_of(keys.digest, vec![version])]),
+        }),
+    );
+    w.send(gk, Msg::Mods(ModMsg::Confirm));
+    w.send(hk, Msg::Leave);
+    let g = w.get(&gk);
+    assert!(matches!(g.session(), Session::None));
+    assert!(g.mod_prompt().is_some());
+    assert!(g.subscriptions().contains(&Sub::Mods(token)));
+}
+
+#[test]
+fn the_players_own_profile_keeps_up_with_its_follows() {
+    let (mut l, me) = ready("Me");
+    let [ann, bob] = [(); 2].map(|()| Identity::generate().public_key());
+    l.update(Msg::Follows(Ok(vec![ann])));
+    l.update(open_profile(me));
+    let token = profile_token(&l);
+    l.update(person_follows(token, &[ann], false));
+    l.update(open_profile(ann));
+    assert_eq!(l.profile_depth(), 2);
+    l.update(Msg::Follows(Ok(vec![bob])));
+    l.update(BACK);
+    let p = l.profile().unwrap();
+    assert!(matches!(&p.follows, Loaded::Ready(f) if f.people.keys == [bob]));
+}

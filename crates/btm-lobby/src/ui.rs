@@ -18,8 +18,8 @@ use btm_lobby::lobby::{
 use btm_lobby::manifest::SettingKind;
 use btm_lobby::maps::MapInfo;
 use iced::widget::{
-    button, checkbox, column, container, image, keyed_column, opaque, pick_list, row, rule,
-    scrollable, stack, text, text_input,
+    button, checkbox, column, container, image, opaque, pick_list, row, rule, scrollable, stack,
+    text, text_input,
 };
 use iced::{Alignment, ContentFit, Element, Fill, Length};
 use lobby_core::protocol::{Build, Listing, MAP_MAX, MAX_COLOR, MAX_TEAM, SeatKind, Side};
@@ -155,28 +155,36 @@ pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
         );
     }
     page = page.push(rule::horizontal(1));
-    // An open profile lies over the page, which so keeps its scroll position for Back.
+    // Open profiles lie over the page, one layer each, so that Back finds every scroll position
+    // as it was. Those covered by another profile are empty: only their position is needed.
     let mut layers = stack![if picking {
         Element::from(container(body).padding(PAD).width(Fill).height(Fill))
     } else {
         scrolled(body)
     }];
     if let Some(p) = lobby.profile() {
-        let body = match lobby.mod_prompt() {
+        for _ in 1..lobby.profile_depth() {
+            layers = layers.push(cover(column![].into()));
+        }
+        layers = layers.push(cover(match lobby.mod_prompt() {
             Some(prompt) => mod_prompt(lobby, prompt),
             None => profile::profile(lobby, p),
-        };
-        layers = layers.push(opaque(
-            container(keyed_column([(p.token, scrolled(body))]).height(Fill))
-                .width(Fill)
-                .height(Fill)
-                .style(|theme: &iced::Theme| {
-                    container::background(theme.extended_palette().background.base.color)
-                }),
-        ));
+        }));
     }
     page = page.push(layers.width(Fill).height(Fill));
     container(page).padding(PAD).into()
+}
+
+/// A scrolled layer that hides what is below it.
+fn cover(body: Element<'_, Msg>) -> Element<'_, Msg> {
+    opaque(
+        container(scrolled(body))
+            .width(Fill)
+            .height(Fill)
+            .style(|theme: &iced::Theme| {
+                container::background(theme.extended_palette().background.base.color)
+            }),
+    )
 }
 
 fn scrolled(body: Element<'_, Msg>) -> Element<'_, Msg> {

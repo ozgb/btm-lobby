@@ -1564,6 +1564,7 @@ impl Lobby {
             Msg::BtmEnded(result) => return self.btm_ended(result),
             Msg::Follows(Ok(keys)) => {
                 self.follows = keys;
+                self.refresh_own_profile();
                 let mut fx = self.refresh_admit();
                 if !self.follows.is_empty() {
                     fx.push(Effect::FetchProfiles(self.follows.clone()));
@@ -2299,7 +2300,9 @@ impl Lobby {
         };
         self.session = Session::None;
         self.map_picker = None;
-        self.close_mod_prompt();
+        if !self.is_prompt_over_profile() {
+            self.close_mod_prompt();
+        }
         self.chat_input.clear();
         if matches!(self.page, Page::Room | Page::Match) {
             self.page = Page::Games;
