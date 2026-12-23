@@ -672,7 +672,7 @@ fn map_tile(m: &MapInfo, picked: bool) -> Element<'static, Msg> {
     button(
         column![
             map_picture_marked(m, TILE),
-            if m.room_problem().is_some() {
+            if m.room_problem().is_some() && !picked {
                 label.style(text::secondary)
             } else {
                 label
