@@ -182,6 +182,7 @@ iced (0.14). Background work maps onto iced: Nostr streams become `Subscription`
 - `btm_lobby::lobby`: the state machine. `Lobby::update(Msg) -> Vec<Effect>`, `Lobby::subscriptions() -> Vec<Sub>`; no I/O, no clock (time comes in `Msg::Tick`).
 - `btm_lobby::services`: runs each `Effect` as a future whose result is a `Msg`, and builds each `Sub`'s stream. Blocking lobby-net calls run on blocking threads. Relay writes (messages and the listing) go out in the order the state machine made them.
 - `btm_lobby::driver`: the same loop without a window, for tests. The iced binary maps effects to `Task`s and subs to `Subscription`s.
+- `theme.rs`, in the binary: the look, which is dark whatever the system prefers. It holds the palette, the iced theme made from it, the button styles and the small widgets of the pages; its tests keep text at a contrast of at least 4.5:1. Pages use its `button` in place of iced's, and `badge` for what the lobby itself says of a player or a mod. Titles are in Chakra Petch (SIL Open Font License, `fonts/`), built into the program.
 - The host holds an `Endpoint` (`Role::Host`) while its room is open; a guest holds one (`Role::Guest`) from joining until `launch`, waiting included, sends `addr` once accepted, and again when the keepalive sees its outside address move. A guest whose own outside address has port 0 doesn't send `join`. The `PortMapping` from `release` is kept until btm exits.
 
 ## 6. btm builds
