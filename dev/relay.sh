@@ -3,7 +3,7 @@
 # Usage: dev/relay.sh start | stop
 set -eu
 name=btm-lobby-strfry
-image=ghcr.io/hoytech/strfry:latest
+image=ghcr.io/hoytech/strfry@sha256:4773acf70ba58196ba9f5b3dcf73de59aaa500e1ce6460c97ed7d788683a72e4
 case "${1:-start}" in
 start)
     conf=$(mktemp)
