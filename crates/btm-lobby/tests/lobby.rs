@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use btm_lobby::btm_config::{self, BtmSettings, Value};
 use btm_lobby::builds::{Asset, Installed, Release};
+use btm_lobby::colors::FALLBACK;
 use btm_lobby::fetch::{GithubLink, LinkedMod, ModFetch};
 use btm_lobby::interfaces::Interfaces;
 use btm_lobby::lobby::mods::{
@@ -609,6 +610,7 @@ fn maps_loaded(names: &[&str]) -> Msg {
     Msg::MapsLoaded {
         dir: "/games/ta".into(),
         result: Ok(Arc::new(names.iter().map(|n| map(n)).collect())),
+        colors: None,
     }
 }
 
@@ -618,6 +620,7 @@ fn the_map_picker_sets_the_host_forms_map() {
     l.update(Msg::MapsLoaded {
         dir: "/games/other".into(),
         result: Ok(Arc::new(vec![map("Elsewhere")])),
+        colors: Some([[1, 2, 3]; 10]),
     });
     assert!(
         matches!(l.maps(), MapList::Loading(_)),
@@ -711,17 +714,57 @@ fn a_map_the_room_cant_carry_is_not_used() {
 }
 
 #[test]
+fn player_colours_come_from_the_game_directory() {
+    let (mut l, _) = ready("x");
+    let loaded = |dir: &str, colors| Msg::MapsLoaded {
+        dir: dir.into(),
+        result: Ok(Arc::new(vec![])),
+        colors,
+    };
+    assert_eq!(l.player_colors(), &FALLBACK);
+    l.update(loaded("/games/other", Some([[1, 2, 3]; 10])));
+    assert_eq!(l.player_colors(), &FALLBACK, "not this game directory's");
+    l.update(loaded("/games/ta", Some([[4, 5, 6]; 10])));
+    assert_eq!(l.player_colors(), &[[4, 5, 6]; 10]);
+    l.update(loaded("/games/ta", None));
+    assert_eq!(l.player_colors(), &FALLBACK);
+}
+
+#[test]
+fn a_colour_another_player_has_names_its_holder() {
+    let (mut w, hk, gk) = seated();
+    w.send(gk, Msg::SeatColor(1, 7));
+    for k in [&hk, &gk] {
+        let l = w.get(k);
+        assert_eq!(l.color_holder(0, 7).as_deref(), Some("Guest"));
+        assert_eq!(l.color_holder(1, 0).as_deref(), Some("Hostess"));
+        assert_eq!(l.color_holder(1, 7), None, "its own");
+        assert_eq!(l.color_holder(1, 5), None, "free");
+    }
+    w.send(hk, Msg::AddSeat);
+    let open = w.get(&hk).seat_rows()[2].seat.clone();
+    assert_eq!(open.kind, SeatKind::Open);
+    assert_eq!(
+        w.get(&hk).color_holder(0, open.color),
+        None,
+        "an open seat holds no colour"
+    );
+}
+
+#[test]
 fn failed_maps_can_be_read_again() {
     let (mut l, _) = ready("x");
     l.update(Msg::MapsLoaded {
         dir: "/games/ta".into(),
         result: Err("not mounted".into()),
+        colors: None,
     });
     assert!(matches!(l.maps(), MapList::Failed(..)));
     assert_eq!(kinds(&l.update(Msg::ReloadMaps)), ["maps"]);
     l.update(Msg::MapsLoaded {
         dir: "/games/ta".into(),
         result: Err("not mounted".into()),
+        colors: None,
     });
     l.update(Msg::Tab(Tab::Settings));
     assert!(
@@ -2952,6 +2995,7 @@ fn btms_settings_are_read_checked_and_saved() {
         path: "/cfg/btm-config.toml".into(),
         settings: settings.clone(),
         values: [("fps".to_string(), Value::Bool(true))].into(),
+        in_file: ["fps".to_string()].into(),
     })));
     assert_eq!(l.btm_value(&settings[0]), Value::Text("640x480".into()));
     assert_eq!(l.btm_value(&settings[1]), Value::Bool(true));
@@ -2962,7 +3006,10 @@ fn btms_settings_are_read_checked_and_saved() {
     l.update(Msg::BtmSetting("size".into(), Value::Text("native".into())));
     match &l.update(Msg::SaveBtmSettings)[..] {
         [Effect::SaveBtmSettings(c)] => {
-            assert_eq!(c, &[("size".to_string(), Value::Text("native".into()))]);
+            assert_eq!(
+                c,
+                &[("size".to_string(), Some(Value::Text("native".into())))]
+            );
         }
         other => panic!("{other:?}"),
     }
@@ -2982,6 +3029,141 @@ fn btms_settings_are_read_checked_and_saved() {
     l.update(Msg::Tab(Tab::Games));
     l.update(Msg::Tab(Tab::Settings));
     assert!(!l.has_btm_changes());
+}
+
+#[test]
+fn a_btm_setting_is_reset_to_its_default() {
+    let (mut l, _) = ready("Me");
+    l.update(Msg::Tab(Tab::Settings));
+    let schema = r#"{"schema": 1, "settings": [
+        {"key": "sound", "label": "Sound", "help": "", "type": "bool", "default": true},
+        {"key": "fps", "label": "Show FPS", "help": "", "type": "bool", "default": false}]}"#;
+    let settings = btm_config::parse_schema(schema).unwrap();
+    l.update(Msg::BtmSettings(Ok(BtmSettings {
+        path: "/cfg/btm-config.toml".into(),
+        settings: settings.clone(),
+        values: [("fps".to_string(), Value::Bool(true))].into(),
+        in_file: ["fps".to_string()].into(),
+    })));
+    assert!(l.can_reset_btm("fps"));
+    assert!(!l.can_reset_btm("sound"), "it has its default");
+
+    l.update(Msg::BtmSetting("sound".into(), Value::Bool(false)));
+    assert!(l.can_reset_btm("sound"));
+    l.update(Msg::ResetBtmSetting("sound".into()));
+    assert!(!l.has_btm_changes(), "the file never had it");
+
+    l.update(Msg::ResetBtmSetting("fps".into()));
+    assert_eq!(l.btm_value(&settings[1]), Value::Bool(false));
+    assert!(!l.can_reset_btm("fps"));
+    match &l.update(Msg::SaveBtmSettings)[..] {
+        [Effect::SaveBtmSettings(c)] => assert_eq!(c, &[("fps".to_string(), None)]),
+        other => panic!("{other:?}"),
+    }
+    l.update(Msg::BtmSettingsSaved(Ok(())));
+    assert!(!l.has_btm_changes());
+
+    l.update(Msg::BtmSetting("sound".into(), Value::Bool(false)));
+    l.update(Msg::SaveBtmSettings);
+    l.update(Msg::ResetBtmSetting("sound".into()));
+    l.update(Msg::BtmSettingsSaved(Ok(())));
+    assert!(l.has_btm_changes(), "the save put it in the file");
+    l.update(Msg::SaveBtmSettings);
+    l.update(Msg::BtmSettingsSaved(Ok(())));
+
+    l.update(Msg::BtmSetting("sound".into(), Value::Bool(false)));
+    l.update(Msg::SaveBtmSettings);
+    l.update(Msg::BtmSettingsSaved(Ok(())));
+    assert_eq!(l.btm_value(&settings[0]), Value::Bool(false));
+    assert!(l.can_reset_btm("sound"), "before btm is asked again");
+}
+
+#[test]
+fn the_settings_page_downloads_the_newest_btm() {
+    let (mut l, _) = bare("Me");
+    assert!(
+        l.update(Msg::Tab(Tab::Settings)).is_empty(),
+        "GitHub isn't asked"
+    );
+    assert_eq!(l.btm_settings(), &BtmSettingsState::NoBtm);
+
+    assert_eq!(kinds(&l.update(Msg::DownloadNewest)), ["releases"]);
+    assert!(l.is_finding_newest());
+    assert!(l.update(Msg::DownloadNewest).is_empty(), "already asking");
+    l.update(Msg::Releases(Err("offline".into())));
+    assert_eq!(l.notice(), Some("Could not list btm's releases: offline"));
+    assert!(!l.is_finding_newest());
+
+    l.update(Msg::DownloadNewest);
+    let fx = l.update(releases(&["v0.2.0-rc.1", "v0.1.4"]));
+    assert_eq!(l.download().unwrap().id, "v0.1.4", "no prerelease");
+    let token = download_token(&fx);
+    let fx = l.update(Msg::Downloaded {
+        token,
+        result: Ok(kept("v0.1.4")),
+    });
+    assert_eq!(kinds(&fx), ["builds", "btm-settings"]);
+    assert_eq!(l.page(), Page::Settings);
+    assert!(matches!(l.session(), Session::None));
+
+    assert_eq!(
+        kinds(&l.update(Msg::DownloadNewest)),
+        ["releases"],
+        "the list may be old"
+    );
+    assert!(l.update(releases(&["v0.1.4"])).is_empty());
+    assert_eq!(l.notice(), Some("You have the newest btm already, v0.1.4."));
+}
+
+#[test]
+fn hosting_goes_before_a_newest_btm_still_looked_up() {
+    let (mut l, _) = ready("Me");
+    l.update(Msg::Tab(Tab::Settings));
+    l.update(Msg::DownloadNewest);
+    l.update(Msg::Tab(Tab::Games));
+    l.update(Msg::OpenHostForm);
+    assert_eq!(kinds(&l.update(Msg::CreateRoom)), ["open"]);
+    l.update(Msg::Leave);
+    assert!(l.update(releases(&["v0.1.5", RELEASE])).is_empty());
+    assert!(l.download().is_none());
+}
+
+#[test]
+fn a_newest_btm_downloading_gives_way_to_a_game() {
+    let downloading = |l: &mut Lobby| {
+        l.update(Msg::DownloadNewest);
+        let token = download_token(&l.update(releases(&["v0.1.5", RELEASE])));
+        l.update(Msg::OpenHostForm);
+        l.update(releases(&["v0.1.5", RELEASE]));
+        token
+    };
+    let (mut l, _) = ready("Me");
+    let token = downloading(&mut l);
+    assert_eq!(kinds(&l.update(Msg::CreateRoom)), ["open"], "on a kept one");
+    l.update(Msg::Downloaded {
+        token,
+        result: Ok(kept("v0.1.5")),
+    });
+    assert_eq!(l.installed().len(), 2);
+    assert_eq!(l.page(), Page::Room);
+
+    let (mut l, _) = ready("Me");
+    let token = downloading(&mut l);
+    l.update(Msg::HostBtm(BtmChoice::Release("v0.1.5".into())));
+    assert!(l.update(Msg::CreateRoom).is_empty(), "it is coming already");
+    assert!(l.host_downloading());
+    let fx = l.update(Msg::Downloaded {
+        token,
+        result: Ok(kept("v0.1.5")),
+    });
+    assert_eq!(kinds(&fx), ["builds", "save", "open"]);
+
+    let (mut l, _) = bare("Me");
+    let token = downloading(&mut l);
+    l.update(Msg::HostBtm(BtmChoice::Release(RELEASE.into())));
+    let other = download_token(&l.update(Msg::CreateRoom));
+    assert_ne!(token, other);
+    assert_eq!(l.download().unwrap().id, RELEASE);
 }
 
 #[test]
