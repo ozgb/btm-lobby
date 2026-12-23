@@ -58,23 +58,17 @@ Links must be `https://` and must keep giving the same bytes for as long as peop
 
 ### In a GitHub repository
 
-This is enough for scripts and small files. Commit the folder, push it, and copy the full commit:
-
-```sh
-git rev-parse HEAD
-```
-
-The manifest's URL is then:
+This is enough for scripts and small files. Commit the folder and push it. The repository must be public. Then open `mod.json` on GitHub and copy the address:
 
 ```
-https://raw.githubusercontent.com/OWNER/REPO/COMMIT/my-mod/mod.json
+https://github.com/OWNER/REPO/blob/main/my-mod/mod.json
 ```
 
-`COMMIT` must be all 40 digits. The lobby refuses a branch or a tag here, since both can move. The repository must be public.
+The lobby publishes the commit the branch is at when you look the link up, so later pushes don't change what players get.
 
 ### In a GitHub release
 
-Use this for modules and large files. Attach the parts to a release. The lobby finds each one by its digest, so their file names don't matter. `mod.json` can stay in the repository, as above, or be attached too; its URL is then:
+Use this for modules and large files. Attach the parts to a release. The lobby finds each one by its digest, so their file names don't matter. `mod.json` can stay in the repository, as above, or be attached too; then copy its link from the release:
 
 ```
 https://github.com/OWNER/REPO/releases/download/TAG/mod.json
@@ -92,15 +86,26 @@ You can use both: the lobby looks for each part in the release first, then in th
 
 ## 5. Publish
 
-In btm-lobby, open **Mods** and press **Publish mod**.
+In btm-lobby, open **Mods** and press **Publish mod**. Paste the link from step 4 and press **Look up**. The lobby reads the manifest, finds the files and fills in the rest:
+
+- **Mod id**: made from the mod's name, or the one you published it under before. It stays the same for every version.
+- **Description**: the last version's, or your repository's if the mod is all there is in it. Otherwise it is empty: write what the mod does, in up to 500 characters.
+
+Change them if you like, then press **Check and publish**. If a file isn't in the release you linked, the form names it.
+
+### By hand
+
+For a mod that isn't on GitHub, or whose files are somewhere else, press **Enter by hand**:
 
 | Field | What to enter |
 | --- | --- |
-| URL of the manifest | The URL from step 4 |
+| URL of the manifest | Where `mod.json` itself is. For a file in a GitHub repository: `https://raw.githubusercontent.com/OWNER/REPO/COMMIT/my-mod/mod.json`, where `COMMIT` is all 40 digits that `git rev-parse HEAD` prints |
 | Mod id | A short name that stays the same for every version, such as `my-mod`: 1 to 64 of `a-z`, `0-9`, `_` and `-` |
 | Description | What the mod does, in up to 500 characters |
 | Folder of the mod's files | Filled in from the manifest's URL. Clear it when every part is in a release |
 | GitHub release, and its tag | `OWNER/REPO` and the tag, when parts are in a release. Otherwise leave both empty |
+
+### What happens then
 
 **Check and publish** first downloads the whole mod from those places, as a player would, and checks every digest. If anything is wrong it says so and publishes nothing.
 
@@ -111,7 +116,7 @@ The mod is published under your lobby identity. Players see mods by people they 
 1. Make the change and raise `version`.
 2. Run `mod_store.py --fix` and test again.
 3. Push a new commit, or make a new release with a new tag.
-4. Publish with the new URL and **the same mod id**.
+4. Look up the new link and publish. The form says "This updates your mod"; if it doesn't, for example because you changed the mod's name, enter **the same mod id** as before.
 
 Players who have the mod then see "Update to" the new version. Nothing updates by itself, and a room keeps the exact version its host chose. So leave old versions where they are: don't delete the repository, rewrite its history or replace a release's files.
 
@@ -119,7 +124,9 @@ The lobby can't withdraw a published mod.
 
 ## If publishing fails
 
-- **A digest doesn't match, or a part isn't found**: run `mod_store.py --fix`, then commit and push again. If it still fails, look at `.gitattributes` (step 2), upper and lower case in file names, and whether you gave the URL of the new commit.
-- **The URL must name a commit by its 40 digits**: the URL has a branch or a tag. Use the output of `git rev-parse HEAD`.
+- **A digest doesn't match, or a part isn't found**: run `mod_store.py --fix`, then commit and push again. If it still fails, look at `.gitattributes` (step 2), upper and lower case in file names, and whether you looked the link up again after the push.
+- **The release has no file with the digest of a part**: attach the exact file that `mod_store.py --fix` read, and look up again.
+- **Can't find the link's branch, tag or commit**: check that the repository is public. GitHub also answers only 60 questions an hour from one address; the message then says HTTP 403 or 429, so try again later.
+- **The URL must name a commit by its 40 digits**: a URL entered by hand has a branch or a tag. Use the link instead, or the output of `git rev-parse HEAD`.
 - **A key or path in the manifest is refused**: the message names it. The rules are in [mods.md](https://github.com/ozgb/btm/blob/v0.2.0/specs/mods.md), section 2.
 - **Not connected to a relay**: check the relays in the lobby's settings.

@@ -11,12 +11,15 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::time::{Duration, Instant};
 
 use lobby_core::PublicKey;
-use lobby_core::mods::{Digest, GithubRelease, ModDraft, ModVersion, PartSources};
+use lobby_core::mods::{Digest, GithubRelease, ModDraft, ModVersion, PartSources, source_url};
 use serde::Deserialize;
 use url::Url;
 
 use crate::manifest::{self, Manifest, Part, PartKind};
 use crate::store::{Hasher, InstalledMod, MANIFEST_MAX, Store};
+
+mod link;
+pub use link::{GithubLink, LinkedMod};
 
 const PART_MAX: u64 = 64 << 20;
 const MOD_MAX: u64 = 512 << 20;
@@ -32,10 +35,11 @@ const RAW_HOST: &str = "raw.githubusercontent.com";
 /// Publishing keys whose sources are used for one mod: anyone can publish for any digest.
 const PUBLISHERS_MAX: usize = 8;
 
-/// Where GitHub's releases are, and the hosts a release asset may come from.
+/// Where GitHub's API and its repositories' files are, and the hosts a release asset may come from.
 #[derive(Debug, Clone)]
 struct Github {
     api: String,
+    raw: String,
     hosts: Vec<String>,
 }
 
@@ -43,6 +47,7 @@ impl Default for Github {
     fn default() -> Self {
         Self {
             api: "https://api.github.com".into(),
+            raw: format!("https://{RAW_HOST}"),
             hosts: [
                 "api.github.com",
                 "github.com",
@@ -135,13 +140,17 @@ fn encode_path(path: &str) -> String {
     out
 }
 
-/// The file of a part under a `base`.
-fn base_file(base: &Url, part: &Part) -> Option<Url> {
-    let name = match &part.kind {
+/// The path of a part's file in the mod's folder.
+fn file_name(part: &Part) -> &str {
+    match &part.kind {
         PartKind::Data { path, .. } => path,
         PartKind::Lua { name, .. } | PartKind::Module { name, .. } => name,
-    };
-    let url = Url::parse(&format!("{base}{}", encode_path(name))).ok()?;
+    }
+}
+
+/// The file of a part under a `base`.
+fn base_file(base: &Url, part: &Part) -> Option<Url> {
+    let url = Url::parse(&format!("{base}{}", encode_path(file_name(part)))).ok()?;
     // a part named `..` would climb out of the folder the player was shown
     (url.as_str().starts_with(base.as_str()) && url != *base).then_some(url)
 }
@@ -273,6 +282,19 @@ struct GhAsset {
     browser_download_url: String,
     #[serde(default)]
     digest: Option<String>,
+}
+
+impl GhRelease {
+    /// The files GitHub gives a digest for.
+    fn by_digest(&self) -> HashMap<Digest, Url> {
+        self.assets
+            .iter()
+            .filter_map(|a| {
+                let d = a.digest.as_deref()?.strip_prefix("sha256:")?.parse().ok()?;
+                Some((d, Url::parse(&a.browser_download_url).ok()?))
+            })
+            .collect()
+    }
 }
 
 type Assets = Result<HashMap<Digest, Url>, String>;
@@ -446,33 +468,11 @@ impl<'a> Fetcher<'a> {
         if let Some(known) = self.releases.get(g) {
             return known.clone();
         }
-        let url = format!(
-            "{}/repos/{}/releases/tags/{}",
-            self.github.api,
-            g.repo(),
-            encode_path(&g.tag)
-        );
-        let hosts = self.github.hosts.clone();
-        let mut body = Vec::new();
-        let answer = Url::parse(&url)
-            .map_err(|e| e.to_string())
-            .and_then(|u| {
-                self.get_as(|_| false, &u, &hosts, RELEASE_MAX, &mut body)
-                    .map_err(|m| m.to_string())
-            })
-            .and_then(|_| {
-                serde_json::from_slice::<GhRelease>(&body)
-                    .map_err(|e| format!("GitHub's answer can't be read: {e}"))
-            })
-            .map(|r| {
-                r.assets
-                    .iter()
-                    .filter_map(|a| {
-                        let d = a.digest.as_deref()?.strip_prefix("sha256:")?.parse().ok()?;
-                        Some((d, Url::parse(&a.browser_download_url).ok()?))
-                    })
-                    .collect()
-            });
+        let path = format!("repos/{}/releases/tags/{}", g.repo(), encode_path(&g.tag));
+        let answer = self
+            .api::<GhRelease>(&path)
+            .map(|r| r.by_digest())
+            .map_err(|m| m.to_string());
         self.releases.insert(g.clone(), answer.clone());
         answer
     }
@@ -684,6 +684,10 @@ pub struct PublishRequest {
     pub sources: PartSources,
 }
 
+fn is_commit(reference: &str) -> bool {
+    reference.len() == 40 && reference.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Refuses a GitHub file URL that names a branch or a tag: the files under it change with the
 /// next push, and the published digests stay.
 pub fn check_pinned(url: &Url) -> Result<(), String> {
@@ -693,7 +697,7 @@ pub fn check_pinned(url: &Url) -> Result<(), String> {
         (Some("github.com" | "www.github.com"), [_, _, "raw", r, ..]) => r,
         _ => return Ok(()),
     };
-    if reference.len() == 40 && reference.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if is_commit(reference) {
         return Ok(());
     }
     Err(format!(
