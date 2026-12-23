@@ -284,7 +284,7 @@ The mod id is the one the player last published a mod of that name under, else m
 
 "Enter by hand" shows every field instead: the manifest's URL, a mod id, a description, and optionally `base` (offered as the manifest URL's folder) and a GitHub release (`owner/repo` and a tag). It is the way for mods that aren't on GitHub.
 
-Before signing, the lobby does all a player's lobby would. It fetches the manifest and checks it (7.4), finds every part from the given sources alone, without Blossom, and checks every digest. It refuses a `raw.githubusercontent.com` or `github.com/.../raw/` URL whose ref isn't a 40-digit commit, since a branch breaks on the next push. Then it publishes the 1063, then the 30778 that points at it. Publishing a new manifest under a mod id the author already has is an update.
+Before signing, the lobby does all a player's lobby would. It fetches the manifest and checks it (7.4), finds every part from the given sources alone, without Blossom, and checks every digest. It refuses a `raw.githubusercontent.com` or `github.com/.../raw/` URL whose ref isn't a 40-digit commit, since a branch breaks on the next push. Then it publishes the 1063, then the 30778 that points at it. Publishing a new manifest under a mod id the author already has is an update. When the author already published another manifest with the same mod id and `version`, the form warns after the look-up, and still publishes. By hand, the manifest is first read by the check, so the warning comes with "Mod published".
 
 ### 7.8 Rooms
 

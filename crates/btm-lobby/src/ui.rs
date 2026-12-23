@@ -1671,6 +1671,9 @@ fn publish_form<'a>(lobby: &Lobby, f: &'a PublishForm) -> Element<'a, Msg> {
     {
         col = col.push(text(format!("This updates your mod {}.", old.title.trim_end())).size(13));
     }
+    if let Some(warning) = lobby.publish_warning() {
+        col = col.push(text(warning).size(13).style(text::warning));
+    }
     let status = match f.stage {
         PublishStage::Editing if f.by_hand || f.linked.is_some() => {
             "The lobby first downloads the mod from these places, as other players would.".into()
