@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use btm_lobby::btm_config::{self, BtmSettings, Value};
 use btm_lobby::builds::{Asset, Installed, Release};
+use btm_lobby::colors::FALLBACK;
 use btm_lobby::fetch::{GithubLink, LinkedMod, ModFetch};
 use btm_lobby::interfaces::Interfaces;
 use btm_lobby::lobby::mods::{
@@ -609,6 +610,7 @@ fn maps_loaded(names: &[&str]) -> Msg {
     Msg::MapsLoaded {
         dir: "/games/ta".into(),
         result: Ok(Arc::new(names.iter().map(|n| map(n)).collect())),
+        colors: None,
     }
 }
 
@@ -618,6 +620,7 @@ fn the_map_picker_sets_the_host_forms_map() {
     l.update(Msg::MapsLoaded {
         dir: "/games/other".into(),
         result: Ok(Arc::new(vec![map("Elsewhere")])),
+        colors: Some([[1, 2, 3]; 10]),
     });
     assert!(
         matches!(l.maps(), MapList::Loading(_)),
@@ -711,17 +714,57 @@ fn a_map_the_room_cant_carry_is_not_used() {
 }
 
 #[test]
+fn player_colours_come_from_the_game_directory() {
+    let (mut l, _) = ready("x");
+    let loaded = |dir: &str, colors| Msg::MapsLoaded {
+        dir: dir.into(),
+        result: Ok(Arc::new(vec![])),
+        colors,
+    };
+    assert_eq!(l.player_colors(), &FALLBACK);
+    l.update(loaded("/games/other", Some([[1, 2, 3]; 10])));
+    assert_eq!(l.player_colors(), &FALLBACK, "not this game directory's");
+    l.update(loaded("/games/ta", Some([[4, 5, 6]; 10])));
+    assert_eq!(l.player_colors(), &[[4, 5, 6]; 10]);
+    l.update(loaded("/games/ta", None));
+    assert_eq!(l.player_colors(), &FALLBACK);
+}
+
+#[test]
+fn a_colour_another_player_has_names_its_holder() {
+    let (mut w, hk, gk) = seated();
+    w.send(gk, Msg::SeatColor(1, 7));
+    for k in [&hk, &gk] {
+        let l = w.get(k);
+        assert_eq!(l.color_holder(0, 7).as_deref(), Some("Guest"));
+        assert_eq!(l.color_holder(1, 0).as_deref(), Some("Hostess"));
+        assert_eq!(l.color_holder(1, 7), None, "its own");
+        assert_eq!(l.color_holder(1, 5), None, "free");
+    }
+    w.send(hk, Msg::AddSeat);
+    let open = w.get(&hk).seat_rows()[2].seat.clone();
+    assert_eq!(open.kind, SeatKind::Open);
+    assert_eq!(
+        w.get(&hk).color_holder(0, open.color),
+        None,
+        "an open seat holds no colour"
+    );
+}
+
+#[test]
 fn failed_maps_can_be_read_again() {
     let (mut l, _) = ready("x");
     l.update(Msg::MapsLoaded {
         dir: "/games/ta".into(),
         result: Err("not mounted".into()),
+        colors: None,
     });
     assert!(matches!(l.maps(), MapList::Failed(..)));
     assert_eq!(kinds(&l.update(Msg::ReloadMaps)), ["maps"]);
     l.update(Msg::MapsLoaded {
         dir: "/games/ta".into(),
         result: Err("not mounted".into()),
+        colors: None,
     });
     l.update(Msg::Tab(Tab::Settings));
     assert!(

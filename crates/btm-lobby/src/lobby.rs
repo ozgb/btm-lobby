@@ -25,6 +25,7 @@ use lobby_net::{
 
 use crate::btm_config::{self, BtmSettings};
 use crate::builds::{Installed, Release};
+use crate::colors::{self, PlayerColors};
 use crate::maps::{self, MapInfo};
 
 pub mod mods;
@@ -198,7 +199,7 @@ pub enum Effect {
     KillBtm,
     /// Puts text on the clipboard.
     Copy(String),
-    /// Reads the maps of a game directory; answered by `Msg::MapsLoaded`.
+    /// Reads the maps and player colours of a game directory; answered by `Msg::MapsLoaded`.
     LoadMaps(PathBuf),
 }
 
@@ -320,6 +321,8 @@ pub enum Msg {
     MapsLoaded {
         dir: PathBuf,
         result: Result<Arc<Vec<MapInfo>>, String>,
+        /// `None` when they couldn't be read.
+        colors: Option<PlayerColors>,
     },
     Failed(String),
 }
@@ -638,6 +641,7 @@ pub struct Lobby {
     chat_input: String,
     notice: Option<String>,
     maps: MapList,
+    colors: Option<PlayerColors>,
     map_picker: Option<MapPicker>,
     releases: ReleaseList,
     installed: Vec<Installed>,
@@ -688,6 +692,7 @@ impl Lobby {
             chat_input: String::new(),
             notice: None,
             maps: MapList::None,
+            colors: None,
             map_picker: None,
             releases: ReleaseList::NotFetched,
             installed: Vec::new(),
@@ -825,6 +830,11 @@ impl Lobby {
 
     pub fn maps(&self) -> &MapList {
         &self.maps
+    }
+
+    /// The player colours: the game's own once they are read.
+    pub fn player_colors(&self) -> &PlayerColors {
+        self.colors.as_ref().unwrap_or(&colors::FALLBACK)
     }
 
     /// The maps read from the game directory; empty until they are.
@@ -1236,6 +1246,14 @@ impl Lobby {
             .collect()
     }
 
+    /// Who keeps the seat `slot` from taking `color`: another taken seat that has it.
+    pub fn color_holder(&self, slot: u8, color: u8) -> Option<String> {
+        self.seat_rows()
+            .into_iter()
+            .find(|r| r.seat.slot != slot && r.seat.kind != SeatKind::Open && r.seat.color == color)
+            .map(|r| r.label)
+    }
+
     /// The streams to listen to now.
     pub fn subscriptions(&self) -> Vec<Sub> {
         let mut subs = vec![Sub::Tick];
@@ -1589,8 +1607,13 @@ impl Lobby {
             Msg::Followed(Err(e)) => {
                 return self.fail(&format!("Could not save your follows: {e}"));
             }
-            Msg::MapsLoaded { dir, result } => {
+            Msg::MapsLoaded {
+                dir,
+                result,
+                colors,
+            } => {
                 if self.settings.game_dir.as_ref() == Some(&dir) {
+                    self.colors = colors;
                     self.maps = match result {
                         Ok(list) => MapList::Ready(dir, list),
                         Err(e) => MapList::Failed(dir, e),
@@ -1629,6 +1652,7 @@ impl Lobby {
     fn load_maps(&mut self) -> Option<Effect> {
         let Some(dir) = self.settings.game_dir.clone() else {
             self.maps = MapList::None;
+            self.colors = None;
             return None;
         };
         if matches!(&self.maps, MapList::Loading(d) if *d == dir) {

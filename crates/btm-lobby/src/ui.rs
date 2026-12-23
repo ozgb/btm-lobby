@@ -3,6 +3,7 @@
 use std::fmt;
 
 use btm_lobby::btm_config::{Kind, Setting, Value};
+use btm_lobby::colors::{COLORS, NAMES};
 use btm_lobby::fetch::LinkedMod;
 use btm_lobby::lobby::mods::{
     ModLabel, ModMsg, ModPrompt, ModRow, ModState, NOT_FOLLOWED, Offer, PromptStage, PublishForm,
@@ -17,10 +18,10 @@ use btm_lobby::manifest::SettingKind;
 use btm_lobby::maps::MapInfo;
 use iced::widget::{
     button, checkbox, column, container, image, pick_list, row, rule, scrollable, stack, text,
-    text_input,
+    text_input, tooltip,
 };
-use iced::{Alignment, ContentFit, Element, Fill, Length};
-use lobby_core::protocol::{Build, Listing, MAP_MAX, MAX_COLOR, MAX_TEAM, SeatKind, Side};
+use iced::{Alignment, Border, Color, ContentFit, Element, Fill, Length, Theme};
+use lobby_core::protocol::{Build, Listing, MAP_MAX, MAX_TEAM, SeatKind, Side};
 use lobby_core::room::DECLINES_MAX;
 
 const GAP: f32 = 8.0;
@@ -30,6 +31,7 @@ const TILE: f32 = 96.0;
 const CARD_PICTURE: f32 = 128.0;
 const BIG_PICTURE: f32 = 252.0;
 const ROW_PICTURE: f32 = 56.0;
+const SWATCH: f32 = 20.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SideOpt(Side);
@@ -851,7 +853,7 @@ fn room(lobby: &Lobby) -> Element<'_, Msg> {
 
     let mut seats = column![text("Seats").size(18)].spacing(GAP);
     for r in lobby.seat_rows() {
-        seats = seats.push(seat_row(r));
+        seats = seats.push(seat_row(lobby, r));
     }
     if host && matches!(lobby.session(), Session::Host(h) if h.room.is_some()) {
         seats = seats.push(
@@ -918,7 +920,80 @@ fn room(lobby: &Lobby) -> Element<'_, Msg> {
     col.into()
 }
 
-fn seat_row(r: SeatRow) -> Element<'static, Msg> {
+fn color_name(color: u8) -> &'static str {
+    NAMES.get(usize::from(color)).copied().unwrap_or("Unknown")
+}
+
+/// A square of a player colour, with `mark` on it.
+fn swatch(lobby: &Lobby, color: u8, mark: &'static str) -> container::Container<'static, Msg> {
+    let [r, g, b] = lobby
+        .player_colors()
+        .get(usize::from(color))
+        .copied()
+        .unwrap_or_default();
+    let fill = Color::from_rgb8(r, g, b);
+    let ink = if fill.relative_luminance() > 0.18 {
+        Color::BLACK
+    } else {
+        Color::WHITE
+    };
+    container(text(mark).size(16).line_height(1.0).color(ink))
+        .center(SWATCH)
+        .style(move |theme: &Theme| container::Style {
+            background: Some(fill.into()),
+            border: Border {
+                color: theme.extended_palette().background.strong.color,
+                width: 1.0,
+                radius: 2.0.into(),
+            },
+            ..container::Style::default()
+        })
+}
+
+fn color_picker(lobby: &Lobby, slot: u8, current: u8) -> Element<'static, Msg> {
+    row((0..COLORS as u8).map(|c| {
+        let name = color_name(c);
+        let picked = c == current;
+        let holder = lobby.color_holder(slot, c);
+        let (mark, tip) = match &holder {
+            _ if picked => ("•", format!("{name} (this seat's)")),
+            Some(who) => ("×", format!("{name}: taken by {who}")),
+            None => ("", name.to_string()),
+        };
+        let free = holder.is_none() && !picked;
+        let choice = button(swatch(lobby, c, mark))
+            .padding(2)
+            .style(move |theme: &Theme, status| {
+                let palette = theme.extended_palette();
+                button::Style {
+                    border: Border {
+                        color: if picked {
+                            palette.background.base.text
+                        } else if matches!(status, button::Status::Hovered) {
+                            palette.primary.base.color
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                        width: 2.0,
+                        radius: 4.0.into(),
+                    },
+                    ..button::Style::default()
+                }
+            })
+            .on_press_maybe(free.then_some(Msg::SeatColor(slot, c)));
+        tooltip(
+            choice,
+            container(text(tip).size(12))
+                .padding([2, 6])
+                .style(container::rounded_box),
+            tooltip::Position::Top,
+        )
+        .into()
+    }))
+    .into()
+}
+
+fn seat_row(lobby: &Lobby, r: SeatRow) -> Element<'static, Msg> {
     let slot = r.seat.slot;
     let mut line = row![
         text(format!("{}.", slot + 1)).width(Length::Fixed(28.0)),
@@ -938,23 +1013,21 @@ fn seat_row(r: SeatRow) -> Element<'static, Msg> {
                 Some(SideOpt(r.seat.side)),
                 move |s| Msg::SeatSide(slot, s.0),
             ))
-            .push(pick_list(
-                (0..=MAX_COLOR).collect::<Vec<u8>>(),
-                Some(r.seat.color),
-                move |c| Msg::SeatColor(slot, c),
-            ))
+            .push(color_picker(lobby, slot, r.seat.color))
             .push(pick_list(
                 (0..=MAX_TEAM).map(TeamOpt).collect::<Vec<_>>(),
                 Some(TeamOpt(r.seat.team)),
                 move |t| Msg::SeatTeam(slot, t.0),
             ));
     } else if r.seat.kind != SeatKind::Open {
-        line = line.push(text(format!(
-            "{} · colour {} · {}",
-            SideOpt(r.seat.side),
-            r.seat.color,
-            TeamOpt(r.seat.team)
-        )));
+        line = line
+            .push(text(SideOpt(r.seat.side).to_string()))
+            .push(swatch(lobby, r.seat.color, ""))
+            .push(text(format!(
+                "{} · {}",
+                color_name(r.seat.color),
+                TeamOpt(r.seat.team)
+            )));
     }
     if r.can_add_computer {
         line = line.push(button("Add computer").on_press(Msg::AddComputer(slot)));
