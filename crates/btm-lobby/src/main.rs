@@ -7,6 +7,7 @@ use std::sync::Mutex;
 
 use btm_lobby::services::BtmFiles;
 use btm_lobby::{Effect, Lobby, Msg, Services, Sub};
+use iced::widget::{operation, scrollable::RelativeOffset};
 use iced::{Size, Subscription, Task, window};
 use lobby_core::{Identity, Settings, settings};
 
@@ -48,8 +49,19 @@ fn view(app: &App) -> iced::Element<'_, Msg> {
 }
 
 fn update(app: &mut App, msg: Msg) -> Task<Msg> {
+    let page = app.lobby.page_below();
+    let sent = matches!(msg, Msg::SendChat);
     let effects = app.lobby.update(msg);
-    run(&app.services, effects)
+    let mut task = run(&app.services, effects);
+    if sent {
+        // Pressing Send takes the focus from the input.
+        task = Task::batch([task, operation::focus(ui::CHAT_INPUT)]);
+    }
+    if app.lobby.page_below() != page {
+        // iced would keep the last page's offset.
+        task = Task::batch([task, operation::snap_to(ui::PAGE, RelativeOffset::START)]);
+    }
+    task
 }
 
 /// A subscription's identity is its `Sub`; the services only build its stream.

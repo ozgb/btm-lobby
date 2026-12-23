@@ -5,6 +5,7 @@ mod profile;
 use std::fmt;
 
 use btm_lobby::btm_config::{Kind, Setting, Value};
+use btm_lobby::colors::{COLORS, NAMES};
 use btm_lobby::fetch::LinkedMod;
 use btm_lobby::lobby::mods::{
     ModLabel, ModMsg, ModPrompt, ModRow, ModState, NOT_FOLLOWED, Offer, PromptStage, PublishForm,
@@ -19,10 +20,10 @@ use btm_lobby::manifest::SettingKind;
 use btm_lobby::maps::MapInfo;
 use iced::widget::{
     button, checkbox, column, container, image, opaque, pick_list, row, rule, scrollable, stack,
-    text, text_input,
+    text, text_input, tooltip,
 };
-use iced::{Alignment, ContentFit, Element, Fill, Length};
-use lobby_core::protocol::{Build, Listing, MAP_MAX, MAX_COLOR, MAX_TEAM, SeatKind, Side};
+use iced::{Alignment, Border, Color, ContentFit, Element, Fill, Length, Theme};
+use lobby_core::protocol::{Build, Listing, MAP_MAX, MAX_TEAM, SeatKind, Side};
 use lobby_core::room::DECLINES_MAX;
 
 use profile::person_link;
@@ -30,10 +31,13 @@ use profile::person_link;
 const GAP: f32 = 8.0;
 const PAD: f32 = 12.0;
 const CHAT_SHOWN: usize = 60;
+pub const CHAT_INPUT: &str = "chat-input";
+pub const PAGE: &str = "page";
 const TILE: f32 = 96.0;
 const CARD_PICTURE: f32 = 128.0;
 const BIG_PICTURE: f32 = 252.0;
 const ROW_PICTURE: f32 = 56.0;
+const SWATCH: f32 = 20.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SideOpt(Side);
@@ -160,7 +164,7 @@ pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
     let mut layers = stack![if picking {
         Element::from(container(body).padding(PAD).width(Fill).height(Fill))
     } else {
-        scrolled(body)
+        scrolled(body).id(PAGE).into()
     }];
     if let Some(p) = lobby.profile() {
         for _ in 1..lobby.profile_depth() {
@@ -171,8 +175,10 @@ pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
             None => profile::profile(lobby, p),
         }));
     }
-    page = page.push(layers.width(Fill).height(Fill));
-    container(page).padding(PAD).into()
+    // iced keeps focus and scrolling by position in the tree, which a notice must not move.
+    container(column![page, layers.width(Fill).height(Fill)].spacing(GAP))
+        .padding(PAD)
+        .into()
 }
 
 /// A scrolled layer that hides what is below it.
@@ -181,16 +187,14 @@ fn cover(body: Element<'_, Msg>) -> Element<'_, Msg> {
         container(scrolled(body))
             .width(Fill)
             .height(Fill)
-            .style(|theme: &iced::Theme| {
+            .style(|theme: &Theme| {
                 container::background(theme.extended_palette().background.base.color)
             }),
     )
 }
 
-fn scrolled(body: Element<'_, Msg>) -> Element<'_, Msg> {
-    scrollable(container(body).padding(PAD).width(Fill))
-        .height(Fill)
-        .into()
+fn scrolled(body: Element<'_, Msg>) -> scrollable::Scrollable<'_, Msg> {
+    scrollable(container(body).padding(PAD).width(Fill)).height(Fill)
 }
 
 fn header(lobby: &Lobby) -> Element<'_, Msg> {
@@ -484,6 +488,7 @@ fn download_line(lobby: &Lobby, all: bool) -> Option<Element<'_, Msg>> {
     let then = match d.then {
         AfterDownload::Host => "The room opens when it is done.",
         AfterDownload::Join { .. } => "You join the game when it is done.",
+        AfterDownload::Keep => "You can host and join games on it when it is done.",
     };
     Some(
         container(
@@ -885,7 +890,7 @@ fn room(lobby: &Lobby) -> Element<'_, Msg> {
 
     let mut seats = column![text("Seats").size(18)].spacing(GAP);
     for r in lobby.seat_rows() {
-        seats = seats.push(seat_row(r));
+        seats = seats.push(seat_row(lobby, r));
     }
     if host && matches!(lobby.session(), Session::Host(h) if h.room.is_some()) {
         seats = seats.push(
@@ -923,16 +928,16 @@ fn room(lobby: &Lobby) -> Element<'_, Msg> {
         Session::Guest(g) => g.phase == GuestPhase::Seated,
         Session::None => false,
     };
-    chat = chat.push(
-        row![
-            text_input("Say something", lobby.chat_input())
-                .on_input(Msg::ChatInput)
-                .on_submit_maybe(can_chat.then_some(Msg::SendChat)),
-            button("Send").on_press_maybe(can_chat.then_some(Msg::SendChat)),
-        ]
-        .spacing(GAP),
-    );
-    col = col.push(chat);
+    let input = row![
+        text_input("Say something", lobby.chat_input())
+            .id(CHAT_INPUT)
+            .on_input(Msg::ChatInput)
+            .on_submit_maybe(can_chat.then_some(Msg::SendChat)),
+        button("Send").on_press_maybe(can_chat.then_some(Msg::SendChat)),
+    ]
+    .spacing(GAP);
+    // Lines and sections come and go inside their own columns, so the input keeps its position and focus.
+    col = column![col, column![chat, input].spacing(4.0)].spacing(GAP * 2.0);
 
     let mut actions = row![].spacing(GAP).align_y(Alignment::Center);
     if host {
@@ -955,7 +960,80 @@ fn room(lobby: &Lobby) -> Element<'_, Msg> {
     col.into()
 }
 
-fn seat_row(r: SeatRow) -> Element<'static, Msg> {
+fn color_name(color: u8) -> &'static str {
+    NAMES.get(usize::from(color)).copied().unwrap_or("Unknown")
+}
+
+/// A square of a player colour, with `mark` on it.
+fn swatch(lobby: &Lobby, color: u8, mark: &'static str) -> container::Container<'static, Msg> {
+    let [r, g, b] = lobby
+        .player_colors()
+        .get(usize::from(color))
+        .copied()
+        .unwrap_or_default();
+    let fill = Color::from_rgb8(r, g, b);
+    let ink = if fill.relative_luminance() > 0.18 {
+        Color::BLACK
+    } else {
+        Color::WHITE
+    };
+    container(text(mark).size(16).line_height(1.0).color(ink))
+        .center(SWATCH)
+        .style(move |theme: &Theme| container::Style {
+            background: Some(fill.into()),
+            border: Border {
+                color: theme.extended_palette().background.strong.color,
+                width: 1.0,
+                radius: 2.0.into(),
+            },
+            ..container::Style::default()
+        })
+}
+
+fn color_picker(lobby: &Lobby, slot: u8, current: u8) -> Element<'static, Msg> {
+    row((0..COLORS as u8).map(|c| {
+        let name = color_name(c);
+        let picked = c == current;
+        let holder = lobby.color_holder(slot, c);
+        let (mark, tip) = match &holder {
+            _ if picked => ("•", format!("{name} (this seat's)")),
+            Some(who) => ("×", format!("{name}: taken by {who}")),
+            None => ("", name.to_string()),
+        };
+        let free = holder.is_none() && !picked;
+        let choice = button(swatch(lobby, c, mark))
+            .padding(2)
+            .style(move |theme: &Theme, status| {
+                let palette = theme.extended_palette();
+                button::Style {
+                    border: Border {
+                        color: if picked {
+                            palette.background.base.text
+                        } else if matches!(status, button::Status::Hovered) {
+                            palette.primary.base.color
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                        width: 2.0,
+                        radius: 4.0.into(),
+                    },
+                    ..button::Style::default()
+                }
+            })
+            .on_press_maybe(free.then_some(Msg::SeatColor(slot, c)));
+        tooltip(
+            choice,
+            container(text(tip).size(12))
+                .padding([2, 6])
+                .style(container::rounded_box),
+            tooltip::Position::Top,
+        )
+        .into()
+    }))
+    .into()
+}
+
+fn seat_row(lobby: &Lobby, r: SeatRow) -> Element<'static, Msg> {
     let slot = r.seat.slot;
     let label = if r.mine {
         format!("{} (you)", r.label)
@@ -979,23 +1057,21 @@ fn seat_row(r: SeatRow) -> Element<'static, Msg> {
                 Some(SideOpt(r.seat.side)),
                 move |s| Msg::SeatSide(slot, s.0),
             ))
-            .push(pick_list(
-                (0..=MAX_COLOR).collect::<Vec<u8>>(),
-                Some(r.seat.color),
-                move |c| Msg::SeatColor(slot, c),
-            ))
+            .push(color_picker(lobby, slot, r.seat.color))
             .push(pick_list(
                 (0..=MAX_TEAM).map(TeamOpt).collect::<Vec<_>>(),
                 Some(TeamOpt(r.seat.team)),
                 move |t| Msg::SeatTeam(slot, t.0),
             ));
     } else if r.seat.kind != SeatKind::Open {
-        line = line.push(text(format!(
-            "{} · colour {} · {}",
-            SideOpt(r.seat.side),
-            r.seat.color,
-            TeamOpt(r.seat.team)
-        )));
+        line = line
+            .push(text(SideOpt(r.seat.side).to_string()))
+            .push(swatch(lobby, r.seat.color, ""))
+            .push(text(format!(
+                "{} · {}",
+                color_name(r.seat.color),
+                TeamOpt(r.seat.team)
+            )));
     }
     if r.can_add_computer {
         line = line.push(button("Add computer").on_press(Msg::AddComputer(slot)));
@@ -1199,7 +1275,8 @@ fn settings(lobby: &Lobby) -> Element<'_, Msg> {
     let mut builds = column![text("btm releases you have").size(14)].spacing(4.0);
     if lobby.installed().is_empty() {
         builds = builds.push(
-            text("None yet: hosting or joining downloads the release a game needs.").size(13),
+            text("None yet: hosting or joining downloads the release a game needs, or get the newest one now.")
+                .size(13),
         );
     }
     for i in lobby.installed() {
@@ -1214,9 +1291,10 @@ fn settings(lobby: &Lobby) -> Element<'_, Msg> {
             .align_y(Alignment::Center),
         );
     }
-    if let Some(d) = download_line(lobby, true) {
-        builds = builds.push(d);
-    }
+    builds = builds.push(match download_line(lobby, true) {
+        Some(d) => d,
+        None => newest_button(lobby),
+    });
     column![
         field("Name (at most 12 characters)", &f.name, Msg::FormName),
         field("Game directory", &f.game_dir, Msg::FormGameDir),
@@ -1233,6 +1311,25 @@ fn settings(lobby: &Lobby) -> Element<'_, Msg> {
     .spacing(GAP * 2.0)
     .max_width(720)
     .into()
+}
+
+fn newest_button(lobby: &Lobby) -> Element<'_, Msg> {
+    let finding = lobby.is_finding_newest();
+    let mut line = row![
+        button("Download the newest btm")
+            .style(button::secondary)
+            .on_press_maybe((!finding).then_some(Msg::DownloadNewest)),
+    ]
+    .spacing(GAP)
+    .align_y(Alignment::Center);
+    if finding {
+        line = line.push(
+            text("Asking GitHub for btm's releases…")
+                .size(13)
+                .style(text::secondary),
+        );
+    }
+    line.into()
 }
 
 /// btm's own settings, as the btm on this machine describes them.
@@ -1294,7 +1391,15 @@ fn btm_setting<'a>(lobby: &Lobby, s: &'a Setting) -> Element<'a, Msg> {
             .on_toggle(move |on| Msg::BtmSetting(key.clone(), Value::Bool(on)))
             .into(),
     };
-    let mut col = column![field, help].spacing(2.0);
+    let mut line = row![field].spacing(GAP).align_y(Alignment::Center);
+    if lobby.can_reset_btm(&s.key) {
+        line = line.push(
+            button(text("Reset to default").size(13))
+                .style(button::text)
+                .on_press(Msg::ResetBtmSetting(s.key.clone())),
+        );
+    }
+    let mut col = column![line, help].spacing(2.0);
     if let Err(why) = s.kind.check(&value) {
         col = col.push(text(format!("Takes {why}.")).size(12).style(text::danger));
     }
