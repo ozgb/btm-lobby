@@ -766,8 +766,14 @@ impl Services {
             Effect::Copy(_) => nothing(),
             Effect::LoadMaps(dir) => Box::pin(async move {
                 let d = dir.clone();
-                let result = blocking(move || crate::maps::scan(&d)).await.map(Arc::new);
-                Some(Msg::MapsLoaded { dir, result })
+                let data = blocking(move || crate::maps::scan(&d)).await;
+                let colors = data.as_ref().ok().and_then(|d| d.colors);
+                let result = data.map(|d| Arc::new(d.maps));
+                Some(Msg::MapsLoaded {
+                    dir,
+                    result,
+                    colors,
+                })
             }),
         }
     }

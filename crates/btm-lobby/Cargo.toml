@@ -30,4 +30,5 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "m
 windows-registry = "0.101"
 
 [dev-dependencies]
+btm-files = { git = "https://github.com/ozgb/btm", tag = "v0.2.0", features = ["write"] }
 tempfile = "3"

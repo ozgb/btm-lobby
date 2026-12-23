@@ -1,13 +1,13 @@
 //! btm's own settings (docs/DESIGN.md 1): what `btm-playtest --config-schema` says there is, and the values in
 //! `btm-config.toml`. The file is btm's and the player's: keys and comments the lobby doesn't know stay as they are.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use toml_edit::{DocumentMut, Item};
+use toml_edit::{Document, DocumentMut, Item, TomlError};
 
 /// A setting the lobby knows how to show.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,7 +45,28 @@ pub struct BtmSettings {
     pub path: PathBuf,
     pub settings: Vec<Setting>,
     pub values: BTreeMap<String, Value>,
+    /// The settings the file has a value for, good or not.
+    pub in_file: BTreeSet<String>,
 }
+
+impl BtmSettings {
+    /// Takes in a change the file has now.
+    pub fn saved(&mut self, key: String, value: Option<Value>) {
+        match value {
+            Some(v) => {
+                self.in_file.insert(key.clone());
+                self.values.insert(key, v);
+            }
+            None => {
+                self.in_file.remove(&key);
+                self.values.remove(&key);
+            }
+        }
+    }
+}
+
+/// A new value for a setting, or `None` to take it out of the file.
+pub type Change = (String, Option<Value>);
 
 fn size(text: &str) -> Option<(u32, u32)> {
     let (w, h) = text.split_once('x')?;
@@ -164,14 +185,33 @@ pub fn parse_schema(json: &str) -> Result<Vec<Setting>, String> {
 }
 
 /// The file's text, and empty when there is no file.
-fn read_document(path: &Path) -> Result<DocumentMut, String> {
-    let text = match fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
+fn read_text(path: &Path) -> Result<String, String> {
+    match fs::read_to_string(path) {
+        Ok(t) => Ok(t),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn not_toml(path: &Path, e: TomlError) -> String {
+    format!("{} is not valid TOML: {e}", path.display())
+}
+
+/// `text` without the line that sets `key`. `DocumentMut::remove` would take the comments above it too.
+fn without(text: &str, key: &str) -> Result<String, TomlError> {
+    let doc = Document::parse(text)?;
+    let span = doc
+        .get_key_value(key)
+        .filter(|(_, item)| item.is_value())
+        .and_then(|(k, item)| Some(k.span()?.start..item.span()?.end));
+    let Some(span) = span else {
+        return Ok(text.to_string());
     };
-    text.parse()
-        .map_err(|e: toml_edit::TomlError| format!("{} is not valid TOML: {e}", path.display()))
+    let start = text[..span.start].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[span.end..]
+        .find('\n')
+        .map_or(text.len(), |i| span.end + i + 1);
+    Ok(format!("{}{}", &text[..start], &text[end..]))
 }
 
 fn value_of(item: &Item) -> Option<Value> {
@@ -182,7 +222,12 @@ fn value_of(item: &Item) -> Option<Value> {
 
 /// Reads the values the file gives `settings`.
 pub fn read(path: &Path, settings: Vec<Setting>) -> Result<BtmSettings, String> {
-    let doc = read_document(path)?;
+    let doc: DocumentMut = read_text(path)?.parse().map_err(|e| not_toml(path, e))?;
+    let in_file = settings
+        .iter()
+        .filter(|s| doc.get(&s.key).is_some_and(Item::is_value))
+        .map(|s| s.key.clone())
+        .collect();
     let values = settings
         .iter()
         .filter_map(|s| {
@@ -195,15 +240,21 @@ pub fn read(path: &Path, settings: Vec<Setting>) -> Result<BtmSettings, String> 
         path: path.to_path_buf(),
         settings,
         values,
+        in_file,
     })
 }
 
-/// Sets `changes` in the file, as it is on disk now, and leaves the rest of it alone.
-pub fn save(path: &Path, changes: &[(String, Value)]) -> Result<(), String> {
+/// Makes `changes` in the file, as it is on disk now, and leaves the rest of it alone.
+pub fn save(path: &Path, changes: &[Change]) -> Result<(), String> {
     // a rename onto a symlink would replace the link and leave the player's real file behind
     let path = &fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut doc = read_document(path)?;
+    let mut text = read_text(path)?;
+    for (key, _) in changes.iter().filter(|(_, v)| v.is_none()) {
+        text = without(&text, key).map_err(|e| not_toml(path, e))?;
+    }
+    let mut doc: DocumentMut = text.parse().map_err(|e| not_toml(path, e))?;
     for (key, value) in changes {
+        let Some(value) = value else { continue };
         let mut new = match value {
             Value::Bool(b) => toml_edit::Value::from(*b),
             Value::Text(t) => toml_edit::Value::from(t.as_str()),
@@ -273,7 +324,7 @@ mod tests {
     fn saving_changes_only_what_was_changed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("btm").join("btm-config.toml");
-        save(&path, &[("fps".into(), Value::Bool(true))]).unwrap();
+        save(&path, &[("fps".into(), Some(Value::Bool(true)))]).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "fps = true\n");
 
         fs::write(
@@ -288,11 +339,16 @@ mod tests {
             [("fps".to_string(), Value::Bool(true))].into(),
             "a value btm would refuse isn't shown as set"
         );
+        assert_eq!(
+            read_back.in_file,
+            ["fps".to_string(), "size".to_string()].into(),
+            "but it can be reset"
+        );
         save(
             &path,
             &[
-                ("fps".into(), Value::Bool(false)),
-                ("size".into(), text("native")),
+                ("fps".into(), Some(Value::Bool(false))),
+                ("size".into(), Some(text("native"))),
             ],
         )
         .unwrap();
@@ -304,8 +360,43 @@ mod tests {
 
         fs::write(&path, "fps = = 1\n").unwrap();
         assert!(read(&path, schema).is_err());
-        assert!(save(&path, &[("fps".into(), Value::Bool(false))]).is_err());
+        assert!(save(&path, &[("fps".into(), Some(Value::Bool(false)))]).is_err());
+        assert!(save(&path, &[("fps".into(), None)]).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "fps = = 1\n");
+    }
+
+    #[test]
+    fn a_reset_removes_the_key_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("btm-config.toml");
+        for (before, after) in [
+            (
+                "# my settings\n\n# big\nsize = \"native\" # all of it\nlater = 1\n",
+                "# my settings\n\n# big\nlater = 1\n",
+            ),
+            ("later = 1\r\n  \"size\" = 3\r\n", "later = 1\n"),
+            ("size = \"native\"", ""),
+            (
+                "size = [\n  1,\n]\n[size2]\nsize = 1\n",
+                "[size2]\nsize = 1\n",
+            ),
+            ("[t]\nsize = 1\n", "[t]\nsize = 1\n"),
+        ] {
+            fs::write(&path, before).unwrap();
+            save(&path, &[("size".into(), None)]).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), after);
+        }
+
+        fs::write(&path, "size = \"native\"\nfps = true\n").unwrap();
+        save(
+            &path,
+            &[
+                ("fps".into(), Some(Value::Bool(false))),
+                ("size".into(), None),
+            ],
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "fps = false\n");
     }
 
     #[cfg(unix)]
@@ -316,7 +407,7 @@ mod tests {
         let link = dir.path().join("btm-config.toml");
         fs::write(&real, "fps = true\n").unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        save(&link, &[("fps".into(), Value::Bool(false))]).unwrap();
+        save(&link, &[("fps".into(), Some(Value::Bool(false)))]).unwrap();
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
         assert_eq!(fs::read_to_string(&real).unwrap(), "fps = false\n");
     }
