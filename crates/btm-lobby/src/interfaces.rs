@@ -76,10 +76,23 @@ impl Interfaces {
             }
         }
         for (name, values) in &m.options {
+            // an empty object names no option inside it
+            if values.is_none()
+                && self
+                    .options
+                    .keys()
+                    .any(|o| o.split('.').next() == Some(name))
+            {
+                return Some(format!("option {name} isn't one this btm takes as it is"));
+            }
             let Some(l) = self.options.get(name) else {
                 return Some(format!("this btm has no option {name}"));
             };
-            if let Some(v) = values.iter().find(|v| !(l.min..=l.max).contains(v)) {
+            if let Some(v) = values
+                .iter()
+                .flatten()
+                .find(|v| !(l.min..=l.max).contains(v))
+            {
                 return Some(format!(
                     "option {name} is {v}, and this btm takes {} to {}",
                     l.min, l.max
@@ -179,6 +192,13 @@ mod tests {
         let new = Interfaces::parse(MAIN).unwrap();
         for (more, why) in [
             (r#""store": 8"#, "its key store"),
+            (r#""colour": 8"#, "its key colour"),
+            (r#""options": {"sizes": {}}"#, "option sizes"),
+            (r#""options": {"search_steps": "a"}"#, "option search_steps"),
+            (
+                r#""options": {"cob_value_sets": ["a"]}"#,
+                "option cob_value_sets",
+            ),
             (r#""requires": {"hooks": 2}"#, "needs hooks version 2"),
             (r#""requires": {"sizes": 1}"#, "no sizes"),
             (

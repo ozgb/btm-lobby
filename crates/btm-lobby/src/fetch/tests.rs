@@ -313,7 +313,7 @@ fn an_event_that_lies_about_the_name_gives_no_parts() {
 #[test]
 fn a_manifest_btm_refuses_is_not_installed() {
     let c = Case::new();
-    let bad = r#"{"format": 1, "name": "Keys", "version": "0.2", "parts": [], "colour": 1}"#;
+    let bad = r#"{"format": 1, "name": "Keys", "version": "0.2", "parts": [], "store": -1}"#;
     c.server.put("/mod.json", bad);
     let mut v = version(c.server.url("/mod.json"), c.base());
     v.digest = sha256(bad.as_bytes());
@@ -327,7 +327,7 @@ fn a_manifest_btm_refuses_is_not_installed() {
         true,
     );
     let e = c.fetch(&want).unwrap_err();
-    assert!(e.contains("key colour is not a key of the manifest"), "{e}");
+    assert!(e.contains("key store is not an integer"), "{e}");
 }
 
 #[test]

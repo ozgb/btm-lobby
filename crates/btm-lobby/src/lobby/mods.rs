@@ -602,24 +602,21 @@ impl Lobby {
     }
 
     /// The host form's release, when it isn't kept.
-    fn release_to_download(&self) -> Option<&Release> {
+    fn release_to_download(&self) -> Option<&str> {
         let Some(BtmChoice::Release(id)) = &self.host_form.as_ref()?.btm else {
             return None;
         };
-        if self.installed_program(id).is_some() {
-            return None;
-        }
-        self.listed_release(id)
+        self.installed_program(id).is_none().then_some(id)
     }
 
     /// Why the release the host form would download can't play its mods.
     pub fn form_mods_refusal(&self) -> Option<String> {
-        let r = self.release_to_download()?;
-        let Some(Some(Ok(interfaces))) = self.mods.releases.get(&r.id) else {
+        let id = self.release_to_download()?;
+        let Some(Some(Ok(interfaces))) = self.mods.releases.get(id) else {
             return None;
         };
         let why = self.refusal(interfaces, &self.host_form.as_ref()?.mods)?;
-        Some(format!("btm {}: {why}", r.id))
+        Some(format!("btm {id}: {why}"))
     }
 
     /// Reads what the host form's release publishes, once there are mods to judge by it.
@@ -627,12 +624,21 @@ impl Lobby {
         if self.host_form.as_ref()?.mods.is_empty() {
             return None;
         }
-        let r = self.release_to_download()?.clone();
+        let r = self.listed_release(self.release_to_download()?)?.clone();
         if r.mods.is_none() || self.mods.releases.contains_key(&r.id) {
             return None;
         }
         self.mods.releases.insert(r.id.clone(), None);
         Some(Effect::Mods(ModEffect::ReleaseMods(r)))
+    }
+
+    /// Whether the host form waits to hear if its release plays the mods.
+    pub(super) fn is_asking_release_mods(&self) -> bool {
+        let asked = self
+            .release_to_download()
+            .map(|id| self.mods.releases.get(id));
+        let mods = self.host_form.as_ref().is_some_and(|f| !f.mods.is_empty());
+        mods && matches!(asked, Some(Some(None)))
     }
 
     /// Lets the releases that couldn't be read be asked again.
@@ -671,9 +677,9 @@ impl Lobby {
             return None;
         }
         let (program, set) = self.set_to_check()?;
-        let same = |p: &PathBuf, s: &ModSet| *p == program && *s == set;
-        if matches!(&self.mods.checked, Some((p, s, Ok(_))) if same(p, s))
-            || matches!(&self.mods.checking, Some((p, s)) if same(p, s))
+        // one at a time: the answer to an outdated check starts the next
+        if self.mods.checking.is_some()
+            || matches!(&self.mods.checked, Some((p, s, Ok(_))) if *p == program && *s == set)
         {
             return None;
         }
@@ -869,7 +875,6 @@ impl Lobby {
     pub(super) fn forget_mod_support(&mut self) {
         self.mods.support = None;
         self.mods.checked = None;
-        self.mods.checking = None;
     }
 
     /// Has btm check the mods when it is time to, then tells the host, once per change of the
@@ -1293,7 +1298,6 @@ impl Lobby {
                 set,
                 result,
             } => {
-                // an answer about other mods, or from before the last change
                 if self
                     .mods
                     .checking
@@ -1302,13 +1306,19 @@ impl Lobby {
                 {
                     return Vec::new();
                 }
-                self.mods.checked = Some((program, set, result));
-                if matches!(&self.mods.checked, Some((_, _, Ok(_)))) {
-                    return self.tell_mods_ready();
+                let failed = result.is_err();
+                let current = self.set_to_check();
+                if current.is_some_and(|(p, s)| p == program && s == set) {
+                    self.mods.checked = Some((program, set, result));
+                    if failed {
+                        return Vec::new();
+                    }
                 }
+                return self.tell_mods_ready();
             }
             ModMsg::ReleaseMods { id, result } => {
                 self.mods.releases.insert(id, Some(result));
+                return self.resume_download();
             }
         }
         Vec::new()

@@ -2723,10 +2723,11 @@ fn a_guest_is_ready_once_its_own_btm_takes_the_mods() {
     // the host changes the mods while btm checks the earlier ones
     w.send(hk, Msg::Mods(ModMsg::Add(cobs.digest)));
     w.send(gk, scanned(&[&keys, &cobs]));
-    let second = sets_to_check(&w.take(&gk)).remove(0);
-    assert_eq!(second.mods.len(), 2);
+    assert!(sets_to_check(&w.take(&gk)).is_empty(), "one at a time");
     w.send(gk, set_checked(&first, Ok(Ok(()))));
     assert!(!guest_ready(&w, &gk), "an answer about other mods");
+    let second = sets_to_check(&w.take(&gk)).remove(0);
+    assert_eq!(second.mods.len(), 2);
 
     w.send(gk, set_checked(&second, Ok(Err("Cobs traps".into()))));
     let why = w.get(&gk).room_mods_problem().unwrap();
@@ -2770,7 +2771,7 @@ fn a_release_that_would_refuse_the_mods_is_not_downloaded() {
     let mut old = release("v0.1.5");
     old.mods = old.asset.clone();
     let list = Arc::new(vec![old, release("v0.1.6"), release(RELEASE)]);
-    l.update(Msg::Releases(Ok(list)));
+    l.update(Msg::Releases(Ok(list.clone())));
     let pick = |id: &str| Msg::HostBtm(BtmChoice::Release(id.into()));
     assert!(
         l.update(pick("v0.1.5")).is_empty(),
@@ -2790,6 +2791,11 @@ fn a_release_that_would_refuse_the_mods_is_not_downloaded() {
     );
     l.update(Msg::CreateRoom);
     assert!(!l.host_downloading());
+    l.update(Msg::RefreshReleases);
+    assert!(l.form_mods_refusal().is_some(), "known without the list");
+    l.update(Msg::CreateRoom);
+    assert!(!l.host_downloading());
+    l.update(Msg::Releases(Ok(list)));
 
     assert!(l.update(pick("v0.1.6")).is_empty(), "it doesn't say");
     assert_eq!(l.form_mods_refusal(), None);
@@ -2798,6 +2804,56 @@ fn a_release_that_would_refuse_the_mods_is_not_downloaded() {
     assert_eq!(l.form_mods_refusal(), None);
     l.update(Msg::CreateRoom);
     assert!(l.host_downloading());
+}
+
+#[test]
+fn a_download_waits_for_what_the_release_says_of_the_mods() {
+    let answers = [(r#"{"hooks": 2}"#, true), (r#"{"hooks": 1}"#, false)];
+    for (requires, starts) in answers {
+        let (mut l, _) = ready("Hostess");
+        let later = asking("Later", r#""requires": {"hooks": 2}"#);
+        l.update(scanned(&[&later]));
+        l.update(Msg::OpenHostForm);
+        l.update(Msg::Mods(ModMsg::Add(later.digest)));
+        let mut r = release("v0.1.5");
+        r.mods = r.asset.clone();
+        l.update(Msg::HostBtm(BtmChoice::Release("v0.1.5".into())));
+        let fx = l.update(Msg::Releases(Ok(Arc::new(vec![r]))));
+        assert_eq!(kinds(&fx), ["release-mods"]);
+        assert!(
+            l.update(Msg::CreateRoom).is_empty(),
+            "not before the answer"
+        );
+        assert!(l.host_downloading());
+        let json = format!(
+            r#"{{"schema": 1, "format": 1, "requires": {requires}, "options": {{}}, "keys": ["format", "name", "version", "parts", "requires"], "imports": [], "hooks": [], "replaces": []}}"#
+        );
+        let fx = l.update(Msg::Mods(ModMsg::ReleaseMods {
+            id: "v0.1.5".into(),
+            result: Interfaces::parse(&json),
+        }));
+        let started = fx.iter().any(|e| matches!(e, Effect::Download { .. }));
+        assert_eq!(started, starts);
+        assert_eq!(l.host_downloading(), starts);
+    }
+}
+
+#[test]
+fn a_release_the_lobby_picks_is_asked_about_the_mods_too() {
+    let (mut l, _) = ready("Hostess");
+    let keys = a_mod("Keys", "0.2");
+    l.update(scanned(&[&keys]));
+    l.update(Msg::Builds(Vec::new()));
+    l.update(Msg::ShowPrereleases(true));
+    l.update(Msg::OpenHostForm);
+    l.update(Msg::Mods(ModMsg::Add(keys.digest)));
+    let mut stable = release("v0.1.5");
+    stable.mods = stable.asset.clone();
+    let early = release("v0.2.0-rc.1");
+    l.update(Msg::HostBtm(BtmChoice::Release(early.id.clone())));
+    l.update(Msg::Releases(Ok(Arc::new(vec![early, stable]))));
+    let fx = l.update(Msg::ShowPrereleases(false));
+    assert!(kinds(&fx).contains(&"release-mods"));
 }
 
 #[test]

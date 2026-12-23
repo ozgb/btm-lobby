@@ -118,9 +118,10 @@ pub struct Manifest {
     pub version: String,
     pub parts: Vec<Part>,
     pub requires: Vec<(String, i64)>,
-    /// Each option with its integers, one inside another as `sizes.max_units`. Which there are
+    /// Each option with its integers, `None` when it isn't made of them, and one inside another as
+    /// `sizes.max_units`. Which there are
     /// depends on the build of btm.
-    pub options: Vec<(String, Vec<i64>)>,
+    pub options: Vec<(String, Option<Vec<i64>>)>,
     pub data_keys: Option<(Vec<String>, Vec<String>)>,
     pub hooks: Vec<Handler>,
     /// The settings of scope `synced`: the only ones the set's encoding, the match text and the region hold.
@@ -184,8 +185,9 @@ fn read_by_both(path: &str) -> bool {
 fn data_path(s: &str) -> bool {
     (1..=255).contains(&s.len())
         && s.bytes()
-            .all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b'\\' | b':' | b'*' | b'?'))
-        && s.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+            .all(|b| (0x20..=0x7e).contains(&b) && !matches!(b, b'\\' | b':' | b'*' | b'?'))
+        && s.split('/')
+            .all(|c| !c.is_empty() && c != "." && c != ".." && c.trim_matches(' ') == c)
 }
 
 /// The fields of an object, checked against the keys it may have.
@@ -295,11 +297,10 @@ fn who_of(v: &Json) -> Option<(String, String)> {
     (people_text(&n, 64) && people_text(&ver, 32)).then_some((n, ver))
 }
 
-/// The integers of an option; what isn't one is left for btm to judge.
-fn integers(v: &Json) -> Vec<i64> {
+fn integers(v: &Json) -> Option<Vec<i64>> {
     match v {
-        Json::Arr(a) => a.iter().filter_map(Json::int).collect(),
-        _ => v.int().into_iter().collect(),
+        Json::Arr(a) => a.iter().map(Json::int).collect(),
+        _ => v.int().map(|n| vec![n]),
     }
 }
 
@@ -319,7 +320,14 @@ pub const TOP: [&str; 12] = [
 ];
 
 fn check(v: &Json) -> Result<Manifest, String> {
-    let o = Obj::new("", v, &TOP)?;
+    let Json::Obj(fields) = v else {
+        return Err("the manifest is not a JSON object".to_string());
+    };
+    // a key of a later btm is left to `Interfaces::refusal`
+    let o = Obj {
+        at: String::new(),
+        fields,
+    };
     let mut m = Manifest {
         keys: o.fields.iter().map(|(k, _)| k.clone()).collect(),
         ..Default::default()
@@ -367,8 +375,11 @@ fn check(v: &Json) -> Result<Manifest, String> {
             return Err("key options is not an object".to_string());
         };
         for (k, val) in fields {
+            if k == "cob_value_sets" {
+                o.arr_of("options.cob_value_sets", val, 2)?;
+            }
             match val {
-                Json::Obj(inner) => {
+                Json::Obj(inner) if !inner.is_empty() => {
                     let of = |(n, v): &(String, Json)| (format!("{k}.{n}"), integers(v));
                     m.options.extend(inner.iter().map(of));
                 }
@@ -527,7 +538,7 @@ fn part(at: &str, v: &Json) -> Result<Part, String> {
             let mut imports: Vec<String> = Vec::new();
             for n in o.arr_of("imports", o.need("imports")?, usize::MAX)? {
                 let s = o.str_of("imports", n)?;
-                if !IMPORTS.contains(&s) || imports.iter().any(|e| e == s) {
+                if !ident(s, &[]) || imports.iter().any(|e| e == s) {
                     return Err(format!(
                         "key {at}.imports names {s:?}, which is not a hooks import a handler module may have once"
                     ));
@@ -876,9 +887,11 @@ mod tests {
             format!(r#"{{"format": 1, "name": "x", "version": "1", "parts": []{extra}}}"#)
         };
         assert_eq!(
-            bad(&base(r#", "colour": 1"#)),
-            "key colour is not a key of the manifest"
+            ok(&base(r#", "colour": 1"#)).keys.last().unwrap(),
+            "colour",
+            "left to the build of btm"
         );
+        assert!(bad(&base(r#", "options": {"cob_value_sets": 1}"#)).contains("not an array"));
         assert_eq!(
             bad(r#"{"format": 1, "format": 1}"#),
             "key format is given twice"
@@ -928,7 +941,7 @@ mod tests {
             .contains("settings[0].min")
         );
         assert!(bad(&format!(r#"{{"format": 1, "name": "x", "version": "1", "parts": [{{"kind": "module", "digest": "{D}", "name": "m", "replaces": "units", "fuel_budget": 5}}]}}"#)).contains("parts[0].fuel_budget"));
-        assert!(bad(&format!(r#"{{"format": 1, "name": "x", "version": "1", "parts": [{{"kind": "module", "digest": "{D}", "name": "m", "fuel_budget": 5, "imports": ["Raise"]}}]}}"#)).contains("imports"));
+        assert!(bad(&format!(r#"{{"format": 1, "name": "x", "version": "1", "parts": [{{"kind": "module", "digest": "{D}", "name": "m", "fuel_budget": 5, "imports": ["Self", "Self"]}}]}}"#)).contains("imports"));
         assert!(bad(&format!(r#"{{"format": 1, "name": "x", "version": "1", "parts": [{{"kind": "data", "digest": "{D}", "path": "units\\a.fbi"}}]}}"#)).contains("path"));
         let unsynced = |path: &str| {
             format!(

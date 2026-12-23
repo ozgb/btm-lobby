@@ -1274,7 +1274,9 @@ impl Lobby {
                     self.edit_host_form(|f| f.btm = None);
                     self.choose_default_btm();
                 }
-                return vec![Effect::SaveSettings(self.settings.clone())];
+                let mut fx = vec![Effect::SaveSettings(self.settings.clone())];
+                fx.extend(self.ask_release_mods());
+                return fx;
             }
             Msg::RemoveBuild(id) => return self.remove_build(id),
             Msg::RefreshReleases => return self.fetch_releases(),
@@ -1506,6 +1508,7 @@ impl Lobby {
                 self.installed = list;
                 if self.host_form.as_ref().is_some_and(|f| f.btm.is_none()) {
                     self.choose_default_btm();
+                    return self.ask_release_mods().into_iter().collect();
                 }
             }
             Msg::DownloadProgress {
@@ -1844,10 +1847,16 @@ impl Lobby {
         }
         self.retry_release_mods();
         let mut fx: Vec<Effect> = self.ask_release_mods().into_iter().collect();
-        if self.download.as_ref().is_some_and(|d| d.token.is_none()) {
-            fx.extend(self.start_download());
-        }
+        fx.extend(self.resume_download());
         fx
+    }
+
+    /// Starts the download that waits for GitHub's list or for what its release says of the mods.
+    pub(super) fn resume_download(&mut self) -> Vec<Effect> {
+        match &self.download {
+            Some(d) if d.token.is_none() => self.start_download(),
+            _ => Vec::new(),
+        }
     }
 
     fn listed_release(&self, id: &str) -> Option<&Release> {
@@ -1915,6 +1924,16 @@ impl Lobby {
                 return self.fail(&e);
             }
         };
+        if self.host_downloading() {
+            let ask = self.ask_release_mods();
+            if self.is_asking_release_mods() {
+                return ask.into_iter().collect();
+            }
+            if let Some(why) = self.form_mods_refusal() {
+                self.download = None;
+                return self.fail(&why);
+            }
+        }
         let token = self.next_token();
         let Some(d) = self.download.as_mut() else {
             return Vec::new();

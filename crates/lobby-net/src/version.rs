@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -11,8 +12,8 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 /// The longest label; matches the cap on the listing's `btm` field (docs/DESIGN.md 2.1).
 const LABEL_MAX: usize = 64;
-/// The most output read from btm, in bytes.
-const OUTPUT_MAX: u64 = 256 << 10;
+/// The most output read from btm, in bytes: a check of mods that share thousands of files names each.
+const OUTPUT_MAX: u64 = 16 << 20;
 const UNKNOWN: &str = "unknown";
 
 /// What `btm-playtest --version` prints (docs/DESIGN.md 3.4).
@@ -114,13 +115,20 @@ pub enum BtmMods {
     Listed(String),
 }
 
-/// Asks btm which mods it plays. Blocks up to 20 s.
+/// Asks btm which mods it plays. Blocks up to 30 s.
 pub fn btm_mods(btm: &Path) -> Result<BtmMods, Error> {
     let (out, status) = ask(btm, &["--mod-interfaces".into()], Stream::Stdout, TIMEOUT)?;
     if status.success() {
         return Ok(BtmMods::Listed(out));
     }
-    // a build without mods doesn't know the flag
+    // only a btm that doesn't know the flag is an older one: this one may have been killed
+    let (err, _) = ask(btm, &["--mod-interfaces".into()], Stream::Stderr, TIMEOUT)?;
+    if !err.contains("unknown argument --mod-interfaces") {
+        return Err(Error::Version(format!(
+            "{} --mod-interfaces exited with {status}",
+            btm.display()
+        )));
+    }
     let (err, _) = ask(btm, &["--mod-store".into()], Stream::Stderr, TIMEOUT)?;
     Ok(if err.contains("--mod-store needs a value") {
         BtmMods::Unlisted
@@ -130,12 +138,12 @@ pub fn btm_mods(btm: &Path) -> Result<BtmMods, Error> {
 }
 
 /// Has btm resolve and load these mods as for a match, and returns the JSON it answers with.
-/// Blocks up to 60 s.
-pub fn btm_check_mods(btm: &Path, mods: &ModSet) -> Result<String, Error> {
+/// Blocks up to 60 s, or until `cancel` is set.
+pub fn btm_check_mods(btm: &Path, mods: &ModSet, cancel: &AtomicBool) -> Result<String, Error> {
     let mut args: Vec<OsString> = vec!["--check-mods".into()];
     args.extend(mods.args()?);
     args.push("--json".into());
-    let (out, status) = ask(btm, &args, Stream::Stdout, CHECK_TIMEOUT)?;
+    let (out, status) = ask_until(btm, &args, Stream::Stdout, CHECK_TIMEOUT, cancel)?;
     if out.is_empty() {
         return Err(Error::Version(format!(
             "{} --check-mods exited with {status} and no answer",
@@ -151,12 +159,22 @@ enum Stream {
     Stderr,
 }
 
-/// Runs btm and reads one of its streams; the other goes nowhere.
 fn ask(
     btm: &Path,
     args: &[OsString],
     from: Stream,
     timeout: Duration,
+) -> Result<(String, ExitStatus), Error> {
+    ask_until(btm, args, from, timeout, &AtomicBool::new(false))
+}
+
+/// Runs btm and reads one of its streams; the other goes nowhere. Kills it once `cancel` is set.
+fn ask_until(
+    btm: &Path,
+    args: &[OsString],
+    from: Stream,
+    timeout: Duration,
+    cancel: &AtomicBool,
 ) -> Result<(String, ExitStatus), Error> {
     let pipe = |s| {
         if s == from {
@@ -193,9 +211,13 @@ fn ask(
         {
             break s;
         }
-        if Instant::now() > deadline {
+        let cancelled = cancel.load(Ordering::Relaxed);
+        if cancelled || Instant::now() > deadline {
             let _ = child.kill();
             let _ = child.wait();
+            if cancelled {
+                return Err(Error::Version("cancelled".into()));
+            }
             return Err(Error::Version(format!(
                 "{} {} did not exit within {} s",
                 btm.display(),
@@ -209,6 +231,12 @@ fn ask(
     };
     if let Ok(read) = rx.recv_timeout(TIMEOUT) {
         text = read.map_err(|e| io("cannot read what btm printed", e))?;
+    }
+    if text.len() as u64 == OUTPUT_MAX {
+        return Err(Error::Version(format!(
+            "{} printed more than the lobby reads",
+            btm.display()
+        )));
     }
     Ok((String::from_utf8_lossy(&text).into_owned(), status))
 }

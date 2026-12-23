@@ -6,6 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -172,6 +173,17 @@ fn done(msg: Msg) -> Pending {
 
 fn nothing() -> Pending {
     Box::pin(async { None })
+}
+
+/// Set when the effect that holds it is dropped, as at quitting: the runtime then waits for its
+/// blocking threads.
+#[derive(Default)]
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 async fn blocking<T: Send + 'static>(
@@ -395,8 +407,10 @@ impl Services {
             }),
             ModEffect::CheckSet(program, set) => Box::pin(async move {
                 let (p, m) = (program.clone(), set.clone());
+                let quit = CancelOnDrop::default();
+                let cancel = quit.0.clone();
                 let result = blocking(move || {
-                    lobby_net::btm_check_mods(&p, &m)
+                    lobby_net::btm_check_mods(&p, &m, &cancel)
                         .map_err(|e| e.to_string())
                         .and_then(|j| interfaces::set_refusal(&j))
                 })

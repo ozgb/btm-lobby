@@ -7,6 +7,8 @@ use lobby_net::{
 use std::io::{BufRead, Read};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 fn main() {
@@ -27,6 +29,9 @@ fn main() {
     if args.first().is_some_and(|a| a == "--check-mods") {
         assert_eq!((&args[1][..], &args[3][..]), ("--mod-set", "--mod-store"));
         assert_eq!(args[5], "--json");
+        if args[4] == "slow" {
+            std::thread::sleep(Duration::from_secs(50));
+        }
         if args[4] == "silent" {
             std::process::exit(1);
         }
@@ -287,8 +292,20 @@ fn the_version_is_read_from_btm() {
             settings: Vec::new(),
         }];
         let store = store.into();
-        btm_check_mods(&me(), &ModSet { store, mods })
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            c.store(true, Ordering::Relaxed);
+        });
+        btm_check_mods(&me(), &ModSet { store, mods }, &cancel)
     };
+    let began = std::time::Instant::now();
+    assert!(check("slow").is_err());
+    assert!(
+        began.elapsed() < Duration::from_secs(20),
+        "killed when cancelled"
+    );
     assert_eq!(check("store").unwrap(), "{\"ok\": false}\n");
     assert!(check("silent").is_err());
     assert!(matches!(
