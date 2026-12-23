@@ -12,22 +12,22 @@ use btm_lobby::lobby::mods::{
     PublishStage, RoomModRow, SettingRow, WARNING,
 };
 use btm_lobby::lobby::{
-    AfterDownload, BtmChoice, BtmSettingsState, BtmState, Connection, GuestPhase, HostForm,
-    JoinPrompt, JoinRule, Lobby, MapList, MapPicker, Msg, Page, ReleaseList, ReleaseOption,
-    RequestRow, SeatRow, Session, Tab, Trust, VersionCheck, short_npub,
+    AfterDownload, BtmChoice, BtmSettingsState, BtmState, Connection, GameSearch, GuestPhase,
+    HostForm, JoinPrompt, JoinRule, Lobby, MapList, MapPicker, Msg, Page, ReleaseList,
+    ReleaseOption, RequestRow, SeatRow, Session, Tab, Trust, VersionCheck, short_npub,
 };
 use btm_lobby::manifest::SettingKind;
 use btm_lobby::maps::MapInfo;
 use iced::widget::{
-    button, checkbox, column, container, image, pick_list, row, rule, scrollable, stack, text,
+    checkbox, column, container, image, pick_list, responsive, row, rule, scrollable, stack, text,
     text_input, tooltip,
 };
-use iced::{Alignment, Border, Color, ContentFit, Element, Fill, Length, Theme};
+use iced::{Alignment, Border, Color, ContentFit, Element, Fill, Length, Size, Theme};
 use lobby_core::protocol::{Build, Listing, MAP_MAX, MAX_TEAM, SeatKind, Side};
 use lobby_core::room::DECLINES_MAX;
 
-const GAP: f32 = 8.0;
-const PAD: f32 = 12.0;
+use crate::theme::{self, GAP, PAD, Tone, badge, bar, button, empty, group, panel, section, title};
+
 const CHAT_SHOWN: usize = 60;
 pub const CHAT_INPUT: &str = "chat-input";
 pub const PAGE: &str = "page";
@@ -122,7 +122,7 @@ pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
     let body: Element<'_, Msg> = match lobby.page() {
         Page::Setup => setup(lobby),
         Page::Games => match lobby.map_picker() {
-            Some(p) => map_picker(lobby, p),
+            Some(p) => responsive(move |size| map_picker(lobby, p, size)).into(),
             None => games(lobby),
         },
         Page::Mods => match lobby.mod_prompt() {
@@ -132,41 +132,47 @@ pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
         Page::Friends => friends(lobby),
         Page::Settings => settings(lobby),
         Page::Room => match (lobby.map_picker(), lobby.mod_prompt()) {
-            (Some(p), _) => map_picker(lobby, p),
+            (Some(p), _) => responsive(move |size| map_picker(lobby, p, size)).into(),
             (None, Some(p)) => mod_prompt(lobby, p),
             (None, None) => room(lobby),
         },
         Page::Match => running(lobby),
         Page::Outcome => outcome(lobby),
     };
-    let mut page = column![header(lobby)].spacing(GAP);
+    let mut page = column![header(lobby), rule::horizontal(1)];
     if let Some(n) = lobby.notice() {
         page = page.push(
             container(
                 row![
                     text(n).width(Fill),
-                    button("Dismiss").on_press(Msg::DismissNotice)
+                    button("Dismiss")
+                        .style(button::secondary)
+                        .on_press(Msg::DismissNotice)
                 ]
                 .spacing(GAP)
                 .align_y(Alignment::Center),
             )
             .padding(GAP)
-            .style(container::rounded_box),
+            .style(theme::notice),
         );
     }
-    page = page.push(rule::horizontal(1));
     let body = if picking {
         Element::from(container(body).padding(PAD).width(Fill).height(Fill))
     } else {
-        scrollable(container(body).padding(PAD).width(Fill))
+        let body = container(body).max_width(theme::PAGE_WIDTH).width(Fill);
+        scrollable(container(body).padding(PAD).center_x(Fill))
             .id(PAGE)
             .height(Fill)
             .into()
     };
     // iced keeps focus and scrolling by position in the tree, which a notice must not move.
-    container(column![page, body].spacing(GAP))
-        .padding(PAD)
-        .into()
+    let mut window = column![page, body];
+    if lobby.page() == Page::Room && !picking && lobby.mod_prompt().is_none() {
+        window = window
+            .push(rule::horizontal(1))
+            .push(bar(room_actions(lobby)));
+    }
+    window.into()
 }
 
 fn header(lobby: &Lobby) -> Element<'_, Msg> {
@@ -179,7 +185,7 @@ fn header(lobby: &Lobby) -> Element<'_, Msg> {
         }
         Connection::Failed(e) => format!("not connected: {e}"),
     };
-    let mut bar = row![text("btm-lobby").size(20)]
+    let mut tabs = row![title("btm-lobby").style(text::primary)]
         .spacing(GAP)
         .align_y(Alignment::Center);
     for t in lobby.tabs() {
@@ -190,26 +196,78 @@ fn header(lobby: &Lobby) -> Element<'_, Msg> {
             Tab::Settings => ("Settings", Page::Settings),
             Tab::Room => ("Room", Page::Room),
         };
-        bar = bar.push(
+        tabs = tabs.push(
             button(label)
-                .style(if page == lobby.page() {
-                    button::primary
-                } else {
-                    button::secondary
-                })
+                .style(button::tab(page == lobby.page()))
                 .on_press(Msg::Tab(*t)),
         );
     }
-    if lobby.page() != Page::Setup {
-        bar = bar.push(text(status).size(14));
+    let mut line = row![].spacing(GAP).align_y(Alignment::Center);
+    if matches!(lobby.connection(), Connection::Failed(_)) {
+        // Too long to sit beside the tabs.
+        tabs = tabs.push(text(status).size(14).style(text::danger));
+        line = line.push(container(tabs.wrap()).width(Fill));
+    } else {
+        line = line.push(container(tabs.wrap()).width(Fill));
+        if lobby.page() != Page::Setup {
+            line = line.push(text(status).size(14).style(text::secondary));
+        }
     }
-    bar.wrap().into()
+    bar(line).into()
 }
 
 fn field<'a>(label: &'a str, value: &'a str, on: fn(String) -> Msg) -> Element<'a, Msg> {
     column![text(label).size(14), text_input(label, value).on_input(on)]
         .spacing(4.0)
         .into()
+}
+
+fn game_dir_field<'a>(lobby: &'a Lobby, label: &'a str) -> Element<'a, Msg> {
+    let current = &lobby.form().game_dir;
+    let search = lobby.game_search();
+    let find = (*search != GameSearch::Running).then_some(Msg::FindGameDir);
+    let mut col = column![
+        text(label).size(14),
+        row![
+            text_input(label, current).on_input(Msg::FormGameDir),
+            button("Find it").on_press_maybe(find),
+        ]
+        .spacing(GAP)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(4.0);
+    let found = match search {
+        GameSearch::NotRun => return col.into(),
+        GameSearch::Running => return col.push(text("Looking for the game…").size(13)).into(),
+        GameSearch::Done(found) => found,
+    };
+    let is_current = |dir: &str| dir == current.trim();
+    let line = match found.as_slice() {
+        [] => {
+            "Total Annihilation 3.1 is not in the usual places. Enter the directory that has totala1.hpi and rev31.gp3."
+        }
+        [dir] if is_current(&dir.display().to_string()) => {
+            return col.push(text("Found the game.").size(13)).into();
+        }
+        [_] => "Found a copy of the game:",
+        _ => "Found more than one copy of the game. Choose one:",
+    };
+    col = col.push(text(line).size(13));
+    for dir in found {
+        let dir = dir.display().to_string();
+        let chosen = is_current(&dir);
+        col = col.push(
+            row![
+                text(dir.clone()).size(13).width(Fill),
+                button(text(if chosen { "Chosen" } else { "Use" }).size(13))
+                    .style(button::secondary)
+                    .on_press_maybe((!chosen).then_some(Msg::FormGameDir(dir))),
+            ]
+            .spacing(GAP)
+            .align_y(Alignment::Center),
+        );
+    }
+    col.into()
 }
 
 fn version_line(lobby: &Lobby) -> Element<'_, Msg> {
@@ -231,8 +289,13 @@ fn npub_line(lobby: &Lobby) -> Element<'_, Msg> {
     column![
         text("Your key (give it to friends so they can follow you):").size(14),
         row![
-            text(lobby.npub()).size(13).width(Fill),
-            button("Copy").on_press(Msg::CopyNpub)
+            text(lobby.npub())
+                .size(13)
+                .wrapping(text::Wrapping::Glyph)
+                .width(Fill),
+            button("Copy")
+                .style(button::secondary)
+                .on_press(Msg::CopyNpub)
         ]
         .spacing(GAP)
         .align_y(Alignment::Center),
@@ -245,14 +308,10 @@ fn setup(lobby: &Lobby) -> Element<'_, Msg> {
     let f = lobby.form();
     let ready = !f.name.trim().is_empty() && !f.game_dir.trim().is_empty();
     column![
-        text("Welcome to btm-lobby").size(24),
+        title("Welcome to btm-lobby"),
         text("Pick a name and tell the lobby where the game is. Your Nostr key was made for you; btm is chosen for each game."),
         field("Name (at most 12 characters)", &f.name, Msg::FormName),
-        field(
-            "Game directory (Total Annihilation 3.1c)",
-            &f.game_dir,
-            Msg::FormGameDir
-        ),
+        game_dir_field(lobby, "Game directory (Total Annihilation 3.1c)"),
         npub_line(lobby),
         button("Continue").on_press_maybe(ready.then_some(Msg::FinishSetup)),
     ]
@@ -268,7 +327,12 @@ fn games(lobby: &Lobby) -> Element<'_, Msg> {
         (None, Some(p)) => col = col.push(join_prompt(lobby, p)),
         (None, None) => {
             col = col.push(
-                button("Host a game").on_press_maybe(lobby.can_host().then_some(Msg::OpenHostForm)),
+                row![
+                    title("Games").width(Fill),
+                    button("Host a game")
+                        .on_press_maybe(lobby.can_host().then_some(Msg::OpenHostForm)),
+                ]
+                .align_y(Alignment::Center),
             );
         }
     }
@@ -283,7 +347,10 @@ fn games(lobby: &Lobby) -> Element<'_, Msg> {
     }
     let list = lobby.games();
     if list.is_empty() {
-        col = col.push(text("No games right now."));
+        col = col.push(empty(
+            "No games right now.",
+            "A game shows here as soon as someone hosts it.",
+        ));
     }
     for l in list {
         col = col.push(game_row(lobby, l));
@@ -298,14 +365,18 @@ fn host_form<'a>(lobby: &'a Lobby, form: &'a HostForm) -> Element<'a, Msg> {
         && lobby.form_mods_refusal().is_none();
     container(
         column![
-            text("Host a game").size(18),
+            section("Host a game"),
             field("Title", &form.title, Msg::HostTitle),
             btm_chooser(lobby, form),
             map_setting(lobby, &form.map, field("Map", &form.map, Msg::HostMap)),
             row![
                 text(format!("Seats: {}", form.seats)),
-                button("−").on_press(Msg::HostSeats(form.seats.saturating_sub(1))),
-                button("+").on_press(Msg::HostSeats(form.seats + 1)),
+                button("−")
+                    .style(button::secondary)
+                    .on_press(Msg::HostSeats(form.seats.saturating_sub(1))),
+                button("+")
+                    .style(button::secondary)
+                    .on_press(Msg::HostSeats(form.seats + 1)),
             ]
             .spacing(GAP)
             .align_y(Alignment::Center),
@@ -314,7 +385,9 @@ fn host_form<'a>(lobby: &'a Lobby, form: &'a HostForm) -> Element<'a, Msg> {
                 .on_toggle(Msg::HostCommanderDeath),
             room_mods(lobby),
             join_rule_picker(form.join_rule, Msg::HostJoinRule),
-            text("Anyone else asks, and you accept or decline them in the room.").size(13),
+            text("Anyone else asks, and you accept or decline them in the room.")
+                .size(13)
+                .style(text::secondary),
             row![
                 button("Open the room").on_press_maybe(can.then_some(Msg::CreateRoom)),
                 button("Cancel")
@@ -326,7 +399,8 @@ fn host_form<'a>(lobby: &'a Lobby, form: &'a HostForm) -> Element<'a, Msg> {
         .spacing(GAP),
     )
     .padding(PAD)
-    .style(container::rounded_box)
+    .width(Fill)
+    .style(panel)
     .into()
 }
 
@@ -337,7 +411,9 @@ fn local_build_field(lobby: &Lobby) -> Element<'_, Msg> {
             text_input("/path/to/btm-playtest", lobby.local_path())
                 .on_input(Msg::LocalPath)
                 .on_submit(Msg::CheckBtm),
-            button("Check").on_press(Msg::CheckBtm),
+            button("Check")
+                .style(button::secondary)
+                .on_press(Msg::CheckBtm),
         ]
         .spacing(GAP),
         version_line(lobby),
@@ -414,7 +490,7 @@ fn btm_chooser<'a>(lobby: &'a Lobby, form: &'a HostForm) -> Element<'a, Msg> {
 fn join_prompt<'a>(lobby: &'a Lobby, p: &'a JoinPrompt) -> Element<'a, Msg> {
     let matches = lobby.local_label().as_deref() == Some(p.label.as_str());
     let mut col = column![
-        text("Join with a local build").size(18),
+        section("Join with a local build"),
         text(format!(
             "This host plays on a build of its own, {}. Give the path of your build of the same version.",
             p.label
@@ -443,7 +519,8 @@ fn join_prompt<'a>(lobby: &'a Lobby, p: &'a JoinPrompt) -> Element<'a, Msg> {
         ),
     )
     .padding(PAD)
-    .style(container::rounded_box)
+    .width(Fill)
+    .style(panel)
     .into()
 }
 
@@ -572,11 +649,10 @@ fn map_card(
     action: Option<Element<'static, Msg>>,
 ) -> Element<'static, Msg> {
     let mut line = row![].spacing(GAP * 1.5).align_y(Alignment::Center);
-    match lobby.map_info(name) {
+    let mut details = match lobby.map_info(name) {
         Some(m) => {
-            line = line
-                .push(map_picture(m, CARD_PICTURE))
-                .push(map_details(m, 18.0).width(Fill));
+            line = line.push(map_picture(m, CARD_PICTURE));
+            map_details(m, 18.0)
         }
         None => {
             let mut col = column![text(name.to_string()).size(18)].spacing(4.0);
@@ -589,14 +665,15 @@ fn map_card(
             if let Some(why) = why {
                 col = col.push(text(why).size(13).style(text::warning));
             }
-            line = line.push(col.width(Fill));
+            col
         }
-    }
+    };
     if let Some(a) = action {
-        line = line.push(a);
+        details = details.push(a);
     }
-    container(line)
+    container(line.push(details.width(Fill)))
         .padding(GAP)
+        .width(Fill)
         .style(container::bordered_box)
         .into()
 }
@@ -623,7 +700,12 @@ fn map_setting<'a>(lobby: &'a Lobby, current: &str, typed: Element<'a, Msg>) -> 
     map_card(
         lobby,
         current,
-        Some(button("Choose map").on_press(Msg::OpenMapPicker).into()),
+        Some(
+            button("Choose map")
+                .style(button::secondary)
+                .on_press(Msg::OpenMapPicker)
+                .into(),
+        ),
     )
 }
 
@@ -650,7 +732,7 @@ fn map_tile(m: &MapInfo, picked: bool) -> Element<'static, Msg> {
     button(
         column![
             map_picture_marked(m, TILE),
-            if m.room_problem().is_some() {
+            if m.room_problem().is_some() && !picked {
                 label.style(text::secondary)
             } else {
                 label
@@ -669,9 +751,11 @@ fn map_tile(m: &MapInfo, picked: bool) -> Element<'static, Msg> {
     .into()
 }
 
-fn map_picker<'a>(lobby: &'a Lobby, p: &'a MapPicker) -> Element<'a, Msg> {
+fn map_picker<'a>(lobby: &'a Lobby, p: &'a MapPicker, size: Size) -> Element<'a, Msg> {
+    // Sized to the window, so the maps below still have room in a small one.
+    let picture = (size.height * 0.4).min(size.width * 0.35).min(BIG_PICTURE);
     let top = row![
-        text("Choose a map").size(22).width(Fill),
+        text_input("Search maps", &p.filter).on_input(Msg::MapFilter),
         button("Reload maps")
             .style(button::secondary)
             .on_press(Msg::ReloadMaps),
@@ -681,18 +765,23 @@ fn map_picker<'a>(lobby: &'a Lobby, p: &'a MapPicker) -> Element<'a, Msg> {
     ]
     .spacing(GAP)
     .align_y(Alignment::Center);
-    let mut col = column![
-        top,
-        text_input("Search maps", &p.filter).on_input(Msg::MapFilter)
-    ]
-    .spacing(GAP * 2.0);
+    let roomy = size.height > BIG_PICTURE;
+    let mut col = column![].spacing(GAP);
+    if roomy {
+        col = col.push(title("Choose a map"));
+    }
+    col = col.push(top);
 
     let picked = p.picked.as_deref().and_then(|n| lobby.map_info(n));
     col = col.push(match picked {
         Some(m) => container(
             row![
-                map_picture_marked(m, BIG_PICTURE),
-                map_details(m, 22.0)
+                map_picture_marked(m, picture),
+                if roomy {
+                    map_details(m, 22.0)
+                } else {
+                    column![text(m.name.clone()).size(18)]
+                }
                     .push(match m.room_problem() {
                         None => Element::from(button("Use this map").on_press(Msg::UseMap)),
                         Some(why) => text(format!(
@@ -707,9 +796,10 @@ fn map_picker<'a>(lobby: &'a Lobby, p: &'a MapPicker) -> Element<'a, Msg> {
             .spacing(GAP * 2.0),
         )
         .padding(PAD)
-        .style(container::rounded_box)
+        .width(Fill)
+        .style(panel)
         .into(),
-        None => Element::from(text("Pick a map to see more about it.")),
+        None => Element::from(text("Pick a map to see more about it.").style(text::secondary)),
     });
 
     if let Some(s) = maps_status(lobby) {
@@ -814,20 +904,17 @@ fn trust_badge(t: Trust) -> Element<'static, Msg> {
         Trust::Friend => "friend",
         Trust::Following => "following",
     };
-    container(text(label).size(12).style(text::success))
-        .padding([0, 6])
-        .style(container::rounded_box)
-        .into()
+    badge(label, Tone::Good)
 }
 
 fn room(lobby: &Lobby) -> Element<'_, Msg> {
     let host = lobby.is_host();
-    let mut col = column![text(lobby.room_title().to_string()).size(22)].spacing(GAP * 2.0);
+    let mut col = column![title(lobby.room_title().to_string())].spacing(GAP * 2.0);
     if let Some(s) = lobby.room_status() {
         col = col.push(text(s));
     }
     for w in lobby.btm_warnings() {
-        col = col.push(text(w));
+        col = col.push(text(w).style(text::warning));
     }
     if let Session::Host(h) = lobby.session()
         && h.room.is_some()
@@ -839,17 +926,24 @@ fn room(lobby: &Lobby) -> Element<'_, Msg> {
                 text_input("Map", &h.map_draft)
                     .on_input(Msg::MapDraft)
                     .on_submit(Msg::ApplyMap),
-                button("Set map").on_press(Msg::ApplyMap),
+                button("Set map")
+                    .style(button::secondary)
+                    .on_press(Msg::ApplyMap),
             ]
             .spacing(GAP)
             .into(),
         ));
         col = col.push(
-            checkbox(lobby.room_commander_death())
-                .label("Commander death")
-                .on_toggle(Msg::CommanderDeath),
+            row![
+                checkbox(lobby.room_commander_death())
+                    .label("Commander death")
+                    .on_toggle(Msg::CommanderDeath),
+                join_rule_picker(h.join_rule, Msg::JoinRule),
+            ]
+            .spacing(GAP * 3.0)
+            .align_y(Alignment::Center)
+            .wrap(),
         );
-        col = col.push(join_rule_picker(h.join_rule, Msg::JoinRule));
     } else {
         col = col.push(map_card(lobby, lobby.room_map(), None));
         col = col.push(text(format!(
@@ -863,17 +957,19 @@ fn room(lobby: &Lobby) -> Element<'_, Msg> {
     }
 
     if lobby.can_edit_mods() || lobby.room_mods().is_none_or(|m| !m.is_empty()) {
-        col = col.push(room_mods(lobby));
+        col = col.push(group(room_mods(lobby)));
     }
 
-    let mut seats = column![text("Seats").size(18)].spacing(GAP);
+    let mut seats = column![section("Seats")].spacing(GAP);
     for r in lobby.seat_rows() {
         seats = seats.push(seat_row(lobby, r));
     }
     if host && matches!(lobby.session(), Session::Host(h) if h.room.is_some()) {
         seats = seats.push(
             row![
-                button("Add seat").on_press(Msg::AddSeat),
+                button("Add seat")
+                    .style(button::secondary)
+                    .on_press(Msg::AddSeat),
                 button("Remove seat")
                     .style(button::secondary)
                     .on_press(Msg::RemoveSeat),
@@ -881,22 +977,30 @@ fn room(lobby: &Lobby) -> Element<'_, Msg> {
             .spacing(GAP),
         );
     }
-    col = col.push(seats);
+    col = col.push(group(seats));
 
     let requests = lobby.request_rows();
     if !requests.is_empty() {
-        let mut list = column![text("Asking to join").size(18)].spacing(GAP);
+        let mut list = column![section("Asking to join")].spacing(GAP);
         for r in requests {
             list = list.push(request_row(r));
         }
-        col = col.push(list);
+        col = col.push(group(list));
     }
 
-    let mut chat = column![text("Chat").size(18)].spacing(4.0);
+    let mut chat = column![section("Chat")].spacing(4.0);
     let lines = lobby.chat();
     let skip = lines.len().saturating_sub(CHAT_SHOWN);
     for line in lines.into_iter().skip(skip) {
-        chat = chat.push(text(format!("{}: {}", lobby.name_of(&line.from), line.text)).size(14));
+        chat = chat.push(
+            row![
+                text(format!("{}:", lobby.name_of(&line.from)))
+                    .size(14)
+                    .style(text::primary),
+                text(line.text).size(14).width(Fill),
+            ]
+            .spacing(GAP / 2.0),
+        );
     }
     let can_chat = match lobby.session() {
         Session::Host(h) => h.room.is_some(),
@@ -908,12 +1012,20 @@ fn room(lobby: &Lobby) -> Element<'_, Msg> {
             .id(CHAT_INPUT)
             .on_input(Msg::ChatInput)
             .on_submit_maybe(can_chat.then_some(Msg::SendChat)),
-        button("Send").on_press_maybe(can_chat.then_some(Msg::SendChat)),
+        button("Send")
+            .style(button::secondary)
+            .on_press_maybe(can_chat.then_some(Msg::SendChat)),
     ]
     .spacing(GAP);
     // Lines and sections come and go inside their own columns, so the input keeps its position and focus.
-    col = column![col, column![chat, input].spacing(4.0)].spacing(GAP * 2.0);
+    column![col, group(column![chat, input].spacing(4.0))]
+        .spacing(GAP * 2.0)
+        .into()
+}
 
+/// Starting and leaving the room, kept in view below the page.
+fn room_actions(lobby: &Lobby) -> Element<'_, Msg> {
+    let host = lobby.is_host();
     let mut actions = row![].spacing(GAP).align_y(Alignment::Center);
     if host {
         let check = lobby.check_start();
@@ -931,8 +1043,7 @@ fn room(lobby: &Lobby) -> Element<'_, Msg> {
         "Leave"
     };
     actions = actions.push(button(leave).style(button::danger).on_press(Msg::Leave));
-    col = col.push(actions.wrap());
-    col.into()
+    actions.wrap().into()
 }
 
 fn color_name(color: u8) -> &'static str {
@@ -957,7 +1068,7 @@ fn swatch(lobby: &Lobby, color: u8, mark: &'static str) -> container::Container<
         .style(move |theme: &Theme| container::Style {
             background: Some(fill.into()),
             border: Border {
-                color: theme.extended_palette().background.strong.color,
+                color: theme.extended_palette().background.strongest.color,
                 width: 1.0,
                 radius: 2.0.into(),
             },
@@ -1045,7 +1156,11 @@ fn seat_row(lobby: &Lobby, r: SeatRow) -> Element<'static, Msg> {
             )));
     }
     if r.can_add_computer {
-        line = line.push(button("Add computer").on_press(Msg::AddComputer(slot)));
+        line = line.push(
+            button("Add computer")
+                .style(button::secondary)
+                .on_press(Msg::AddComputer(slot)),
+        );
     }
     if r.can_remove_computer {
         line = line.push(
@@ -1063,16 +1178,12 @@ fn seat_row(lobby: &Lobby, r: SeatRow) -> Element<'static, Msg> {
 }
 
 fn request_row(r: RequestRow) -> Element<'static, Msg> {
-    let mut who = row![text(r.label.clone()).width(Length::Fixed(160.0))]
+    let mut who = row![text(r.label.clone())]
         .spacing(GAP / 2.0)
         .align_y(Alignment::Center);
     // Its own widget, like trust_badge, so the requester's chosen name can't pass for it.
     if r.follows_me {
-        who = who.push(
-            container(text("follows you").size(12).style(text::success))
-                .padding([0, 6])
-                .style(container::rounded_box),
-        );
+        who = who.push(badge("follows you", Tone::Good));
     }
     if r.name != r.label {
         who = who.push(
@@ -1093,7 +1204,7 @@ fn request_row(r: RequestRow) -> Element<'static, Msg> {
         who = who.push(text(declined).size(12).style(text::warning));
     }
     row![
-        who.width(Fill),
+        container(who.wrap()).width(Fill),
         button("Accept").on_press(Msg::AcceptRequest(r.pubkey)),
         button("Decline")
             .style(button::danger)
@@ -1101,7 +1212,6 @@ fn request_row(r: RequestRow) -> Element<'static, Msg> {
     ]
     .spacing(GAP)
     .align_y(Alignment::Center)
-    .wrap()
     .into()
 }
 
@@ -1117,7 +1227,7 @@ fn running(lobby: &Lobby) -> Element<'_, Msg> {
         "Stop btm"
     };
     column![
-        text("Match").size(22),
+        title("Match"),
         text(state),
         button(stop)
             .style(button::danger)
@@ -1128,7 +1238,7 @@ fn running(lobby: &Lobby) -> Element<'_, Msg> {
 }
 
 fn outcome(lobby: &Lobby) -> Element<'_, Msg> {
-    let mut col = column![text("Match over").size(22)].spacing(GAP * 2.0);
+    let mut col = column![title("Match over")].spacing(GAP * 2.0);
     if let Some(f) = lobby.outcome() {
         col = col.push(text(f.text.clone()));
         if let Some(code) = f.code {
@@ -1147,10 +1257,9 @@ fn outcome(lobby: &Lobby) -> Element<'_, Msg> {
 }
 
 fn friends(lobby: &Lobby) -> Element<'_, Msg> {
-    let mut col = column![
+    let add = column![
         npub_line(lobby),
-        rule::horizontal(1),
-        text("Follow a friend").size(18),
+        section("Follow a friend"),
         row![
             text_input("npub1…", lobby.friend_input())
                 .on_input(Msg::FriendInput)
@@ -1159,7 +1268,8 @@ fn friends(lobby: &Lobby) -> Element<'_, Msg> {
         ]
         .spacing(GAP),
     ]
-    .spacing(GAP * 2.0);
+    .spacing(PAD);
+    let mut col = column![group(add)].spacing(GAP * 2.0);
     let unfollow = |pk| {
         button("Unfollow")
             .style(button::secondary)
@@ -1171,9 +1281,9 @@ fn friends(lobby: &Lobby) -> Element<'_, Msg> {
         ("Followers", lobby.followers_only(), true),
     ];
     for (title, keys, follow_back) in sections {
-        col = col.push(text(title).size(18));
+        let mut list = column![section(title)].spacing(GAP);
         if keys.is_empty() {
-            col = col.push(text("Nobody yet."));
+            list = list.push(text("Nobody yet.").size(14).style(text::secondary));
         }
         for pk in keys {
             let action = if follow_back {
@@ -1181,8 +1291,9 @@ fn friends(lobby: &Lobby) -> Element<'_, Msg> {
             } else {
                 unfollow(pk)
             };
-            col = col.push(person_row(lobby, pk, action));
+            list = list.push(person_row(lobby, pk, action));
         }
+        col = col.push(group(list));
     }
     col.into()
 }
@@ -1196,7 +1307,14 @@ fn person_row<'a>(
         .profile_name(&pk)
         .map_or_else(|| short_npub(&pk), str::to_string);
     row![
-        column![text(name), text(lobby_core::identity::npub(&pk)).size(12)].width(Fill),
+        column![
+            text(name),
+            text(lobby_core::identity::npub(&pk))
+                .size(12)
+                .wrapping(text::Wrapping::Glyph)
+                .style(text::secondary)
+        ]
+        .width(Fill),
         action,
     ]
     .spacing(GAP)
@@ -1238,11 +1356,12 @@ fn settings(lobby: &Lobby) -> Element<'_, Msg> {
             .size(13),
         );
     }
-    let mut builds = column![text("btm releases you have").size(14)].spacing(4.0);
+    let mut builds = column![section("btm releases you have")].spacing(GAP);
     if lobby.installed().is_empty() {
         builds = builds.push(
             text("None yet: hosting or joining downloads the release a game needs, or get the newest one now.")
-                .size(13),
+                .size(13)
+                .style(text::secondary),
         );
     }
     for i in lobby.installed() {
@@ -1261,19 +1380,25 @@ fn settings(lobby: &Lobby) -> Element<'_, Msg> {
         Some(d) => d,
         None => newest_button(lobby),
     });
-    column![
+    let own = column![
+        section("Lobby settings"),
         field("Name (at most 12 characters)", &f.name, Msg::FormName),
-        field("Game directory", &f.game_dir, Msg::FormGameDir),
+        game_dir_field(lobby, "Game directory"),
         relays,
         button("Save").on_press(Msg::SaveSettings),
-        builds,
+    ]
+    .spacing(PAD);
+    column![
+        group(own),
+        group(builds),
         btm_settings(lobby),
         update_settings(lobby),
         text(format!(
             "Config directory: {}",
             lobby.config_dir().display()
         ))
-        .size(13),
+        .size(13)
+        .style(text::secondary),
     ]
     .spacing(GAP * 2.0)
     .max_width(720)
@@ -1438,7 +1563,8 @@ fn install_offer(lobby: &Lobby) -> Option<Element<'_, Msg>> {
 fn update_settings(lobby: &Lobby) -> Option<Element<'_, Msg>> {
     let copy = lobby.this_copy()?;
     let mut col = column![
-        text(format!("btm-lobby {}", copy.version)).size(18),
+        section("Lobby updates"),
+        text(format!("You have btm-lobby {}.", copy.version)).size(13),
         checkbox(lobby.settings().check_updates)
             .label("Ask GitHub for a newer btm-lobby when it starts (GitHub sees your IP address)")
             .on_toggle(|on| Msg::Install(InstallMsg::CheckAtStart(on))),
@@ -1450,18 +1576,18 @@ fn update_settings(lobby: &Lobby) -> Option<Element<'_, Msg>> {
         } else {
             "Only an installed release does this. This copy isn't installed."
         };
-        return Some(col.push(text(why).size(13)).into());
+        return Some(group(col.push(text(why).size(13))).into());
     }
     let status = match lobby.update_state() {
         UpdateState::NotChecked => "Not checked since the lobby started.".to_string(),
         UpdateState::Checking => "Asking GitHub…".to_string(),
         UpdateState::CheckFailed(e) => format!("Could not check: {e}"),
         UpdateState::UpToDate => "This is the newest version.".to_string(),
-        _ => return Some(col.push(update_offer(lobby)).into()),
+        _ => return Some(group(col.push(update_offer(lobby))).into()),
     };
     let on = lobby.can_check_update().then_some(InstallMsg::Check);
     col = col.push(own_row(status, "Check now", on));
-    Some(col.into())
+    Some(group(col).into())
 }
 
 fn newest_button(lobby: &Lobby) -> Element<'_, Msg> {
@@ -1485,7 +1611,7 @@ fn newest_button(lobby: &Lobby) -> Element<'_, Msg> {
 
 /// btm's own settings, as the btm on this machine describes them.
 fn btm_settings(lobby: &Lobby) -> Element<'_, Msg> {
-    let mut col = column![text("btm settings").size(18)].spacing(GAP);
+    let mut col = column![section("btm settings")].spacing(GAP);
     match lobby.btm_settings() {
         BtmSettingsState::NoBtm => {
             col = col.push(text("They show here once you have a btm release.").size(13));
@@ -1510,7 +1636,7 @@ fn btm_settings(lobby: &Lobby) -> Element<'_, Msg> {
                 );
         }
     }
-    col.into()
+    group(col).into()
 }
 
 fn btm_setting<'a>(lobby: &Lobby, s: &'a Setting) -> Element<'a, Msg> {
@@ -1570,11 +1696,7 @@ fn mod_title(l: &ModLabel) -> String {
 fn mod_author(lobby: &Lobby, l: &ModLabel) -> Element<'static, Msg> {
     let mut line = row![].spacing(GAP).align_y(Alignment::Center);
     if !l.followed {
-        line = line.push(
-            container(text(NOT_FOLLOWED).size(12).style(text::danger))
-                .padding([0, 6])
-                .style(container::rounded_box),
-        );
+        line = line.push(badge(NOT_FOLLOWED, Tone::Alert));
     }
     let who = match &l.author {
         Some(pk) if *pk == lobby.me() => "by you".to_string(),
@@ -1593,7 +1715,7 @@ fn mod_author(lobby: &Lobby, l: &ModLabel) -> Element<'static, Msg> {
 fn mods(lobby: &Lobby) -> Element<'_, Msg> {
     let mut col = column![
         row![
-            text("Mods").size(22).width(Fill),
+            title("Mods").width(Fill),
             button("Refresh")
                 .style(button::secondary)
                 .on_press_maybe((!lobby.is_fetching_mods()).then(|| act(ModMsg::Refresh))),
@@ -1686,7 +1808,7 @@ fn publish_form<'a>(lobby: &Lobby, f: &'a PublishForm) -> Element<'a, Msg> {
         &f.description,
         ModMsg::PublishDescription,
     );
-    let mut col = column![text("Publish a mod").size(18)].spacing(GAP);
+    let mut col = column![section("Publish a mod")].spacing(GAP);
     if f.by_hand {
         col = col
             .push(input("URL of the manifest", &f.url, ModMsg::PublishUrl))
@@ -1780,7 +1902,8 @@ fn publish_form<'a>(lobby: &Lobby, f: &'a PublishForm) -> Element<'a, Msg> {
             .push(actions),
     )
     .padding(PAD)
-    .style(container::rounded_box)
+    .width(Fill)
+    .style(panel)
     .into()
 }
 
@@ -1854,7 +1977,7 @@ fn mod_prompt<'a>(lobby: &'a Lobby, p: &'a ModPrompt) -> Element<'a, Msg> {
         PromptStage::Fetching => "Downloading mods",
         PromptStage::Failed => "Not every mod could be downloaded",
     };
-    let mut col = column![text(title).size(22)].spacing(GAP * 2.0);
+    let mut col = column![theme::title(title)].spacing(GAP * 2.0);
     if p.to_fetch().next().is_some() {
         col = col.push(
             text(
@@ -1944,7 +2067,7 @@ impl fmt::Display for ModOpt {
 fn room_mods(lobby: &Lobby) -> Element<'_, Msg> {
     let edit = lobby.can_edit_mods();
     let rows = lobby.room_mod_rows();
-    let mut col = column![text("Mods").size(18)].spacing(GAP);
+    let mut col = column![section("Mods")].spacing(GAP);
     if let Some(why) = lobby.room_mods_problem() {
         col = col.push(text(why).size(13).style(text::warning));
     }

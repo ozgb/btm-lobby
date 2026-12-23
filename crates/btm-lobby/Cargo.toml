@@ -15,8 +15,8 @@ serde_json = "1"
 tar = "0.4"
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
-btm-files = { git = "https://github.com/ozgb/btm", tag = "v0.2.0" }
 dirs = "6"
+btm-files = { git = "https://github.com/ozgb/btm", tag = "v0.2.0" }
 futures = "0.3"
 iced = { version = "0.14", features = ["tokio", "image-without-codecs"] }
 lobby-core = { path = "../lobby-core" }
@@ -25,6 +25,9 @@ percent-encoding = "2"
 toml_edit = "0.25"
 url = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.101"
 
 [dev-dependencies]
 btm-files = { git = "https://github.com/ozgb/btm", tag = "v0.2.0", features = ["write"] }

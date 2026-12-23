@@ -16,9 +16,9 @@ use btm_lobby::lobby::mods::{
     ModEffect, ModJob, ModMsg, ModScan, ModState, Offer, PromptStage, PublishStage, SetAnswer,
 };
 use btm_lobby::lobby::{
-    BtmChoice, BtmSettingsState, BtmState, Connection, Effect, GuestPhase, HostPhase, JOIN_TRIES,
-    JoinRule, Lobby, MapList, Msg, NetInfo, Page, ReleaseList, RoomBuild, Session, Sub, Tab, Trust,
-    WAIT_MAX, short_npub,
+    BtmChoice, BtmSettingsState, BtmState, Connection, Effect, GameSearch, GuestPhase, HostPhase,
+    JOIN_TRIES, JoinRule, Lobby, MapList, Msg, NetInfo, Page, ReleaseList, RoomBuild, Session, Sub,
+    Tab, Trust, WAIT_MAX, short_npub,
 };
 use btm_lobby::maps::MapInfo;
 use btm_lobby::store::{InstalledMod, sha256};
@@ -115,6 +115,7 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
         .map(|e| match e {
             Effect::SaveSettings(_) => "save",
             Effect::ReadBtmConfig => "btm-config",
+            Effect::FindGameDir => "find-game",
             Effect::ReadBtmSettings(_) => "btm-settings",
             Effect::SaveBtmSettings(_) => "save-btm-settings",
             Effect::Mods(m) => match m {
@@ -684,6 +685,70 @@ fn the_map_picker_changes_the_rooms_map() {
     assert!(w.get(&hk).map_picker().is_none());
     assert_eq!(w.get(&gk).room_map(), "Lava Run");
     assert_eq!(w.get(&gk).games()[0].content.map, "Lava Run");
+}
+
+fn first_run() -> Lobby {
+    let pk = Identity::generate().public_key();
+    Lobby::new("/cfg".into(), Settings::default(), pk, NOW).0
+}
+
+#[test]
+fn first_run_looks_for_the_game_when_btm_has_no_directory() {
+    let mut l = first_run();
+    let fx = l.update(Msg::BtmDefaults(BtmConfig {
+        game_dir: Some("/from/btm".into()),
+    }));
+    assert!(fx.is_empty());
+    assert_eq!(l.game_search(), &GameSearch::NotRun);
+
+    let mut l = first_run();
+    let fx = l.update(Msg::BtmDefaults(BtmConfig::default()));
+    assert_eq!(kinds(&fx), ["find-game"]);
+    assert!(l.update(Msg::FindGameDir).is_empty(), "already looking");
+    l.update(Msg::GameDirsFound(vec!["/steam/ta".into()]));
+    assert_eq!(l.form().game_dir, "/steam/ta");
+}
+
+#[test]
+fn several_copies_are_offered_and_none_is_chosen() {
+    let mut l = first_run();
+    l.update(Msg::FindGameDir);
+    let found: Vec<PathBuf> = vec!["/steam/ta".into(), "/gog/ta".into()];
+    l.update(Msg::GameDirsFound(found.clone()));
+    assert_eq!(l.form().game_dir, "");
+    assert_eq!(l.game_search(), &GameSearch::Done(found));
+}
+
+#[test]
+fn finding_the_game_never_replaces_the_players_directory() {
+    let mut l = first_run();
+    l.update(Msg::BtmDefaults(BtmConfig::default()));
+    l.update(Msg::FormGameDir("/typed/meanwhile".into()));
+    l.update(Msg::GameDirsFound(vec!["/steam/ta".into()]));
+    assert_eq!(l.form().game_dir, "/typed/meanwhile");
+
+    let (mut l, _) = ready("x");
+    l.update(Msg::Tab(Tab::Settings));
+    assert_eq!(kinds(&l.update(Msg::FindGameDir)), ["find-game"]);
+    l.update(Msg::GameDirsFound(vec!["/steam/ta".into()]));
+    assert_eq!(l.form().game_dir, "/games/ta");
+    assert_eq!(
+        l.game_search(),
+        &GameSearch::Done(vec!["/steam/ta".into()]),
+        "offered instead"
+    );
+}
+
+#[test]
+fn a_search_ends_with_the_page_that_asked() {
+    let (mut l, _) = ready("x");
+    l.update(Msg::Tab(Tab::Settings));
+    l.update(Msg::FindGameDir);
+    l.update(Msg::Tab(Tab::Games));
+    l.update(Msg::Tab(Tab::Settings));
+    assert_eq!(l.game_search(), &GameSearch::NotRun);
+    l.update(Msg::GameDirsFound(vec!["/steam/ta".into()]));
+    assert_eq!(l.game_search(), &GameSearch::NotRun);
 }
 
 #[test]
