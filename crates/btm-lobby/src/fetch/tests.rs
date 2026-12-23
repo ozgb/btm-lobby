@@ -652,15 +652,14 @@ fn a_link_to_a_branch_is_pinned_to_its_commit() {
             format!(r#"[{{"sha": "{COMMIT}"}}]"#),
         )
         .put(&raw, manifest())
-        .put("/repos/o/r/releases?per_page=30", "[]")
-        .put("/repos/o/r", r#"{"description": "Better keys"}"#);
+        .put("/repos/o/r/releases?per_page=30", "[]");
     let got = linked(&c, "https://github.com/o/r/blob/feature/keys/m/mod.json").unwrap();
     assert_eq!((got.name.as_str(), got.version.as_str()), ("Keys", "0.2"));
     assert_eq!(got.url, c.server.url(&raw));
     let base = c.server.url(&format!("/raw/o/r/{COMMIT}/m/"));
     assert_eq!(got.sources.base, Some(base));
     assert_eq!(got.sources.github, None);
-    assert_eq!(got.about, "", "the repository is about more than the mod");
+    assert_eq!(got.description, "");
     let asked = c.server.asked();
     assert_eq!(asked[0], "/repos/o/r/commits?per_page=1&sha=feature");
 
@@ -720,11 +719,6 @@ fn a_manifest_in_a_repository_finds_the_release_with_its_parts() {
     let got = linked(&c, &format!("github.com/o/r/blob/{COMMIT}/mod.json")).unwrap();
     assert_eq!(got.sources.github, GithubRelease::new("o/r", "v2"));
     assert!(got.sources.base.is_some());
-    assert_eq!(got.about, "", "the repository's description is optional");
-    c.server
-        .put("/repos/o/r", r#"{"description": "Better keys"}"#);
-    let got = linked(&c, &format!("github.com/o/r/blob/{COMMIT}/mod.json")).unwrap();
-    assert_eq!(got.about, "Better keys");
 }
 
 #[test]
@@ -783,4 +777,31 @@ fn a_release_is_searched_for_the_parts_by_digest() {
     put(&[asset(&a, SCRIPT)]);
     let e = linked(&c, link).unwrap_err();
     assert!(e.contains("has no file mod.json"), "{e}");
+}
+
+#[test]
+fn a_manifests_description_is_published_unless_another_is_given() {
+    let c = Case::new();
+    let json = r#"{"format": 1, "name": "Keys", "version": "1", "description": "Better keys", "parts": []}"#;
+    c.server
+        .put(&format!("/raw/o/r/{COMMIT}/mod.json"), json)
+        .put("/repos/o/r/releases?per_page=30", "[]");
+    let got = linked(&c, &format!("github.com/o/r/blob/{COMMIT}/mod.json")).unwrap();
+    assert_eq!(got.description, "Better keys");
+    let mut request = PublishRequest {
+        url: got.url,
+        mod_id: "keys".into(),
+        description: String::new(),
+        sources: got.sources,
+    };
+    let draft = c.run(|f| f.check(&request)).unwrap();
+    assert_eq!(draft.description, "Better keys");
+    request.description = "Mine".into();
+    let draft = c.run(|f| f.check(&request)).unwrap();
+    assert_eq!(draft.description, "Mine");
+
+    for bad in [String::new(), "a\\nb".into(), "x".repeat(501)] {
+        let json = json.replace("Better keys", &bad);
+        assert!(manifest::read_checked(json.as_bytes()).is_err(), "{bad}");
+    }
 }

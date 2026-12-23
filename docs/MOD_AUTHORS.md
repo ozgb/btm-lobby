@@ -17,6 +17,7 @@ my-mod/
 
 - Give each file exactly the name or path in the manifest, with the same upper and lower case. Windows doesn't mind a difference, but web servers do.
 - Set `name` and `version` to what players should see. Change `version` for every release.
+- Say what the mod does in `description`, in one line of up to 500 characters. **btm 0.2.0 refuses a mod with this key**; later versions take it. To support 0.2.0, leave it out and type the description when you publish.
 - List in `requires` the btm interfaces you use, such as `{"hooks": 1, "lua": 1}`. A btm without them then says what is missing.
 - Include only files you may share. Don't include the game's own files.
 
@@ -89,7 +90,7 @@ You can use both: the lobby looks for each part in the release first, then in th
 In btm-lobby, open **Mods** and press **Publish mod**. Paste the link from step 4 and press **Look up**. The lobby reads the manifest, finds the files and fills in the rest:
 
 - **Mod id**: made from the mod's name, or the one you published it under before. It stays the same for every version.
-- **Description**: the last version's, or your repository's if the mod is all there is in it. Otherwise it is empty: write what the mod does, in up to 500 characters.
+- **Description**: the `description` in `mod.json`. Without one there, the last version's; you can also type one, or leave it empty.
 
 Change them if you like, then press **Check and publish**. If a file isn't in the release you linked, the form names it.
 

@@ -646,7 +646,11 @@ impl<'a> Fetcher<'a> {
             version: m.version,
             url: r.url.clone(),
             sources: r.sources.clone(),
-            description: r.description.clone(),
+            description: if r.description.is_empty() {
+                m.description
+            } else {
+                r.description.clone()
+            },
         })
     }
 }

@@ -2553,7 +2553,7 @@ fn linked(name: &str) -> LinkedMod {
         missing: Vec::new(),
         unsearched: None,
         repo: "o/r".into(),
-        about: "From GitHub".into(),
+        description: "From mod.json".into(),
     }
 }
 
@@ -2599,7 +2599,7 @@ fn a_link_fills_in_the_publish_form() {
     l.update(link_read(token, linked("My  Keys (éasy)!")));
     let f = l.publish_form().unwrap();
     assert_eq!(f.mod_id, "my-keys-asy");
-    assert_eq!(f.description, "From GitHub");
+    assert_eq!(f.description, "From mod.json");
     assert!(f.can_check());
     assert!(l.publish_updates().is_none());
     assert!(l.update(Msg::Mods(ModMsg::Publish)).is_empty());
@@ -2637,14 +2637,18 @@ fn another_link_replaces_only_what_the_last_one_filled_in() {
     let (mut l, _) = ready("Me");
     l.update(Msg::Tab(Tab::Mods));
     l.update(Msg::Mods(ModMsg::OpenPublish));
+    let undescribed = |name| LinkedMod {
+        description: String::new(),
+        ..linked(name)
+    };
     let token = look_up(&mut l, LINK);
-    l.update(link_read(token, linked("Keys")));
+    l.update(link_read(token, undescribed("Keys")));
     l.update(Msg::Mods(ModMsg::PublishDescription("Mine".into())));
     let token = look_up(&mut l, LINK);
     assert!(!l.publish_form().unwrap().can_check(), "the link is new");
     let missing = LinkedMod {
         missing: vec!["main.lua".into()],
-        ..linked("Cobs")
+        ..undescribed("Cobs")
     };
     l.update(link_read(token, missing));
     let f = l.publish_form().unwrap();
@@ -2657,6 +2661,10 @@ fn another_link_replaces_only_what_the_last_one_filled_in() {
     let f = l.publish_form().unwrap();
     assert!(f.can_check(), "the player may know where it is");
     assert_eq!(f.url, linked("").url.as_str());
+    let token = look_up(&mut l, LINK);
+    l.update(link_read(token, linked("Cobs")));
+    let f = l.publish_form().unwrap();
+    assert_eq!(f.description, "From mod.json", "it is the author's too");
 }
 
 #[test]
@@ -2668,7 +2676,11 @@ fn a_link_to_a_new_version_keeps_the_mods_id() {
     let (other_list, other) = published(&Identity::generate(), &a_mod("Cobs", "1"), NOW);
     l.update(Msg::Mods(ModMsg::OpenPublish));
     let token = look_up(&mut l, LINK);
-    l.update(link_read(token, linked("Renamed Keys")));
+    let undescribed = LinkedMod {
+        description: String::new(),
+        ..linked("Renamed Keys")
+    };
+    l.update(link_read(token, undescribed));
     assert_eq!(l.publish_form().unwrap().mod_id, "renamed-keys");
     l.update(Msg::Mods(ModMsg::Catalog {
         token: catalog_of(&fx),

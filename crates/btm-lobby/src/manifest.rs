@@ -1,11 +1,11 @@
 //! The mod manifest (btm's `specs/mods.md`, section 2): reading and checking it. From btm's core/src/mods/manifest.rs at
-//! v0.2.0, so that the lobby takes and refuses the same manifests as the btm that will load them.
+//! v0.2.0, and `description` from after it, so that the lobby takes and refuses the same manifests as the btm that will load them.
 mod json;
 
 use std::collections::BTreeMap;
 
 use json::{Json, JsonError};
-use lobby_core::mods::Digest;
+use lobby_core::mods::{DESCRIPTION_MAX, Digest};
 
 /// The hook points of the `hooks` group, version 1.3 (`specs/hooks.md`, sections 3.5 and 4.9): name, id, the range of the
 /// subject, and whether the subject has custom keys.
@@ -118,6 +118,8 @@ pub struct Setting {
 pub struct Manifest {
     pub name: String,
     pub version: String,
+    /// Empty when the manifest has none.
+    pub description: String,
     pub parts: Vec<Part>,
     pub requires: Vec<(String, i64)>,
     /// Each option with its integers, `None` when it isn't made of them, and one inside another as
@@ -320,6 +322,14 @@ fn check(v: &Json) -> Result<Manifest, String> {
     m.version = o.str_of("version", o.need("version")?)?.to_string();
     if !people_text(&m.version, 32) {
         return Err("key version is not 1 to 32 bytes of text".to_string());
+    }
+    if let Some(d) = o.get("description") {
+        m.description = o.str_of("description", d)?.to_string();
+        if m.description.chars().count() > DESCRIPTION_MAX || !people_text(&m.description, 2000) {
+            return Err(format!(
+                "key description is not 1 to {DESCRIPTION_MAX} characters of text"
+            ));
+        }
     }
     for (i, p) in o
         .arr_of("parts", o.need("parts")?, 4096)?

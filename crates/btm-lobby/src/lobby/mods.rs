@@ -118,6 +118,8 @@ pub enum ModMsg {
     PublishLink(String),
     /// Fills in the form from the link.
     ReadLink,
+    /// Shows the field for the mod id.
+    PublishChangeId,
     /// Shows the fields to fill in by hand, or the link again.
     PublishByHand(bool),
     PublishUrl(String),
@@ -248,6 +250,7 @@ pub struct PublishForm {
     pub mod_id: String,
     /// The player typed it, so a link doesn't replace it.
     id_typed: bool,
+    pub changes_id: bool,
     pub description: String,
     description_typed: bool,
     pub base: String,
@@ -267,6 +270,7 @@ impl PublishForm {
             url: String::new(),
             mod_id: String::new(),
             id_typed: false,
+            changes_id: false,
             description: String::new(),
             description_typed: false,
             base: String::new(),
@@ -296,6 +300,11 @@ impl PublishForm {
         let github = sources.github.as_ref();
         self.repo = github.map(GithubRelease::repo).unwrap_or_default();
         self.tag = github.map(|g| g.tag.clone()).unwrap_or_default();
+        if !linked.description.is_empty() {
+            // the form shows it as the manifest's, so nothing typed before may stand in for it
+            self.description = linked.description.clone();
+            self.description_typed = false;
+        }
         self.linked = Some(linked);
     }
 
@@ -474,6 +483,11 @@ impl Lobby {
     pub fn publish_updates(&self) -> Option<&ModVersion> {
         let id = self.mods.publish.as_ref()?.mod_id.trim();
         self.own_newest(|v| v.mod_id.as_deref() == Some(id))
+    }
+
+    /// Whether the relays have said which mods the player published.
+    pub fn knows_own_mods(&self) -> bool {
+        self.mods.own_known
     }
 
     fn own_newest(&self, which: impl Fn(&ModVersion) -> bool) -> Option<&ModVersion> {
@@ -1210,10 +1224,11 @@ impl Lobby {
         let id = before
             .and_then(|v| v.mod_id.clone())
             .unwrap_or_else(|| self.new_id(linked));
-        let description = before
-            .map(|v| v.description.clone())
-            .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| linked.about.clone());
+        let description = if linked.description.is_empty() {
+            before.map(|v| v.description.clone()).unwrap_or_default()
+        } else {
+            linked.description.clone()
+        };
         self.edit_publish(|f| f.suggest(id, description));
     }
 
@@ -1251,7 +1266,7 @@ impl Lobby {
         }
         if form.linked.is_some() && !form.id_typed && !self.mods.own_known {
             return self.fail(
-                "The relays haven't said yet which mods you published, so this may be an update under another id. Press Refresh and try again, or type the mod id.",
+                "The relays haven't said yet which mods you published, so this may be an update under another id. Press Refresh and try again, or change the mod id yourself.",
             );
         }
         let request = match form.request() {
@@ -1372,6 +1387,7 @@ impl Lobby {
                 f.linked = None;
             }),
             ModMsg::ReadLink => return self.read_link(),
+            ModMsg::PublishChangeId => self.edit_publish(|f| f.changes_id = true),
             ModMsg::PublishByHand(on) => self.edit_publish(|f| f.by_hand = on),
             ModMsg::PublishUrl(v) => self.edit_publish(|f| {
                 f.linked = None;

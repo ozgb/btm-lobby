@@ -1376,7 +1376,11 @@ fn publish_form<'a>(lobby: &Lobby, f: &'a PublishForm) -> Element<'a, Msg> {
         ModMsg::PublishId,
     );
     let description = input(
-        "Description: what the mod does",
+        if f.by_hand {
+            "Description (optional); empty takes the one in mod.json"
+        } else {
+            "Description (optional); mod.json has none"
+        },
         &f.description,
         ModMsg::PublishDescription,
     );
@@ -1420,12 +1424,19 @@ fn publish_form<'a>(lobby: &Lobby, f: &'a PublishForm) -> Element<'a, Msg> {
             .spacing(4.0),
         );
         if let Some(l) = &f.linked {
-            col = col.push(linked_mod(l)).push(id).push(description);
+            col = col.push(linked_mod(l, &f.description));
+            col = if f.changes_id || f.mod_id.is_empty() {
+                col.push(id)
+            } else {
+                col.push(publish_as(lobby, f))
+            };
+            if l.description.is_empty() {
+                col = col.push(description);
+            }
         }
     }
-    if let Some(v) = lobby.publish_updates() {
-        let old = format!("{} {}", v.shown_name(), v.shown_version());
-        col = col.push(text(format!("This updates your mod {}.", old.trim_end())).size(13));
+    if let Some(old) = updated_mod(lobby).filter(|_| f.by_hand || f.changes_id) {
+        col = col.push(text(format!("This updates your mod {old}.")).size(13));
     }
     let status = match f.stage {
         PublishStage::Editing if f.by_hand || f.linked.is_some() => {
@@ -1468,14 +1479,41 @@ fn publish_form<'a>(lobby: &Lobby, f: &'a PublishForm) -> Element<'a, Msg> {
     .into()
 }
 
-/// What the link led to: the mod, and where players will get it.
-fn linked_mod(l: &LinkedMod) -> Element<'_, Msg> {
-    let line = |s: String| text(s).size(12).style(text::secondary);
-    let mut col = column![
-        text(format!("{} {}", l.name, l.version)).size(16),
-        line(format!("Manifest: {}", l.url)),
+/// The player's mod that the publish form would update.
+fn updated_mod(lobby: &Lobby) -> Option<String> {
+    let v = lobby.publish_updates()?;
+    let old = format!("{} {}", v.shown_name(), v.shown_version());
+    Some(old.trim_end().to_string())
+}
+
+/// What publishing does under the id the lobby chose.
+fn publish_as<'a>(lobby: &Lobby, f: &PublishForm) -> Element<'a, Msg> {
+    let id = &f.mod_id;
+    let says = match updated_mod(lobby) {
+        Some(old) => format!("Updates your mod {old} (id {id})"),
+        None if lobby.knows_own_mods() => format!("New mod, with the id {id}"),
+        None => format!("Published with the id {id}"),
+    };
+    let editing = f.stage == PublishStage::Editing;
+    row![
+        text(says).size(14),
+        button(text("Change").size(12))
+            .style(button::secondary)
+            .on_press_maybe(editing.then(|| act(ModMsg::PublishChangeId))),
     ]
-    .spacing(4.0);
+    .spacing(GAP)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+/// What the link led to: the mod, and where players will get it.
+fn linked_mod<'a>(l: &'a LinkedMod, description: &'a str) -> Element<'a, Msg> {
+    let line = |s: String| text(s).size(12).style(text::secondary);
+    let mut col = column![text(format!("{} {}", l.name, l.version)).size(16)].spacing(4.0);
+    if !l.description.is_empty() {
+        col = col.push(text(description).size(13));
+    }
+    col = col.push(line(format!("Manifest: {}", l.url)));
     if let Some(g) = &l.sources.github {
         col = col.push(line(format!(
             "Files: the release {} of {}",

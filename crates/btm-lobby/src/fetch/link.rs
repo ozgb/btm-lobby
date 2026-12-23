@@ -1,7 +1,5 @@
 //! Filling in the "publish mod" form from a link to a manifest on GitHub (docs/DESIGN.md 7.7).
 
-use lobby_core::mods::DESCRIPTION_MAX;
-use lobby_core::text::clean_text;
 use percent_encoding::percent_decode_str;
 use serde::de::DeserializeOwned;
 
@@ -92,19 +90,13 @@ pub struct LinkedMod {
     pub unsearched: Option<String>,
     /// `owner/repo`.
     pub repo: String,
-    /// The repository's description, when it is likely to be the mod's.
-    pub about: String,
+    /// The manifest's, empty when it has none.
+    pub description: String,
 }
 
 #[derive(Deserialize)]
 struct GhCommit {
     sha: String,
-}
-
-#[derive(Deserialize)]
-struct GhRepo {
-    #[serde(default)]
-    description: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -227,18 +219,6 @@ impl Fetcher<'_> {
             .map(|(_, r)| r))
     }
 
-    /// The repository's description: only a suggestion, so empty when GitHub doesn't say.
-    fn about(&mut self, repo: &str) -> Result<String, Miss> {
-        match self.api::<GhRepo>(&format!("repos/{repo}")) {
-            Ok(r) => Ok(clean_text(
-                &r.description.unwrap_or_default(),
-                DESCRIPTION_MAX,
-            )),
-            Err(Miss::Source(_)) => Ok(String::new()),
-            Err(stop) => Err(stop),
-        }
-    }
-
     /// Reads the manifest a link names and finds where its parts are, without downloading them.
     pub fn read_link(&mut self, link: &GithubLink) -> Result<LinkedMod, String> {
         self.linked(link).map_err(|e| e.to_string())
@@ -247,7 +227,7 @@ impl Fetcher<'_> {
     fn linked(&mut self, link: &GithubLink) -> Result<LinkedMod, Miss> {
         let mut missing = Vec::new();
         let mut unsearched = None;
-        let (repo, url, m, sources, describes) = match link {
+        let (repo, url, m, sources) = match link {
             GithubLink::File { repo, ref_and_path } => {
                 let (url, bytes) = self.pinned(repo, ref_and_path)?;
                 let m = checked(&bytes)?;
@@ -265,13 +245,7 @@ impl Fetcher<'_> {
                     github,
                     ..PartSources::default()
                 };
-                // a mod in a folder is one of several things in its repository
-                let under = url
-                    .as_str()
-                    .strip_prefix(&self.github.raw)
-                    .unwrap_or_default();
-                let at_root = under.split('/').count() == 5;
-                (repo.clone(), url, m, sources, at_root)
+                (repo.clone(), url, m, sources)
             }
             GithubLink::Release { release, file } => {
                 let assets = self.release(release).map_err(Miss::Stop)?;
@@ -295,13 +269,8 @@ impl Fetcher<'_> {
                     github: Some(release.clone()),
                     ..PartSources::default()
                 };
-                (release.repo(), url, m, sources, true)
+                (release.repo(), url, m, sources)
             }
-        };
-        let about = if describes {
-            self.about(&repo)?
-        } else {
-            String::new()
         };
         Ok(LinkedMod {
             name: m.name,
@@ -311,7 +280,7 @@ impl Fetcher<'_> {
             missing,
             unsearched,
             repo,
-            about,
+            description: m.description,
         })
     }
 }
