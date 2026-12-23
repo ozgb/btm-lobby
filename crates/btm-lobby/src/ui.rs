@@ -27,6 +27,7 @@ const GAP: f32 = 8.0;
 const PAD: f32 = 12.0;
 const CHAT_SHOWN: usize = 60;
 pub const CHAT_INPUT: &str = "chat-input";
+pub const PAGE: &str = "page";
 const TILE: f32 = 96.0;
 const CARD_PICTURE: f32 = 128.0;
 const BIG_PICTURE: f32 = 252.0;
@@ -154,6 +155,7 @@ pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
         Element::from(container(body).padding(PAD).width(Fill).height(Fill))
     } else {
         scrollable(container(body).padding(PAD).width(Fill))
+            .id(PAGE)
             .height(Fill)
             .into()
     };
