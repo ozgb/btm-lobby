@@ -129,7 +129,7 @@ pub enum Effect {
     /// Asks a btm for its settings and reads their values; answered by `Msg::BtmSettings`.
     ReadBtmSettings(PathBuf),
     /// Changes values in btm's settings file; answered by `Msg::BtmSettingsSaved`.
-    SaveBtmSettings(Vec<(String, btm_config::Value)>),
+    SaveBtmSettings(Vec<btm_config::Change>),
     Mods(ModEffect),
     /// Runs a local build's `--version`; answered by `Msg::VersionChecked`.
     CheckBtm(PathBuf),
@@ -212,11 +212,15 @@ pub enum Msg {
     SaveSettings,
     /// A new value for one of btm's settings, not saved yet.
     BtmSetting(String, btm_config::Value),
+    /// Puts one of btm's settings back to its default, not saved yet.
+    ResetBtmSetting(String),
     SaveBtmSettings,
     Mods(ModMsg),
     ShowPrereleases(bool),
     /// Asks GitHub for btm's releases again.
     RefreshReleases,
+    /// Asks GitHub for btm's newest release and keeps it.
+    DownloadNewest,
     RemoveBuild(String),
     /// The path of a local build, in the host form or the join prompt.
     LocalPath(String),
@@ -459,6 +463,8 @@ pub enum AfterDownload {
         game: String,
         host: PublicKey,
     },
+    /// Only keep it.
+    Keep,
 }
 
 /// A release being downloaded, or waiting for GitHub's list to say where it is.
@@ -642,14 +648,16 @@ pub struct Lobby {
     releases: ReleaseList,
     installed: Vec<Installed>,
     download: Option<Download>,
+    /// The newest release is downloaded once GitHub has listed them.
+    finding_newest: bool,
     local_path: String,
     join_prompt: Option<JoinPrompt>,
     mods: Mods,
     btm_settings: BtmSettingsState,
     /// Values changed on the settings page and not saved.
-    btm_changes: BTreeMap<String, btm_config::Value>,
+    btm_changes: BTreeMap<String, Option<btm_config::Value>>,
     /// Those being saved now.
-    btm_saving: Vec<(String, btm_config::Value)>,
+    btm_saving: Vec<btm_config::Change>,
 }
 
 impl Lobby {
@@ -692,6 +700,7 @@ impl Lobby {
             releases: ReleaseList::NotFetched,
             installed: Vec::new(),
             download: None,
+            finding_newest: false,
             local_path: String::new(),
             join_prompt: None,
             mods: Mods::default(),
@@ -863,6 +872,11 @@ impl Lobby {
         self.download.as_ref()
     }
 
+    /// Whether GitHub is being asked which release is the newest, to download it.
+    pub fn is_finding_newest(&self) -> bool {
+        self.finding_newest
+    }
+
     pub fn local_path(&self) -> &str {
         &self.local_path
     }
@@ -878,11 +892,24 @@ impl Lobby {
             BtmSettingsState::Ready(b) => b.values.get(&s.key),
             _ => None,
         };
-        self.btm_changes
-            .get(&s.key)
-            .or(of_file)
-            .cloned()
-            .unwrap_or_else(|| s.kind.default_value())
+        match self.btm_changes.get(&s.key) {
+            Some(change) => change.as_ref(),
+            None => of_file,
+        }
+        .cloned()
+        .unwrap_or_else(|| s.kind.default_value())
+    }
+
+    /// Whether one of btm's settings has a value of its own, saved or not, that a reset would drop.
+    pub fn can_reset_btm(&self, key: &str) -> bool {
+        match self.btm_changes.get(key) {
+            Some(change) => change.is_some(),
+            None => self.is_in_btm_file(key),
+        }
+    }
+
+    fn is_in_btm_file(&self, key: &str) -> bool {
+        matches!(&self.btm_settings, BtmSettingsState::Ready(b) if b.in_file.contains(key))
     }
 
     pub fn has_btm_changes(&self) -> bool {
@@ -1259,7 +1286,16 @@ impl Lobby {
             Msg::FinishSetup => return self.finish_setup(),
             Msg::SaveSettings => return self.save_settings(),
             Msg::BtmSetting(key, value) => {
-                self.btm_changes.insert(key, value);
+                self.btm_changes.insert(key, Some(value));
+            }
+            Msg::ResetBtmSetting(key) => {
+                // a save under way may be putting the key in the file
+                let saving = self.btm_saving.iter().any(|(k, _)| *k == key);
+                if saving || self.is_in_btm_file(&key) {
+                    self.btm_changes.insert(key, None);
+                } else {
+                    self.btm_changes.remove(&key);
+                }
             }
             Msg::SaveBtmSettings => return self.save_btm_settings(),
             Msg::Mods(m) => return self.update_mods(m),
@@ -1282,6 +1318,13 @@ impl Lobby {
             }
             Msg::RemoveBuild(id) => return self.remove_build(id),
             Msg::RefreshReleases => return self.fetch_releases(),
+            Msg::DownloadNewest => {
+                if self.download.is_some() {
+                    return self.fail("Another btm is downloading.");
+                }
+                self.finding_newest = true;
+                return self.fetch_releases();
+            }
             Msg::LocalPath(v) => self.local_path = v,
             Msg::CheckBtm => {
                 return match local_path(&self.local_path) {
@@ -1775,7 +1818,9 @@ impl Lobby {
             let Some(v) = self.btm_changes.get(&s.key) else {
                 continue;
             };
-            if let Err(why) = s.kind.check(v) {
+            if let Some(v) = v
+                && let Err(why) = s.kind.check(v)
+            {
                 let label = s.label.clone();
                 return self.fail(&format!("{label} takes {why}."));
             }
@@ -1854,7 +1899,29 @@ impl Lobby {
         self.retry_release_mods();
         let mut fx: Vec<Effect> = self.ask_release_mods().into_iter().collect();
         fx.extend(self.resume_download());
+        if std::mem::take(&mut self.finding_newest) {
+            fx.extend(self.download_newest());
+        }
         fx
+    }
+
+    /// Gets the newest release offered, now that GitHub has answered.
+    fn download_newest(&mut self) -> Vec<Effect> {
+        // the player went on to host or join a game meanwhile
+        if self.download.is_some() || self.is_in_session() {
+            return Vec::new();
+        }
+        if let ReleaseList::Failed(e) = &self.releases {
+            let why = format!("Could not list btm's releases: {e}");
+            return self.fail(&why);
+        }
+        match self.release_options().into_iter().next() {
+            None => self.fail("btm has no release for this computer."),
+            Some(o) if o.installed => {
+                self.fail(&format!("You have the newest btm already, {}.", o.id))
+            }
+            Some(o) => self.begin_download(o.id, AfterDownload::Keep),
+        }
     }
 
     /// Starts the download that waits for GitHub's list or for what its release says of the mods.
@@ -1974,6 +2041,8 @@ impl Lobby {
         fx.extend(match d.then {
             AfterDownload::Host => self.create_room(),
             AfterDownload::Join { game, host } => self.join(&game, host),
+            AfterDownload::Keep if self.page == Page::Settings => self.read_btm_settings(),
+            AfterDownload::Keep => Vec::new(),
         });
         fx
     }

@@ -450,6 +450,7 @@ fn download_line(lobby: &Lobby, all: bool) -> Option<Element<'_, Msg>> {
     let then = match d.then {
         AfterDownload::Host => "The room opens when it is done.",
         AfterDownload::Join { .. } => "You join the game when it is done.",
+        AfterDownload::Keep => "You can host and join games on it when it is done.",
     };
     Some(
         container(
@@ -1153,7 +1154,8 @@ fn settings(lobby: &Lobby) -> Element<'_, Msg> {
     let mut builds = column![text("btm releases you have").size(14)].spacing(4.0);
     if lobby.installed().is_empty() {
         builds = builds.push(
-            text("None yet: hosting or joining downloads the release a game needs.").size(13),
+            text("None yet: hosting or joining downloads the release a game needs, or get the newest one now.")
+                .size(13),
         );
     }
     for i in lobby.installed() {
@@ -1168,9 +1170,10 @@ fn settings(lobby: &Lobby) -> Element<'_, Msg> {
             .align_y(Alignment::Center),
         );
     }
-    if let Some(d) = download_line(lobby, true) {
-        builds = builds.push(d);
-    }
+    builds = builds.push(match download_line(lobby, true) {
+        Some(d) => d,
+        None => newest_button(lobby),
+    });
     column![
         field("Name (at most 12 characters)", &f.name, Msg::FormName),
         field("Game directory", &f.game_dir, Msg::FormGameDir),
@@ -1187,6 +1190,25 @@ fn settings(lobby: &Lobby) -> Element<'_, Msg> {
     .spacing(GAP * 2.0)
     .max_width(720)
     .into()
+}
+
+fn newest_button(lobby: &Lobby) -> Element<'_, Msg> {
+    let finding = lobby.is_finding_newest();
+    let mut line = row![
+        button("Download the newest btm")
+            .style(button::secondary)
+            .on_press_maybe((!finding).then_some(Msg::DownloadNewest)),
+    ]
+    .spacing(GAP)
+    .align_y(Alignment::Center);
+    if finding {
+        line = line.push(
+            text("Asking GitHub for btm's releases…")
+                .size(13)
+                .style(text::secondary),
+        );
+    }
+    line.into()
 }
 
 /// btm's own settings, as the btm on this machine describes them.
@@ -1248,7 +1270,15 @@ fn btm_setting<'a>(lobby: &Lobby, s: &'a Setting) -> Element<'a, Msg> {
             .on_toggle(move |on| Msg::BtmSetting(key.clone(), Value::Bool(on)))
             .into(),
     };
-    let mut col = column![field, help].spacing(2.0);
+    let mut line = row![field].spacing(GAP).align_y(Alignment::Center);
+    if lobby.can_reset_btm(&s.key) {
+        line = line.push(
+            button(text("Reset to default").size(13))
+                .style(button::text)
+                .on_press(Msg::ResetBtmSetting(s.key.clone())),
+        );
+    }
+    let mut col = column![line, help].spacing(2.0);
     if let Err(why) = s.kind.check(&value) {
         col = col.push(text(format!("Takes {why}.")).size(12).style(text::danger));
     }

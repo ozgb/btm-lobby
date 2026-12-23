@@ -2938,6 +2938,7 @@ fn btms_settings_are_read_checked_and_saved() {
         path: "/cfg/btm-config.toml".into(),
         settings: settings.clone(),
         values: [("fps".to_string(), Value::Bool(true))].into(),
+        in_file: ["fps".to_string()].into(),
     })));
     assert_eq!(l.btm_value(&settings[0]), Value::Text("640x480".into()));
     assert_eq!(l.btm_value(&settings[1]), Value::Bool(true));
@@ -2948,7 +2949,10 @@ fn btms_settings_are_read_checked_and_saved() {
     l.update(Msg::BtmSetting("size".into(), Value::Text("native".into())));
     match &l.update(Msg::SaveBtmSettings)[..] {
         [Effect::SaveBtmSettings(c)] => {
-            assert_eq!(c, &[("size".to_string(), Value::Text("native".into()))]);
+            assert_eq!(
+                c,
+                &[("size".to_string(), Some(Value::Text("native".into())))]
+            );
         }
         other => panic!("{other:?}"),
     }
@@ -2968,6 +2972,94 @@ fn btms_settings_are_read_checked_and_saved() {
     l.update(Msg::Tab(Tab::Games));
     l.update(Msg::Tab(Tab::Settings));
     assert!(!l.has_btm_changes());
+}
+
+#[test]
+fn a_btm_setting_is_reset_to_its_default() {
+    let (mut l, _) = ready("Me");
+    l.update(Msg::Tab(Tab::Settings));
+    let schema = r#"{"schema": 1, "settings": [
+        {"key": "sound", "label": "Sound", "help": "", "type": "bool", "default": true},
+        {"key": "fps", "label": "Show FPS", "help": "", "type": "bool", "default": false}]}"#;
+    let settings = btm_config::parse_schema(schema).unwrap();
+    l.update(Msg::BtmSettings(Ok(BtmSettings {
+        path: "/cfg/btm-config.toml".into(),
+        settings: settings.clone(),
+        values: [("fps".to_string(), Value::Bool(true))].into(),
+        in_file: ["fps".to_string()].into(),
+    })));
+    assert!(l.can_reset_btm("fps"));
+    assert!(!l.can_reset_btm("sound"), "it has its default");
+
+    l.update(Msg::BtmSetting("sound".into(), Value::Bool(false)));
+    assert!(l.can_reset_btm("sound"));
+    l.update(Msg::ResetBtmSetting("sound".into()));
+    assert!(!l.has_btm_changes(), "the file never had it");
+
+    l.update(Msg::ResetBtmSetting("fps".into()));
+    assert_eq!(l.btm_value(&settings[1]), Value::Bool(false));
+    assert!(!l.can_reset_btm("fps"));
+    match &l.update(Msg::SaveBtmSettings)[..] {
+        [Effect::SaveBtmSettings(c)] => assert_eq!(c, &[("fps".to_string(), None)]),
+        other => panic!("{other:?}"),
+    }
+    l.update(Msg::BtmSettingsSaved(Ok(())));
+    assert!(!l.has_btm_changes());
+
+    l.update(Msg::BtmSetting("sound".into(), Value::Bool(false)));
+    l.update(Msg::SaveBtmSettings);
+    l.update(Msg::ResetBtmSetting("sound".into()));
+    l.update(Msg::BtmSettingsSaved(Ok(())));
+    assert!(l.has_btm_changes(), "the save put it in the file");
+}
+
+#[test]
+fn the_settings_page_downloads_the_newest_btm() {
+    let (mut l, _) = bare("Me");
+    assert!(
+        l.update(Msg::Tab(Tab::Settings)).is_empty(),
+        "GitHub isn't asked"
+    );
+    assert_eq!(l.btm_settings(), &BtmSettingsState::NoBtm);
+
+    assert_eq!(kinds(&l.update(Msg::DownloadNewest)), ["releases"]);
+    assert!(l.is_finding_newest());
+    assert!(l.update(Msg::DownloadNewest).is_empty(), "already asking");
+    l.update(Msg::Releases(Err("offline".into())));
+    assert_eq!(l.notice(), Some("Could not list btm's releases: offline"));
+    assert!(!l.is_finding_newest());
+
+    l.update(Msg::DownloadNewest);
+    let fx = l.update(releases(&["v0.2.0-rc.1", "v0.1.4"]));
+    assert_eq!(l.download().unwrap().id, "v0.1.4", "no prerelease");
+    let token = download_token(&fx);
+    let fx = l.update(Msg::Downloaded {
+        token,
+        result: Ok(kept("v0.1.4")),
+    });
+    assert_eq!(kinds(&fx), ["builds", "btm-settings"]);
+    assert_eq!(l.page(), Page::Settings);
+    assert!(matches!(l.session(), Session::None));
+
+    assert_eq!(
+        kinds(&l.update(Msg::DownloadNewest)),
+        ["releases"],
+        "the list may be old"
+    );
+    assert!(l.update(releases(&["v0.1.4"])).is_empty());
+    assert_eq!(l.notice(), Some("You have the newest btm already, v0.1.4."));
+}
+
+#[test]
+fn hosting_goes_before_a_newest_btm_still_looked_up() {
+    let (mut l, _) = ready("Me");
+    l.update(Msg::Tab(Tab::Settings));
+    l.update(Msg::DownloadNewest);
+    l.update(Msg::Tab(Tab::Games));
+    l.update(Msg::OpenHostForm);
+    assert_eq!(kinds(&l.update(Msg::CreateRoom)), ["open"]);
+    assert!(l.update(releases(&["v0.1.5", RELEASE])).is_empty());
+    assert!(l.download().is_none());
 }
 
 #[test]
