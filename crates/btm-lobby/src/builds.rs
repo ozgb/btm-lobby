@@ -102,7 +102,7 @@ struct GhAsset {
 }
 
 /// The numbers of `v1.2.3`, or of a prerelease tag such as `v1.2.3-rc.1`.
-fn tag_version(tag: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn tag_version(tag: &str) -> Option<(u64, u64, u64)> {
     let numbers = tag.strip_prefix('v')?;
     let numbers = match numbers.split_once('-') {
         Some((n, suffix)) if !suffix.is_empty() => n,
@@ -119,7 +119,7 @@ fn tag_version(tag: &str) -> Option<(u64, u64, u64)> {
 }
 
 /// A tag with nothing after its numbers: not a prerelease.
-fn is_final_tag(id: &str) -> bool {
+pub(crate) fn is_final_tag(id: &str) -> bool {
     tag_version(id).is_some() && !id.contains('-')
 }
 
@@ -172,6 +172,15 @@ fn pick_asset(assets: &[GhAsset], platform: &str, ext: &str) -> Option<Asset> {
 /// The releases in GitHub's answer that the lobby offers, newest published first, release candidates
 /// included. Drafts are left out.
 pub fn parse_releases(json: &str, platform: Option<&str>) -> Result<Vec<Release>, String> {
+    parse_list(json, platform, is_offered_id)
+}
+
+/// The releases in GitHub's answer whose tag `offered` takes, newest published first, without drafts.
+pub(crate) fn parse_list(
+    json: &str,
+    platform: Option<&str>,
+    offered: fn(&str) -> bool,
+) -> Result<Vec<Release>, String> {
     let list: Vec<GhRelease> =
         serde_json::from_str(json).map_err(|e| format!("GitHub's answer can't be read: {e}"))?;
     let mut out: Vec<Release> = list
@@ -179,7 +188,7 @@ pub fn parse_releases(json: &str, platform: Option<&str>) -> Result<Vec<Release>
         .filter(|r| !r.draft)
         .filter_map(|r| {
             let id = r.tag_name;
-            if !is_offered_id(&id) {
+            if !offered(&id) {
                 return None;
             }
             let prerelease = r.prerelease || is_prerelease_id(&id);
@@ -216,7 +225,7 @@ pub fn sort_by_date<T>(items: &mut [T], key: impl Fn(&T) -> (Option<&str>, &str)
 }
 
 fn agent() -> ureq::Agent {
-    agent_with(|c| c)
+    agent_with(|c| c.https_only(true))
 }
 
 type AgentConfig = ureq::config::ConfigBuilder<ureq::typestate::AgentScope>;
@@ -241,8 +250,13 @@ pub(crate) fn agent_with(adjust: impl FnOnce(AgentConfig) -> AgentConfig) -> ure
 /// Asks GitHub for btm's releases. Unauthenticated, so GitHub learns this player's IP address:
 /// call it only when the player is looking.
 pub fn fetch_releases() -> Result<Vec<Release>, String> {
+    fetch_list(RELEASES_URL, is_offered_id)
+}
+
+/// The releases at a GitHub API address whose tag `offered` takes. GitHub learns this player's IP address.
+pub(crate) fn fetch_list(url: &str, offered: fn(&str) -> bool) -> Result<Vec<Release>, String> {
     let mut resp = agent()
-        .get(RELEASES_URL)
+        .get(url)
         .header("Accept", "application/vnd.github+json")
         .call()
         .map_err(|e| format!("GitHub: {e}"))?;
@@ -252,7 +266,7 @@ pub fn fetch_releases() -> Result<Vec<Release>, String> {
         .limit(LISTING_MAX)
         .read_to_string()
         .map_err(|e| format!("GitHub: {e}"))?;
-    parse_releases(&body, PLATFORM)
+    parse_list(&body, PLATFORM, offered)
 }
 
 /// What a release publishes of the mods it plays. GitHub learns this player's IP address.
@@ -332,19 +346,12 @@ pub fn install(
         .asset
         .as_ref()
         .ok_or_else(|| format!("btm {} has no build for this computer", release.id))?;
-    if asset.size > DOWNLOAD_MAX {
-        return Err(format!("btm {} is too large to download", release.id));
-    }
     fs::create_dir_all(versions).map_err(|e| format!("{}: {e}", versions.display()))?;
     let (archive, unpacked) = scratch_paths(versions, &release.id);
     let result = (|| {
-        download(asset, &archive, &mut progress)?;
-        let _ = fs::remove_dir_all(&unpacked);
-        fs::create_dir_all(&unpacked).map_err(|e| format!("{}: {e}", unpacked.display()))?;
-        unpack(&archive, &unpacked)?;
+        fetch_program(asset, PROGRAM, &archive, &unpacked, &mut progress)?;
         let date = unpacked.join(PUBLISHED_FILE);
         fs::write(&date, &release.published).map_err(|e| format!("{}: {e}", date.display()))?;
-        clear_quarantine(&unpacked);
         let dir = versions.join(&release.id);
         let _ = fs::remove_dir_all(&dir);
         fs::rename(&unpacked, &dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -359,9 +366,29 @@ pub fn install(
     result
 }
 
+/// Downloads `asset` to `archive`, checks its digest and unpacks `program` and its licences into
+/// the folder `unpacked`. The caller deletes both.
+pub(crate) fn fetch_program(
+    asset: &Asset,
+    program: &str,
+    archive: &Path,
+    unpacked: &Path,
+    progress: &mut impl FnMut(u64, u64) -> bool,
+) -> Result<(), String> {
+    if asset.size > DOWNLOAD_MAX {
+        return Err(format!("{} is too large to download", asset.name));
+    }
+    download(asset, archive, progress)?;
+    let _ = fs::remove_dir_all(unpacked);
+    fs::create_dir_all(unpacked).map_err(|e| format!("{}: {e}", unpacked.display()))?;
+    unpack(archive, unpacked, program)?;
+    clear_quarantine(unpacked);
+    Ok(())
+}
+
 /// Where one install attempt downloads and unpacks. A cancelled attempt runs on until its next
 /// progress report, so a new attempt at the same release must not share its files.
-fn scratch_paths(versions: &Path, id: &str) -> (PathBuf, PathBuf) {
+pub(crate) fn scratch_paths(versions: &Path, id: &str) -> (PathBuf, PathBuf) {
     static ATTEMPT: AtomicU64 = AtomicU64::new(0);
     let n = ATTEMPT.fetch_add(1, Ordering::Relaxed);
     let tag = format!(".{id}.{}-{n}", std::process::id());
@@ -418,28 +445,28 @@ fn download(
 
 /// Whether an archive entry is worth keeping: the program, or a licence file, in the archive's
 /// top folder. btm compiles its wasm modules into the program, so nothing else is needed.
-fn kept_name(entry: &str) -> Option<&str> {
+fn kept_name<'a>(entry: &'a str, program: &str) -> Option<&'a str> {
     let entry = entry.trim_end_matches('/');
     let mut parts = entry.split(['/', '\\']);
     let (_top, name) = (parts.next()?, parts.next()?);
     if parts.next().is_some() {
         return None;
     }
-    (name == PROGRAM || (name.starts_with("LICENSE") && is_release_id(name))).then_some(name)
+    (name == program || (name.starts_with("LICENSE") && is_release_id(name))).then_some(name)
 }
 
-fn unpack(archive: &Path, into: &Path) -> Result<(), String> {
+fn unpack(archive: &Path, into: &Path, program: &str) -> Result<(), String> {
     let file = File::open(archive).map_err(|e| format!("{}: {e}", archive.display()))?;
     if cfg!(windows) {
-        unpack_zip(file, into)?;
+        unpack_zip(file, into, program)?;
     } else {
-        unpack_tar_gz(file, into)?;
+        unpack_tar_gz(file, into, program)?;
     }
-    let program = into.join(PROGRAM);
-    if !program.is_file() {
-        return Err(format!("the archive has no {PROGRAM}"));
+    let path = into.join(program);
+    if !path.is_file() {
+        return Err(format!("the archive has no {program}"));
     }
-    make_runnable(&program)
+    make_runnable(&path)
 }
 
 fn copy_out(from: impl Read, to: &Path) -> Result<(), String> {
@@ -449,7 +476,7 @@ fn copy_out(from: impl Read, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn unpack_tar_gz(file: File, into: &Path) -> Result<(), String> {
+fn unpack_tar_gz(file: File, into: &Path, program: &str) -> Result<(), String> {
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
     let bad = |e: io::Error| format!("the archive can't be read: {e}");
     for entry in tar.entries().map_err(bad)? {
@@ -458,14 +485,14 @@ fn unpack_tar_gz(file: File, into: &Path) -> Result<(), String> {
             continue;
         }
         let path = entry.path().map_err(bad)?.to_string_lossy().into_owned();
-        if let Some(name) = kept_name(&path) {
+        if let Some(name) = kept_name(&path, program) {
             copy_out(entry, &into.join(name))?;
         }
     }
     Ok(())
 }
 
-fn unpack_zip(file: impl Read + Seek, into: &Path) -> Result<(), String> {
+fn unpack_zip(file: impl Read + Seek, into: &Path, program: &str) -> Result<(), String> {
     let mut zip =
         zip::ZipArchive::new(file).map_err(|e| format!("the archive can't be read: {e}"))?;
     for i in 0..zip.len() {
@@ -479,7 +506,7 @@ fn unpack_zip(file: impl Read + Seek, into: &Path) -> Result<(), String> {
             .name()
             .map_err(|e| format!("the archive can't be read: {e}"))?
             .to_string();
-        if let Some(name) = kept_name(&path) {
+        if let Some(name) = kept_name(&path, program) {
             copy_out(entry, &into.join(name))?;
         }
     }
@@ -487,14 +514,14 @@ fn unpack_zip(file: impl Read + Seek, into: &Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn make_runnable(program: &Path) -> Result<(), String> {
+pub(crate) fn make_runnable(program: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(program, fs::Permissions::from_mode(0o755))
         .map_err(|e| format!("{}: {e}", program.display()))
 }
 
 #[cfg(not(unix))]
-fn make_runnable(_: &Path) -> Result<(), String> {
+pub(crate) fn make_runnable(_: &Path) -> Result<(), String> {
     Ok(())
 }
 
@@ -717,10 +744,16 @@ mod tests {
     #[test]
     fn only_the_program_and_licences_are_kept() {
         let top = "btm-playtest-0.1.4-f37c4f5-linux-x86_64";
-        assert_eq!(kept_name(&format!("{top}/{PROGRAM}")), Some(PROGRAM));
-        assert_eq!(kept_name(&format!("{top}/LICENSE")), Some("LICENSE"));
         assert_eq!(
-            kept_name(&format!("{top}/LICENSE-nanolathe")),
+            kept_name(&format!("{top}/{PROGRAM}"), PROGRAM),
+            Some(PROGRAM)
+        );
+        assert_eq!(
+            kept_name(&format!("{top}/LICENSE"), PROGRAM),
+            Some("LICENSE")
+        );
+        assert_eq!(
+            kept_name(&format!("{top}/LICENSE-nanolathe"), PROGRAM),
             Some("LICENSE-nanolathe")
         );
         for bad in [
@@ -730,7 +763,7 @@ mod tests {
             format!("{top}/README.md"),
             format!("{top}/LICENSE/../x"),
         ] {
-            assert_eq!(kept_name(&bad), None, "{bad:?}");
+            assert_eq!(kept_name(&bad, PROGRAM), None, "{bad:?}");
         }
     }
 
@@ -767,7 +800,7 @@ mod tests {
         .unwrap();
         let into = dir.path().join("out");
         fs::create_dir(&into).unwrap();
-        unpack_tar_gz(File::open(&archive).unwrap(), &into).unwrap();
+        unpack_tar_gz(File::open(&archive).unwrap(), &into, PROGRAM).unwrap();
         let mut names: Vec<String> = fs::read_dir(&into)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -788,7 +821,7 @@ mod tests {
         fs::write(&archive, tar_gz(&[("top/btm-playtest", b"#!/bin/sh\n")])).unwrap();
         let into = dir.path().join("out");
         fs::create_dir(&into).unwrap();
-        unpack(&archive, &into).unwrap();
+        unpack(&archive, &into, PROGRAM).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -803,7 +836,7 @@ mod tests {
         let empty = dir.path().join("empty");
         fs::create_dir(&empty).unwrap();
         assert!(
-            unpack(&archive, &empty)
+            unpack(&archive, &empty, PROGRAM)
                 .unwrap_err()
                 .contains("no btm-playtest")
         );
@@ -824,7 +857,7 @@ mod tests {
         }
         let bytes = zip.finish().unwrap().into_inner();
         let dir = tempfile::tempdir().unwrap();
-        unpack_zip(io::Cursor::new(bytes), dir.path()).unwrap();
+        unpack_zip(io::Cursor::new(bytes), dir.path(), PROGRAM).unwrap();
         let mut names: Vec<String> = fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())

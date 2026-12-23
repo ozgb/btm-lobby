@@ -24,4 +24,6 @@ pub use launch::{
     Running, Seat, Side,
 };
 pub use portmap::{PortMapping, Router};
-pub use version::{BtmVersion, btm_check_mods, btm_config_schema, btm_mods, btm_version};
+pub use version::{
+    BtmVersion, btm_check_mods, btm_config_schema, btm_mods, btm_version, version_text,
+};
