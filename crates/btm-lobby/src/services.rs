@@ -23,6 +23,7 @@ use crate::btm_config;
 use crate::builds::{self, Release};
 use crate::fetch::{Fetcher, ModFetch};
 use crate::interfaces::{self, Interfaces};
+use crate::lobby::bans::BanMsg;
 use crate::lobby::mods::{ModEffect, ModJob, ModMsg, ModScan};
 use crate::lobby::{Effect, Msg, NetInfo, Sub};
 use crate::store::Store;
@@ -349,10 +350,11 @@ impl Services {
         let s = self.clone();
         let mods = |m| Some(Msg::Mods(m));
         match effect {
-            ModEffect::Scan => Box::pin(async move {
+            ModEffect::Scan(bans) => Box::pin(async move {
                 let scan = async {
                     let store = s.store()?;
                     blocking(move || {
+                        crate::units::keep_ban_mod(&store, &bans)?;
                         Ok(ModScan {
                             mods: store.scan(),
                             store: store.root().to_path_buf(),
@@ -763,6 +765,11 @@ impl Services {
                 let d = dir.clone();
                 let result = blocking(move || crate::maps::scan(&d)).await.map(Arc::new);
                 Some(Msg::MapsLoaded { dir, result })
+            }),
+            Effect::LoadUnits(dir) => Box::pin(async move {
+                let d = dir.clone();
+                let result = blocking(move || crate::units::scan(&d)).await.map(Arc::new);
+                Some(Msg::Bans(BanMsg::Loaded { dir, result }))
             }),
         }
     }

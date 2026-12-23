@@ -22,6 +22,7 @@ use crate::fetch::{
 };
 use crate::manifest::{PartKind, SettingKind};
 use crate::store::InstalledMod;
+use crate::units::{bans_as_said, is_ban_mod};
 
 /// Shown wherever mods by keys the player doesn't follow are (docs/DESIGN.md 7.5).
 pub const WARNING: &str = "Anyone can publish a mod under any name, including the name of a mod you know. A mod changes the game and runs its code in it. Only install mods from people you trust.";
@@ -50,8 +51,9 @@ pub enum ModJob {
 /// Work for the outside world about mods.
 #[derive(Debug)]
 pub enum ModEffect {
-    /// Reads the store; answered by `ModMsg::Scanned`.
-    Scan,
+    /// Reads the store, once the mod that bans these units is in it; answered by
+    /// `ModMsg::Scanned`.
+    Scan(Vec<String>),
     /// Asks the relays for the mods of `authors`, and of everyone too if `everyone`; answered by
     /// `ModMsg::Catalog`.
     Catalog {
@@ -457,10 +459,12 @@ impl Lobby {
         self.mods.installed.iter().find(|m| m.digest == *d)
     }
 
-    /// Every mod the store has all of.
+    /// Every mod the store has all of, apart from lists of banned units.
     pub fn installed_mods(&self) -> Vec<ModLabel> {
-        let digests = self.mods.installed.iter().map(|m| m.digest);
-        digests.map(|d| self.mod_label(&d)).collect()
+        let mods = self.mods.installed.iter();
+        mods.filter(|m| !is_ban_mod(&m.manifest))
+            .map(|m| self.mod_label(&m.digest))
+            .collect()
     }
 
     /// Why the store can't be read.
@@ -658,10 +662,12 @@ impl Lobby {
         }
     }
 
-    /// The mods of the room, or of the host form, as the screen shows them.
+    /// The mods of the room, or of the host form, as the screen shows them; the banned units
+    /// are shown apart.
     pub fn room_mod_rows(&self) -> Vec<RoomModRow> {
         let mods = self.room_mods().unwrap_or_default();
         mods.iter()
+            .filter(|m| m.bans.is_empty())
             .map(|m| {
                 let known = self.installed_mod(&m.digest);
                 let settings = known.map_or(&[][..], |k| &k.manifest.settings);
@@ -689,6 +695,7 @@ impl Lobby {
     fn missing_mods(&self) -> Vec<Digest> {
         let mods = self.room_mods().unwrap_or_default();
         mods.iter()
+            .filter(|m| m.bans.is_empty())
             .map(|m| m.digest)
             .filter(|d| self.installed_mod(d).is_none())
             .collect()
@@ -832,6 +839,9 @@ impl Lobby {
         if !self.mods.fresh {
             return Some("Checking your mods…".into());
         }
+        if !mods.iter().all(bans_as_said) {
+            return Some("This lobby can't ban the room's units. Update btm-lobby.".into());
+        }
         match self.missing_mods().len() {
             0 => {}
             1 => return Some("You don't have one of the mods.".into()),
@@ -929,9 +939,13 @@ impl Lobby {
         self.mods.drafts.clear();
     }
 
+    pub(super) fn scan_mods(&self) -> Effect {
+        Effect::Mods(ModEffect::Scan(self.banned_units().to_vec()))
+    }
+
     /// What to find out when the mods page opens.
     pub(super) fn refresh_mods(&mut self) -> Vec<Effect> {
-        let mut fx = vec![Effect::Mods(ModEffect::Scan)];
+        let mut fx = vec![self.scan_mods()];
         fx.extend(self.fetch_catalog());
         fx
     }
@@ -972,7 +986,8 @@ impl Lobby {
         if mods.is_empty() {
             return self.tell_mods_ready();
         }
-        let digests: Vec<Digest> = mods.iter().map(|m| m.digest).collect();
+        let published = mods.iter().filter(|m| m.bans.is_empty());
+        let digests: Vec<Digest> = published.map(|m| m.digest).collect();
         let program = match &self.session {
             Session::Host(h) => h.build.program.clone(),
             Session::Guest(g) => g.build.program.clone(),
@@ -980,8 +995,11 @@ impl Lobby {
         };
         self.mods.fresh = false;
         self.mods.checked = None;
-        let mut fx = vec![Effect::Mods(ModEffect::Scan)];
+        let mut fx = vec![self.scan_mods()];
         fx.extend(self.find(digests));
+        if !self.banned_units().is_empty() {
+            fx.extend(self.load_units());
+        }
         if !matches!(&self.mods.support, Some((p, Ok(_))) if *p == program) {
             fx.push(Effect::Mods(ModEffect::Support(program)));
         }
@@ -1009,8 +1027,25 @@ impl Lobby {
         send(g.view.set_mods_ready().into_iter().collect())
     }
 
-    /// Changes the mods of the hosted room, or of the host form.
+    /// Changes the mods of the hosted room, or of the host form, apart from its banned units.
     fn edit_mods(&mut self, f: impl FnOnce(&mut Vec<RoomMod>)) -> Vec<Effect> {
+        self.edit_all_mods(|mods| {
+            let bans = mods.pop_if(|m| !m.bans.is_empty());
+            f(mods);
+            mods.extend(bans);
+        })
+    }
+
+    /// Changes the banned units of the hosted room, or of the host form. Their mod comes last,
+    /// so that it also bans a unit another mod changes or adds.
+    pub(super) fn set_ban_mod(&mut self, bans: Option<RoomMod>) -> Vec<Effect> {
+        self.edit_all_mods(|mods| {
+            mods.pop_if(|m| !m.bans.is_empty());
+            mods.extend(bans);
+        })
+    }
+
+    fn edit_all_mods(&mut self, f: impl FnOnce(&mut Vec<RoomMod>)) -> Vec<Effect> {
         if !self.can_edit_mods() {
             return Vec::new();
         }
@@ -1026,7 +1061,8 @@ impl Lobby {
             if let Err(e) = check_room_mods(&mods) {
                 return self.fail(&format!("Those mods can't be used: {e}"));
             }
-            let digests: Vec<Digest> = mods.iter().map(|m| m.digest).collect();
+            let published = mods.iter().filter(|m| m.bans.is_empty());
+            let digests: Vec<Digest> = published.map(|m| m.digest).collect();
             self.edit_host_form(|form| form.mods = mods);
             let added = digests
                 .into_iter()
@@ -1182,7 +1218,7 @@ impl Lobby {
             }
         }
         if ok {
-            fx.push(Effect::Mods(ModEffect::Scan));
+            fx.push(self.scan_mods());
             fx.extend(self.tell_mods_ready());
         }
         fx
@@ -1344,7 +1380,8 @@ impl Lobby {
                 let missing = self.missing_mods();
                 // the prompt says which of the room's mods are there already
                 let mods = self.room_mods().unwrap_or_default();
-                let all = mods.iter().map(|m| m.digest).collect();
+                let published = mods.iter().filter(|m| m.bans.is_empty());
+                let all = published.map(|m| m.digest).collect();
                 return self.open_prompt(if missing.is_empty() { missing } else { all }, None);
             }
             ModMsg::Confirm => {

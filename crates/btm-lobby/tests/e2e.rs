@@ -5,6 +5,7 @@
 //! ends by itself (for example "--headless --realtime --frames 900").
 //! With BTM_LOBBY_E2E_MOD, the path of a mod's manifest whose Lua files lie beside it, the host publishes
 //! that mod from a local web server and the match is played with it; btm must be built with mods.
+//! With BTM_LOBBY_E2E_BAN, a unit's id such as ARMSOLAR, the host bans that unit.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -12,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use btm_lobby::driver::Driver;
+use btm_lobby::lobby::bans::BanMsg;
 use btm_lobby::lobby::mods::{ModMsg, PromptStage};
 use btm_lobby::lobby::{BtmChoice, Connection, GuestPhase, HostPhase, Lobby, Msg, Page, Session};
 use btm_lobby::services::{BtmFiles, Services, now};
@@ -331,6 +333,19 @@ fn two_lobbies_host_join_chat_and_play_a_match() {
         .await;
         if let Ok(m) = std::env::var("BTM_LOBBY_E2E_MOD") {
             play_with_mod(&clock, &mut host, &mut guest, Path::new(&m)).await;
+        }
+        if let Ok(unit) = std::env::var("BTM_LOBBY_E2E_BAN") {
+            host.send(Msg::Bans(BanMsg::Open));
+            until(&clock, &mut host, &mut guest, 30, "the host reads its units", |h, _| {
+                h.unit_list().iter().any(|u| u.id == unit)
+            })
+            .await;
+            host.send(Msg::Bans(BanMsg::Ban(unit.clone(), true)));
+            host.send(Msg::Bans(BanMsg::Use));
+            until(&clock, &mut host, &mut guest, 30, "the guest can play without it", |_, g| {
+                g.banned_units() == [unit.clone()] && g.room_mods_problem().is_none()
+            })
+            .await;
         }
         until(
             &clock,

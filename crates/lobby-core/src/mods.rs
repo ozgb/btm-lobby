@@ -25,6 +25,8 @@ pub const MODS_JSON_MAX: usize = 16 << 10;
 pub const DESCRIPTION_MAX: usize = 500;
 /// The longest mod id, setting name and setting value, in bytes.
 pub const MOD_WORD_MAX: usize = 64;
+/// The longest unit name btm keeps, in bytes.
+const UNIT_NAME_MAX: usize = 31;
 const URL_MAX: usize = 2048;
 const FALLBACKS_MAX: usize = 16;
 const PART_URLS_MAX: usize = 256;
@@ -98,6 +100,9 @@ pub struct RoomMod {
     /// Values as text, as btm's `--mod-setting` takes them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<String, String>,
+    /// The units nobody can build, when this is the mod every lobby makes of them (DESIGN 7.9).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bans: Vec<String>,
 }
 
 impl RoomMod {
@@ -105,8 +110,16 @@ impl RoomMod {
         Self {
             digest,
             settings: BTreeMap::new(),
+            bans: Vec::new(),
         }
     }
+}
+
+/// Whether a unit of this name can be on a room's list of banned units.
+pub fn is_unit_name(s: &str) -> bool {
+    (1..=UNIT_NAME_MAX).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
 }
 
 fn is_setting_name(s: &str) -> bool {
@@ -136,6 +149,16 @@ pub fn check_room_mods(mods: &[RoomMod]) -> Result<()> {
     });
     if !settings_ok {
         return bad("a mod setting can't be sent");
+    }
+    let bans_ok = mods.iter().enumerate().all(|(i, m)| {
+        m.bans.is_empty()
+            || (i + 1 == mods.len()
+                && m.settings.is_empty()
+                && m.bans.iter().all(|u| is_unit_name(u))
+                && m.bans.is_sorted_by(|a, b| a < b))
+    });
+    if !bans_ok {
+        return bad("the banned units can't be sent");
     }
     if serde_json::to_string(mods).map_or(true, |j| j.len() > MODS_JSON_MAX) {
         return bad("the mods and their settings are too large to send");
@@ -559,9 +582,36 @@ mod tests {
             .map(|m| RoomMod {
                 digest: m.digest,
                 settings: (0..8).map(|i| (format!("s{i}"), "v".repeat(60))).collect(),
+                bans: Vec::new(),
             })
             .collect();
         assert!(check_room_mods(&large).is_err());
+    }
+
+    #[test]
+    fn banned_units_come_last_sorted_and_plain() {
+        let ban = |units: &[&str]| RoomMod {
+            bans: units.iter().map(|u| u.to_string()).collect(),
+            ..RoomMod::new(digest(9))
+        };
+        let good = ban(&["ARMLLT", "CORLAB"]);
+        let json = serde_json::to_value(&good).unwrap();
+        assert_eq!(json["bans"], serde_json::json!(["ARMLLT", "CORLAB"]));
+        assert_eq!(serde_json::from_value::<RoomMod>(json).unwrap(), good);
+        assert!(check_room_mods(&[RoomMod::new(digest(1)), good.clone()]).is_ok());
+        assert!(check_room_mods(&[good, RoomMod::new(digest(1))]).is_err());
+        let long = "A".repeat(32);
+        for bad in [
+            &["CORLAB", "ARMLLT"][..],
+            &["ARMLLT", "ARMLLT"],
+            &["armllt"],
+            &["../ARMLLT"],
+            &["A\"B"],
+            &[""],
+            &[&long],
+        ] {
+            assert!(check_room_mods(&[ban(bad)]).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

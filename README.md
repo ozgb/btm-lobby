@@ -29,7 +29,7 @@ BTM_LOBBY_EXTRA_ARGS="--headless --realtime --frames 900" \
 cargo test -p btm-lobby --test e2e -- --nocapture
 ```
 
-Both lobbies in it host and join with that `btm-playtest` as a local build. To play the match with a mod, set `BTM_LOBBY_E2E_MOD` to the path of its manifest, with its Lua files beside it (for example btm's `mods/examples/cob-values/manifest.json`); a btm you build yourself needs `--features mods`. Downloading a real release from GitHub is an ignored test: `cargo test -p btm-lobby --lib -- --ignored`.
+Both lobbies in it host and join with that `btm-playtest` as a local build. To play the match with a mod, set `BTM_LOBBY_E2E_MOD` to the path of its manifest, with its Lua files beside it (for example btm's `mods/examples/cob-values/manifest.json`); a btm you build yourself needs `--features mods`. To play it with a banned unit, set `BTM_LOBBY_E2E_BAN` to the unit's id, such as `ARMSOLAR`. Downloading a real release from GitHub is an ignored test: `cargo test -p btm-lobby --lib -- --ignored`.
 
 CI (`.github/workflows/ci.yml`) runs rustfmt, clippy and the tests on Linux, macOS and Windows; the relay tests run on Linux only, against `dev/relay.sh`.
 

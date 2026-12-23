@@ -76,15 +76,7 @@ pub fn find<'a>(maps: &'a [MapInfo], name: &str) -> Option<&'a MapInfo> {
 
 /// Every multiplayer map of the game in \`game_dir\`, sorted by name ignoring case.
 pub fn scan(game_dir: &Path) -> Result<Vec<MapInfo>, String> {
-    if !game_dir.is_dir() {
-        return Err(format!("{} is not a directory", game_dir.display()));
-    }
-    let mut files = GameFiles::new(game_dir);
-    // Mounting can reveal more archives; btm repeats it until nothing new appears.
-    let mut n = 0;
-    while files.mount().mounted.len() > n {
-        n = files.archive_count();
-    }
+    let files = mounted(game_dir)?;
     let palette = match files.load(b"palettes\\palette.pal") {
         LoadOutcome::Data(d) => Palette::parse(&d).ok(),
         _ => None,
@@ -116,6 +108,20 @@ pub fn scan(game_dir: &Path) -> Result<Vec<MapInfo>, String> {
     }
     maps.sort_by_key(|m| m.name.to_lowercase());
     Ok(maps)
+}
+
+/// The game's files, archives included.
+pub(crate) fn mounted(game_dir: &Path) -> Result<GameFiles, String> {
+    if !game_dir.is_dir() {
+        return Err(format!("{} is not a directory", game_dir.display()));
+    }
+    let mut files = GameFiles::new(game_dir);
+    // Mounting can reveal more archives; btm repeats it until nothing new appears.
+    let mut n = 0;
+    while files.mount().mounted.len() > n {
+        n = files.archive_count();
+    }
+    Ok(files)
 }
 
 fn path(base: &[u8], ext: &[u8]) -> Vec<u8> {
@@ -262,7 +268,7 @@ pub fn picture_pixels(tnt: &TntPart, palette: &Palette) -> Option<(u32, u32, Vec
 }
 
 /// Windows-1252 text, as the retail files are written; control characters dropped.
-fn decode(bytes: &[u8]) -> String {
+pub(crate) fn decode(bytes: &[u8]) -> String {
     const HIGH: [char; 32] = [
         '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž',
         '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}',

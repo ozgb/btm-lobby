@@ -4,6 +4,7 @@ use std::fmt;
 
 use btm_lobby::btm_config::{Kind, Setting, Value};
 use btm_lobby::fetch::LinkedMod;
+use btm_lobby::lobby::bans::{BanMsg, BanPicker, UnitList};
 use btm_lobby::lobby::mods::{
     ModLabel, ModMsg, ModPrompt, ModRow, ModState, NOT_FOLLOWED, Offer, PromptStage, PublishForm,
     PublishStage, RoomModRow, SettingRow, WARNING,
@@ -15,6 +16,7 @@ use btm_lobby::lobby::{
 };
 use btm_lobby::manifest::SettingKind;
 use btm_lobby::maps::MapInfo;
+use btm_lobby::units::UnitInfo;
 use iced::widget::{
     button, checkbox, column, container, image, pick_list, row, rule, scrollable, stack, text,
     text_input,
@@ -30,6 +32,7 @@ const TILE: f32 = 96.0;
 const CARD_PICTURE: f32 = 128.0;
 const BIG_PICTURE: f32 = 252.0;
 const ROW_PICTURE: f32 = 56.0;
+const UNIT_WIDTH: f32 = 250.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SideOpt(Side);
@@ -111,13 +114,15 @@ fn join_rule_picker(rule: JoinRule, on: fn(JoinRule) -> Msg) -> Element<'static,
 }
 
 pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
-    // The picker scrolls only its grid, so its details stay in view.
-    let picking = matches!(lobby.page(), Page::Games | Page::Room) && lobby.map_picker().is_some();
+    // The pickers scroll only their grid, so what is above it stays in view.
+    let picking = matches!(lobby.page(), Page::Games | Page::Room)
+        && (lobby.map_picker().is_some() || lobby.ban_picker().is_some());
     let body: Element<'_, Msg> = match lobby.page() {
         Page::Setup => setup(lobby),
-        Page::Games => match lobby.map_picker() {
-            Some(p) => map_picker(lobby, p),
-            None => games(lobby),
+        Page::Games => match (lobby.map_picker(), lobby.ban_picker()) {
+            (Some(p), _) => map_picker(lobby, p),
+            (None, Some(p)) => ban_picker(lobby, p),
+            (None, None) => games(lobby),
         },
         Page::Mods => match lobby.mod_prompt() {
             Some(p) => mod_prompt(lobby, p),
@@ -125,10 +130,11 @@ pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
         },
         Page::Friends => friends(lobby),
         Page::Settings => settings(lobby),
-        Page::Room => match (lobby.map_picker(), lobby.mod_prompt()) {
-            (Some(p), _) => map_picker(lobby, p),
-            (None, Some(p)) => mod_prompt(lobby, p),
-            (None, None) => room(lobby),
+        Page::Room => match (lobby.map_picker(), lobby.ban_picker(), lobby.mod_prompt()) {
+            (Some(p), _, _) => map_picker(lobby, p),
+            (None, Some(p), _) => ban_picker(lobby, p),
+            (None, None, Some(p)) => mod_prompt(lobby, p),
+            (None, None, None) => room(lobby),
         },
         Page::Match => running(lobby),
         Page::Outcome => outcome(lobby),
@@ -296,6 +302,7 @@ fn host_form<'a>(lobby: &'a Lobby, form: &'a HostForm) -> Element<'a, Msg> {
             checkbox(form.commander_death)
                 .label("Commander death ends the game for that player")
                 .on_toggle(Msg::HostCommanderDeath),
+            banned_units(lobby),
             room_mods(lobby),
             join_rule_picker(form.join_rule, Msg::HostJoinRule),
             text("Anyone else asks, and you accept or decline them in the room.").size(13),
@@ -719,6 +726,109 @@ fn map_picker<'a>(lobby: &'a Lobby, p: &'a MapPicker) -> Element<'a, Msg> {
     .into()
 }
 
+/// The banned units of the host form or the room.
+fn banned_units(lobby: &Lobby) -> Element<'_, Msg> {
+    let banned = lobby.banned_units();
+    let list = if banned.is_empty() {
+        "None. Nobody can build a unit you ban, and computer players can't either.".to_string()
+    } else {
+        let mut names: Vec<String> = banned.iter().map(|u| lobby.unit_label(u)).collect();
+        names.sort_by_key(|n| n.to_lowercase());
+        names.join(", ")
+    };
+    let mut col = column![text("Banned units").size(18), text(list).size(13)].spacing(GAP);
+    if lobby.can_edit_mods() {
+        col = col.push(button("Choose banned units").on_press(Msg::Bans(BanMsg::Open)));
+    }
+    col.into()
+}
+
+fn unit_tile(u: &UnitInfo, banned: bool) -> Element<'static, Msg> {
+    let id = u.id.clone();
+    column![
+        checkbox(banned)
+            .label(u.name.clone())
+            .size(16)
+            .text_size(14)
+            .on_toggle(move |on| Msg::Bans(BanMsg::Ban(id.clone(), on))),
+        text(format!("{} · {}", u.id, u.description))
+            .size(12)
+            .style(text::secondary),
+    ]
+    .spacing(2.0)
+    .width(UNIT_WIDTH)
+    .into()
+}
+
+fn ban_picker<'a>(lobby: &'a Lobby, p: &'a BanPicker) -> Element<'a, Msg> {
+    let act = |m| Msg::Bans(m);
+    let loading = matches!(lobby.units(), UnitList::Loading(_));
+    let top = row![
+        text("Choose banned units").size(22).width(Fill),
+        button("Reload units")
+            .style(button::secondary)
+            .on_press_maybe((!loading).then(|| act(BanMsg::Reload))),
+        button("Cancel")
+            .style(button::secondary)
+            .on_press(act(BanMsg::Close)),
+    ]
+    .spacing(GAP)
+    .align_y(Alignment::Center);
+    let chosen = row![
+        text(format!("{} banned", p.banned.len())).width(Fill),
+        button("Clear")
+            .style(button::secondary)
+            .on_press_maybe((!p.banned.is_empty()).then(|| act(BanMsg::Clear))),
+        button("Use this list").on_press(act(BanMsg::Use)),
+    ]
+    .spacing(GAP)
+    .align_y(Alignment::Center);
+    let mut col = column![
+        top,
+        text_input("Search units", &p.filter).on_input(move |v| act(BanMsg::Filter(v))),
+        chosen,
+    ]
+    .spacing(GAP);
+
+    let status = match lobby.units() {
+        UnitList::None => Some("Set the game directory in the settings to see its units.".into()),
+        UnitList::Loading(_) => Some("Reading the game's units…".into()),
+        UnitList::Failed(dir, e) => {
+            Some(format!("Could not read units from {}: {e}", dir.display()))
+        }
+        UnitList::Ready(dir, l) if l.is_empty() => Some(format!("No units in {}.", dir.display())),
+        UnitList::Ready(..) => None,
+    };
+    if let Some(s) = status {
+        col = col.push(text(s));
+    }
+    let shown: Vec<&UnitInfo> = lobby
+        .unit_list()
+        .iter()
+        .filter(|u| u.matches(&p.filter))
+        .collect();
+    if shown.is_empty() && !lobby.unit_list().is_empty() {
+        col = col.push(text("No unit matches."));
+    }
+    let sides = shown.chunk_by(|a, b| a.side == b.side).map(|units| {
+        let side = &units[0].side;
+        let tiles = units.iter().map(|u| unit_tile(u, p.banned.contains(&u.id)));
+        column![
+            text(if side.is_empty() { "No side" } else { side }).size(18),
+            row(tiles).spacing(GAP).wrap().vertical_spacing(GAP),
+        ]
+        .spacing(GAP)
+        .into()
+    });
+    col.push(
+        scrollable(column(sides).spacing(GAP * 2.0).width(Fill))
+            .height(Fill)
+            .spacing(GAP),
+    )
+    .height(Fill)
+    .into()
+}
+
 fn game_row(lobby: &Lobby, l: Listing) -> Element<'_, Msg> {
     let host = lobby.host_label(&l);
     let taken = l
@@ -759,13 +869,20 @@ fn game_row(lobby: &Lobby, l: Listing) -> Element<'_, Msg> {
     .spacing(2.0)
     .width(Fill);
     let mods = match &l.content.mods {
-        Some(m) if m.is_empty() => None,
-        Some(m) if m.len() == 1 => Some("1 mod".to_string()),
-        Some(m) => Some(format!("{} mods", m.len())),
+        Some(m) => match m.iter().filter(|m| m.bans.is_empty()).count() {
+            0 => None,
+            1 => Some("1 mod".to_string()),
+            n => Some(format!("{n} mods")),
+        },
         None => Some("Mods this lobby can't read: update btm-lobby to join".to_string()),
     };
     if let Some(m) = mods {
         info = info.push(text(m).size(13));
+    }
+    match l.content.mods.iter().flatten().map(|m| m.bans.len()).sum() {
+        0 => {}
+        1 => info = info.push(text("1 banned unit").size(13)),
+        n => info = info.push(text(format!("{n} banned units")).size(13)),
     }
     if l.content.ask {
         info = info.push(text("Ask to join").size(13).style(text::secondary));
@@ -845,7 +962,13 @@ fn room(lobby: &Lobby) -> Element<'_, Msg> {
         )));
     }
 
-    if lobby.can_edit_mods() || lobby.room_mods().is_none_or(|m| !m.is_empty()) {
+    if lobby.can_edit_mods() || !lobby.banned_units().is_empty() {
+        col = col.push(banned_units(lobby));
+    }
+    if lobby.can_edit_mods()
+        || !lobby.room_mod_rows().is_empty()
+        || lobby.room_mods_problem().is_some()
+    {
         col = col.push(room_mods(lobby));
     }
 

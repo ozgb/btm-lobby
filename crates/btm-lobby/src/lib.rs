@@ -14,6 +14,7 @@ pub mod manifest;
 pub mod maps;
 pub mod services;
 pub mod store;
+pub mod units;
 
 pub use lobby::{Effect, Lobby, Msg, Page, Sub};
 pub use services::Services;

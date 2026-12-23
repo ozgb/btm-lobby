@@ -9,6 +9,7 @@ use btm_lobby::btm_config::{self, BtmSettings, Value};
 use btm_lobby::builds::{Asset, Installed, Release};
 use btm_lobby::fetch::{GithubLink, LinkedMod, ModFetch};
 use btm_lobby::interfaces::Interfaces;
+use btm_lobby::lobby::bans::BanMsg;
 use btm_lobby::lobby::mods::{
     ModEffect, ModJob, ModMsg, ModScan, ModState, Offer, PromptStage, PublishStage, SetAnswer,
 };
@@ -19,6 +20,7 @@ use btm_lobby::lobby::{
 };
 use btm_lobby::maps::MapInfo;
 use btm_lobby::store::{InstalledMod, sha256};
+use btm_lobby::units::UnitInfo;
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources};
 use lobby_core::protocol::{
     Body, Build, Incoming, Listing, ListingContent, ListingState, Message, SeatKind, Side,
@@ -115,7 +117,7 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
             Effect::ReadBtmSettings(_) => "btm-settings",
             Effect::SaveBtmSettings(_) => "save-btm-settings",
             Effect::Mods(m) => match m {
-                ModEffect::Scan => "mods",
+                ModEffect::Scan(_) => "mods",
                 ModEffect::Catalog { .. } => "mod-catalog",
                 ModEffect::Find { .. } => "mod-find",
                 ModEffect::LookUp { .. } => "mod-look-up",
@@ -152,6 +154,7 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
             Effect::KillBtm => "kill",
             Effect::Copy(_) => "copy",
             Effect::LoadMaps(_) => "maps",
+            Effect::LoadUnits(_) => "units",
         })
         .collect()
 }
@@ -2513,6 +2516,130 @@ fn a_change_of_the_mods_asks_the_guests_again() {
     assert_eq!(w.get(&hk).check_start(), Ok(()));
     w.send(hk, Msg::Mods(ModMsg::Remove(0)));
     assert_eq!(w.get(&hk).check_start(), Ok(()), "no mods, nothing to have");
+}
+
+fn bans(m: BanMsg) -> Msg {
+    Msg::Bans(m)
+}
+
+fn unit(id: &str, name: &str) -> UnitInfo {
+    UnitInfo {
+        id: id.into(),
+        name: name.into(),
+        description: String::new(),
+        side: "ARM".into(),
+    }
+}
+
+/// The units a `ModEffect::Scan` first puts in the store.
+fn bans_kept(fx: &[Effect]) -> Vec<String> {
+    fx.iter()
+        .find_map(|e| match e {
+            Effect::Mods(ModEffect::Scan(bans)) => Some(bans.clone()),
+            _ => None,
+        })
+        .expect("a scan")
+}
+
+#[test]
+fn banned_units_reach_the_guests_and_both_btms() {
+    let (mut w, hk, gk) = seated();
+    let (keys, cobs) = (a_mod("Keys", "0.2"), a_mod("Cobs", "1"));
+    w.send(hk, scanned(&[&keys, &cobs]));
+    w.send(hk, Msg::Mods(ModMsg::Add(keys.digest)));
+    w.take(&hk);
+    w.take(&gk);
+
+    w.send(gk, bans(BanMsg::Open));
+    assert!(w.get(&gk).ban_picker().is_none(), "only the host");
+    w.send(hk, bans(BanMsg::Open));
+    for (id, on) in [("CORLAB", true), ("ARMSOLAR", true), ("CORLAB", false)] {
+        w.send(hk, bans(BanMsg::Ban(id.into(), on)));
+    }
+    w.send(hk, bans(BanMsg::Ban("ARMLLT".into(), true)));
+    assert!(w.get(&hk).banned_units().is_empty(), "not before Use");
+    w.send(hk, bans(BanMsg::Use));
+    assert!(w.get(&hk).ban_picker().is_none());
+    assert_eq!(w.get(&gk).banned_units(), ["ARMLLT", "ARMSOLAR"]);
+    let fx = w.take(&gk);
+    assert_eq!(bans_kept(&fx), ["ARMLLT", "ARMSOLAR"]);
+    assert_eq!(w.get(&gk).unit_label("ARMSOLAR"), "ARMSOLAR");
+    w.send(
+        gk,
+        bans(BanMsg::Loaded {
+            dir: "/games/ta".into(),
+            result: Ok(Arc::new(vec![unit("ARMSOLAR", "Solar Collector")])),
+        }),
+    );
+    assert_eq!(
+        w.get(&gk).unit_label("ARMSOLAR"),
+        "Solar Collector (ARMSOLAR)"
+    );
+
+    // the banned units stay last, and out of the list of mods
+    w.send(hk, Msg::Mods(ModMsg::Add(cobs.digest)));
+    w.send(hk, Msg::Mods(ModMsg::MoveDown(1)));
+    let rows = w.get(&hk).room_mod_rows();
+    let rows: Vec<Digest> = rows.iter().map(|r| r.label.digest).collect();
+    assert_eq!(rows, [keys.digest, cobs.digest]);
+    let last = w.get(&gk).room_mods().unwrap()[2].clone();
+    assert_eq!(last.bans, ["ARMLLT", "ARMSOLAR"]);
+
+    for pk in [hk, gk] {
+        w.send(pk, plays_mods());
+        w.send(pk, scanned(&[&keys, &cobs]));
+        assert!(!w.get(&pk).can_download_mods(), "a ban isn't downloaded");
+        takes_mods(&mut w, pk);
+    }
+    assert!(guest_ready(&w, &gk));
+    assert_eq!(w.get(&hk).check_start(), Ok(()));
+    w.send(hk, Msg::Start);
+    let launch = w.take(&hk).into_iter().find_map(|e| match e {
+        Effect::StartHost { launch, .. } => Some(launch.mods),
+        _ => None,
+    });
+    assert_eq!(launch.unwrap().mods[2].digest, last.digest.to_string());
+}
+
+#[test]
+fn a_change_of_the_banned_units_asks_the_guests_again() {
+    let (mut w, hk, gk) = seated();
+    let ban = |w: &mut World, id: &str, on| {
+        w.send(hk, bans(BanMsg::Open));
+        w.send(hk, bans(BanMsg::Ban(id.into(), on)));
+        w.send(hk, bans(BanMsg::Use));
+    };
+    ban(&mut w, "ARMLLT", true);
+    for pk in [hk, gk] {
+        w.send(pk, plays_mods());
+        w.send(pk, scanned(&[]));
+        takes_mods(&mut w, pk);
+    }
+    assert_eq!(w.get(&hk).check_start(), Ok(()));
+    ban(&mut w, "ARMSOLAR", true);
+    w.send(hk, scanned(&[]));
+    takes_mods(&mut w, hk);
+    assert!(w.get(&hk).check_start().is_err());
+    ban(&mut w, "ARMSOLAR", false);
+    ban(&mut w, "ARMLLT", false);
+    assert!(w.get(&gk).room_mods().unwrap().is_empty());
+    assert_eq!(w.get(&hk).check_start(), Ok(()));
+}
+
+#[test]
+fn the_host_forms_banned_units_open_with_the_room() {
+    let (mut l, _) = ready("Hostess");
+    l.update(Msg::OpenHostForm);
+    let fx = l.update(bans(BanMsg::Open));
+    assert_eq!(kinds(&fx), ["units"]);
+    assert!(l.update(bans(BanMsg::Open)).is_empty(), "read once");
+    l.update(bans(BanMsg::Ban("ARMLLT".into(), true)));
+    l.update(bans(BanMsg::Use));
+    assert_eq!(l.banned_units(), ["ARMLLT"]);
+    l.update(bans(BanMsg::Open));
+    l.update(Msg::CreateRoom);
+    assert!(l.ban_picker().is_none());
+    assert_eq!(l.banned_units(), ["ARMLLT"]);
 }
 
 #[test]
