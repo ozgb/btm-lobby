@@ -3051,6 +3051,26 @@ fn publishing_a_version_number_again_warns() {
         l.notice().unwrap(),
         "Mod published. Warning: version 2 already published. Raise \"version\" in mod.json."
     );
+
+    let (_, mut newer) = published(&Identity::generate(), &a_mod("Newer Keys", "2"), NOW + 1);
+    newer.author = me;
+    let fx = l.update(Msg::Mods(ModMsg::Refresh));
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token: catalog_of(&fx),
+        result: Ok((vec![], vec![newer, v.clone()])),
+    }));
+    l.update(Msg::Mods(ModMsg::OpenPublish));
+    let token = look_up(&mut l, LINK);
+    let first = LinkedMod {
+        digest: v.digest,
+        ..linked("Keys")
+    };
+    l.update(link_read(token, first));
+    assert!(l.publish_warning().is_some(), "back to the first of two");
+
+    let fx = l.update(Msg::Mods(ModMsg::Published(Err("no answer".into()))));
+    catalog_of(&fx);
+    assert!(l.notice().unwrap().contains("no answer"));
 }
 
 #[test]
