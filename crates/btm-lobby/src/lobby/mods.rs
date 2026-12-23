@@ -220,6 +220,8 @@ pub enum PromptStage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModPrompt {
     token: u64,
+    /// The profile it was opened on.
+    over: Option<u64>,
     pub stage: PromptStage,
     pub mods: Vec<PromptMod>,
 }
@@ -483,8 +485,11 @@ impl Lobby {
 
     /// The download prompt, on the pages it opens over.
     pub fn mod_prompt(&self) -> Option<&ModPrompt> {
-        let over = matches!(self.page, Page::Mods | Page::Room);
-        self.mods.prompt.as_ref().filter(|_| over)
+        let shown = |p: &&ModPrompt| match p.over.filter(|t| self.has_profile(*t)) {
+            Some(token) => self.profile().is_some_and(|p| p.token == token),
+            None => matches!(self.page, Page::Mods | Page::Room),
+        };
+        self.mods.prompt.as_ref().filter(shown)
     }
 
     pub fn publish_form(&self) -> Option<&PublishForm> {
@@ -585,23 +590,32 @@ impl Lobby {
     /// The mod list: each listing's latest version, then versions with no listing, those by
     /// followed keys first.
     pub fn mod_rows(&self) -> Vec<ModRow> {
-        let shown = |pk: &PublicKey| self.mods.everyone || self.follows_author(pk);
+        self.rows_of(&self.mods.listings, &self.mods.listed, |pk| {
+            self.mods.everyone || self.follows_author(pk)
+        })
+    }
+
+    pub(super) fn rows_of(
+        &self,
+        listings: &[ModListing],
+        published: &[ModVersion],
+        shown: impl Fn(&PublicKey) -> bool,
+    ) -> Vec<ModRow> {
         let listed = |v: &ModVersion| {
             v.mod_id.as_ref().is_some_and(|id| {
-                self.mods
-                    .listings
+                listings
                     .iter()
                     .any(|l| l.author == v.author && l.mod_id == *id)
             })
         };
-        let latest = self.mods.listings.iter().filter_map(|l| {
+        let latest = listings.iter().filter_map(|l| {
             let of = |v: &&ModVersion| v.author == l.author;
-            let mut versions = self.mods.listed.iter().filter(of);
+            let mut versions = published.iter().filter(of);
             versions
                 .find(|v| v.id == l.version && v.digest == l.digest)
                 .or_else(|| {
                     // the relays lost the version it names
-                    let versions = self.mods.listed.iter().filter(of);
+                    let versions = published.iter().filter(of);
                     versions
                         .filter(|v| v.mod_id.as_ref() == Some(&l.mod_id))
                         .max_by_key(|v| (v.created_at, v.id))
@@ -609,7 +623,7 @@ impl Lobby {
         });
         let mut seen = HashSet::new();
         let mut rows: Vec<ModRow> = latest
-            .chain(self.mods.listed.iter().filter(|v| !listed(v)))
+            .chain(published.iter().filter(|v| !listed(v)))
             .filter(|v| shown(&v.author) && seen.insert((v.author, v.digest)))
             .map(|v| ModRow {
                 label: ModLabel {
@@ -623,7 +637,7 @@ impl Lobby {
                 offer: if self.installed_mod(&v.digest).is_some() {
                     Offer::Installed
                 } else if v.mod_id.is_some()
-                    && self.mods.listed.iter().any(|o| {
+                    && published.iter().any(|o| {
                         o.author == v.author
                             && o.mod_id == v.mod_id
                             && self.installed_mod(&o.digest).is_some()
@@ -1077,8 +1091,11 @@ impl Lobby {
     }
 
     fn open_prompt(&mut self, digests: Vec<Digest>, first: Option<PublicKey>) -> Vec<Effect> {
-        if self.mods.prompt.is_some() || digests.is_empty() {
+        if self.mod_prompt().is_some() || digests.is_empty() {
             return Vec::new();
+        }
+        if self.is_downloading_mods() {
+            return self.fail(super::MODS_FIRST);
         }
         if !matches!(self.connection, super::Connection::Online(_)) {
             return self.fail("Finding mods needs a relay connection.");
@@ -1086,6 +1103,7 @@ impl Lobby {
         let token = self.next_token();
         self.mods.prompt = Some(ModPrompt {
             token,
+            over: self.profile().map(|p| p.token),
             stage: PromptStage::LookingUp,
             mods: Vec::new(),
         });

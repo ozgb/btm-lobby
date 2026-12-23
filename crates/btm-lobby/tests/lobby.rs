@@ -12,6 +12,7 @@ use btm_lobby::interfaces::Interfaces;
 use btm_lobby::lobby::mods::{
     ModEffect, ModJob, ModMsg, ModScan, ModState, Offer, PromptStage, PublishStage, SetAnswer,
 };
+use btm_lobby::lobby::profile::{Loaded, PROFILE_MODS_MAX, ProfileEffect, ProfileMsg};
 use btm_lobby::lobby::{
     BtmChoice, BtmSettingsState, BtmState, Connection, Effect, GuestPhase, HostPhase, JOIN_TRIES,
     JoinRule, Lobby, MapList, Msg, NetInfo, Page, ReleaseList, RoomBuild, Session, Sub, Tab, Trust,
@@ -19,6 +20,7 @@ use btm_lobby::lobby::{
 };
 use btm_lobby::maps::MapInfo;
 use btm_lobby::store::{InstalledMod, sha256};
+use lobby_core::client::{FollowList, KeyList, Profile};
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources};
 use lobby_core::protocol::{
     Body, Build, Incoming, Listing, ListingContent, ListingState, Message, SeatKind, Side,
@@ -124,6 +126,11 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
                 ModEffect::Support(_) => "mod-support",
                 ModEffect::CheckSet(..) => "mod-check",
                 ModEffect::ReleaseMods(_) => "release-mods",
+            },
+            Effect::Profile(p) => match p {
+                ProfileEffect::Follows { .. } => "person-follows",
+                ProfileEffect::Followers { .. } => "person-followers",
+                ProfileEffect::Mods { .. } => "person-mods",
             },
             Effect::CheckBtm(_) => "check",
             Effect::FetchReleases => "releases",
@@ -3278,4 +3285,275 @@ fn a_room_that_ends_leaves_the_settings_page_open() {
     assert_eq!(w.get(&gk).page(), Page::Settings);
     assert!(w.get(&gk).tabs().contains(&Tab::Games));
     assert!(w.get(&gk).notice().is_some());
+}
+
+fn open_profile(pk: PublicKey) -> Msg {
+    Msg::Profile(ProfileMsg::Open(pk))
+}
+
+const BACK: Msg = Msg::Profile(ProfileMsg::Back);
+
+fn profile_token(l: &Lobby) -> u64 {
+    l.profile().expect("an open profile").token
+}
+
+fn people(keys: &[PublicKey]) -> KeyList {
+    KeyList {
+        keys: keys.to_vec(),
+        more: false,
+    }
+}
+
+fn person_follows(token: u64, keys: &[PublicKey], names_me: bool) -> Msg {
+    Msg::Profile(ProfileMsg::Follows {
+        token,
+        result: Ok(FollowList {
+            people: people(keys),
+            names_me,
+        }),
+    })
+}
+
+fn person_followers(token: u64, keys: &[PublicKey]) -> Msg {
+    Msg::Profile(ProfileMsg::Followers {
+        token,
+        result: Ok(people(keys)),
+    })
+}
+
+#[test]
+fn a_profile_asks_the_relays_and_follows_from_there() {
+    let (mut l, me) = ready("Me");
+    let [ann, bob, cid] = [(); 3].map(|()| Identity::generate().public_key());
+    l.update(Msg::Tab(Tab::Friends));
+    l.update(Msg::FriendInput("npub1half".into()));
+    assert_eq!(
+        kinds(&l.update(open_profile(ann))),
+        [
+            "mods",
+            "person-follows",
+            "person-followers",
+            "person-mods",
+            "profiles"
+        ]
+    );
+    assert_eq!((l.page(), l.page_below()), (Page::Profile, Page::Friends));
+    assert!(l.update(open_profile(ann)).is_empty(), "already open");
+    let p = l.profile().unwrap();
+    assert_eq!(p.follows, Loaded::Asking);
+    assert_eq!(l.profile_follows_me(p), None);
+
+    let token = p.token;
+    let fx = l.update(person_follows(token, &[me, bob], true));
+    assert!(
+        matches!(&fx[..], [Effect::FetchProfiles(k), Effect::FetchFollowers] if k == &[bob]),
+        "the player's own list of followers was out of date: {fx:?}"
+    );
+    assert_eq!(l.profile_follows_me(l.profile().unwrap()), Some(true));
+    assert_eq!(l.profile_trust(l.profile().unwrap()), None);
+    assert_eq!(
+        kinds(&l.update(person_followers(token, &[cid]))),
+        ["profiles"]
+    );
+
+    let fx = l.update(Msg::FollowBack(ann));
+    assert!(matches!(fx[..], [Effect::Follow(pk)] if pk == ann));
+    let shown = |l: &Lobby| match &l.profile().unwrap().followers {
+        Loaded::Ready(list) => l.profile_followers(l.profile().unwrap(), list),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(shown(&l), [cid]);
+    l.update(Msg::Follows(Ok(vec![ann])));
+    assert_eq!(shown(&l), [me, cid]);
+    assert_eq!(
+        l.profile_trust(l.profile().unwrap()),
+        Some(Trust::Friend),
+        "both ways"
+    );
+
+    let fx = l.update(Msg::Profile(ProfileMsg::CopyNpub));
+    assert!(matches!(&fx[..], [Effect::Copy(t)] if *t == lobby_core::identity::npub(&ann)));
+    assert!(l.update(BACK).is_empty());
+    assert_eq!(l.page(), Page::Friends);
+    assert_eq!(l.friend_input(), "npub1half");
+    assert!(l.profile().is_none());
+}
+
+#[test]
+fn answers_for_one_profile_do_not_show_on_another() {
+    let (mut l, me) = ready("Me");
+    let [ann, bob, cid] = [(); 3].map(|()| Identity::generate().public_key());
+    l.update(open_profile(ann));
+    let anns = profile_token(&l);
+    assert_eq!(
+        kinds(&l.update(open_profile(bob))),
+        [
+            "person-follows",
+            "person-followers",
+            "person-mods",
+            "profiles"
+        ]
+    );
+    l.update(person_follows(anns, &[cid], false));
+    let p = l.profile().unwrap();
+    assert_eq!((p.pubkey, &p.follows), (bob, &Loaded::Asking));
+    let bobs = p.token;
+    l.update(BACK);
+    let p = l.profile().unwrap();
+    assert_eq!(p.pubkey, ann);
+    assert!(matches!(&p.follows, Loaded::Ready(f) if f.people.keys == [cid]));
+    assert!(l.update(person_followers(bobs, &[cid])).is_empty(), "gone");
+
+    l.update(Msg::Profile(ProfileMsg::Followers {
+        token: anns,
+        result: Err("no relay answered".into()),
+    }));
+    assert_eq!(
+        l.profile().unwrap().followers,
+        Loaded::Failed("no relay answered".into())
+    );
+    l.update(Msg::Profile(ProfileMsg::Reload));
+    assert_eq!(l.profile().unwrap().followers, Loaded::Asking);
+    assert_ne!(profile_token(&l), anns);
+    l.update(BACK);
+    assert_eq!(l.page(), Page::Games);
+
+    assert_eq!(
+        kinds(&l.update(open_profile(me))),
+        ["mods", "person-follows", "person-followers", "person-mods"]
+    );
+    assert_eq!(l.person_label(&me), "Me");
+    l.update(Msg::Tab(Tab::Friends));
+    assert_eq!(l.page(), Page::Friends);
+    assert!(l.update(BACK).is_empty());
+    assert_eq!(l.page(), Page::Friends);
+}
+
+#[test]
+fn a_profile_opened_in_a_room_leaves_the_room_as_it_is() {
+    let (mut w, hk, gk) = seated();
+    w.send(gk, Msg::ChatInput("half a sen".into()));
+    w.take(&gk);
+    w.send(gk, open_profile(hk));
+    let g = w.get(&gk);
+    assert_eq!((g.page(), g.page_below()), (Page::Profile, Page::Room));
+    assert_eq!(g.tabs(), [Tab::Room, Tab::Settings]);
+    assert_eq!(g.seats().len(), 3);
+    assert!(!kinds(&w.take(&gk)).contains(&"close"));
+    w.send(hk, Msg::ChatInput("hello".into()));
+    w.send(hk, Msg::SendChat);
+    w.send(gk, BACK);
+    let g = w.get(&gk);
+    assert_eq!(g.page(), Page::Room);
+    assert_eq!(g.chat_input(), "half a sen");
+    assert_eq!(g.chat().last().unwrap().text, "hello");
+
+    w.send(gk, open_profile(hk));
+    w.send(hk, Msg::Kick(gk));
+    assert_eq!(w.get(&gk).page(), Page::Profile);
+    assert!(w.get(&gk).tabs().contains(&Tab::Games));
+    w.send(gk, BACK);
+    assert_eq!(w.get(&gk).page(), Page::Games, "the room is gone");
+}
+
+#[test]
+fn a_match_that_starts_closes_the_profile() {
+    let (mut w, hk, gk) = seated();
+    w.send(gk, open_profile(hk));
+    w.send(hk, Msg::Start);
+    w.send(hk, Msg::BtmStarted(Ok(())));
+    assert_eq!(w.get(&gk).page(), Page::Match);
+    assert!(w.get(&gk).profile().is_none());
+    w.send(gk, open_profile(hk));
+    assert_eq!(w.get(&gk).page(), Page::Match);
+}
+
+#[test]
+fn a_profile_shows_and_installs_the_persons_mods() {
+    let (mut l, _) = ready("Me");
+    let (ann, bob) = (Identity::generate(), Identity::generate());
+    let ak = ann.public_key();
+    let keys = a_mod("Keys", "1");
+    let (listing, version) = published(&ann, &keys, NOW);
+    let (others, others_version) = published(&bob, &keys, NOW);
+    l.update(Msg::Tab(Tab::Mods));
+    l.update(open_profile(ak));
+    let token = profile_token(&l);
+    l.update(Msg::Profile(ProfileMsg::Mods {
+        token,
+        result: Ok((vec![listing, others], vec![version.clone(), others_version])),
+    }));
+    let rows = |l: &Lobby| match &l.profile().unwrap().mods {
+        Loaded::Ready(m) => l.profile_mods(l.profile().unwrap(), m),
+        other => panic!("{other:?}"),
+    };
+    let (shown, more) = rows(&l);
+    assert_eq!(shown.len(), 1, "only this person's");
+    assert!(!more && !shown[0].label.followed);
+    assert_eq!(shown[0].offer, Offer::Install);
+    assert!(l.mod_rows().is_empty(), "the mods page keeps its own list");
+
+    let install = Msg::Mods(ModMsg::Install(keys.digest, Some(ak)));
+    let look_up = match &l.update(install.clone())[..] {
+        [Effect::Mods(ModEffect::LookUp { token, first, .. })] if *first == Some(ak) => *token,
+        other => panic!("{other:?}"),
+    };
+    assert!(l.mod_prompt().is_some());
+    l.update(open_profile(bob.public_key()));
+    assert!(l.mod_prompt().is_none(), "an author's profile covers it");
+    l.update(BACK);
+    assert!(l.mod_prompt().is_some());
+    l.update(Msg::Mods(ModMsg::LookedUp {
+        token: look_up,
+        result: Ok(vec![fetch_of(keys.digest, vec![version])]),
+    }));
+    l.update(Msg::Mods(ModMsg::Confirm));
+    l.update(open_profile(bob.public_key()));
+    assert!(l.update(install).is_empty());
+    assert!(l.notice().unwrap().contains("still downloading"));
+    l.update(Msg::Tab(Tab::Mods));
+    assert!(l.mod_prompt().is_some(), "can still be cancelled");
+    l.update(Msg::Mods(ModMsg::Fetched {
+        token: look_up,
+        digest: keys.digest,
+        result: Ok(keys.clone()),
+    }));
+    assert!(l.mod_prompt().is_none());
+
+    let versions = (0..=PROFILE_MODS_MAX)
+        .map(|i| {
+            let mut v = published(&ann, &a_mod(&format!("Mod {i}"), "1"), NOW).1;
+            v.mod_id = None;
+            v
+        })
+        .collect();
+    l.update(open_profile(ak));
+    let token = profile_token(&l);
+    l.update(Msg::Profile(ProfileMsg::Mods {
+        token,
+        result: Ok((Vec::new(), versions)),
+    }));
+    let (shown, more) = rows(&l);
+    assert_eq!((shown.len(), more), (PROFILE_MODS_MAX, true));
+}
+
+#[test]
+fn a_follow_from_a_profile_over_the_mods_page_lists_mods_again() {
+    let (mut l, _) = ready("Me");
+    let ann = Identity::generate().public_key();
+    l.update(Msg::Tab(Tab::Mods));
+    l.update(open_profile(ann));
+    l.update(Msg::Profiles(HashMap::from([(
+        ann,
+        Profile {
+            pubkey: ann,
+            name: Some("Ann".into()),
+            picture: None,
+        },
+    )])));
+    assert_eq!(l.person_label(&ann), "Ann");
+    assert_eq!(
+        kinds(&l.update(Msg::Follows(Ok(vec![ann])))),
+        ["profiles", "mod-catalog"]
+    );
 }

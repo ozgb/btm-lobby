@@ -1,5 +1,7 @@
 //! The window: a view of the lobby's state that only turns input into messages.
 
+mod profile;
+
 use std::fmt;
 
 use btm_lobby::btm_config::{Kind, Setting, Value};
@@ -16,12 +18,14 @@ use btm_lobby::lobby::{
 use btm_lobby::manifest::SettingKind;
 use btm_lobby::maps::MapInfo;
 use iced::widget::{
-    button, checkbox, column, container, image, pick_list, row, rule, scrollable, stack, text,
-    text_input,
+    button, checkbox, column, container, image, keyed_column, opaque, pick_list, row, rule,
+    scrollable, stack, text, text_input,
 };
 use iced::{Alignment, ContentFit, Element, Fill, Length};
 use lobby_core::protocol::{Build, Listing, MAP_MAX, MAX_COLOR, MAX_TEAM, SeatKind, Side};
 use lobby_core::room::DECLINES_MAX;
+
+use profile::person_link;
 
 const GAP: f32 = 8.0;
 const PAD: f32 = 12.0;
@@ -112,8 +116,9 @@ fn join_rule_picker(rule: JoinRule, on: fn(JoinRule) -> Msg) -> Element<'static,
 
 pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
     // The picker scrolls only its grid, so its details stay in view.
-    let picking = matches!(lobby.page(), Page::Games | Page::Room) && lobby.map_picker().is_some();
-    let body: Element<'_, Msg> = match lobby.page() {
+    let below = lobby.page_below();
+    let picking = matches!(below, Page::Games | Page::Room) && lobby.map_picker().is_some();
+    let body: Element<'_, Msg> = match below {
         Page::Setup => setup(lobby),
         Page::Games => match lobby.map_picker() {
             Some(p) => map_picker(lobby, p),
@@ -132,6 +137,7 @@ pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
         },
         Page::Match => running(lobby),
         Page::Outcome => outcome(lobby),
+        Page::Profile => column![].into(),
     };
     let mut page = column![header(lobby)].spacing(GAP);
     if let Some(n) = lobby.notice() {
@@ -149,14 +155,34 @@ pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
         );
     }
     page = page.push(rule::horizontal(1));
-    page = page.push(if picking {
+    // An open profile lies over the page, which so keeps its scroll position for Back.
+    let mut layers = stack![if picking {
         Element::from(container(body).padding(PAD).width(Fill).height(Fill))
     } else {
-        scrollable(container(body).padding(PAD).width(Fill))
-            .height(Fill)
-            .into()
-    });
+        scrolled(body)
+    }];
+    if let Some(p) = lobby.profile() {
+        let body = match lobby.mod_prompt() {
+            Some(prompt) => mod_prompt(lobby, prompt),
+            None => profile::profile(lobby, p),
+        };
+        layers = layers.push(opaque(
+            container(keyed_column([(p.token, scrolled(body))]).height(Fill))
+                .width(Fill)
+                .height(Fill)
+                .style(|theme: &iced::Theme| {
+                    container::background(theme.extended_palette().background.base.color)
+                }),
+        ));
+    }
+    page = page.push(layers.width(Fill).height(Fill));
     container(page).padding(PAD).into()
+}
+
+fn scrolled(body: Element<'_, Msg>) -> Element<'_, Msg> {
+    scrollable(container(body).padding(PAD).width(Fill))
+        .height(Fill)
+        .into()
 }
 
 fn header(lobby: &Lobby) -> Element<'_, Msg> {
@@ -182,7 +208,7 @@ fn header(lobby: &Lobby) -> Element<'_, Msg> {
         };
         bar = bar.push(
             button(label)
-                .style(if page == lobby.page() {
+                .style(if page == lobby.page_below() {
                     button::primary
                 } else {
                     button::secondary
@@ -731,7 +757,7 @@ fn game_row(lobby: &Lobby, l: Listing) -> Element<'_, Msg> {
     if let Some(t) = lobby.trust(&l.host) {
         who = who.push(trust_badge(t));
     }
-    who = who.push(text(host.clone()).size(13));
+    who = who.push(person_link(host.clone(), 13.0, l.host));
     if let Some(seat) = l.content.seats.first().and_then(|s| s.name.clone())
         && seat != host
     {
@@ -879,7 +905,10 @@ fn room(lobby: &Lobby) -> Element<'_, Msg> {
     let lines = lobby.chat();
     let skip = lines.len().saturating_sub(CHAT_SHOWN);
     for line in lines.into_iter().skip(skip) {
-        chat = chat.push(text(format!("{}: {}", lobby.name_of(&line.from), line.text)).size(14));
+        chat = chat.push(row![
+            person_link(lobby.name_of(&line.from), 14.0, line.from),
+            text(format!(": {}", line.text)).size(14).width(Fill),
+        ]);
     }
     let can_chat = match lobby.session() {
         Session::Host(h) => h.room.is_some(),
@@ -920,14 +949,18 @@ fn room(lobby: &Lobby) -> Element<'_, Msg> {
 
 fn seat_row(r: SeatRow) -> Element<'static, Msg> {
     let slot = r.seat.slot;
+    let label = if r.mine {
+        format!("{} (you)", r.label)
+    } else {
+        r.label.clone()
+    };
+    let name = match r.seat.pubkey {
+        Some(pk) if r.seat.kind == SeatKind::Human => person_link(label, 16.0, pk),
+        _ => text(label).into(),
+    };
     let mut line = row![
         text(format!("{}.", slot + 1)).width(Length::Fixed(28.0)),
-        text(if r.mine {
-            format!("{} (you)", r.label)
-        } else {
-            r.label.clone()
-        })
-        .width(Length::Fixed(140.0)),
+        container(name).width(Length::Fixed(140.0)),
     ]
     .spacing(GAP)
     .align_y(Alignment::Center);
@@ -975,7 +1008,8 @@ fn seat_row(r: SeatRow) -> Element<'static, Msg> {
 }
 
 fn request_row(r: RequestRow) -> Element<'static, Msg> {
-    let mut who = row![text(r.label.clone()).width(Length::Fixed(160.0))]
+    let name = person_link(r.label.clone(), 16.0, r.pubkey);
+    let mut who = row![container(name).width(Length::Fixed(160.0))]
         .spacing(GAP / 2.0)
         .align_y(Alignment::Center);
     // Its own widget, like trust_badge, so the requester's chosen name can't pass for it.
@@ -1108,7 +1142,11 @@ fn person_row<'a>(
         .profile_name(&pk)
         .map_or_else(|| short_npub(&pk), str::to_string);
     row![
-        column![text(name), text(lobby_core::identity::npub(&pk)).size(12)].width(Fill),
+        column![
+            person_link(name, 16.0, pk),
+            text(lobby_core::identity::npub(&pk)).size(12)
+        ]
+        .width(Fill),
         action,
     ]
     .spacing(GAP)
@@ -1274,15 +1312,20 @@ fn mod_author(lobby: &Lobby, l: &ModLabel) -> Element<'static, Msg> {
                 .style(container::rounded_box),
         );
     }
-    let who = match &l.author {
-        Some(pk) if *pk == lobby.me() => "by you".to_string(),
+    let who: Element<'static, Msg> = match l.author {
         Some(pk) => {
-            let name = lobby.profile_name(pk);
-            format!("by {}", name.map_or_else(|| short_npub(pk), str::to_string))
+            let name = if pk == lobby.me() {
+                "you".to_string()
+            } else {
+                lobby.person_label(&pk)
+            };
+            row![text("by ").size(13), person_link(name, 13.0, pk)].into()
         }
-        None => "nobody the relays know of publishes it".to_string(),
+        None => text("nobody the relays know of publishes it")
+            .size(13)
+            .into(),
     };
-    line.push(text(who).size(13))
+    line.push(who)
         .push(text(l.digest.short()).size(12).style(text::secondary))
         .wrap()
         .into()

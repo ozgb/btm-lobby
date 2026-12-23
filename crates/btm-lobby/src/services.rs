@@ -24,6 +24,7 @@ use crate::builds::{self, Release};
 use crate::fetch::{Fetcher, ModFetch};
 use crate::interfaces::{self, Interfaces};
 use crate::lobby::mods::{ModEffect, ModJob, ModMsg, ModScan};
+use crate::lobby::profile::{ProfileEffect, ProfileMsg};
 use crate::lobby::{Effect, Msg, NetInfo, Sub};
 use crate::store::Store;
 
@@ -438,6 +439,36 @@ impl Services {
         }
     }
 
+    async fn read_profile(&self, effect: ProfileEffect) -> Msg {
+        let client = self.client().ok_or("not connected to a relay".to_string());
+        Msg::Profile(match effect {
+            ProfileEffect::Follows { token, pubkey } => {
+                let result = match client {
+                    Ok(c) => c.follows_of(pubkey).await.map_err(|e| e.to_string()),
+                    Err(e) => Err(e),
+                };
+                ProfileMsg::Follows { token, result }
+            }
+            ProfileEffect::Followers { token, pubkey } => {
+                let result = match client {
+                    Ok(c) => c.followers_of(pubkey).await.map_err(|e| e.to_string()),
+                    Err(e) => Err(e),
+                };
+                ProfileMsg::Followers { token, result }
+            }
+            ProfileEffect::Mods { token, pubkey } => {
+                let result = match client {
+                    Ok(c) => c
+                        .mod_catalog(Some(&[pubkey]))
+                        .await
+                        .map_err(|e| e.to_string()),
+                    Err(e) => Err(e),
+                };
+                ProfileMsg::Mods { token, result }
+            }
+        })
+    }
+
     /// Every source of these mods the relays and the player's settings know.
     async fn look_up(
         &self,
@@ -583,6 +614,7 @@ impl Services {
                     .err()
                     .map(|e| Msg::Failed(format!("Could not publish your profile: {e}")))
             }),
+            Effect::Profile(effect) => Box::pin(async move { Some(s.read_profile(effect).await) }),
             Effect::FetchFollows => Box::pin(async move {
                 let c = s.client()?;
                 Some(Msg::Follows(c.follows().await.map_err(|e| e.to_string())))

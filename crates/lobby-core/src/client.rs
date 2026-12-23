@@ -39,6 +39,8 @@ const SEEN_MAX: usize = 10_000;
 const AUTH_RETRIES: u32 = 5;
 const AUTH_RETRY_DELAY: Duration = Duration::from_millis(500);
 const FOLLOWERS_MAX: usize = 500;
+/// The most keys a [`KeyList`] holds.
+pub const PEOPLE_MAX: usize = 100;
 /// The longest profile name shown, in characters.
 const PROFILE_NAME_MAX: usize = 32;
 const MODS_FETCH_MAX: usize = 500;
@@ -50,6 +52,22 @@ pub struct Profile {
     pub pubkey: PublicKey,
     pub name: Option<String>,
     pub picture: Option<String>,
+}
+
+/// Keys of another player's follow list or followers, at most [`PEOPLE_MAX`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyList {
+    pub keys: Vec<PublicKey>,
+    /// Some were left out, or may have been.
+    pub more: bool,
+}
+
+/// Who a key follows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FollowList {
+    pub people: KeyList,
+    /// The whole list names this player, whether or not `people` does.
+    pub names_me: bool,
 }
 
 /// Connection state of one relay.
@@ -261,20 +279,52 @@ impl LobbyClient {
             .kind(Kind::ContactList)
             .pubkey(me)
             .limit(FOLLOWERS_MAX);
-        let mut events = self.fetch(tagged).await?;
+        let events = self.fetch(tagged).await?;
+        self.still_following(me, events).await
+    }
+
+    /// Who `pubkey` follows, by its newest follow list (kind 3). An error when no relay answered.
+    pub async fn follows_of(&self, pubkey: PublicKey) -> Result<FollowList> {
+        let filter = Filter::new().kind(Kind::ContactList).author(pubkey);
+        let events = self.ask(filter).await?;
+        Ok(follow_list(pubkey, self.public_key(), events))
+    }
+
+    /// The followers of `pubkey` the relays know, those with the newest lists when there are more
+    /// than [`PEOPLE_MAX`]. An error when no relay answered.
+    pub async fn followers_of(&self, pubkey: PublicKey) -> Result<KeyList> {
+        let tagged = Filter::new()
+            .kind(Kind::ContactList)
+            .pubkey(pubkey)
+            .limit(PEOPLE_MAX);
+        let mut events = self.ask(tagged).await?;
+        let more = events.len() >= PEOPLE_MAX;
+        events.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+        events.truncate(PEOPLE_MAX);
+        let mut keys = self.still_following(pubkey, events).await?;
+        keys.truncate(PEOPLE_MAX);
+        Ok(KeyList { keys, more })
+    }
+
+    /// The authors of `events` whose newest follow list names `whom`, sorted.
+    async fn still_following(
+        &self,
+        whom: PublicKey,
+        mut events: Vec<Event>,
+    ) -> Result<Vec<PublicKey>> {
         let authors: HashSet<PublicKey> = events
             .iter()
             .map(|e| e.pubkey)
-            .filter(|pk| *pk != me)
+            .filter(|pk| *pk != whom)
             .collect();
         if authors.is_empty() {
             return Ok(Vec::new());
         }
-        // A relay can keep a stale list that still names us after an unfollow, so each
+        // A relay can keep a stale list that still names a key after an unfollow, so each
         // author's newest list on any relay decides.
         let lists = Filter::new().kind(Kind::ContactList).authors(authors);
         events.extend(self.fetch(lists).await?);
-        Ok(followers_in(me, events))
+        Ok(followers_in(whom, events))
     }
 
     /// Adds `pubkey` to the follow list, keeping everything else in it (other clients' tags
@@ -671,6 +721,29 @@ fn newest_by_author(events: impl IntoIterator<Item = Event>) -> HashMap<PublicKe
     newest
 }
 
+/// What the newest kind 3 of `author` among `events` says, without `author` itself.
+fn follow_list(
+    author: PublicKey,
+    me: PublicKey,
+    events: impl IntoIterator<Item = Event>,
+) -> FollowList {
+    let of_author = |e: &Event| e.kind == Kind::ContactList && e.pubkey == author;
+    let newest = newest_by_author(events.into_iter().filter(of_author)).remove(&author);
+    let mut seen = HashSet::from([author]);
+    let mut keys: Vec<PublicKey> = newest
+        .iter()
+        .flat_map(|e| e.tags.public_keys())
+        .filter(|pk| seen.insert(*pk))
+        .collect();
+    let more = keys.len() > PEOPLE_MAX;
+    let names_me = keys.contains(&me);
+    keys.truncate(PEOPLE_MAX);
+    FollowList {
+        people: KeyList { keys, more },
+        names_me,
+    }
+}
+
 /// The authors, other than `me`, whose newest kind 3 among `events` names `me`, sorted.
 fn followers_in(me: PublicKey, events: impl IntoIterator<Item = Event>) -> Vec<PublicKey> {
     let mut followers: Vec<PublicKey> = newest_by_author(
@@ -835,6 +908,36 @@ mod tests {
             .custom_created_at(Timestamp::from(at))
             .finalize(author)
             .unwrap()
+    }
+
+    #[test]
+    fn a_follow_list_is_the_newest_deduplicated_and_cut() {
+        let author = Keys::generate();
+        let ak = author.public_key();
+        let me = Keys::generate().public_key();
+        let other = Keys::generate().public_key();
+        let events = vec![
+            contacts(&author, &[me], 100),
+            contacts(&author, &[other, ak, other], 200),
+            contacts(&Keys::generate(), &[me], 300),
+        ];
+        let list = follow_list(ak, me, events);
+        assert_eq!(list.people.keys, [other]);
+        assert!(!list.people.more && !list.names_me);
+
+        let mut many: Vec<PublicKey> = (0..PEOPLE_MAX)
+            .map(|_| Keys::generate().public_key())
+            .collect();
+        let full = follow_list(ak, me, [contacts(&author, &many, 1)]);
+        assert_eq!(full.people.keys, many);
+        assert!(!full.people.more);
+        many.push(me);
+        let cut = follow_list(ak, me, [contacts(&author, &many, 1)]);
+        assert_eq!(cut.people.keys, many[..PEOPLE_MAX]);
+        assert!(cut.people.more);
+        assert!(cut.names_me, "also past the cut");
+
+        assert_eq!(follow_list(ak, me, []), FollowList::default());
     }
 
     #[test]

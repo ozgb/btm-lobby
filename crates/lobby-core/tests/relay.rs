@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use futures::{Stream, StreamExt};
-use lobby_core::client::Updates;
+use lobby_core::client::{PEOPLE_MAX, Updates};
 use lobby_core::mods::{ModDraft, PartSources};
 use lobby_core::protocol::{
     Body, Incoming, ListingBoard, ListingState, Message, RefuseReason, new_game_id,
@@ -338,6 +338,62 @@ async fn followers_see_follows_and_unfollows() {
     tokio::time::sleep(Duration::from_millis(1100)).await;
     b.client.unfollow(ak).await.unwrap();
     assert!(a.client.followers().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn another_players_follows_and_followers_are_read() {
+    let Some(relay) = relay() else { return };
+    let a = player(&relay).await;
+    let b = player(&relay).await;
+    let c = player(&relay).await;
+    let [ak, bk, ck] = [&a, &b, &c].map(|p| p.identity.public_key());
+
+    let none = a.client.follows_of(bk).await.unwrap();
+    assert!(none.people.keys.is_empty() && !none.names_me);
+    b.client.follow(ck).await.unwrap();
+    c.client.follow(bk).await.unwrap();
+    let list = a.client.follows_of(bk).await.unwrap();
+    assert_eq!(list.people.keys, [ck]);
+    assert!(!list.people.more && !list.names_me);
+    let followers = a.client.followers_of(bk).await.unwrap();
+    assert_eq!((followers.keys, followers.more), (vec![ck], false));
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    b.client.follow(ak).await.unwrap();
+    c.client.unfollow(bk).await.unwrap();
+    assert!(a.client.follows_of(bk).await.unwrap().names_me);
+    assert!(a.client.followers_of(bk).await.unwrap().keys.is_empty());
+}
+
+#[tokio::test]
+async fn a_long_list_of_followers_is_cut() {
+    let Some(relay) = relay() else { return };
+    let a = player(&relay).await;
+    let star = Identity::generate().public_key();
+    let raw = nostr_sdk::client::Client::default();
+    raw.add_relay(relay.as_str()).await.unwrap();
+    raw.connect().and_wait(WAIT).await;
+    for _ in 0..PEOPLE_MAX + 5 {
+        let list = EventBuilder::new(Kind::ContactList, "")
+            .tag(Tag::public_key(star))
+            .finalize(Identity::generate().keys())
+            .unwrap();
+        raw.send_event(&list).await.unwrap();
+    }
+    let followers = a.client.followers_of(star).await.unwrap();
+    assert_eq!(followers.keys.len(), PEOPLE_MAX);
+    assert!(followers.more);
+}
+
+#[tokio::test]
+async fn a_profile_is_not_empty_when_no_relay_answers() {
+    let offline = vec!["ws://127.0.0.1:1".to_string()];
+    let client = LobbyClient::connect(&Identity::generate(), &offline)
+        .await
+        .unwrap();
+    let someone = Identity::generate().public_key();
+    assert!(client.follows_of(someone).await.is_err());
+    assert!(client.followers_of(someone).await.is_err());
 }
 
 async fn newest_contact_list(client: &nostr_sdk::client::Client, author: PublicKey) -> Event {

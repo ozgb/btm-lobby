@@ -28,8 +28,10 @@ use crate::builds::{Installed, Release};
 use crate::maps::{self, MapInfo};
 
 pub mod mods;
+pub mod profile;
 
 use mods::{ModEffect, ModMsg, Mods};
+use profile::{ProfileEffect, ProfileMsg, Trail};
 
 /// Seconds between `join`s while the host hasn't answered.
 pub const JOIN_RESEND: u64 = 5;
@@ -50,6 +52,7 @@ pub enum Page {
     Mods,
     Friends,
     Settings,
+    Profile,
     Room,
     Match,
     Outcome,
@@ -131,6 +134,7 @@ pub enum Effect {
     /// Changes values in btm's settings file; answered by `Msg::BtmSettingsSaved`.
     SaveBtmSettings(Vec<(String, btm_config::Value)>),
     Mods(ModEffect),
+    Profile(ProfileEffect),
     /// Runs a local build's `--version`; answered by `Msg::VersionChecked`.
     CheckBtm(PathBuf),
     /// Asks GitHub for btm's releases; answered by `Msg::Releases`.
@@ -214,6 +218,7 @@ pub enum Msg {
     BtmSetting(String, btm_config::Value),
     SaveBtmSettings,
     Mods(ModMsg),
+    Profile(ProfileMsg),
     ShowPrereleases(bool),
     /// Asks GitHub for btm's releases again.
     RefreshReleases,
@@ -645,6 +650,7 @@ pub struct Lobby {
     local_path: String,
     join_prompt: Option<JoinPrompt>,
     mods: Mods,
+    trail: Trail,
     btm_settings: BtmSettingsState,
     /// Values changed on the settings page and not saved.
     btm_changes: BTreeMap<String, btm_config::Value>,
@@ -695,6 +701,7 @@ impl Lobby {
             local_path: String::new(),
             join_prompt: None,
             mods: Mods::default(),
+            trail: Trail::default(),
             btm_settings: BtmSettingsState::NoBtm,
             btm_changes: BTreeMap::new(),
             btm_saving: Vec::new(),
@@ -1263,6 +1270,7 @@ impl Lobby {
             }
             Msg::SaveBtmSettings => return self.save_btm_settings(),
             Msg::Mods(m) => return self.update_mods(m),
+            Msg::Profile(m) => return self.update_profile(m),
             Msg::ShowPrereleases(on) => {
                 self.settings.show_prereleases = on;
                 let hidden = match self.host_form.as_ref().and_then(|f| f.btm.as_ref()) {
@@ -1560,7 +1568,7 @@ impl Lobby {
                 if !self.follows.is_empty() {
                     fx.push(Effect::FetchProfiles(self.follows.clone()));
                 }
-                if self.page == Page::Mods {
+                if self.page_below() == Page::Mods {
                     fx.extend(self.fetch_catalog());
                 }
                 return fx;
@@ -1694,8 +1702,8 @@ impl Lobby {
     /// The pages the player can switch between now.
     pub fn tabs(&self) -> &'static [Tab] {
         match (self.page, self.is_in_session()) {
-            (Page::Room | Page::Settings, true) => &[Tab::Room, Tab::Settings],
-            (Page::Games | Page::Mods | Page::Friends | Page::Settings, false) => {
+            (Page::Room | Page::Settings | Page::Profile, true) => &[Tab::Room, Tab::Settings],
+            (Page::Games | Page::Mods | Page::Friends | Page::Settings | Page::Profile, false) => {
                 &[Tab::Games, Tab::Mods, Tab::Friends, Tab::Settings]
             }
             _ => &[],
@@ -2295,6 +2303,9 @@ impl Lobby {
         self.chat_input.clear();
         if matches!(self.page, Page::Room | Page::Match) {
             self.page = Page::Games;
+        }
+        if self.trail.from == Page::Room {
+            self.trail.from = Page::Games;
         }
         token
             .map(|token| vec![Effect::CloseEndpoint { token }])
