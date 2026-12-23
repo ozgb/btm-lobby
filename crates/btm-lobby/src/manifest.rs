@@ -118,9 +118,9 @@ pub struct Manifest {
     pub version: String,
     pub parts: Vec<Part>,
     pub requires: Vec<(String, i64)>,
-    /// The COB value sets the `options` key turns on, and any option key this btm doesn't support.
-    pub cob_value_sets: Vec<u32>,
-    pub unsupported_option: Option<String>,
+    /// Each option with its integers, one inside another as `sizes.max_units`. Which there are
+    /// depends on the build of btm.
+    pub options: Vec<(String, Vec<i64>)>,
     pub data_keys: Option<(Vec<String>, Vec<String>)>,
     pub hooks: Vec<Handler>,
     /// The settings of scope `synced`: the only ones the set's encoding, the match text and the region hold.
@@ -141,8 +141,7 @@ pub struct Bad {
     pub what: String,
 }
 
-pub const SUPPORTED: [(&str, i64); 4] = [("layout", 1), ("hooks", 1), ("lua", 1), ("options", 1)];
-const IMPORTS: [&str; 8] = [
+pub const IMPORTS: [&str; 8] = [
     "Random",
     "Send",
     "Outcome",
@@ -296,7 +295,15 @@ fn who_of(v: &Json) -> Option<(String, String)> {
     (people_text(&n, 64) && people_text(&ver, 32)).then_some((n, ver))
 }
 
-const TOP: [&str; 12] = [
+/// The integers of an option; what isn't one is left for btm to judge.
+fn integers(v: &Json) -> Vec<i64> {
+    match v {
+        Json::Arr(a) => a.iter().filter_map(Json::int).collect(),
+        _ => v.int().into_iter().collect(),
+    }
+}
+
+pub const TOP: [&str; 12] = [
     "format",
     "name",
     "version",
@@ -360,13 +367,12 @@ fn check(v: &Json) -> Result<Manifest, String> {
             return Err("key options is not an object".to_string());
         };
         for (k, val) in fields {
-            if k != "cob_value_sets" {
-                m.unsupported_option.get_or_insert_with(|| k.clone());
-                continue;
-            }
-            for n in o.arr_of("options.cob_value_sets", val, 2)? {
-                m.cob_value_sets
-                    .push(o.int_of("options.cob_value_sets", n, 1, 2)? as u32);
+            match val {
+                Json::Obj(inner) => {
+                    let of = |(n, v): &(String, Json)| (format!("{k}.{n}"), integers(v));
+                    m.options.extend(inner.iter().map(of));
+                }
+                _ => m.options.push((k.clone(), integers(val))),
             }
         }
     }
@@ -707,10 +713,10 @@ impl SettingKind {
     }
 }
 
-/// Reads a manifest and makes every check btm makes without the parts' files.
+/// Reads a manifest and makes the checks every btm makes without the parts' files. What depends on
+/// the build is `Interfaces::refusal`'s.
 pub fn read_checked(bytes: &[u8]) -> Result<Manifest, String> {
     let m = read(bytes).map_err(|b| b.what)?;
-    m.check_requires()?;
     m.check_rest()?;
     Ok(m)
 }
@@ -738,22 +744,6 @@ impl Manifest {
             .any(|p| matches!(p.kind, PartKind::Lua { synced: true, .. }))
     }
 
-    /// The checks of `requires`: the first key this btm doesn't support, as the refusal's text after the mod's label.
-    pub fn check_requires(&self) -> Result<(), String> {
-        for (k, n) in &self.requires {
-            match SUPPORTED.iter().find(|(s, _)| s == k) {
-                Some((_, have)) if have == n => {}
-                Some((_, have)) => {
-                    return Err(format!(
-                        "needs {k} version {n}; this btm has {k} version {have}"
-                    ));
-                }
-                None => return Err(format!("needs {k} version {n}; this btm has no {k}")),
-            }
-        }
-        Ok(())
-    }
-
     /// The checks of section 4.3, step 1, after the parts' files: options, hooks, settings, sends, store and `lua_memory`.
     pub fn check_rest(&self) -> Result<(), String> {
         let mut folded = std::collections::HashSet::new();
@@ -764,13 +754,10 @@ impl Manifest {
                 return Err(format!("has two data parts at the path {path}"));
             }
         }
-        if let Some(k) = &self.unsupported_option {
-            return Err(format!("option {k} is not supported by this btm"));
-        }
         for h in &self.hooks {
-            let Some(&(_, _, range, keyed)) = HOOKS.iter().find(|(n, ..)| *n == h.hook) else {
-                return Err(format!("hook {} is not in the catalogue", h.hook));
-            };
+            // a hook of a later btm: its subjects aren't known here
+            let known = HOOKS.iter().find(|(n, ..)| *n == h.hook);
+            let (range, keyed) = known.map_or((u32::MAX, true), |h| (h.2, h.3));
             let part = self
                 .parts
                 .iter()
@@ -880,7 +867,6 @@ mod tests {
                 choices: vec!["a".into(), "b c".into()]
             }
         );
-        assert!(m.check_requires().is_ok());
         assert!(m.check_rest().is_ok());
     }
 
@@ -993,28 +979,7 @@ mod tests {
     }
 
     #[test]
-    fn requires_and_the_later_checks() {
-        let m = ok(
-            r#"{"format": 1, "name": "x", "version": "1", "parts": [], "requires": {"hooks": 2}}"#,
-        );
-        assert_eq!(
-            m.check_requires().unwrap_err(),
-            "needs hooks version 2; this btm has hooks version 1"
-        );
-        let m = ok(
-            r#"{"format": 1, "name": "x", "version": "1", "parts": [], "requires": {"sizes": 1}}"#,
-        );
-        assert_eq!(
-            m.check_requires().unwrap_err(),
-            "needs sizes version 1; this btm has no sizes"
-        );
-        let m = ok(
-            r#"{"format": 1, "name": "x", "version": "1", "parts": [], "options": {"sizes": {}}}"#,
-        );
-        assert_eq!(
-            m.check_rest().unwrap_err(),
-            "option sizes is not supported by this btm"
-        );
+    fn the_later_checks() {
         let m = ok(&format!(
             r#"{{"format": 1, "name": "x", "version": "1", "parts": [{{"kind": "data", "digest": "{D}", "path": "a/B"}}, {{"kind": "data", "digest": "{D}", "path": "A/b"}}]}}"#
         ));
@@ -1023,11 +988,11 @@ mod tests {
             "has two data parts at the path A/b"
         );
         let m = ok(
-            r#"{"format": 1, "name": "x", "version": "1", "parts": [], "hooks": [{"hook": "Nope", "part": "p"}]}"#,
+            r#"{"format": 1, "name": "x", "version": "1", "parts": [], "hooks": [{"hook": "Later", "part": "p"}]}"#,
         );
         assert_eq!(
             m.check_rest().unwrap_err(),
-            "hook Nope is not in the catalogue"
+            "hook Later: the mod has no handler part p"
         );
         let m = ok(&format!(
             r#"{{"format": 1, "name": "x", "version": "1", "parts": [{{"kind": "module", "digest": "{D}", "name": "g", "fuel_budget": 1, "imports": []}}], "hooks": [{{"hook": "CobGetValue", "part": "g", "export": "e", "filter": {{"key": "k"}}}}]}}"#

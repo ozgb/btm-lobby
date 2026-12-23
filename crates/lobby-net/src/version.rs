@@ -1,10 +1,14 @@
 use crate::error::{Error, io};
+use crate::launch::ModSet;
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// btm compiles its modules on the first check.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 /// The longest label; matches the cap on the listing's `btm` field (docs/DESIGN.md 2.1).
 const LABEL_MAX: usize = 64;
 /// The most output read from btm, in bytes.
@@ -77,7 +81,7 @@ impl BtmVersion {
 
 /// Runs `btm --version` and reads it. Blocks up to 10 s.
 pub fn btm_version(btm: &Path) -> Result<BtmVersion, Error> {
-    let (out, status) = ask(btm, "--version", Stdio::null())?;
+    let (out, status) = ask(btm, &["--version".into()], Stream::Stdout, TIMEOUT)?;
     if !status.success() {
         return Err(Error::Version(format!(
             "{} --version exited with {status}",
@@ -89,7 +93,7 @@ pub fn btm_version(btm: &Path) -> Result<BtmVersion, Error> {
 
 /// What `btm --config-schema` prints. Blocks up to 10 s.
 pub fn btm_config_schema(btm: &Path) -> Result<String, Error> {
-    let (out, status) = ask(btm, "--config-schema", Stdio::null())?;
+    let (out, status) = ask(btm, &["--config-schema".into()], Stream::Stdout, TIMEOUT)?;
     if !status.success() {
         return Err(Error::Version(format!(
             "{} has no --config-schema",
@@ -99,20 +103,73 @@ pub fn btm_config_schema(btm: &Path) -> Result<String, Error> {
     Ok(out)
 }
 
-/// Whether this build of btm can play mods: a build without them doesn't know the flag. Blocks up
-/// to 10 s.
-pub fn btm_has_mods(btm: &Path) -> Result<bool, Error> {
-    let (err, _) = ask(btm, "--mod-store", Stdio::piped())?;
-    Ok(err.contains("--mod-store needs a value"))
+/// What a btm says of the mods it plays (docs/DESIGN.md 3.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BtmMods {
+    /// Built without mods.
+    None,
+    /// Plays mods, and is from before `--mod-interfaces` and `--check-mods`.
+    Unlisted,
+    /// What `--mod-interfaces` prints.
+    Listed(String),
 }
 
-/// Runs btm with one argument and reads its stderr when `stderr` is piped, else its stdout.
-fn ask(btm: &Path, arg: &str, stderr: Stdio) -> Result<(String, ExitStatus), Error> {
+/// Asks btm which mods it plays. Blocks up to 20 s.
+pub fn btm_mods(btm: &Path) -> Result<BtmMods, Error> {
+    let (out, status) = ask(btm, &["--mod-interfaces".into()], Stream::Stdout, TIMEOUT)?;
+    if status.success() {
+        return Ok(BtmMods::Listed(out));
+    }
+    // a build without mods doesn't know the flag
+    let (err, _) = ask(btm, &["--mod-store".into()], Stream::Stderr, TIMEOUT)?;
+    Ok(if err.contains("--mod-store needs a value") {
+        BtmMods::Unlisted
+    } else {
+        BtmMods::None
+    })
+}
+
+/// Has btm resolve and load these mods as for a match, and returns the JSON it answers with.
+/// Blocks up to 60 s.
+pub fn btm_check_mods(btm: &Path, mods: &ModSet) -> Result<String, Error> {
+    let mut args: Vec<OsString> = vec!["--check-mods".into()];
+    args.extend(mods.args()?);
+    args.push("--json".into());
+    let (out, status) = ask(btm, &args, Stream::Stdout, CHECK_TIMEOUT)?;
+    if out.is_empty() {
+        return Err(Error::Version(format!(
+            "{} --check-mods exited with {status} and no answer",
+            btm.display()
+        )));
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stream {
+    Stdout,
+    Stderr,
+}
+
+/// Runs btm and reads one of its streams; the other goes nowhere.
+fn ask(
+    btm: &Path,
+    args: &[OsString],
+    from: Stream,
+    timeout: Duration,
+) -> Result<(String, ExitStatus), Error> {
+    let pipe = |s| {
+        if s == from {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        }
+    };
     let mut child = Command::new(btm)
-        .arg(arg)
+        .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(stderr)
+        .stdout(pipe(Stream::Stdout))
+        .stderr(pipe(Stream::Stderr))
         .spawn()
         .map_err(|e| io(format_args!("cannot start {}", btm.display()), e))?;
     let mut text = Vec::new();
@@ -128,7 +185,7 @@ fn ask(btm: &Path, arg: &str, stderr: Stdio) -> Result<(String, ExitStatus), Err
         let r = pipe.by_ref().take(OUTPUT_MAX).read_to_end(&mut buf);
         let _ = tx.send(r.map(|_| buf));
     });
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(s) = child
             .try_wait()
@@ -140,9 +197,12 @@ fn ask(btm: &Path, arg: &str, stderr: Stdio) -> Result<(String, ExitStatus), Err
             let _ = child.kill();
             let _ = child.wait();
             return Err(Error::Version(format!(
-                "{} {arg} did not exit within {} s",
+                "{} {} did not exit within {} s",
                 btm.display(),
-                TIMEOUT.as_secs()
+                args.first()
+                    .map(|a| a.to_string_lossy())
+                    .unwrap_or_default(),
+                timeout.as_secs()
             )));
         }
         std::thread::sleep(Duration::from_millis(20));

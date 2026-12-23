@@ -61,7 +61,7 @@ pub struct ModArg {
 }
 
 impl ModSet {
-    fn args(&self) -> Result<Vec<OsString>, Error> {
+    pub(crate) fn args(&self) -> Result<Vec<OsString>, Error> {
         if self.mods.is_empty() {
             return Ok(Vec::new());
         }

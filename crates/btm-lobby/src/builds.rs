@@ -12,6 +12,8 @@ use std::time::Duration;
 use lobby_core::protocol::is_release_id;
 use serde::Deserialize;
 
+use crate::interfaces::Interfaces;
+
 pub const RELEASES_URL: &str = "https://api.github.com/repos/ozgb/btm/releases?per_page=100";
 /// When the first release with the launch contract of docs/DESIGN.md 3 and btm's settings file was
 /// published (btm-playtest-dc86f11). A tag doesn't say what a build can do, so the date decides.
@@ -38,6 +40,9 @@ pub const PLATFORM: Option<&str> = if cfg!(all(target_os = "linux", target_arch 
 /// Larger than any btm archive so far by ten times; a bigger download is refused.
 const DOWNLOAD_MAX: u64 = 256 << 20;
 const LISTING_MAX: u64 = 8 << 20;
+/// What ends the name of the file beside an archive that says which mods the build plays.
+const MODS_EXT: &str = "-mods.json";
+const MODS_MAX: u64 = 256 << 10;
 const PROGRESS_STEP: u64 = 256 << 10;
 /// Long enough for the largest archive on a slow line; a stalled download fails after it.
 const BODY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -54,6 +59,8 @@ pub struct Release {
     pub published: String,
     /// This platform's archive, when the release has one with a digest.
     pub asset: Option<Asset>,
+    /// What that build says of the mods it plays, when the release has it.
+    pub mods: Option<Asset>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,8 +176,8 @@ fn archive_ext(platform: &str) -> &'static str {
     }
 }
 
-fn pick_asset(assets: &[GhAsset], platform: &str) -> Option<Asset> {
-    let end = format!("-{platform}{}", archive_ext(platform));
+fn pick_asset(assets: &[GhAsset], platform: &str, ext: &str) -> Option<Asset> {
+    let end = format!("-{platform}{ext}");
     assets
         .iter()
         .find(|a| a.name.ends_with(&end))
@@ -210,12 +217,14 @@ pub fn parse_releases(json: &str, platform: Option<&str>) -> Result<Vec<Release>
             if !fits || !is_offered_id(&id) || published.as_str() < CONTRACT_SINCE {
                 return None;
             }
-            let asset = platform.and_then(|p| pick_asset(&r.assets, p));
+            let asset = platform.and_then(|p| pick_asset(&r.assets, p, archive_ext(p)));
+            let mods = platform.and_then(|p| pick_asset(&r.assets, p, MODS_EXT));
             Some(Release {
                 id,
                 prerelease,
                 published,
                 asset,
+                mods,
             })
         })
         .collect();
@@ -277,6 +286,23 @@ pub fn fetch_releases() -> Result<Vec<Release>, String> {
         .read_to_string()
         .map_err(|e| format!("GitHub: {e}"))?;
     parse_releases(&body, PLATFORM)
+}
+
+/// What a release publishes of the mods it plays. GitHub learns this player's IP address.
+pub fn fetch_mods(release: &Release) -> Result<Interfaces, String> {
+    let asset = release.mods.as_ref().ok_or("the release doesn't say")?;
+    let body = agent()
+        .get(&asset.url)
+        .call()
+        .and_then(|mut r| r.body_mut().with_config().limit(MODS_MAX).read_to_vec())
+        .map_err(|e| format!("GitHub: {e}"))?;
+    if ring::digest::digest(&ring::digest::SHA256, &body).as_ref() != asset.sha256 {
+        return Err(format!(
+            "{} doesn't match the digest GitHub gives for it",
+            asset.name
+        ));
+    }
+    Interfaces::parse(&String::from_utf8_lossy(&body))
 }
 
 /// The program of release `id` under `versions`.
@@ -534,6 +560,7 @@ mod tests {
             "linux-x86_64.tar.gz",
             "macos-universal.tar.gz",
             "windows-x86_64.zip",
+            "linux-x86_64-mods.json",
         ]
         .iter()
         .map(|p| {
@@ -628,7 +655,13 @@ mod tests {
         let a = got[4].asset.as_ref().unwrap();
         assert_eq!(a.name, "btm-playtest-0.1.4-f37c4f5-linux-x86_64.tar.gz");
         assert_eq!(a.sha256, sha256_hex(DIGEST).unwrap());
+        let mods = got[4].mods.as_ref().unwrap();
+        assert_eq!(
+            mods.name,
+            "btm-playtest-0.1.4-f37c4f5-linux-x86_64-mods.json"
+        );
         let win = parse_releases(&sample(), Some("windows-x86_64")).unwrap();
+        assert_eq!(win[4].mods, None);
         assert_eq!(
             win[4].asset.as_ref().unwrap().name,
             "btm-playtest-0.1.4-f37c4f5-windows-x86_64.zip"
@@ -903,6 +936,7 @@ mod tests {
             prerelease: false,
             published: CONTRACT_SINCE.into(),
             asset: None,
+            mods: None,
         };
         assert!(
             install(dir.path(), &r, |_, _| true)

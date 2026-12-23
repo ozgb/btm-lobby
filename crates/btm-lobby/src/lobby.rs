@@ -1334,6 +1334,7 @@ impl Lobby {
                 if local {
                     return self.fill_local_path();
                 }
+                return self.ask_release_mods().into_iter().collect();
             }
             Msg::HostTitle(v) => self.edit_host_form(|f| f.title = v),
             Msg::HostMap(v) => self.edit_host_form(|f| f.map = v),
@@ -1841,9 +1842,18 @@ impl Lobby {
         if self.host_form.as_ref().is_some_and(|f| f.btm.is_none()) {
             self.choose_default_btm();
         }
-        match &self.download {
-            Some(d) if d.token.is_none() => self.start_download(),
-            _ => Vec::new(),
+        self.retry_release_mods();
+        let mut fx: Vec<Effect> = self.ask_release_mods().into_iter().collect();
+        if self.download.as_ref().is_some_and(|d| d.token.is_none()) {
+            fx.extend(self.start_download());
+        }
+        fx
+    }
+
+    fn listed_release(&self, id: &str) -> Option<&Release> {
+        match &self.releases {
+            ReleaseList::Ready(list) => list.iter().find(|r| r.id == id),
+            _ => None,
         }
     }
 
@@ -1998,6 +2008,9 @@ impl Lobby {
         }
         if form.map.trim().is_empty() {
             return self.fail("Enter a map name.");
+        }
+        if let Some(why) = self.form_mods_refusal() {
+            return self.fail(&why);
         }
         let build = match &form.btm {
             None => return self.fail("Choose a btm build."),

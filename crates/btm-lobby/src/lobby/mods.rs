@@ -4,6 +4,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
+use crate::builds::Release;
+use crate::interfaces::Interfaces;
 use lobby_core::PublicKey;
 use lobby_core::mods::{
     Digest, GithubRelease, ModDraft, ModListing, ModVersion, PartSources, RoomMod, base_url,
@@ -12,7 +14,7 @@ use lobby_core::mods::{
 use lobby_core::text::clean_text;
 use lobby_net::{ModArg, ModSet};
 
-use super::{Effect, GuestPhase, HostPhase, Lobby, Page, Session, Sub, send};
+use super::{BtmChoice, Effect, GuestPhase, HostPhase, Lobby, Page, Session, Sub, send};
 use crate::fetch::{ModFetch, Progress, PublishRequest, SourceLine, check_pinned};
 use crate::manifest::{PartKind, SettingKind};
 use crate::store::InstalledMod;
@@ -72,8 +74,13 @@ pub enum ModEffect {
     },
     /// Answered by `ModMsg::Published`.
     Publish(Box<ModDraft>),
-    /// Asks a btm whether it can play mods; answered by `ModMsg::Support`.
+    /// Asks a btm which mods it plays; answered by `ModMsg::Support`.
     Support(PathBuf),
+    /// Has a btm check a room's mods; answered by `ModMsg::SetChecked`.
+    CheckSet(PathBuf, ModSet),
+    /// Reads what a release not kept yet publishes of the mods it plays; answered by
+    /// `ModMsg::ReleaseMods`.
+    ReleaseMods(Release),
 }
 
 /// What happens to the lobby's mods.
@@ -141,8 +148,29 @@ pub enum ModMsg {
     Published(Result<(), String>),
     Support {
         program: PathBuf,
-        result: Result<bool, String>,
+        /// `None` when it plays no mods.
+        result: Result<Option<Support>, String>,
     },
+    SetChecked {
+        program: PathBuf,
+        set: ModSet,
+        result: SetAnswer,
+    },
+    ReleaseMods {
+        id: String,
+        result: Result<Interfaces, String>,
+    },
+}
+
+/// btm's reason to refuse a room's mods, if it has one; or why it couldn't be asked.
+pub type SetAnswer = Result<Result<(), String>, String>;
+
+/// The mods a btm plays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Support {
+    pub interfaces: Interfaces,
+    /// It has `--check-mods`.
+    pub checks: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,7 +357,12 @@ pub(super) struct Mods {
     prompt: Option<ModPrompt>,
     publish: Option<PublishForm>,
     drafts: HashMap<(Digest, String), String>,
-    support: Option<(PathBuf, Result<bool, String>)>,
+    support: Option<(PathBuf, Result<Option<Support>, String>)>,
+    /// What the room's btm says of these mods.
+    checked: Option<(PathBuf, ModSet, SetAnswer)>,
+    checking: Option<(PathBuf, ModSet)>,
+    /// What releases not kept publish, `None` while asked.
+    releases: HashMap<String, Option<Result<Interfaces, String>>>,
     /// When `tick_mods` next says or asks something again.
     again_at: u64,
 }
@@ -548,8 +581,108 @@ impl Lobby {
         self.mods.fresh && self.mods.prompt.is_none() && !self.missing_mods().is_empty()
     }
 
-    /// Why this player's btm can't play the room's mods yet, if it can't.
+    /// Why this player's btm can't play the room's mods yet, if it can't; in the host form, why
+    /// the release it would download can't.
     pub fn room_mods_problem(&self) -> Option<String> {
+        if matches!(self.session, Session::None) {
+            return self.form_mods_refusal();
+        }
+        if let Some(e) = self.known_mods_problem() {
+            return Some(e);
+        }
+        let (program, set) = self.set_to_check()?;
+        match &self.mods.checked {
+            Some((p, s, r)) if *p == program && *s == set => match r {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(format!("btm would refuse these mods: {e}")),
+                Err(e) => Some(format!("Could not have btm check the mods: {e}")),
+            },
+            _ => Some("btm is checking the mods…".into()),
+        }
+    }
+
+    /// The host form's release, when it isn't kept.
+    fn release_to_download(&self) -> Option<&Release> {
+        let Some(BtmChoice::Release(id)) = &self.host_form.as_ref()?.btm else {
+            return None;
+        };
+        if self.installed_program(id).is_some() {
+            return None;
+        }
+        self.listed_release(id)
+    }
+
+    /// Why the release the host form would download can't play its mods.
+    pub fn form_mods_refusal(&self) -> Option<String> {
+        let r = self.release_to_download()?;
+        let Some(Some(Ok(interfaces))) = self.mods.releases.get(&r.id) else {
+            return None;
+        };
+        let why = self.refusal(interfaces, &self.host_form.as_ref()?.mods)?;
+        Some(format!("btm {}: {why}", r.id))
+    }
+
+    /// Reads what the host form's release publishes, once there are mods to judge by it.
+    pub(super) fn ask_release_mods(&mut self) -> Option<Effect> {
+        if self.host_form.as_ref()?.mods.is_empty() {
+            return None;
+        }
+        let r = self.release_to_download()?.clone();
+        if r.mods.is_none() || self.mods.releases.contains_key(&r.id) {
+            return None;
+        }
+        self.mods.releases.insert(r.id.clone(), None);
+        Some(Effect::Mods(ModEffect::ReleaseMods(r)))
+    }
+
+    /// Lets the releases that couldn't be read be asked again.
+    pub(super) fn retry_release_mods(&mut self) {
+        self.mods.releases.retain(|_, r| !matches!(r, Some(Err(_))));
+    }
+
+    /// The first of these mods a build would refuse, going by the manifests.
+    fn refusal(&self, by: &Interfaces, mods: &[RoomMod]) -> Option<String> {
+        mods.iter().find_map(|m| {
+            let e = by.refusal(&self.installed_mod(&m.digest)?.manifest)?;
+            let name = self.mod_label(&m.digest).name;
+            Some(format!("btm would refuse {name}: {e}."))
+        })
+    }
+
+    /// The build and the mods of the session, when that btm can check them.
+    fn set_to_check(&self) -> Option<(PathBuf, ModSet)> {
+        let program = match &self.session {
+            Session::Host(h) => &h.build.program,
+            Session::Guest(g) => &g.build.program,
+            Session::None => return None,
+        };
+        let mods = self.room_mods().filter(|m| !m.is_empty())?;
+        match &self.mods.support {
+            Some((p, Ok(Some(s)))) if p == program && s.checks => {
+                Some((program.clone(), self.mod_set(mods)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Has btm check the mods, when all else about them is in order and it hasn't.
+    fn check_set(&mut self) -> Option<Effect> {
+        if self.known_mods_problem().is_some() {
+            return None;
+        }
+        let (program, set) = self.set_to_check()?;
+        let same = |p: &PathBuf, s: &ModSet| *p == program && *s == set;
+        if matches!(&self.mods.checked, Some((p, s, Ok(_))) if same(p, s))
+            || matches!(&self.mods.checking, Some((p, s)) if same(p, s))
+        {
+            return None;
+        }
+        self.mods.checking = Some((program.clone(), set.clone()));
+        Some(Effect::Mods(ModEffect::CheckSet(program, set)))
+    }
+
+    /// What the lobby itself knows to be wrong or missing, before btm checks the mods.
+    fn known_mods_problem(&self) -> Option<String> {
         let build = match &self.session {
             Session::Host(h) => &h.build,
             Session::Guest(g) => &g.build,
@@ -561,16 +694,16 @@ impl Lobby {
         if mods.is_empty() {
             return None;
         }
-        match &self.mods.support {
-            Some((p, Ok(true))) if *p == build.program => {}
-            Some((p, Ok(false))) if *p == build.program => {
+        let support = match &self.mods.support {
+            Some((p, Ok(Some(s)))) if *p == build.program => s,
+            Some((p, Ok(None))) if *p == build.program => {
                 return Some(format!("btm {} can't play mods.", build.build.wire()));
             }
             Some((p, Err(e))) if *p == build.program => {
                 return Some(format!("Could not ask btm whether it can play mods: {e}"));
             }
             _ => return Some("Checking whether btm can play mods…".into()),
-        }
+        };
         if let Some(e) = &self.mods.problem {
             return Some(e.clone());
         }
@@ -581,6 +714,9 @@ impl Lobby {
             0 => {}
             1 => return Some("You don't have one of the mods.".into()),
             n => return Some(format!("You don't have {n} of the mods.")),
+        }
+        if let Some(e) = self.refusal(&support.interfaces, mods) {
+            return Some(e);
         }
         let mut replaced: HashMap<&str, Digest> = HashMap::new();
         for m in mods {
@@ -656,6 +792,9 @@ impl Lobby {
         if matches!(&self.mods.support, Some((p, Err(_))) if p == program) {
             return vec![Effect::Mods(ModEffect::Support(program.clone()))];
         }
+        if let Some(check) = self.check_set() {
+            return vec![check];
+        }
         match &self.session {
             Session::Guest(g) => send(g.view.mods_ready_again().into_iter().collect()),
             _ => Vec::new(),
@@ -717,6 +856,7 @@ impl Lobby {
             Session::None => return Vec::new(),
         };
         self.mods.fresh = false;
+        self.mods.checked = None;
         let mut fx = vec![Effect::Mods(ModEffect::Scan)];
         fx.extend(self.find(digests));
         if !matches!(&self.mods.support, Some((p, Ok(_))) if *p == program) {
@@ -728,10 +868,16 @@ impl Lobby {
     /// Forgets what is only true of one session: the build at a path may be another one next time.
     pub(super) fn forget_mod_support(&mut self) {
         self.mods.support = None;
+        self.mods.checked = None;
+        self.mods.checking = None;
     }
 
-    /// Tells the host, once per change of the mods, that this guest can play them.
+    /// Has btm check the mods when it is time to, then tells the host, once per change of the
+    /// mods, that this guest can play them.
     pub(super) fn tell_mods_ready(&mut self) -> Vec<Effect> {
+        if let Some(check) = self.check_set() {
+            return vec![check];
+        }
         if self.room_mods_problem().is_some() {
             return Vec::new();
         }
@@ -763,7 +909,9 @@ impl Lobby {
             let added = digests
                 .into_iter()
                 .filter(|d| !before.iter().any(|m| m.digest == *d));
-            return self.find(added).into_iter().collect();
+            let mut fx: Vec<Effect> = self.find(added).into_iter().collect();
+            fx.extend(self.ask_release_mods());
+            return fx;
         }
         let mut fx = self.with_room(|r| r.set_mods(mods));
         if self.room_mods() != Some(&before[..]) {
@@ -1139,6 +1287,28 @@ impl Lobby {
             ModMsg::Support { program, result } => {
                 self.mods.support = Some((program, result));
                 return self.tell_mods_ready();
+            }
+            ModMsg::SetChecked {
+                program,
+                set,
+                result,
+            } => {
+                // an answer about other mods, or from before the last change
+                if self
+                    .mods
+                    .checking
+                    .take_if(|(p, s)| *p == program && *s == set)
+                    .is_none()
+                {
+                    return Vec::new();
+                }
+                self.mods.checked = Some((program, set, result));
+                if matches!(&self.mods.checked, Some((_, _, Ok(_)))) {
+                    return self.tell_mods_ready();
+                }
+            }
+            ModMsg::ReleaseMods { id, result } => {
+                self.mods.releases.insert(id, Some(result));
             }
         }
         Vec::new()

@@ -16,12 +16,13 @@ use lobby_core::protocol::ListingContent;
 use lobby_core::room::Outgoing;
 use lobby_core::settings::{BtmConfig, VERSIONS_DIR};
 use lobby_core::{Identity, LobbyClient, PublicKey};
-use lobby_net::{Endpoint, Mode, PortMapping, Running};
+use lobby_net::{BtmMods, Endpoint, Mode, PortMapping, Running};
 
 use crate::btm_config;
 use crate::builds::{self, Release};
 use crate::fetch::{Fetcher, ModFetch};
-use crate::lobby::mods::{ModEffect, ModJob, ModMsg, ModScan};
+use crate::interfaces::{self, Interfaces};
+use crate::lobby::mods::{ModEffect, ModJob, ModMsg, ModScan, Support};
 use crate::lobby::{Effect, Msg, NetInfo, Sub};
 use crate::store::Store;
 
@@ -389,9 +390,27 @@ impl Services {
             }),
             ModEffect::Support(program) => Box::pin(async move {
                 let p = program.clone();
-                let result =
-                    blocking(move || lobby_net::btm_has_mods(&p).map_err(|e| e.to_string())).await;
+                let result = blocking(move || mod_support(&p)).await;
                 mods(ModMsg::Support { program, result })
+            }),
+            ModEffect::CheckSet(program, set) => Box::pin(async move {
+                let (p, m) = (program.clone(), set.clone());
+                let result = blocking(move || {
+                    lobby_net::btm_check_mods(&p, &m)
+                        .map_err(|e| e.to_string())
+                        .and_then(|j| interfaces::set_refusal(&j))
+                })
+                .await;
+                mods(ModMsg::SetChecked {
+                    program,
+                    set,
+                    result,
+                })
+            }),
+            ModEffect::ReleaseMods(release) => Box::pin(async move {
+                let id = release.id.clone();
+                let result = blocking(move || builds::fetch_mods(&release)).await;
+                mods(ModMsg::ReleaseMods { id, result })
             }),
         }
     }
@@ -780,6 +799,23 @@ impl Services {
             }
         }
     }
+}
+
+/// Which mods a btm plays, as it says itself.
+fn mod_support(program: &Path) -> Result<Option<Support>, String> {
+    Ok(
+        match lobby_net::btm_mods(program).map_err(|e| e.to_string())? {
+            BtmMods::None => None,
+            BtmMods::Unlisted => Some(Support {
+                interfaces: Interfaces::unlisted(),
+                checks: false,
+            }),
+            BtmMods::Listed(json) => Some(Support {
+                interfaces: Interfaces::parse(&json)?,
+                checks: true,
+            }),
+        },
+    )
 }
 
 #[cfg(test)]

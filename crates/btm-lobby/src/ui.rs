@@ -277,7 +277,10 @@ fn games(lobby: &Lobby) -> Element<'_, Msg> {
 }
 
 fn host_form<'a>(lobby: &'a Lobby, form: &'a HostForm) -> Element<'a, Msg> {
-    let can = lobby.can_host() && !form.map.trim().is_empty() && form.btm.is_some();
+    let can = lobby.can_host()
+        && !form.map.trim().is_empty()
+        && form.btm.is_some()
+        && lobby.form_mods_refusal().is_none();
     container(
         column![
             text("Host a game").size(18),

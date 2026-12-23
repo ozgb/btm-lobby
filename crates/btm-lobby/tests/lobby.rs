@@ -8,8 +8,10 @@ use std::sync::Arc;
 use btm_lobby::btm_config::{self, BtmSettings, Value};
 use btm_lobby::builds::{Asset, Installed, Release};
 use btm_lobby::fetch::ModFetch;
+use btm_lobby::interfaces::Interfaces;
 use btm_lobby::lobby::mods::{
-    ModEffect, ModJob, ModMsg, ModScan, ModState, Offer, PromptStage, PublishStage,
+    ModEffect, ModJob, ModMsg, ModScan, ModState, Offer, PromptStage, PublishStage, SetAnswer,
+    Support,
 };
 use btm_lobby::lobby::{
     BtmChoice, BtmSettingsState, BtmState, Connection, Effect, GuestPhase, HostPhase, JOIN_TRIES,
@@ -25,7 +27,7 @@ use lobby_core::protocol::{
 use lobby_core::room::DECLINES_MAX;
 use lobby_core::settings::BtmConfig;
 use lobby_core::{Identity, PublicKey, Settings};
-use lobby_net::{BtmVersion, Ended, Outcome, Outside, Role};
+use lobby_net::{BtmVersion, Ended, ModSet, Outcome, Outside, Role};
 
 /// The program of [`RELEASE`], as [`kept`] has it.
 const BTM: &str = "/data/versions/v0.1.4/btm-playtest";
@@ -119,6 +121,8 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
                 ModEffect::Run { .. } => "mod-run",
                 ModEffect::Publish(_) => "mod-publish",
                 ModEffect::Support(_) => "mod-support",
+                ModEffect::CheckSet(..) => "mod-check",
+                ModEffect::ReleaseMods(_) => "release-mods",
             },
             Effect::CheckBtm(_) => "check",
             Effect::FetchReleases => "releases",
@@ -1689,6 +1693,7 @@ fn release(id: &str) -> Release {
             size: 1000,
             sha256: [0; 32],
         }),
+        mods: None,
     }
 }
 
@@ -2133,7 +2138,22 @@ fn scanned(mods: &[&InstalledMod]) -> Msg {
 fn plays_mods(on: bool) -> Msg {
     Msg::Mods(ModMsg::Support {
         program: BTM.into(),
-        result: Ok(on),
+        result: Ok(on.then(|| Support {
+            interfaces: Interfaces::unlisted(),
+            checks: false,
+        })),
+    })
+}
+
+/// A btm that lists what mods may ask of it, with the one module they may replace.
+fn lists_mods(checks: bool) -> Msg {
+    let json = r#"{"schema": 1, "format": 1, "requires": {"hooks": 1}, "options": {}, "keys": ["format", "name", "version", "parts", "requires", "settings"], "imports": [], "hooks": [], "replaces": ["targeting"]}"#;
+    Msg::Mods(ModMsg::Support {
+        program: BTM.into(),
+        result: Ok(Some(Support {
+            interfaces: Interfaces::parse(json).unwrap(),
+            checks,
+        })),
     })
 }
 
@@ -2645,10 +2665,139 @@ fn mods_that_replace_the_same_module_are_reported() {
     w.send(hk, scanned(&[&a, &b]));
     w.send(hk, Msg::Mods(ModMsg::Add(a.digest)));
     w.send(hk, Msg::Mods(ModMsg::Add(b.digest)));
-    w.send(hk, plays_mods(true));
+    w.send(hk, lists_mods(false));
     w.send(hk, scanned(&[&a, &b]));
     let why = w.get(&hk).room_mods_problem().unwrap();
     assert!(why.contains("A and B both replace"), "{why}");
+    w.send(hk, plays_mods(true));
+    let why = w.get(&hk).room_mods_problem().unwrap();
+    assert!(why.contains("refuse A: it replaces"), "{why}");
+}
+
+fn asking(name: &str, more: &str) -> InstalledMod {
+    let json = format!(r#"{{"format": 1, "name": "{name}", "version": "1", "parts": [], {more}}}"#);
+    InstalledMod {
+        digest: sha256(json.as_bytes()),
+        manifest: Arc::new(btm_lobby::manifest::read_checked(json.as_bytes()).unwrap()),
+    }
+}
+
+fn sets_to_check(fx: &[Effect]) -> Vec<ModSet> {
+    let set = |e: &Effect| match e {
+        Effect::Mods(ModEffect::CheckSet(p, s)) => {
+            assert_eq!(*p, PathBuf::from(BTM));
+            Some(s.clone())
+        }
+        _ => None,
+    };
+    fx.iter().filter_map(set).collect()
+}
+
+fn set_checked(set: &ModSet, result: SetAnswer) -> Msg {
+    Msg::Mods(ModMsg::SetChecked {
+        program: BTM.into(),
+        set: set.clone(),
+        result,
+    })
+}
+
+#[test]
+fn a_guest_is_ready_once_its_own_btm_takes_the_mods() {
+    let (mut w, hk, gk) = seated();
+    let (keys, cobs) = (a_mod("Keys", "0.2"), a_mod("Cobs", "1"));
+    w.send(hk, scanned(&[&keys, &cobs]));
+    w.send(hk, Msg::Mods(ModMsg::Add(keys.digest)));
+    w.take(&gk);
+    w.send(gk, lists_mods(true));
+    assert!(
+        sets_to_check(&w.take(&gk)).is_empty(),
+        "the files come first"
+    );
+    w.send(gk, scanned(&[&keys, &cobs]));
+    let first = sets_to_check(&w.take(&gk)).remove(0);
+    assert_eq!(first.mods[0].digest, keys.digest.to_string());
+    w.send(gk, scanned(&[&keys, &cobs]));
+    assert!(sets_to_check(&w.take(&gk)).is_empty(), "asked once");
+    assert!(!guest_ready(&w, &gk));
+
+    // the host changes the mods while btm checks the earlier ones
+    w.send(hk, Msg::Mods(ModMsg::Add(cobs.digest)));
+    w.send(gk, scanned(&[&keys, &cobs]));
+    let second = sets_to_check(&w.take(&gk)).remove(0);
+    assert_eq!(second.mods.len(), 2);
+    w.send(gk, set_checked(&first, Ok(Ok(()))));
+    assert!(!guest_ready(&w, &gk), "an answer about other mods");
+
+    w.send(gk, set_checked(&second, Ok(Err("Cobs traps".into()))));
+    let why = w.get(&gk).room_mods_problem().unwrap();
+    assert!(why.contains("Cobs traps"), "{why}");
+    assert!(!guest_ready(&w, &gk));
+
+    w.send(hk, Msg::Mods(ModMsg::Remove(1)));
+    w.send(gk, scanned(&[&keys, &cobs]));
+    let third = sets_to_check(&w.take(&gk)).remove(0);
+    w.send(gk, set_checked(&third, Err("no answer".into())));
+    assert!(!guest_ready(&w, &gk));
+    w.send(gk, Msg::Tick(NOW + 100));
+    let again = sets_to_check(&w.take(&gk)).remove(0);
+    w.send(gk, set_checked(&again, Ok(Ok(()))));
+    assert_eq!(w.get(&gk).room_mods_problem(), None);
+    assert!(guest_ready(&w, &gk));
+}
+
+#[test]
+fn a_mod_is_judged_by_the_rooms_btm() {
+    let (mut w, hk, _) = seated();
+    let later = asking("Later", r#""requires": {"client_lua": 1}"#);
+    w.send(hk, scanned(&[&later]));
+    w.send(hk, Msg::Mods(ModMsg::Add(later.digest)));
+    w.send(hk, scanned(&[&later]));
+    w.send(hk, lists_mods(true));
+    let why = w.get(&hk).room_mods_problem().unwrap();
+    assert!(
+        why.contains("Later") && why.contains("no client_lua"),
+        "{why}"
+    );
+    assert!(sets_to_check(&w.take(&hk)).is_empty());
+}
+
+#[test]
+fn a_release_that_would_refuse_the_mods_is_not_downloaded() {
+    let (mut l, _) = ready("Hostess");
+    let later = asking("Later", r#""requires": {"hooks": 2}"#);
+    l.update(scanned(&[&later]));
+    l.update(Msg::OpenHostForm);
+    let mut old = release("v0.1.5");
+    old.mods = old.asset.clone();
+    let list = Arc::new(vec![old, release("v0.1.6"), release(RELEASE)]);
+    l.update(Msg::Releases(Ok(list)));
+    let pick = |id: &str| Msg::HostBtm(BtmChoice::Release(id.into()));
+    assert!(
+        l.update(pick("v0.1.5")).is_empty(),
+        "no mods to judge by it"
+    );
+    let fx = l.update(Msg::Mods(ModMsg::Add(later.digest)));
+    assert_eq!(kinds(&fx), ["mod-find", "release-mods"]);
+    let json = r#"{"schema": 1, "format": 1, "requires": {"hooks": 1}, "options": {}, "keys": ["format", "name", "version", "parts", "requires", "settings"], "imports": [], "hooks": [], "replaces": []}"#;
+    l.update(Msg::Mods(ModMsg::ReleaseMods {
+        id: "v0.1.5".into(),
+        result: Interfaces::parse(json),
+    }));
+    let why = l.form_mods_refusal().unwrap();
+    assert!(
+        why.contains("v0.1.5") && why.contains("hooks version 2"),
+        "{why}"
+    );
+    l.update(Msg::CreateRoom);
+    assert!(!l.host_downloading());
+
+    assert!(l.update(pick("v0.1.6")).is_empty(), "it doesn't say");
+    assert_eq!(l.form_mods_refusal(), None);
+    assert!(l.update(pick("v0.1.5")).is_empty(), "asked once");
+    l.update(Msg::Mods(ModMsg::Remove(0)));
+    assert_eq!(l.form_mods_refusal(), None);
+    l.update(Msg::CreateRoom);
+    assert!(l.host_downloading());
 }
 
 #[test]
