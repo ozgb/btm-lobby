@@ -9,6 +9,7 @@ pub mod builds;
 pub mod colors;
 pub mod driver;
 pub mod fetch;
+pub mod find_game;
 pub mod interfaces;
 pub mod lobby;
 pub mod manifest;
