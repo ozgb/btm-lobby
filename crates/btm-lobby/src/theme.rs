@@ -15,7 +15,7 @@ use iced::{Alignment, Border, Color, Element, Fill, Font, Gradient, Radians, The
 pub const GAP: f32 = 8.0;
 pub const PAD: f32 = 12.0;
 /// The widest a page's text and panels get.
-pub const PAGE: f32 = 960.0;
+pub const PAGE_WIDTH: f32 = 960.0;
 
 /// Chakra Petch, under the SIL Open Font License (`fonts/ChakraPetch-OFL.txt`).
 pub const DISPLAY_FONT: &[u8] = include_bytes!("../fonts/ChakraPetch-SemiBold.ttf");
@@ -123,6 +123,18 @@ pub mod button {
         match status {
             Status::Hovered | Status::Pressed => plate(ALERT, INK, ALERT, status),
             _ => plate(PLATE, ALERT, mix(ALERT, HULL, 0.5), status),
+        }
+    }
+
+    /// Words to press, for a small action beside a field.
+    pub fn text(_: &Theme, status: Status) -> Style {
+        Style {
+            text_color: match status {
+                Status::Hovered | Status::Pressed => mix(ACCENT, Color::WHITE, 0.25),
+                Status::Active => ACCENT,
+                Status::Disabled => mix(TEXT, PLATE, 0.7),
+            },
+            ..Style::default()
         }
     }
 
@@ -329,6 +341,7 @@ mod tests {
             check("primary", button::primary(&t, status));
             check("secondary", button::secondary(&t, status));
             check("danger", button::danger(&t, status));
+            check("text", button::text(&t, status));
             check("open tab", button::tab(true)(&t, status));
             check("tab", button::tab(false)(&t, status));
         }
