@@ -76,6 +76,8 @@ pub struct Settings {
     pub show_prereleases: bool,
     /// Blossom servers to look for mods' files on, after their authors' own (DESIGN 7.4).
     pub blossom_servers: Vec<String>,
+    /// An installed lobby asks GitHub for a newer one when it starts (DESIGN 8).
+    pub check_updates: bool,
 }
 
 impl Default for Settings {
@@ -88,6 +90,7 @@ impl Default for Settings {
             release: None,
             show_prereleases: false,
             blossom_servers: Vec::new(),
+            check_updates: true,
         }
     }
 }
@@ -210,6 +213,7 @@ mod tests {
         s.local_btm = Some("/opt/btm/btm-playtest".into());
         s.release = Some("v0.1.4".into());
         s.show_prereleases = true;
+        s.check_updates = false;
         s.blossom_servers = vec!["https://cdn.example.com".into()];
         s.game_dir = Some("/games/ta".into());
         s.relays = vec!["ws://127.0.0.1:7777".into()];
@@ -227,6 +231,7 @@ mod tests {
         let s = Settings::load(dir.path()).unwrap();
         assert_eq!(s.name, "x");
         assert_eq!(s.relays, Settings::default().relays);
+        assert!(s.check_updates);
     }
 
     #[test]

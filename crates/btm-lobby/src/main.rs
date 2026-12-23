@@ -89,6 +89,20 @@ fn subscription(app: &App) -> Subscription<Msg> {
     }))
 }
 
+#[cfg(target_os = "linux")]
+fn platform_settings() -> window::settings::PlatformSpecific {
+    window::settings::PlatformSpecific {
+        // the menu entry's name, by which a desktop finds the window's icon
+        application_id: "btm-lobby".into(),
+        ..Default::default()
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn platform_settings() -> window::settings::PlatformSpecific {
+    Default::default()
+}
+
 fn main() -> iced::Result {
     if std::env::args().nth(1).as_deref() == Some("--version") {
         println!("btm-lobby {}", env!("BTM_LOBBY_VERSION"));
@@ -118,6 +132,7 @@ fn main() -> iced::Result {
     .window(window::Settings {
         size: Size::new(860.0, 640.0),
         min_size: Some(Size::new(360.0, 320.0)),
+        platform_specific: platform_settings(),
         ..window::Settings::default()
     })
     .run()
