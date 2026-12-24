@@ -3972,7 +3972,7 @@ fn a_release_the_lobby_picks_is_asked_about_the_mods_too() {
 fn btms_settings_can_be_changed_from_a_room() {
     let (mut w, hk, gk) = seated();
     for pk in [hk, gk] {
-        assert_eq!(w.get(&pk).tabs(), [Tab::Room, Tab::Settings]);
+        assert_eq!(w.get(&pk).tabs(), [Tab::Room, Tab::Mods, Tab::Settings]);
         w.send(pk, Msg::Tab(Tab::Games));
         assert_eq!(w.get(&pk).page(), Page::Room, "the room can't be left so");
         w.send(pk, Msg::Tab(Tab::Settings));
@@ -4009,6 +4009,70 @@ fn a_room_that_ends_leaves_the_settings_page_open() {
     assert_eq!(w.get(&gk).page(), Page::Settings);
     assert!(w.get(&gk).tabs().contains(&Tab::Games));
     assert!(w.get(&gk).notice().is_some());
+}
+
+/// Presses Install on the mods page for a mod by a stranger, and Get mods in the prompt.
+fn install_from_mods_page(w: &mut World, pk: PublicKey, m: &InstalledMod) -> u64 {
+    let author = Identity::generate();
+    let (_, v) = published(&author, m, NOW);
+    w.send(pk, Msg::Tab(Tab::Mods));
+    assert_eq!(w.get(&pk).page(), Page::Mods);
+    assert!(kinds(&w.take(&pk)).contains(&"mod-catalog"));
+    let install = ModMsg::Install(m.digest, Some(author.public_key()));
+    w.send(pk, Msg::Mods(install));
+    let token = match &w.take(&pk)[..] {
+        [Effect::Mods(ModEffect::LookUp { token, .. })] => *token,
+        other => panic!("{other:?}"),
+    };
+    let result = Ok(vec![fetch_of(m.digest, vec![v])]);
+    w.send(pk, Msg::Mods(ModMsg::LookedUp { token, result }));
+    w.send(pk, Msg::Mods(ModMsg::Confirm));
+    token
+}
+
+#[test]
+fn a_host_installs_a_mod_from_the_room_and_plays_with_it() {
+    let (mut w, hk, gk) = seated();
+    w.take(&hk);
+    w.send(hk, Msg::RoomRules(true));
+    let keys = a_mod("Keys", "1");
+    let token = install_from_mods_page(&mut w, hk, &keys);
+    w.send(
+        hk,
+        Msg::Mods(ModMsg::Fetched {
+            token,
+            digest: keys.digest,
+            result: Ok(keys.clone()),
+        }),
+    );
+    assert!(w.get(&hk).mod_prompt().is_none());
+    assert_eq!(w.get(&hk).page(), Page::Mods);
+    w.send(hk, Msg::Tab(Tab::Room));
+    assert!(w.get(&hk).is_rules_open(), "back where the mod is added");
+    w.send(hk, Msg::Mods(ModMsg::Add(keys.digest)));
+    assert_eq!(w.get(&gk).room_mods().unwrap()[0].digest, keys.digest);
+}
+
+#[test]
+fn a_room_that_ends_doesnt_stop_an_install_from_the_mods_page() {
+    let (mut w, hk, gk) = seated();
+    w.take(&gk);
+    let token = install_from_mods_page(&mut w, gk, &a_mod("Keys", "1"));
+    w.send(hk, Msg::Kick(gk));
+    let g = w.get(&gk);
+    assert!(matches!(g.session(), Session::None));
+    assert_eq!(g.page(), Page::Mods);
+    assert_eq!(g.mod_prompt().unwrap().stage, PromptStage::Fetching);
+    assert!(g.subscriptions().contains(&Sub::Mods(token)));
+}
+
+#[test]
+fn a_match_that_starts_closes_the_mods_page() {
+    let (mut w, hk, gk) = seated();
+    w.send(gk, Msg::Tab(Tab::Mods));
+    w.send(hk, Msg::Start);
+    w.send(hk, Msg::BtmStarted(Ok(())));
+    assert_eq!(w.get(&gk).page(), Page::Match);
 }
 
 fn open_profile(pk: PublicKey) -> Msg {
@@ -4161,7 +4225,7 @@ fn a_profile_opened_in_a_room_leaves_the_room_as_it_is() {
     w.send(gk, open_profile(hk));
     let g = w.get(&gk);
     assert_eq!((g.page(), g.page_below()), (Page::Profile, Page::Room));
-    assert_eq!(g.tabs(), [Tab::Room, Tab::Settings]);
+    assert_eq!(g.tabs(), [Tab::Room, Tab::Mods, Tab::Settings]);
     assert_eq!(g.seats().len(), 3);
     assert!(!kinds(&w.take(&gk)).contains(&"close"));
     w.send(hk, Msg::ChatInput("hello".into()));

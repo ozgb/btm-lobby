@@ -98,7 +98,7 @@ pub enum Tab {
     Mods,
     Friends,
     Settings,
-    /// Back to the room from its settings page.
+    /// Back to the room from its mods or settings page.
     Room,
 }
 
@@ -1894,7 +1894,9 @@ impl Lobby {
     /// The pages the player can switch between now.
     pub fn tabs(&self) -> &'static [Tab] {
         match (self.page, self.is_in_session()) {
-            (Page::Room | Page::Settings | Page::Profile, true) => &[Tab::Room, Tab::Settings],
+            (Page::Room | Page::Mods | Page::Settings | Page::Profile, true) => {
+                &[Tab::Room, Tab::Mods, Tab::Settings]
+            }
             (Page::Games | Page::Mods | Page::Friends | Page::Settings | Page::Profile, false) => {
                 &[Tab::Games, Tab::Mods, Tab::Friends, Tab::Settings]
             }
@@ -2528,7 +2530,8 @@ impl Lobby {
         self.rules_open = false;
         self.map_picker = None;
         self.bans.picker = None;
-        if !self.is_prompt_over_profile() {
+        // a mod being installed from the mods page isn't the room's business
+        if !self.is_prompt_over_profile() && self.page_below() != Page::Mods {
             self.close_mod_prompt();
         }
         self.chat_input.clear();

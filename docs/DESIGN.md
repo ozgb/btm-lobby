@@ -155,6 +155,8 @@ The values are in btm's `btm-config.toml` (1), one top-level key each. btm reads
 
 A room has a Settings tab too, until the match starts. There the page has only btm's settings, which btm reads when it starts; the lobby's own (name, game directory, relays) can't be changed in a room, since the room depends on them.
 
+A room has the whole mods screen (7.5) too, until the match starts, for host and guest: a mod can be installed, uninstalled or published without leaving. Installing one doesn't add it to the game; the host adds it in "Rules and mods", where "Find mods" leads to the mods screen. A room that ends leaves the mods screen open, and a download started there goes on.
+
 ### 3.6 Mods support
 
 btm plays mods only when it is built with its `mods` feature, as its releases are, and builds differ in what a mod may ask of them (spec 4.19). The lobby asks the room's btm, never a list of its own:
@@ -232,7 +234,7 @@ Every file the lobby downloads is checked against its digest before it is kept. 
 
 The lobby writes to the store btm reads by default (spec 4.2: `BTM_MOD_STORE`, else `$XDG_DATA_HOME/btm/store` and so on), and always passes it to btm as `--mod-store`. A file with digest D is at `blobs/<first 2 digits of D>/<D>`. A download goes to `tmp/<D>.<pid>-<n>.download` in the store, its own for each attempt, and is renamed into place once its digest checks; btm ignores everything but `blobs/`. A mod's manifest is kept after all its parts, so a manifest in the store usually means the whole mod is there. A mod counts as downloaded only when its manifest is valid (7.4) and every part is there and matches its digest.
 
-Uninstalling a mod, on the mods screen and after a question, deletes its manifest and those of its other versions the lobby knows, then the parts that no other manifest in the store names. Any small JSON file counts as one that may name them, so a manifest of a later btm keeps its files. The question says when nobody publishes the mod, as it can't be downloaded again. A mod of the host form isn't uninstalled.
+Uninstalling a mod, on the mods screen and after a question, deletes its manifest and those of its other versions the lobby knows, then the parts that no other manifest in the store names. Any small JSON file counts as one that may name them, so a manifest of a later btm keeps its files. The question says when nobody publishes the mod, as it can't be downloaded again. A mod of the host form or the room isn't uninstalled.
 
 The mods screen shows as many mods as fit over the landscape, in pages; a narrow window scrolls instead. Filters: all, installed (whoever published them, or nobody), and the topics (7.2) of the mods listed; and a search in names and descriptions.
 

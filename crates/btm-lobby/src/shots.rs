@@ -428,6 +428,14 @@ fn shots_of_a_room_and_its_match() {
     pass(&mut pair, 0, Msg::RoomRules(true));
     shot("room-rules", "Lagoon", WIDE, &pair[0].0);
     pass(&mut pair, 0, Msg::RoomRules(false));
+    mods(&mut pair[0].0);
+    shot("room-mods", "Lagoon", WIDE, &pair[0].0);
+    shot(
+        "room-mods-narrow",
+        "Frost",
+        Size::new(360.0, 640.0),
+        &pair[0].0,
+    );
     pass(&mut pair, 0, Msg::Tab(Tab::Settings));
     shot("room-settings", "Rust", WIDE, &pair[0].0);
     pass(&mut pair, 0, Msg::Tab(Tab::Room));

@@ -332,6 +332,7 @@ fn leave_button(lobby: &Lobby) -> Element<'_, Msg> {
 fn room_header(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
     let host = matches!(lobby.session(), Session::Host(h) if h.room.is_some());
     let mut actions = vec![
+        quiet("Mods").on_press(Msg::Tab(Tab::Mods)).into(),
         quiet("Settings").on_press(Msg::Tab(Tab::Settings)).into(),
         leave_button(lobby),
     ];
@@ -583,6 +584,13 @@ fn header(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
                     return top("Rules and mods".into(), vec![done.into()], narrow);
                 }
                 return room_header(lobby, narrow);
+            }
+            Page::Mods if lobby.is_in_session() => {
+                let actions = vec![
+                    back("Publish a mod", act(ModMsg::OpenPublish)),
+                    button("Back to room").on_press(Msg::Tab(Tab::Room)).into(),
+                ];
+                return top("Mods".into(), actions, narrow);
             }
             Page::Settings if lobby.is_in_session() => {
                 let done = button("Back to room").on_press(Msg::Tab(Tab::Room));
@@ -2712,9 +2720,8 @@ fn room_mods(lobby: &Lobby) -> Element<'_, Msg> {
                 .placeholder("Add a mod")
                 .into()
         };
-        // the form is still there on the way back
-        let more =
-            (!lobby.is_in_session()).then(|| quiet("Find mods").on_press(Msg::Tab(Tab::Mods)));
+        // the form or the room is still there on the way back
+        let more = quiet("Find mods").on_press(Msg::Tab(Tab::Mods));
         col = col.push(
             row![container(add).width(Fill)]
                 .push(more)
