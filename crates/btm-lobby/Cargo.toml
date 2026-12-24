@@ -22,6 +22,7 @@ iced = { version = "0.14", features = ["tokio", "image-without-codecs"] }
 lobby-core = { path = "../lobby-core" }
 lobby-net = { path = "../lobby-net" }
 percent-encoding = "2"
+png = "0.18"
 toml_edit = "0.25"
 url = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
@@ -31,4 +32,5 @@ windows-registry = "0.101"
 
 [dev-dependencies]
 btm-files = { git = "https://github.com/ozgb/btm", tag = "v0.2.0", features = ["write"] }
+iced_test = "0.14"
 tempfile = "3"

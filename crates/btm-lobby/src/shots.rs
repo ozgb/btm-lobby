@@ -1,0 +1,501 @@
+//! Draws the pages from the real view and state machine, with made-up players and maps, for the
+//! screenshots of a pull request:
+//!
+//!     BTM_LOBBY_SHOTS=/tmp/shots cargo test -p btm-lobby --bin btm-lobby shots -- --ignored
+//!
+//! Nothing in them is from the game.
+
+use std::collections::HashMap;
+use std::net::SocketAddrV4;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use btm_lobby::builds::Installed;
+use btm_lobby::lobby::mods::{ModEffect, ModFilter, ModMsg, ModScan};
+use btm_lobby::lobby::{JoinRule, NetInfo, Tab};
+use btm_lobby::manifest::read_checked;
+use btm_lobby::maps::{MapInfo, Picture};
+use btm_lobby::store::{InstalledMod, sha256};
+use btm_lobby::{Effect, Lobby, Msg};
+use iced::Size;
+use iced::widget::image::Handle;
+use iced_test::Simulator;
+use lobby_core::client::Profile;
+use lobby_core::mods::{Digest, ModDraft, ModVersion, PartSources, Topic};
+use lobby_core::protocol::{Incoming, Listing, ListingContent, ListingState, Seat, SeatKind, Side};
+use lobby_core::settings::BtmConfig;
+use lobby_core::{Identity, PublicKey, Settings};
+use lobby_net::{BtmLog, Ended, Outcome, Outside};
+
+use crate::{theme, ui, worlds};
+
+const NOW: u64 = 1_800_000_000;
+const WIDE: Size = Size::new(860.0, 640.0);
+
+/// The world being shown is one for the whole program, and tests run side by side.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn shot(name: &str, world: &str, size: Size, lobby: &Lobby) {
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    worlds::choose(world);
+    let settings = iced::Settings {
+        default_text_size: theme::TEXT.into(),
+        fonts: vec![theme::DISPLAY_FONT.into()],
+        ..iced::Settings::default()
+    };
+    let mut ui = Simulator::with_size(settings, size, ui::view(lobby));
+    let dir = PathBuf::from(std::env::var_os("BTM_LOBBY_SHOTS").expect("BTM_LOBBY_SHOTS"));
+    let shot = ui.snapshot(&worlds::theme()).unwrap();
+    shot.matches_image(dir.join(name)).unwrap();
+}
+
+fn key() -> PublicKey {
+    Identity::generate().public_key()
+}
+
+fn map(name: &str, size: &str, planet: &str, low: [u8; 3], high: [u8; 3]) -> MapInfo {
+    const SIDE: usize = 126;
+    let wave = |x: usize, y: usize| {
+        let (x, y) = (x as f32 / 9.0, y as f32 / 9.0);
+        (x + (y * 0.7).sin() * 2.0).sin() + (y * 1.3 + (x * 0.6).cos() * 2.0).cos() > 0.4
+    };
+    let pixels = (0..SIDE * SIDE).flat_map(|i| {
+        let [r, g, b] = if wave(i % SIDE, i / SIDE) { high } else { low };
+        [r, g, b, 255]
+    });
+    MapInfo {
+        name: name.into(),
+        title: None,
+        description: "Open ground in the middle and metal on the ridges.".into(),
+        players: "2, 3, 4".into(),
+        size: size.into(),
+        planet: planet.into(),
+        wind: Some((500, 2500)),
+        tidal: Some(20),
+        gravity: Some(112),
+        picture: Some(Picture {
+            width: SIDE as u32,
+            height: SIDE as u32,
+            handle: Handle::from_rgba(SIDE as u32, SIDE as u32, pixels.collect::<Vec<u8>>()),
+        }),
+    }
+}
+
+fn maps() -> Msg {
+    Msg::MapsLoaded {
+        dir: "/games/ta".into(),
+        result: Ok(Arc::new(vec![
+            map(
+                "Glass Basin",
+                "10 x 10",
+                "Ice",
+                [90, 140, 190],
+                [225, 240, 250],
+            ),
+            map(
+                "Iron Coast",
+                "16 x 16",
+                "Metal",
+                [70, 60, 58],
+                [130, 116, 108],
+            ),
+            map(
+                "Low Isle",
+                "14 x 14",
+                "Archipelago",
+                [30, 80, 120],
+                [214, 200, 140],
+            ),
+            map(
+                "Painted Shelf",
+                "12 x 12",
+                "Desert",
+                [150, 140, 100],
+                [186, 172, 130],
+            ),
+        ])),
+        colors: None,
+    }
+}
+
+fn net(port: u16) -> NetInfo {
+    NetInfo {
+        port,
+        outside: Outside {
+            addr: SocketAddrV4::new([127, 0, 0, 1].into(), port),
+            symmetric: false,
+            forwarded: false,
+        },
+        lan: None,
+        loopback: true,
+    }
+}
+
+fn lobby(name: &str) -> (Lobby, PublicKey) {
+    let pk = key();
+    let settings = Settings {
+        name: name.into(),
+        game_dir: Some("/games/ta".into()),
+        relays: vec!["wss://relay.one.example".into()],
+        release: Some("v0.2.0".into()),
+        ..Settings::default()
+    };
+    let (mut l, _) = Lobby::new("/home/me/.config/btm-lobby".into(), settings, pk, NOW);
+    l.update(Msg::Builds(vec![Installed {
+        id: "v0.2.0".into(),
+        program: "/data/versions/v0.2.0/btm-playtest".into(),
+        published: None,
+    }]));
+    l.update(Msg::Connected(Ok(1)));
+    l.update(maps());
+    (l, pk)
+}
+
+/// The players of the pictures, known to `l`: the first is a friend, the second only followed.
+fn people(l: &mut Lobby) -> [PublicKey; 4] {
+    let all = [key(), key(), key(), key()];
+    let names = ["Tessellate", "Orrin", "Marrow", "Quill"];
+    let profiles: HashMap<_, _> = all
+        .iter()
+        .zip(names)
+        .map(|(pk, name)| {
+            let profile = Profile {
+                pubkey: *pk,
+                name: Some(name.into()),
+                picture: None,
+            };
+            (*pk, profile)
+        })
+        .collect();
+    l.update(Msg::Follows(Ok(vec![all[0], all[1]])));
+    l.update(Msg::Followers(Ok(vec![all[0], all[2]])));
+    l.update(Msg::Profiles(profiles));
+    all
+}
+
+fn game(n: u64, host: PublicKey, title: &str, map: &str, seats: [usize; 2], btm: &str) -> Msg {
+    let [taken, all] = seats;
+    let seats = (0..all).map(|i| Seat {
+        slot: i as u8,
+        kind: if i < taken {
+            SeatKind::Human
+        } else {
+            SeatKind::Open
+        },
+        name: None,
+        pubkey: None,
+        side: Side::Arm,
+        color: i as u8,
+        team: 0,
+    });
+    Msg::Listing(Listing {
+        game: format!("{n:016x}"),
+        host,
+        created_at: NOW - n,
+        expires_at: Some(NOW + 120),
+        content: ListingContent {
+            title: title.into(),
+            map: map.into(),
+            commander_death: false,
+            ask: n != 1,
+            btm: btm.into(),
+            seats: seats.collect(),
+            state: ListingState::Open,
+            mods: Some(Vec::new()),
+            mods_rev: 0,
+        },
+    })
+}
+
+fn list(l: &mut Lobby) {
+    let [a, b, c, d] = people(l);
+    l.update(game(
+        1,
+        a,
+        "Friday four-way",
+        "Painted Shelf",
+        [2, 4],
+        "v0.2.0",
+    ));
+    l.update(game(2, b, "1v1, no rush", "Glass Basin", [1, 2], "v0.2.0"));
+    l.update(game(3, c, "Come and play", "Low Isle", [2, 3], "v0.3.0"));
+    l.update(game(4, d, "Dev build test", "Iron Coast", [1, 2], "v0.2.0"));
+}
+
+/// Opens the mod list, with four made-up mods.
+fn mods(l: &mut Lobby) {
+    l.update(Msg::Tab(Tab::Mods));
+    let fx = l.update(Msg::Mods(ModMsg::Everyone(true)));
+    let token = fx.into_iter().find_map(|e| match e {
+        Effect::Mods(ModEffect::Catalog { token, .. }) => Some(token),
+        _ => None,
+    });
+    let one = |n: u8, name: &str, says: &str, topics: &[Topic]| {
+        let draft = ModDraft {
+            mod_id: format!("mod-{n}"),
+            digest: Digest([n; 32]),
+            size: 1,
+            name: name.into(),
+            version: "1.2".into(),
+            url: "https://mods.example/v1/mod.json".parse().unwrap(),
+            sources: PartSources::default(),
+            description: says.into(),
+            topics: topics.to_vec(),
+        };
+        let keys = Identity::generate();
+        let (v, _) = draft
+            .to_events(keys.keys(), NOW.into(), NOW.into())
+            .unwrap();
+        ModVersion::from_event(&v).unwrap()
+    };
+    let long = "Settling snow with tracks, hats, lights on trees and buildings, snowball guns, presents for bombs, jingles and festive music. F10 in a match switches each of them.";
+    let mut versions = vec![
+        one(1, "Hotkeys", "Keys for every order", &[Topic::Interface]),
+        one(2, "Christmas", long, &[Topic::Graphics, Topic::Sound]),
+        one(
+            3,
+            "Snowman",
+            "A guard tower with a carrot",
+            &[Topic::Units, Topic::Graphics],
+        ),
+        one(4, "Untagged", "Published before there were tags", &[]),
+        // as long as a name can be, which must not push the badge out
+        one(
+            19,
+            &"A mod with a name ".repeat(4)[..64],
+            "Long",
+            &[Topic::Maps],
+        ),
+    ];
+    versions.extend((5..18).map(|n| {
+        let name = format!("Tank pack {}", n - 4);
+        one(n, &name, "More things on tracks", &[Topic::Units])
+    }));
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token: token.expect("a catalog query"),
+        result: Ok((Vec::new(), versions)),
+    }));
+}
+
+/// Gives `to` a message and carries what the two lobbies send each other.
+fn pass(pair: &mut [(Lobby, PublicKey); 2], to: usize, msg: Msg) -> Vec<Effect> {
+    let mut kept = Vec::new();
+    let mut queue = vec![(to, msg)];
+    while let Some((at, msg)) = queue.pop() {
+        let sender = pair[at].1;
+        for e in pair[at].0.update(msg) {
+            match e {
+                Effect::Send(out) => queue.extend(out.into_iter().rev().map(|o| {
+                    let msg = Msg::Incoming(Incoming {
+                        sender,
+                        created_at: NOW,
+                        message: o.message,
+                    });
+                    (1 - at, msg)
+                })),
+                Effect::HostListing { game, content } => {
+                    let listing = Listing {
+                        game,
+                        host: sender,
+                        created_at: NOW,
+                        expires_at: Some(NOW + 120),
+                        content,
+                    };
+                    queue.push((1 - at, Msg::Listing(listing)));
+                }
+                e => kept.push(e),
+            }
+        }
+    }
+    kept
+}
+
+fn discovered(pair: &mut [(Lobby, PublicKey); 2], at: usize, fx: &[Effect]) {
+    let token = fx.iter().find_map(|e| match e {
+        Effect::OpenEndpoint { token, .. } => Some(*token),
+        _ => None,
+    });
+    let msg = Msg::Discovered {
+        token: token.expect("an endpoint"),
+        result: Ok(net(40000 + at as u16)),
+    };
+    pass(pair, at, msg);
+}
+
+/// A host and a guest in a room with `seats` seats, and one more player asking to join when
+/// `asking`.
+fn room(seats: usize) -> [(Lobby, PublicKey); 2] {
+    let mut pair = [lobby("Vesper"), lobby("Tessellate")];
+    let host = pair[0].1;
+    pass(&mut pair, 0, Msg::OpenHostForm);
+    for m in [
+        Msg::HostTitle("Friday four-way".into()),
+        Msg::HostMap("Painted Shelf".into()),
+        Msg::HostSeats(seats),
+        Msg::HostJoinRule(JoinRule::Everyone),
+    ] {
+        pass(&mut pair, 0, m);
+    }
+    let fx = pass(&mut pair, 0, Msg::CreateRoom);
+    discovered(&mut pair, 0, &fx);
+    let game = pair[1].0.games()[0].game.clone();
+    let fx = pass(&mut pair, 1, Msg::Join { game, host });
+    discovered(&mut pair, 1, &fx);
+    pass(&mut pair, 0, Msg::AddComputer(2));
+    for (at, says) in [(1, "same map as last week?"), (0, "yes, teams of two")] {
+        pass(&mut pair, at, Msg::ChatInput(says.into()));
+        pass(&mut pair, at, Msg::SendChat);
+    }
+    pair
+}
+
+/// The swatch lies on the list, and must not take its clicks. Red and white, which other seats
+/// have, aren't offered.
+#[test]
+fn a_colour_is_picked_from_its_list() {
+    let pair = room(4);
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ui = Simulator::with_size(iced::Settings::default(), WIDE, ui::view(&pair[0].0));
+    // the swatch on the host's own list, then the second colour below it
+    for at in [(584.0, 128.0), (640.0, 225.0)] {
+        let position = iced::Point::from(at);
+        ui.point_at(position);
+        let moved = iced::mouse::Event::CursorMoved { position };
+        ui.simulate([iced::Event::Mouse(moved)]);
+        ui.simulate(iced_test::simulator::click());
+    }
+    let picked: Vec<Msg> = ui.into_messages().collect();
+    assert!(
+        picked
+            .iter()
+            .any(|m| matches!(m, Msg::SeatColor(0, c) if ![0, 1, 2].contains(c))),
+        "{picked:?}"
+    );
+}
+
+#[test]
+#[ignore = "draws pictures"]
+fn shots_of_setup_and_games() {
+    let first = || Lobby::new("/cfg".into(), Settings::default(), key(), NOW).0;
+    let mut l = first();
+    l.update(Msg::BtmDefaults(BtmConfig::default()));
+    shot("setup-1-looking", "Frost", WIDE, &l);
+    l.update(Msg::GameDirsFound(Vec::new()));
+    shot("setup-3-further", "Lagoon", WIDE, &l);
+    l.update(Msg::GameDirsFound(Vec::new()));
+    l.update(Msg::FormName("Vesper".into()));
+    shot("setup-4-missing", "Eclipse", WIDE, &l);
+    let mut l = first();
+    l.update(Msg::BtmDefaults(BtmConfig::default()));
+    l.update(Msg::FormName("Vesper".into()));
+    let steam = "/home/me/.steam/steam/steamapps/common/Total Annihilation";
+    let gog = "/home/me/Games/Heroic/Total Annihilation";
+    l.update(Msg::GameDirsFound(vec![steam.into(), gog.into()]));
+    shot("setup-2-found", "Rust", WIDE, &l);
+
+    let (mut l, _) = lobby("Vesper");
+    shot("games-empty", "Lagoon", WIDE, &l);
+    list(&mut l);
+    shot("games", "Rust", WIDE, &l);
+    shot("games-large", "Lagoon", Size::new(1916.0, 1159.0), &l);
+    shot("games-narrow", "Frost", Size::new(360.0, 640.0), &l);
+    shot("games-smallest", "Ember", Size::new(360.0, 320.0), &l);
+    l.update(Msg::PointGame(format!("{:016x}", 3)));
+    shot("games-pointed", "Lagoon", WIDE, &l);
+    l.update(Msg::OpenHostForm);
+    shot("host", "Lagoon", WIDE, &l);
+    l.update(Msg::OpenMapPicker);
+    l.update(Msg::PickMap("Painted Shelf".into()));
+    shot("map-picker", "Rust", WIDE, &l);
+    shot("map-picker-narrow", "Rust", Size::new(360.0, 640.0), &l);
+    let (mut l, _) = lobby("Vesper");
+    l.update(Msg::Connected(Err("no relay answered".into())));
+    shot("games-offline", "Eclipse", WIDE, &l);
+}
+
+#[test]
+#[ignore = "draws pictures"]
+fn shots_of_a_room_and_its_match() {
+    let mut pair = room(4);
+    shot("room-host", "Rust", WIDE, &pair[0].0);
+    shot(
+        "room-host-narrow",
+        "Frost",
+        Size::new(360.0, 640.0),
+        &pair[0].0,
+    );
+    shot("room-guest", "Ember", WIDE, &pair[1].0);
+    pass(&mut pair, 0, Msg::RoomRules(true));
+    shot("room-rules", "Lagoon", WIDE, &pair[0].0);
+    pass(&mut pair, 0, Msg::RoomRules(false));
+    pass(&mut pair, 0, Msg::Tab(Tab::Settings));
+    shot("room-settings", "Rust", WIDE, &pair[0].0);
+    pass(&mut pair, 0, Msg::Tab(Tab::Room));
+    pass(&mut pair, 0, Msg::Start);
+    pass(&mut pair, 0, Msg::BtmStarted(Ok(())));
+    shot("match", "Ember", WIDE, &pair[0].0);
+    let ended = |outcome, code| {
+        Msg::BtmEnded(Ok(Ended {
+            outcome,
+            code: Some(code),
+            lockstep: (code != 0).then(|| "lockstep: state differs at frame 18200\n".into()),
+            log: Some(BtmLog {
+                path: "/home/me/.local/share/btm-lobby/logs/btm-20261224-201400.log".into(),
+                errors: code as usize,
+                warnings: 0,
+            }),
+        }))
+    };
+    pass(&mut pair, 0, ended(Outcome::Desync, 4));
+    shot("outcome-desync", "Rust", WIDE, &pair[0].0);
+    let mut pair = room(3);
+    pass(&mut pair, 0, Msg::Start);
+    pass(&mut pair, 0, Msg::BtmStarted(Ok(())));
+    pass(&mut pair, 0, ended(Outcome::Finished, 0));
+    shot("outcome", "Lagoon", WIDE, &pair[0].0);
+
+    let mut pair = room(10);
+    for slot in 3..10 {
+        pass(&mut pair, 0, Msg::AddComputer(slot));
+    }
+    shot("room-ten", "Eclipse", WIDE, &pair[0].0);
+}
+
+#[test]
+#[ignore = "draws pictures"]
+fn shots_of_people_mods_and_settings() {
+    let (mut l, _) = lobby("Vesper");
+    people(&mut l);
+    l.update(Msg::Tab(Tab::Friends));
+    shot("friends", "Lagoon", WIDE, &l);
+    mods(&mut l);
+    shot("mods", "Rust", WIDE, &l);
+    shot("mods-large", "Lagoon", Size::new(1916.0, 1159.0), &l);
+    l.update(Msg::Mods(ModMsg::Page(2)));
+    shot("mods-page-3", "Ember", WIDE, &l);
+    let json = br#"{"format": 1, "name": "Manual control", "version": "1.0", "parts": []}"#;
+    let mine = InstalledMod {
+        digest: sha256(json),
+        manifest: Arc::new(read_checked(json).unwrap()),
+    };
+    let digest = mine.digest;
+    l.update(Msg::Mods(ModMsg::Scanned(Ok(ModScan {
+        store: "/store".into(),
+        mods: vec![mine],
+        commanders: HashMap::new(),
+    }))));
+    l.update(Msg::Mods(ModMsg::Show(ModFilter::Installed)));
+    shot("mods-installed", "Eclipse", WIDE, &l);
+    l.update(Msg::Mods(ModMsg::AskUninstall(Some(digest))));
+    shot("mods-uninstall", "Rust", WIDE, &l);
+    l.update(Msg::Mods(ModMsg::Show(ModFilter::Topic(Topic::Graphics))));
+    shot("mods-topic", "Frost", WIDE, &l);
+    l.update(Msg::Mods(ModMsg::OpenPublish));
+    l.update(Msg::Mods(ModMsg::PublishByHand(true)));
+    l.update(Msg::Mods(ModMsg::PublishTopic(Topic::Units, true)));
+    shot("publish", "Lagoon", WIDE, &l);
+    l.update(Msg::Mods(ModMsg::ClosePublish));
+    l.update(Msg::Tab(Tab::Settings));
+    shot("settings", "Frost", Size::new(860.0, 900.0), &l);
+    shot("settings-narrow", "Rust", Size::new(360.0, 640.0), &l);
+}

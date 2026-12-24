@@ -110,6 +110,7 @@ fn version(url: Url, sources: PartSources) -> ModVersion {
         url,
         sources,
         description: String::new(),
+        topics: Vec::new(),
     };
     let (v, _) = draft.to_events(keys, 100.into(), 100.into()).unwrap();
     ModVersion::from_event(&v).unwrap()
@@ -434,6 +435,7 @@ fn publishing_checks_every_part_from_the_sources_alone() {
         url: c.server.url("/m/mod.json"),
         mod_id: "keys".into(),
         description: "d".into(),
+        topics: Vec::new(),
         sources: c.base(),
     };
     c.server
@@ -761,6 +763,7 @@ fn a_release_is_searched_for_the_parts_by_digest() {
         url: got.url,
         mod_id: "keys".into(),
         description: String::new(),
+        topics: Vec::new(),
         sources: got.sources,
     };
     assert!(c.run(|f| f.check(&request)).is_ok());
@@ -792,6 +795,7 @@ fn a_manifests_description_is_published_unless_another_is_given() {
         url: got.url,
         mod_id: "keys".into(),
         description: String::new(),
+        topics: Vec::new(),
         sources: got.sources,
     };
     let draft = c.run(|f| f.check(&request)).unwrap();

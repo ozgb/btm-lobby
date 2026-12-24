@@ -80,6 +80,8 @@ pub struct Settings {
     pub blossom_servers: Vec<String>,
     /// An installed lobby asks GitHub for a newer one when it starts (DESIGN 8).
     pub check_updates: bool,
+    /// The landscape and colours of the window, by name; one at random each start when empty.
+    pub world: String,
 }
 
 impl Default for Settings {
@@ -93,6 +95,7 @@ impl Default for Settings {
             show_prereleases: false,
             blossom_servers: Vec::new(),
             check_updates: true,
+            world: String::new(),
         }
     }
 }
@@ -216,6 +219,7 @@ mod tests {
         s.release = Some("v0.1.4".into());
         s.show_prereleases = true;
         s.check_updates = false;
+        s.world = "Frost".into();
         s.blossom_servers = vec!["https://cdn.example.com".into()];
         s.game_dir = Some("/games/ta".into());
         s.relays = vec!["ws://127.0.0.1:7777".into()];
