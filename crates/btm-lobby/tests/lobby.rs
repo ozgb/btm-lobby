@@ -2481,6 +2481,7 @@ fn scanned(mods: &[&InstalledMod]) -> Msg {
         store: "/store".into(),
         mods: mods.iter().map(|m| (*m).clone()).collect(),
         commanders: HashMap::new(),
+        downloaded: Default::default(),
     })))
 }
 
@@ -2838,6 +2839,7 @@ fn a_commander_of_one_of_the_mods_is_not_banned() {
     w.send(
         hk,
         Msg::Mods(ModMsg::Scanned(Ok(ModScan {
+            downloaded: Default::default(),
             store: "/store".into(),
             commanders: [(sides.digest, ["ARMFARK".to_string()].into())].into(),
             mods: vec![sides, ban],
@@ -5151,7 +5153,7 @@ fn downloads_and_likes_are_told_apart_by_circle() {
     }));
     l.update(Msg::Mods(ModMsg::Marks {
         mods: vec![of.clone(), zebra],
-        known_to_friends: [known, me, author].into(),
+        known_to_friends: Some([known, me, author].into()),
         marks,
     }));
     let t = l.tally(&of).unwrap();
@@ -5175,12 +5177,82 @@ fn downloads_and_likes_are_told_apart_by_circle() {
     // a relay that hasn't got it yet doesn't take it back
     l.update(Msg::Mods(ModMsg::Marks {
         mods: vec![of.clone()],
-        known_to_friends: Default::default(),
+        known_to_friends: None,
         marks: vec![mark(me, true, false)],
     }));
     let t = l.tally(&of).unwrap();
     assert!(t.liked);
     assert_eq!(t.downloads.all, 1);
+    // nor does a like of a mod the relays weren't asked about make a count of one
+    let unasked = ModKey {
+        id: "unasked".into(),
+        ..of
+    };
+    let own = ModMark {
+        downloaded: true,
+        ..ModMark::none(me, unasked.clone())
+    };
+    l.update(Msg::Mods(ModMsg::Marked(MarkChange::Downloaded, Ok(own))));
+    assert_eq!(l.tally(&unasked), None);
+    // the friends of a new friend belong to the circle
+    let fx = l.update(Msg::Followers(Ok(vec![friend, followed])));
+    assert!(kinds(&fx).contains(&"mod-marks"), "{fx:?}");
+}
+
+#[test]
+fn a_downloaded_mod_the_relays_lost_stays_a_strangers() {
+    let (mut l, _) = ready("Me");
+    let (theirs, mine) = (a_mod("Keys", "1"), a_mod("Keys", "2"));
+    let Msg::Mods(ModMsg::Scanned(Ok(mut scan))) = scanned(&[&theirs, &mine]) else {
+        panic!()
+    };
+    scan.downloaded = [theirs.digest].into();
+    l.update(Msg::Mods(ModMsg::Scanned(Ok(scan))));
+    l.update(Msg::Mods(ModMsg::Found {
+        digests: vec![theirs.digest, mine.digest],
+        versions: Vec::new(),
+    }));
+    assert!(l.is_local(&mine.digest) && !l.is_local(&theirs.digest));
+    l.update(Msg::Tab(Tab::Mods));
+    l.update(Msg::Mods(ModMsg::Show(ModFilter::Installed)));
+    assert_eq!(l.mod_rows().len(), 2, "not one of the player's own builds");
+    l.update(Msg::Mods(ModMsg::AskUninstall(Some(mine.digest))));
+    let fx = l.update(Msg::Mods(ModMsg::Uninstall));
+    assert!(
+        matches!(&fx[..], [Effect::Mods(ModEffect::Uninstall(d))] if d[..] == [mine.digest]),
+        "{fx:?}"
+    );
+}
+
+#[test]
+fn a_newer_version_takes_the_place_of_the_one_in_the_game() {
+    let (mut l, _) = ready("Me");
+    let ann = Identity::generate();
+    let (old, new, other) = (a_mod("Keys", "1"), a_mod("Keys", "2"), a_mod("Cobs", "1"));
+    l.update(scanned(&[&old, &new, &other]));
+    l.update(Msg::Tab(Tab::Mods));
+    let fx = l.update(Msg::Mods(ModMsg::Everyone(true)));
+    let (listing, latest) = published(&ann, &new, NOW);
+    let (_, before) = published(&ann, &old, NOW - 1);
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token: catalog_of(&fx),
+        result: Ok((vec![listing], vec![latest, before])),
+    }));
+    l.update(Msg::Tab(Tab::Games));
+    l.update(Msg::OpenHostForm);
+    l.update(Msg::Mods(ModMsg::Add(old.digest)));
+    l.update(Msg::Mods(ModMsg::Add(other.digest)));
+    l.update(Msg::Tab(Tab::Mods));
+    let rows = l.mod_rows();
+    let row = rows.iter().find(|r| r.label.digest == new.digest).unwrap();
+    assert!(l.has_other_version_in_game(row) && l.place_in_game(row).is_none());
+    l.update(Msg::Mods(ModMsg::Choose(new.digest, None)));
+    let mods: Vec<_> = l.room_mods().unwrap().iter().map(|m| m.digest).collect();
+    assert_eq!(mods, [new.digest, other.digest]);
+    // one that is played with isn't uninstalled, nor are its other versions
+    l.update(Msg::Mods(ModMsg::AskUninstall(Some(new.digest))));
+    assert!(l.update(Msg::Mods(ModMsg::Uninstall)).is_empty());
+    assert!(l.notice().unwrap().contains("plays with this mod"));
 }
 
 #[test]
@@ -5210,7 +5282,7 @@ fn a_download_is_counted_unless_the_player_turns_that_off() {
             }));
             l.update(scanned(&[]));
             fx.into_iter().find_map(|e| match e {
-                Effect::Mods(ModEffect::Mark { of, change }) => Some((of, change)),
+                Effect::Mods(ModEffect::Mark { of, change, .. }) => Some((of, change)),
                 _ => None,
             })
         };

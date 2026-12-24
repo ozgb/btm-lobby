@@ -2,7 +2,6 @@
 //!
 //! Needs a tokio runtime (iced's, or a test's). Blocking lobby-net calls run on blocking threads.
 
-use std::collections::HashSet;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -379,6 +378,7 @@ impl Services {
         };
         let store = self.store();
         let loopback = self.is_loopback();
+        let config = self.inner.config_dir.clone();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::task::spawn_blocking(move || {
             let report = |digest| {
@@ -399,6 +399,9 @@ impl Services {
                         let result = store.clone().and_then(|s| {
                             Fetcher::new(&s, loopback, &mut report(Some(digest))).fetch(&want)
                         });
+                        if result.is_ok() {
+                            crate::downloaded::add(&config, digest);
+                        }
                         let fetched = ModMsg::Fetched {
                             token,
                             digest,
@@ -439,6 +442,7 @@ impl Services {
             ModEffect::Scan(bans) => Box::pin(async move {
                 let scan = async {
                     let store = s.store()?;
+                    let config = s.inner.config_dir.clone();
                     blocking(move || {
                         crate::units::keep_ban_mod(&store, &bans)?;
                         let mut mods = store.scan();
@@ -451,6 +455,7 @@ impl Services {
                         Ok(ModScan {
                             mods,
                             commanders,
+                            downloaded: crate::downloaded::read(&config),
                             store: store.root().to_path_buf(),
                         })
                     })
@@ -486,11 +491,11 @@ impl Services {
                 follows,
             } => Box::pin(async move {
                 let c = s.client()?;
-                // without it the counts still hold for those the player follows
-                let known_to_friends = c.followed_by(&friends).await.unwrap_or_default();
-                let mut first: HashSet<_> = known_to_friends.clone();
-                first.extend(follows);
-                let first: Vec<_> = first.into_iter().collect();
+                let known_to_friends = c.followed_by(&friends).await.ok();
+                // only so many are asked about by name: the player's own follows first
+                let others = known_to_friends.iter().flatten();
+                let others = others.filter(|pk| !follows.contains(pk)).copied();
+                let first: Vec<_> = follows.iter().copied().chain(others).collect();
                 let marks = c.mod_marks(&of, &first).await.ok()?;
                 mods(ModMsg::Marks {
                     mods: of,
@@ -498,15 +503,24 @@ impl Services {
                     marks,
                 })
             }),
-            ModEffect::Mark { of, change } => Box::pin(async move {
+            ModEffect::Mark { of, change, known } => Box::pin(async move {
                 let mark = async {
                     let c = s.client().ok_or("not connected to a relay")?;
-                    c.mark_mod(&of, change).await.map_err(|e| e.to_string())
+                    c.mark_mod(&of, change, known)
+                        .await
+                        .map_err(|e| e.to_string())
                 };
                 mods(ModMsg::Marked(change, mark.await))
             }),
             ModEffect::Find { digests, followed } => Box::pin(async move {
-                let versions = s.client()?.mod_versions(&digests, &followed).await.ok()?;
+                let c = s.client()?;
+                let (versions, complete) = c.mod_versions(&digests, &followed).await.ok()?;
+                // of the others a relay that didn't answer may know more
+                let known = |d: &Digest| versions.iter().any(|v| v.digest == *d);
+                let digests = digests
+                    .into_iter()
+                    .filter(|d| complete || known(d))
+                    .collect();
                 mods(ModMsg::Found { digests, versions })
             }),
             ModEffect::LookUp {
@@ -607,7 +621,7 @@ impl Services {
     ) -> Result<Vec<ModFetch>, String> {
         let c = self.client().ok_or("not connected to a relay")?;
         let asked: Vec<PublicKey> = followed.iter().copied().chain(first).collect();
-        let versions = c
+        let (versions, _) = c
             .mod_versions(&digests, &asked)
             .await
             .map_err(|e| e.to_string())?;

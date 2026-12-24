@@ -15,7 +15,9 @@ use iced::{Alignment, Element, Fill, Font, Padding, Pixels, Theme};
 use lobby_core::mods::source_url;
 use lobby_core::text::{clean_lines, clean_text, has_hidden_in_lines};
 
-use super::{asked_to_uninstall, covering, mod_actions, mod_author, over_landscape, row_title};
+use super::{
+    asked_to_uninstall, covering, is_local, mod_actions, mod_author, over_landscape, row_title,
+};
 use crate::theme::{self, GAP, PAD, TEXT, button, quiet, small, strip, title};
 use crate::worlds;
 
@@ -46,7 +48,8 @@ pub(super) fn layer<'a>(
     };
     match &r.body {
         Some(b) => about.push(framed(b)),
-        None => about.push(small("Its author hasn't published a README.").into()),
+        None if shown.as_ref().is_some_and(|m| is_local(lobby, m)) => {}
+        None => about.push(small("The lobby has no README for this mod.").into()),
     }
     let question = shown.as_ref().and_then(|m| asked_to_uninstall(lobby, m));
     let mut page = column![theme::light(head(lobby, shown.as_ref(), narrow), narrow)]

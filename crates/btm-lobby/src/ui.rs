@@ -222,10 +222,12 @@ fn window(lobby: &Lobby, size: Size) -> Element<'_, Msg> {
         over_landscape(scrollable(body).id(PAGE))
     }];
     let profiles = lobby.profiles();
+    // the download prompt takes the place of what it was opened from
+    let asked = lobby.mod_prompt().is_some();
     layers = layers.push(readme::layer(
         lobby,
-        lobby.page_readme(),
-        !profiles.is_empty() || lobby.mod_prompt().is_some(),
+        lobby.page_readme().filter(|_| !asked),
+        !profiles.is_empty(),
         narrow,
     ));
     for (i, p) in profiles.iter().enumerate() {
@@ -235,8 +237,8 @@ fn window(lobby: &Lobby, size: Size) -> Element<'_, Msg> {
             Some(prompt) => mod_prompt(lobby, prompt, narrow),
             None => profile::profile(lobby, p, narrow),
         }));
-        let covered = covered || lobby.mod_prompt().is_some();
-        layers = layers.push(readme::layer(lobby, p.readme.as_ref(), covered, narrow));
+        let readme = p.readme.as_ref().filter(|_| !asked);
+        layers = layers.push(readme::layer(lobby, readme, covered, narrow));
     }
     // iced keeps focus and scrolling by position in the tree, which a notice must not move.
     column![page, layers.width(Fill).height(Fill)].into()
@@ -1993,11 +1995,23 @@ fn person_row<'a>(lobby: &Lobby, pk: PublicKey, narrow: bool) -> Element<'a, Msg
         .into()
 }
 
+fn count_setting(lobby: &Lobby) -> Element<'static, Msg> {
+    column![
+        checkbox(lobby.settings().count_downloads)
+            .label("Count the mods I download")
+            .on_toggle(Msg::CountDownloads),
+        small("Anyone can then see which mods your key downloaded from now on."),
+    ]
+    .spacing(4.0)
+    .into()
+}
+
 fn settings(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
     if lobby.is_in_session() {
         let col = column![
+            theme::field("Mods", "", count_setting(lobby), narrow),
             btm_settings(lobby, narrow),
-            small("btm reads these when the match starts. To change the lobby's own settings, leave the room."),
+            small("btm reads its settings when the match starts. To change the lobby's others, leave the room."),
         ]
         .spacing(GAP * 2.0);
         return strip(col, narrow).padding([PAD, 0.0]).into();
@@ -2057,18 +2071,10 @@ fn settings(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
     .align_y(Alignment::Center)
     .wrap();
 
-    let counted = column![
-        checkbox(lobby.settings().count_downloads)
-            .label("Count the mods I download")
-            .on_toggle(Msg::CountDownloads),
-        small("Anyone can then see which mods your key downloaded from now on."),
-    ]
-    .spacing(4.0);
-
     let rest = column![
         theme::field("Background", "", background, narrow),
         theme::field("btm versions", "", builds, narrow),
-        theme::field("Mods", "", counted, narrow),
+        theme::field("Mods", "", count_setting(lobby), narrow),
         btm_settings(lobby, narrow),
     ]
     .push(update_settings(lobby, narrow))
@@ -2681,6 +2687,15 @@ fn game_action(lobby: &Lobby, r: &ModRow) -> Element<'static, Msg> {
             .into();
     }
     let choose = act(ModMsg::Choose(r.label.digest, r.label.author));
+    if lobby.has_other_version_in_game(r) {
+        return row![
+            small("Another version added"),
+            quiet(format!("Use {}", r.label.version)).on_press(choose),
+        ]
+        .spacing(GAP * 3.0)
+        .align_y(Alignment::Center)
+        .into();
+    }
     match r.offer {
         Offer::Installed => button(text("Add").width(Fill).center())
             .style(button::accept)

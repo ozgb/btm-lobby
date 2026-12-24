@@ -298,7 +298,7 @@ fn mods(l: &mut Lobby) {
     let marks = marks.collect();
     l.update(Msg::Mods(ModMsg::Marks {
         mods: keys.clone(),
-        known_to_friends: circle.into(),
+        known_to_friends: Some(circle.into()),
         marks,
     }));
 }
@@ -519,6 +519,7 @@ fn shots_of_a_room_and_its_match() {
             store: "/store".into(),
             mods: store,
             commanders: HashMap::new(),
+            downloaded: Default::default(),
         }))),
     );
     pass(&mut pair, 0, Msg::Mods(ModMsg::Choose(digests[1], None)));
@@ -629,6 +630,7 @@ fn shots_of_people_mods_and_settings() {
         store: "/store".into(),
         mods: store,
         commanders: HashMap::new(),
+        downloaded: Default::default(),
     }))));
     l.update(Msg::Mods(ModMsg::Show(ModFilter::Installed)));
     l.update(Msg::Mods(ModMsg::Found {
@@ -675,4 +677,25 @@ fn a_mod_is_opened_from_its_row() {
     );
     let author = press(90.0, 236.0);
     assert!(matches!(&author[..], [Msg::Profile(_)]), "{author:?}");
+}
+
+/// The download prompt opened from a mod's page is seen, and not the page over it.
+#[test]
+fn a_mods_page_makes_way_for_the_download_prompt() {
+    let (mut l, _) = lobby("Vesper");
+    mods(&mut l);
+    let row = l.mod_rows().remove(0);
+    let install = ModMsg::Install(row.label.digest, row.label.author);
+    l.update(Msg::Mods(ModMsg::Readme(ReadmeMsg::Open(Box::new(row)))));
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let shows = |l: &Lobby, words: &str| {
+        let mut ui = Simulator::with_size(iced::Settings::default(), WIDE, ui::view(l));
+        ui.find(words).is_ok()
+    };
+    assert!(shows(&l, "Version"));
+    l.update(Msg::Mods(install));
+    assert!(l.mod_prompt().is_some());
+    assert!(!shows(&l, "Version"));
+    l.update(Msg::Mods(ModMsg::ClosePrompt));
+    assert!(shows(&l, "Version"), "the page is still open below");
 }

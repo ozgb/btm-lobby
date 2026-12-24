@@ -238,8 +238,11 @@ impl Lobby {
                 return self.fetch_unknown_profiles(keys).into_iter().collect();
             }
             ProfileMsg::Mods { token, result } => {
-                let keys = match &result {
-                    Ok((listings, _)) => listings.iter().map(ModKey::from).collect(),
+                let keys: Vec<ModKey> = match &result {
+                    Ok((listings, versions)) => {
+                        let rows = self.rows_of(listings, versions, |_| true);
+                        rows.into_iter().filter_map(|r| r.key).collect()
+                    }
                     Err(_) => Vec::new(),
                 };
                 if let Some(p) = self.waiting_profile(token) {

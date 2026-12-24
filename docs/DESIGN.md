@@ -246,7 +246,7 @@ The lobby writes to the store btm reads by default (spec 4.2: `BTM_MOD_STORE`, e
 
 Uninstalling a mod, on the mods screen and after a question, deletes its manifest and those of its other versions the lobby knows, then the parts that no other manifest in the store names. Any small JSON file counts as one that may name them, so a manifest of a later btm keeps its files. The question says when nobody publishes the mod, as it can't be downloaded again. A mod of the host form isn't uninstalled.
 
-The mods screen shows as many mods as fit over the landscape, in pages; a narrow window scrolls instead. Filters: all, installed (whoever published them, or nobody), and the topics (7.2) of the mods listed; and a search in names and descriptions. Installed mods of one name that nobody is known to publish (a modder's own builds) share a row, and are uninstalled together after a question that says how many they are, apart from one the player's game uses. As they share it by name alone, that waits until the relays have said that nobody publishes them; one that someone does publish leaves the row. The lobby asks the relays about installed mods it knows nothing of when that filter or the host form is open. When choosing mods for a game, only the three newest copies of each version nobody publishes are offered.
+The mods screen shows as many mods as fit over the landscape, in pages; a narrow window scrolls instead. Filters: all, installed (whoever published them, or nobody), and the topics (7.2) of the mods listed; and a search in names and descriptions. Installed mods of one name that nobody is known to publish (a modder's own builds) share a row, and are uninstalled together after a question that says how many they are, apart from one the player's game uses. As they share it by name alone, that waits until every connected relay has said that nobody publishes them; one that someone does publish leaves the row. The lobby asks the relays about installed mods it knows nothing of when that filter or the host form is open. When choosing mods for a game, only the three newest copies of each version nobody publishes are offered.
 
 ### 7.2 Mod version: kind 1063 (NIP-94), signed by the author
 
@@ -304,7 +304,7 @@ A mod in the list or on a profile opens its own page over that one when it is pr
 - Characters that Markdown spells out, such as `&#x202E;`, are removed too.
 - A README nested over 24 deep, with over 4000 blocks and table cells or with over 200 struck out pieces is shown as it is written, since laying it out could stop or crash the lobby.
 
-Every mod by an author the player doesn't follow carries a warning marker and "Not from someone you follow", wherever it is shown: the mod list, a README, a profile, a room, the download prompt. The marker is a widget of its own, never part of a string from an event. An author is shown as their profile name, else their short npub, never a name from the mod's events.
+Every mod by an author the player doesn't follow carries a warning marker and "Not from someone you follow", wherever it is shown: the mod list, a README, a profile, a room, the download prompt. The marker is a widget of its own, never part of a string from an event. An author is shown as their profile name, else their short npub, never a name from the mod's events. The one exception is a mod of the store that nobody publishes, by the word of every connected relay, and that never came through the download prompt: the player's own build. `downloaded-mods` in the config folder has the digests that did, since relays can lose a stranger's event.
 
 A room's mods (7.8) are shown whoever published them, since the host chose them. A digest is from someone the guest follows when any key the guest follows has a 1063 for it; otherwise it carries the marker. A mod in the store is named by its manifest. A digest with no 1063 the lobby can find, and not in the store, shows as "Unknown mod <short digest>": it can't be downloaded, so a guest can play it only if the store already has every file of the mod.
 
@@ -369,12 +369,12 @@ Code: `btm_lobby::units` and `btm_lobby::lobby::bans`.
 There is no server to count, so each player says it in public. One event for each player and mod, so that nobody counts twice and what was said can be taken back:
 
 - Tags: `["d", <the listing's address: 30778:<author's hex key>:<mod id>>]`, `["a", <the same>]`, `["t", "btm-mod"]`, and `["mark", "downloaded"]`, `["mark", "liked"]` for what holds. The content is empty. An address in any other spelling is ignored.
-- The lobby changes its own by reading the newest first and keeping the other mark, and refuses when no relay answers.
+- The lobby changes its own by reading the newest first and keeping the other mark, and refuses when it knows of none and not every connected relay has answered, since the new event replaces the old one everywhere.
 - **Downloaded** is said once a mod is fetched through the download prompt, unless `count_downloads` is off in the settings (it is on by default). The prompt says that it will be. It stays when the mod is uninstalled. It shows anyone which mods a key downloaded.
 - **Liked** is said only when the player presses it on the mod's page.
 - The author's own marks don't count.
 - Keys cost nothing, so a total can be made up. Each count is therefore shown twice: of everyone, and of the player's circle, which is whom the player follows and whom the player's friends (2.3) follow, by their newest kind 3 (at most 1000 keys of each). The marks of the circle are asked for apart, so that a flood can't crowd them out.
-- The lobby asks for up to 5000 marks per 100 mods, 500 at a time. More aren't counted.
+- The lobby asks each relay for older marks until it has no more, at most ten times per 100 mods. It asks by name for the marks of at most 1000 players of the circle, those the player follows first.
 - The mods list shows the total and, except under Installed, puts the most downloaded first. Whether a mod is listed at all, and its marker (7.5), don't depend on any count.
 
 Code: `lobby_core::marks` and `btm_lobby::lobby::marks`.

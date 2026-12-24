@@ -52,6 +52,10 @@ const MARKS_PAGE: usize = 500;
 const MARKED_MODS: usize = 100;
 /// The most questions about the marks of those mods.
 const MARK_PAGES: usize = 10;
+/// The most players whose marks are asked for by name, and the most questions at once: relays
+/// allow few.
+const MARKERS_ASKED: usize = 1000;
+const MARK_QUESTIONS: usize = 3;
 /// The most keys of one player's follow list that count as people a friend knows.
 const CIRCLE_FOLLOWS_MAX: usize = 1000;
 
@@ -483,13 +487,15 @@ impl LobbyClient {
 
     /// Every version event with one of `digests`. Those by `first` are asked for on their own,
     /// so that a flood of events by others can't crowd them out.
+    /// The bool is whether every connected relay said all it knows, so that a digest without a
+    /// version is one they don't have.
     pub async fn mod_versions(
         &self,
         digests: &[Digest],
         first: &[PublicKey],
-    ) -> Result<Vec<ModVersion>> {
+    ) -> Result<(Vec<ModVersion>, bool)> {
         if digests.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), true));
         }
         let any = Filter::new()
             .kind(mod_version_kind())
@@ -499,17 +505,27 @@ impl LobbyClient {
                 digests.iter().map(Digest::to_string),
             )
             .limit(MODS_FETCH_MAX);
-        let mut events = self.fetch(any.clone()).await?;
+        let mut answer = self.query(any.clone(), MODS_BYTES_MAX).await;
+        let mut complete = answer.complete && answer.events.len() < MODS_FETCH_MAX;
         if !first.is_empty() {
-            events.extend(self.fetch(any.authors(first.iter().copied())).await?);
+            let theirs = any.authors(first.iter().copied());
+            let theirs = self.query(theirs, MODS_BYTES_MAX).await;
+            complete &= theirs.complete;
+            answer.answered |= theirs.answered;
+            answer.events.extend(theirs.events);
+        }
+        if !answer.answered && answer.events.is_empty() {
+            return Err(Error::NoAnswer);
         }
         let mut seen = HashSet::new();
-        Ok(events
+        let versions = answer
+            .events
             .iter()
-            .filter(|e| seen.insert(e.id))
+            .filter(|e| seen.insert(e.id) && e.verify().is_ok())
             .filter_map(ModVersion::from_event)
             .filter(|v| digests.contains(&v.digest))
-            .collect())
+            .collect();
+        Ok((versions, complete))
     }
 
     /// The Blossom servers (kind 10063, BUD-03) of each key that lists some.
@@ -576,60 +592,102 @@ impl LobbyClient {
     /// What players say of these mods. The marks by `first` are asked for on their own, so that a
     /// flood by strangers can't crowd them out.
     pub async fn mod_marks(&self, mods: &[ModKey], first: &[PublicKey]) -> Result<Vec<ModMark>> {
-        let mut events = Vec::new();
+        let first = &first[..first.len().min(MARKERS_ASKED)];
+        let mut filters = Vec::new();
         for some in mods.chunks(MARKED_MODS) {
             let of = Filter::new().kind(mod_mark_kind()).custom_tags(
                 SingleLetterTag::LOWERCASE_A,
                 some.iter().map(ModKey::address),
             );
-            events.extend(self.pages(of.clone()).await?);
+            filters.push(of.clone());
             for authors in first.chunks(MARKS_PAGE) {
-                let theirs = of.clone().authors(authors.iter().copied());
-                events.extend(self.pages(theirs).await?);
+                filters.push(of.clone().authors(authors.iter().copied()));
             }
         }
-        let marks = events.iter().filter_map(ModMark::from_event);
+        let answers: Vec<Option<Vec<Event>>> = futures::stream::iter(filters)
+            .map(|f| self.pages(f))
+            .buffer_unordered(MARK_QUESTIONS)
+            .collect()
+            .await;
+        // some of the counts are better than none
+        if !answers.is_empty() && answers.iter().all(Option::is_none) {
+            return Err(Error::NoAnswer);
+        }
+        let events = answers.into_iter().flatten().flatten();
+        let marks = events.filter_map(|e| ModMark::from_event(&e));
         Ok(ModMark::newest(marks.filter(|m| mods.contains(&m.of))))
     }
 
-    /// The events of `filter`, newest first, asking again for older ones while a relay may have
-    /// more.
-    async fn pages(&self, filter: Filter) -> Result<Vec<Event>> {
+    /// The events of `filter`, asking each relay for older ones until it has no more: how many it
+    /// sends at once is up to the relay. `None` when no relay answered.
+    async fn pages(&self, filter: Filter) -> Option<Vec<Event>> {
+        let relays = self.client.relays().await;
+        let connected = relays
+            .into_iter()
+            .filter(|(_, r)| r.status().is_connected());
+        let each = connected.map(|(url, _)| self.pages_of(url, filter.clone()));
+        let answers: Vec<_> = futures::future::join_all(each).await;
+        let answered = answers.iter().any(Option::is_some);
+        answered.then(|| answers.into_iter().flatten().flatten().collect())
+    }
+
+    async fn pages_of(&self, relay: RelayUrl, filter: Filter) -> Option<Vec<Event>> {
         let mut out: HashMap<EventId, Event> = HashMap::new();
         let mut until = None;
-        for _ in 0..MARK_PAGES {
+        for page in 0..MARK_PAGES {
             let mut ask = filter.clone().limit(MARKS_PAGE);
             if let Some(t) = until {
                 ask = ask.until(t);
             }
-            let (mut page, _) = self.ask_some(ask, MODS_BYTES_MAX).await?;
-            page.sort_by_key(|e| std::cmp::Reverse(e.created_at));
-            // each relay sent its newest, so of all of them the newest this many are here
-            let last = page.get(MARKS_PAGE - 1).map(|e| e.created_at);
+            let target = ReqTarget::single(relay.clone(), [ask]);
+            let answer = self.query_at(target, MODS_BYTES_MAX).await;
+            if page == 0 && !answer.answered && answer.events.is_empty() {
+                return None;
+            }
+            until = answer.events.iter().map(|e| e.created_at).min();
             let before = out.len();
-            out.extend(page.into_iter().map(|e| (e.id, e)));
-            if last.is_none() || last == until || out.len() == before {
+            let good = answer.events.into_iter().filter(|e| e.verify().is_ok());
+            out.extend(good.map(|e| (e.id, e)));
+            if out.len() == before || !answer.answered {
                 break;
             }
-            until = last;
         }
-        Ok(out.into_values().collect())
+        Some(out.into_values().collect())
     }
 
-    /// Changes what the player says of a mod, and gives how it stands then.
-    pub async fn mark_mod(&self, of: &ModKey, change: MarkChange) -> Result<ModMark> {
+    /// Changes what the player says of a mod, and gives how it stands then. `known` is what the
+    /// caller last heard. The new mark replaces the old one everywhere, so this fails when a relay
+    /// that didn't answer could have one that nobody here knows of.
+    pub async fn mark_mod(
+        &self,
+        of: &ModKey,
+        change: MarkChange,
+        known: Option<ModMark>,
+    ) -> Result<ModMark> {
         let me = self.public_key();
         let mut own = self.marks.lock().await;
         let filter = Filter::new()
             .kind(mod_mark_kind())
             .author(me)
             .identifier(of.address());
-        let (events, _) = self.ask_some(filter, usize::MAX).await?;
-        let known = events.iter().filter_map(ModMark::from_event);
-        let known = known.filter(|m| m.by == me && m.of == *of);
-        let old = ModMark::newest(known.chain(own.get(of).cloned())).pop();
+        let answer = self.query(filter, usize::MAX).await;
+        let theirs = answer.events.iter().filter(|e| e.verify().is_ok());
+        let all: Vec<ModMark> = theirs
+            .filter_map(ModMark::from_event)
+            .chain(own.get(of).cloned())
+            .chain(known)
+            .filter(|m| m.by == me && m.of == *of)
+            .collect();
+        if all.is_empty() && !answer.complete {
+            return Err(Error::NoAnswer);
+        }
+        // a download is never taken back, so it holds whichever relay has it
+        let downloaded = all.iter().any(|m| m.downloaded);
+        let old = ModMark::newest(all).pop();
         let old = old.unwrap_or_else(|| ModMark::none(me, of.clone()));
-        let mut new = old.clone().with(change);
+        let mut new = old.clone();
+        new.downloaded = downloaded;
+        new = new.with(change);
         if new != old {
             // relays keep the one with the later created_at, as with the follow list
             new.created_at = Timestamp::now().as_secs().max(old.created_at + 1);
@@ -642,6 +700,10 @@ impl LobbyClient {
     /// Asks every connected relay once, waiting for each one's EOSE up to [`FETCH_TIMEOUT`], or
     /// until it has sent over `max` bytes. Relays send the newest events first.
     async fn query(&self, filter: Filter, max: usize) -> Answer {
+        self.query_at(filter.into(), max).await
+    }
+
+    async fn query_at(&self, target: ReqTarget<'_>, max: usize) -> Answer {
         let id = SubscriptionId::generate();
         // Listen before subscribing so nothing sent in between is missed.
         let mut notifications = self.client.notifications();
@@ -651,13 +713,14 @@ impl LobbyClient {
             id: id.clone(),
         };
         let mut waiting: HashSet<RelayUrl> =
-            match self.client.subscribe(filter).with_id(id.clone()).await {
+            match self.client.subscribe(target).with_id(id.clone()).await {
                 Ok(output) => output.success.into_keys().collect(),
                 Err(_) => HashSet::new(),
             };
         let mut answer = Answer {
             events: Vec::new(),
             answered: false,
+            complete: !waiting.is_empty(),
         };
         let mut received: HashMap<RelayUrl, usize> = HashMap::new();
         let _ = tokio::time::timeout(FETCH_TIMEOUT, async {
@@ -678,6 +741,7 @@ impl LobbyClient {
                         answer.events.push(event.into_owned());
                         if *received > max {
                             answer.answered = true;
+                            answer.complete = false;
                             waiting.remove(&relay_url);
                             if let Ok(Some(relay)) = self.client.relay(&relay_url).await {
                                 let _ = relay.unsubscribe(&id).await;
@@ -693,6 +757,7 @@ impl LobbyClient {
                         subscription_id,
                         message,
                     } if *subscription_id == id && !message.contains("auth-required") => {
+                        answer.complete = false;
                         waiting.remove(&relay_url);
                     }
                     _ => {}
@@ -700,6 +765,7 @@ impl LobbyClient {
             }
         })
         .await;
+        answer.complete &= waiting.is_empty();
         answer
     }
 
@@ -815,6 +881,8 @@ struct Answer {
     events: Vec<Event>,
     /// At least one relay sent EOSE, so an empty `events` means there was nothing to find.
     answered: bool,
+    /// Every relay that was asked sent all it has.
+    complete: bool,
 }
 
 /// About how many bytes an event takes to send.

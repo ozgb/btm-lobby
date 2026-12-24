@@ -1761,8 +1761,13 @@ impl Lobby {
             Msg::Follows(Err(e)) => return self.fail(&format!("Could not read your follows: {e}")),
             Msg::Followers(Ok(mut keys)) => {
                 keys.retain(|pk| *pk != self.me);
+                let before = self.friends();
                 self.followers = keys;
                 let mut fx = self.refresh_admit();
+                if self.friends() != before {
+                    // the circle has changed
+                    fx.extend(self.ask_all_marks());
+                }
                 let unknown: Vec<PublicKey> = self
                     .followers
                     .iter()
