@@ -3868,7 +3868,7 @@ fn single_player_needs_no_relay_and_goes_back_to_its_form() {
 
     l.update(Msg::Mods(ModMsg::Set(0, "tracks".into(), "0".into())));
     let fx = l.update(Msg::PlaySingle);
-    assert_eq!(kinds(&fx), ["start-single"]);
+    assert_eq!(kinds(&fx), ["save", "start-single"]);
     let launch = single_launch(&fx);
     assert_eq!(launch.btm, PathBuf::from(BTM));
     assert_eq!(launch.game_dir, PathBuf::from("/games/ta"));
@@ -3957,6 +3957,63 @@ fn single_player_downloads_its_release_first() {
     assert_eq!(kinds(&fx), ["builds", "save", "start-single"]);
     assert_eq!(single_launch(&fx).btm, kept("v0.2.0").program);
     assert!(matches!(l.session(), Session::None));
+}
+
+#[test]
+fn playing_alone_does_not_change_what_the_next_room_opens_on() {
+    let (mut l, _) = ready("Solo");
+    l.update(Msg::Builds(vec![kept("v0.2.0"), kept(RELEASE)]));
+    let pick = |l: &Lobby| l.host_form().unwrap().btm.clone();
+    let hosted = Some(BtmChoice::Release(RELEASE.into()));
+    let tried = BtmChoice::Release("v0.2.0".into());
+    l.update(Msg::OpenSinglePlayer);
+    assert_eq!(pick(&l), hosted);
+    l.update(Msg::HostBtm(tried.clone()));
+    l.update(Msg::PlaySingle);
+    l.update(Msg::BtmStarted(Ok(())));
+    l.update(ended(Outcome::Finished, Some(0)));
+    l.update(Msg::CloseHostForm);
+    l.update(Msg::OpenHostForm);
+    assert_eq!(pick(&l), hosted);
+    l.update(Msg::CloseHostForm);
+    l.update(Msg::OpenSinglePlayer);
+    assert_eq!(pick(&l), Some(tried));
+}
+
+#[test]
+fn single_player_mods_may_be_too_large_to_send() {
+    let (mut l, _) = ready("Solo");
+    let settings: Vec<String> = (0..64)
+        .map(|i| {
+            format!(
+                r#"{{"name": "s{i}_{}", "type": "bool", "default": true}}"#,
+                "x".repeat(50)
+            )
+        })
+        .collect();
+    let more = format!(r#""settings": [{}]"#, settings.join(","));
+    let mods: Vec<InstalledMod> = (0..5).map(|i| asking(&format!("M{i}"), &more)).collect();
+    let fill = |l: &mut Lobby| {
+        l.update(scanned(&mods.iter().collect::<Vec<_>>()));
+        for (at, m) in mods.iter().enumerate() {
+            l.update(Msg::Mods(ModMsg::Add(m.digest)));
+            for s in &m.manifest.settings {
+                l.update(Msg::Mods(ModMsg::Set(at, s.name.clone(), "0".into())));
+            }
+        }
+    };
+    l.update(Msg::OpenSinglePlayer);
+    fill(&mut l);
+    assert_eq!(l.notice(), None);
+    let fx = l.update(Msg::PlaySingle);
+    let set = &single_launch(&fx).mods.mods;
+    assert!(set.iter().all(|m| m.settings.len() == 64));
+    l.update(Msg::BtmStarted(Ok(())));
+    l.update(ended(Outcome::Finished, Some(0)));
+    l.update(Msg::CloseHostForm);
+    l.update(Msg::OpenHostForm);
+    fill(&mut l);
+    assert!(l.notice().unwrap().contains("too large to send"));
 }
 
 #[test]

@@ -74,6 +74,8 @@ pub struct Settings {
     pub local_btm: Option<PathBuf>,
     /// The release last hosted with, to choose in the host form.
     pub release: Option<String>,
+    /// The release last played alone on, to choose in the single-player form.
+    pub single_release: Option<String>,
     /// Offer prereleases (release candidates) in the host form.
     pub show_prereleases: bool,
     /// Blossom servers to look for mods' files on, after their authors' own (DESIGN 7.4).
@@ -90,6 +92,7 @@ impl Default for Settings {
             relays: DEFAULT_RELAYS.iter().map(|r| r.to_string()).collect(),
             local_btm: None,
             release: None,
+            single_release: None,
             show_prereleases: false,
             blossom_servers: Vec::new(),
             check_updates: true,
@@ -214,6 +217,7 @@ mod tests {
         s.set_name("  Commander Longname  ");
         s.local_btm = Some("/opt/btm/btm-playtest".into());
         s.release = Some("v0.1.4".into());
+        s.single_release = Some("v0.1.5-rc.1".into());
         s.show_prereleases = true;
         s.check_updates = false;
         s.blossom_servers = vec!["https://cdn.example.com".into()];

@@ -1984,11 +1984,11 @@ impl Lobby {
         fx
     }
 
-    /// Gives the host form a build when it has none: the release last hosted with, else the
-    /// newest offered, else the last local build.
+    /// Gives the host form a build when it has none: the release last hosted with (for playing
+    /// alone, the one last played alone on, else that), else the newest offered, else the last
+    /// local build.
     fn choose_default_btm(&mut self) {
         let options = self.release_options();
-        let last = self.settings.release.clone();
         let local = self.settings.local_btm.is_some();
         let Some(form) = &mut self.host_form else {
             return;
@@ -1996,6 +1996,8 @@ impl Lobby {
         if form.btm.is_some() {
             return;
         }
+        let alone = self.settings.single_release.clone().filter(|_| form.single);
+        let last = alone.or_else(|| self.settings.release.clone());
         let pick = last
             .filter(|id| options.iter().any(|o| o.id == *id))
             .or_else(|| options.first().map(|o| o.id.clone()));
@@ -2267,7 +2269,7 @@ impl Lobby {
             Ok(b) => b,
             Err(fx) => return fx,
         };
-        let mut fx = self.remember_build(&build);
+        let mut fx = self.remember_build(&build, false);
         let token = self.next_token();
         self.finding_newest = false;
         self.session = Session::Host(Box::new(HostSession {
@@ -2342,7 +2344,7 @@ impl Lobby {
             Ok(dir) => dir,
             Err(e) => return self.fail(&e.to_string()),
         };
-        let mut fx = self.remember_build(&build);
+        let mut fx = self.remember_build(&build, true);
         fx.push(Effect::StartSingle(SingleLaunch {
             btm: build.program,
             game_dir,
@@ -2387,10 +2389,12 @@ impl Lobby {
         Vec::new()
     }
 
-    /// Saves the build just used, to offer it first next time.
-    fn remember_build(&mut self, build: &RoomBuild) -> Vec<Effect> {
+    /// Saves the build just used, to offer it first next time. A release played alone on is kept
+    /// apart, so that trying one doesn't change what the next room opens on.
+    fn remember_build(&mut self, build: &RoomBuild, single: bool) -> Vec<Effect> {
         let mut s = self.settings.clone();
         match &build.build {
+            Build::Release(id) if single => s.single_release = Some(id.clone()),
             Build::Release(id) => s.release = Some(id.clone()),
             Build::Local(_) => s.local_btm = Some(build.program.clone()),
         }
@@ -2478,7 +2482,7 @@ impl Lobby {
             build: Build::Local(mine),
             program,
         };
-        let mut fx = self.remember_build(&build);
+        let mut fx = self.remember_build(&build, false);
         fx.extend(self.start_join(listing, build));
         fx
     }

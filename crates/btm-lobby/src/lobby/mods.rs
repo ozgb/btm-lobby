@@ -9,7 +9,7 @@ use crate::interfaces::Interfaces;
 use lobby_core::PublicKey;
 use lobby_core::mods::{
     Digest, GithubRelease, MOD_WORD_MAX, ModDraft, ModListing, ModVersion, PartSources, RoomMod,
-    base_url, check_room_mods, is_mod_id, source_url,
+    base_url, check_mods, check_room_mods, is_mod_id, source_url,
 };
 use lobby_core::text::clean_text;
 use lobby_net::{ModArg, ModSet};
@@ -1151,7 +1151,12 @@ impl Lobby {
             return Vec::new();
         }
         if matches!(self.session, Session::None) {
-            if let Err(e) = check_room_mods(&mods) {
+            let check = if self.is_single_form() {
+                check_mods
+            } else {
+                check_room_mods
+            };
+            if let Err(e) = check(&mods) {
                 return self.fail(&format!("Those mods can't be used: {e}"));
             }
             let published = mods.iter().filter(|m| m.bans.is_empty());

@@ -509,7 +509,7 @@ impl Services {
                 let (p, m) = (program.clone(), set.clone());
                 let quit = CancelOnDrop::default();
                 let cancel = quit.0.clone();
-                let result = blocking(move || check_set(&p, &m, &cancel)).await;
+                let result = blocking(move || check_set(&p, &m, false, &cancel)).await;
                 mods(ModMsg::SetChecked {
                     program,
                     set,
@@ -1015,11 +1015,12 @@ fn mod_support(program: &Path) -> Result<Option<Interfaces>, String> {
 fn check_set(
     program: &Path,
     set: &ModSet,
+    alone: bool,
     cancel: &AtomicBool,
 ) -> Result<Result<(), String>, String> {
     lobby_net::btm_check_mods(program, set, cancel)
         .map_err(|e| e.to_string())
-        .and_then(|j| interfaces::set_refusal(&j))
+        .and_then(|j| interfaces::set_refusal(&j, alone))
 }
 
 /// Why btm would refuse the mods of a single-player game: started with them, it would only say so
@@ -1031,7 +1032,8 @@ fn check_single(launch: &SingleLaunch, cancel: &AtomicBool) -> Result<(), String
     if mod_support(&launch.btm)?.is_none() {
         return Err("this build can't play mods.".into());
     }
-    check_set(&launch.btm, &launch.mods, cancel)?.map_err(|e| format!("it refuses these mods: {e}"))
+    check_set(&launch.btm, &launch.mods, true, cancel)?
+        .map_err(|e| format!("it refuses these mods: {e}"))
 }
 
 #[cfg(test)]
