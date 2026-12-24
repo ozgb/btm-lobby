@@ -1,6 +1,7 @@
 //! The window: a view of the lobby's state that only turns input into messages.
 
 mod profile;
+mod swatches;
 
 use std::fmt;
 
@@ -55,6 +56,8 @@ const BIG_PICTURE: f32 = 160.0;
 const ROW_PICTURE: f32 = 56.0;
 const UNIT_WIDTH: f32 = 250.0;
 const SWATCH: f32 = 14.0;
+/// From the edge of a list of colours to its swatches.
+const SWATCH_LEFT: f32 = 11.0;
 /// The height of a mod in the list, of what is around the list on its page (a low landscape
 /// included), and of the warning about mods by strangers.
 const MOD_ROW: f32 = 68.0;
@@ -1526,15 +1529,17 @@ fn color_name(color: u8) -> &'static str {
     NAMES.get(usize::from(color)).copied().unwrap_or("?")
 }
 
+fn player_color(lobby: &Lobby, color: u8) -> Color {
+    let colors = lobby.player_colors();
+    let [r, g, b] = colors.get(usize::from(color)).copied().unwrap_or_default();
+    Color::from_rgb8(r, g, b)
+}
+
 fn swatch(lobby: &Lobby, color: u8) -> Element<'static, Msg> {
-    let [r, g, b] = lobby
-        .player_colors()
-        .get(usize::from(color))
-        .copied()
-        .unwrap_or_default();
+    let color = player_color(lobby, color);
     container(space().width(SWATCH).height(SWATCH))
         .style(move |theme: &Theme| container::Style {
-            background: Some(Color::from_rgb8(r, g, b).into()),
+            background: Some(color.into()),
             border: Border {
                 color: theme.extended_palette().background.base.text,
                 width: 2.0,
@@ -1545,21 +1550,22 @@ fn swatch(lobby: &Lobby, color: u8) -> Element<'static, Msg> {
         .into()
 }
 
-/// The colours this seat can take, with the chosen one's swatch on the list.
+/// The colours this seat can take, each with its swatch.
 fn color_picker(lobby: &Lobby, slot: u8, current: u8) -> Element<'static, Msg> {
     let free: Vec<ColorOpt> = (0..COLORS as u8)
         .filter(|c| *c == current || lobby.color_holder(slot, *c).is_none())
         .map(ColorOpt)
         .collect();
+    let colors = free.iter().map(|c| player_color(lobby, c.0)).collect();
     let list = pick_list(free, Some(ColorOpt(current)), move |c| {
         Msg::SeatColor(slot, c.0)
     })
     .padding(iced::Padding::from([7, 10]).left(34))
     .width(Fill);
     stack![
-        list,
+        swatches::with_swatches(list, colors, SWATCH, SWATCH_LEFT),
         container(swatch(lobby, current))
-            .padding(iced::Padding::ZERO.left(11))
+            .padding(iced::Padding::ZERO.left(SWATCH_LEFT))
             .center_y(Fill),
     ]
     .into()
@@ -2262,7 +2268,7 @@ fn mods(lobby: &Lobby, narrow: bool, height: f32) -> Element<'_, Msg> {
         };
         col = col.push(empty(says, "", narrow));
     }
-    let strangers = rows.iter().any(|r| is_strangers(&r.label));
+    let strangers = rows.iter().any(|r| is_strangers(lobby, r));
     // As many as fit over the landscape. A narrow window's rows have no one height, so it scrolls.
     let taken = MODS_AROUND + if strangers { WARNING_HEIGHT } else { 0.0 };
     let per = if narrow {
@@ -2336,16 +2342,18 @@ fn mod_filter(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
         .into()
 }
 
-/// Whether a mod is by someone the player doesn't follow, and not just of unknown origin.
-fn is_strangers(l: &ModLabel) -> bool {
-    l.author.is_some() && !l.followed
+/// Whether a mod is, or may be, by someone the player doesn't follow: not when the relays have
+/// said that nobody publishes it.
+fn is_strangers(lobby: &Lobby, r: &ModRow) -> bool {
+    let unpublished = !r.copies.is_empty() && r.copies.iter().all(|d| lobby.is_unpublished(d));
+    !r.label.followed && !unpublished
 }
 
 /// A mod to install or uninstall.
 fn mod_row(lobby: &Lobby, r: ModRow) -> Element<'static, Msg> {
     let mut name = row![].spacing(GAP).align_y(Alignment::Center);
     // First, as the rest is as long as its author likes and gets what is left of the line.
-    if is_strangers(&r.label) {
+    if is_strangers(lobby, &r) {
         name = name.push(badge(NOT_FOLLOWED, Tone::Alert));
     }
     let versions = lobby.versions_among(&r.copies);
@@ -2363,9 +2371,12 @@ fn mod_row(lobby: &Lobby, r: ModRow) -> Element<'static, Msg> {
     } else if r.copies.len() == 1 {
         text("publisher unknown").into()
     } else {
-        text(copies_line(r.copies.len(), &versions)).into()
+        text(format!("{} copies, publisher unknown", r.copies.len())).into()
     };
+    // its own widget and look, as a version is any text its author likes
+    let several = (versions.len() > 1).then(|| description(versions.join(", ")));
     let about = row![by]
+        .push(several)
         .push((!r.description.is_empty()).then(|| description(r.description)))
         .spacing(GAP * 2.0)
         .align_y(Alignment::Center);
@@ -2376,7 +2387,7 @@ fn mod_row(lobby: &Lobby, r: ModRow) -> Element<'static, Msg> {
     let digest = r.label.digest;
     let asked = |d: &_| *d == digest || r.copies.contains(d);
     if let Some((_, again)) = lobby.uninstalling().filter(|(d, _)| asked(d)) {
-        return uninstall_question(title, r.copies.len(), again);
+        return uninstall_question(lobby, title, r.copies.len(), again);
     }
     let install = act(ModMsg::Install(digest, r.label.author));
     let get: Element<'static, Msg> = match r.offer {
@@ -2401,18 +2412,6 @@ fn mod_row(lobby: &Lobby, r: ModRow) -> Element<'static, Msg> {
         .into()
 }
 
-/// What a row says of several copies: how many, and the newest few of their versions.
-fn copies_line(count: usize, versions: &[String]) -> String {
-    const SHOWN: usize = 4;
-    let mut says = format!("{count} copies, publisher unknown");
-    if versions.len() > 1 {
-        let more = if versions.len() > SHOWN { "…" } else { "" };
-        let some = &versions[..versions.len().min(SHOWN)];
-        says = format!("{says}: {}{more}", some.join(", "));
-    }
-    says
-}
-
 /// The start of a mod's description, and all of it under the pointer.
 fn description(says: String) -> Element<'static, Msg> {
     if says.chars().count() <= DESCRIPTION_SHOWN {
@@ -2432,17 +2431,28 @@ fn description(says: String) -> Element<'static, Msg> {
 }
 
 /// A mod's row while the player is asked whether to uninstall it.
-fn uninstall_question(name: String, copies: usize, again: Option<bool>) -> Element<'static, Msg> {
+fn uninstall_question(
+    lobby: &Lobby,
+    name: String,
+    copies: usize,
+    again: Option<bool>,
+) -> Element<'static, Msg> {
+    let count = lobby.uninstall_count();
     let name = heading(name, theme::NAME).wrapping(text::Wrapping::None);
-    let (what, them) = if copies > 1 {
-        (format!("Uninstall all {copies} copies?"), "them")
+    let (what, them) = if count > 1 && count < copies {
+        (format!("Uninstall {count} of the {copies} copies?"), "them")
+    } else if count > 1 && copies > 1 {
+        (format!("Uninstall all {count} copies?"), "them")
     } else {
         ("Uninstall it?".to_string(), "it")
     };
     let says = match again {
         Some(true) => format!("{what} You can install {them} again later."),
         Some(false) => {
-            format!("{what} Nobody the relays know of publishes {them}, so this may be for good.")
+            format!("{what} Nobody seems to publish {them}, so this may be for good.")
+        }
+        None if !lobby.can_uninstall() => {
+            format!("{what} First the relays have to say whether anyone publishes {them}.")
         }
         None => format!("{what} The lobby doesn't know yet whether you could get {them} again."),
     };
@@ -2450,7 +2460,7 @@ fn uninstall_question(name: String, copies: usize, again: Option<bool>) -> Eleme
     row![
         column![container(name).clip(true), small(says)].width(Fill),
         quiet("Keep").on_press(act(ModMsg::AskUninstall(None))),
-        button("Uninstall").on_press(act(ModMsg::Uninstall)),
+        button("Uninstall").on_press_maybe(lobby.can_uninstall().then(|| act(ModMsg::Uninstall))),
     ]
     .spacing(GAP * 3.0)
     .align_y(Alignment::Center)

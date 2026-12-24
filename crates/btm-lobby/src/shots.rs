@@ -352,6 +352,35 @@ fn room(seats: usize) -> [(Lobby, PublicKey); 2] {
 /// The swatch lies on the list, and must not take its clicks. Red and white, which other seats
 /// have, aren't offered.
 #[test]
+#[ignore = "draws pictures"]
+fn shots_of_the_colours() {
+    let pair = room(4);
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = PathBuf::from(std::env::var_os("BTM_LOBBY_SHOTS").expect("BTM_LOBBY_SHOTS"));
+    for (world, size) in [("Rust", WIDE), ("Eclipse", WIDE)] {
+        worlds::choose(world);
+        let settings = iced::Settings {
+            default_text_size: theme::TEXT.into(),
+            fonts: vec![theme::DISPLAY_FONT.into()],
+            ..iced::Settings::default()
+        };
+        let mut ui = Simulator::with_size(settings, size, ui::view(&pair[0].0));
+        for (at, click) in [((584.0, 128.0), true), ((640.0, 225.0), false)] {
+            let position = iced::Point::from(at);
+            ui.point_at(position);
+            let moved = iced::mouse::Event::CursorMoved { position };
+            ui.simulate([iced::Event::Mouse(moved)]);
+            if click {
+                ui.simulate(iced_test::simulator::click());
+            }
+        }
+        let shot = ui.snapshot(&worlds::theme()).unwrap();
+        shot.matches_image(dir.join(format!("colours-{world}")))
+            .unwrap();
+    }
+}
+
+#[test]
 fn a_colour_is_picked_from_its_list() {
     let pair = room(4);
     let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -489,12 +518,17 @@ fn shots_of_people_mods_and_settings() {
         store.push(installed(json.as_bytes()));
     }
     let build = store[1].digest;
+    let all: Vec<_> = store.iter().map(|m| m.digest).collect();
     l.update(Msg::Mods(ModMsg::Scanned(Ok(ModScan {
         store: "/store".into(),
         mods: store,
         commanders: HashMap::new(),
     }))));
     l.update(Msg::Mods(ModMsg::Show(ModFilter::Installed)));
+    l.update(Msg::Mods(ModMsg::Found {
+        digests: all,
+        versions: Vec::new(),
+    }));
     shot("mods-installed", "Eclipse", WIDE, &l);
     l.update(Msg::Mods(ModMsg::AskUninstall(Some(digest))));
     shot("mods-uninstall", "Rust", WIDE, &l);

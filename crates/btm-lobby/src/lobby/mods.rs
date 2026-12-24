@@ -569,12 +569,13 @@ impl Lobby {
     }
 
     /// The installed mods to choose from for a game. Of copies with one name and version that
-    /// nobody is known to publish, such as builds of a mod being made, only the newest.
+    /// nobody publishes, such as builds of a mod being made, only the newest.
     pub fn mods_to_add(&self) -> Vec<ModLabel> {
         let mut seen = HashSet::new();
         let mut mods = self.installed_mods();
         mods.retain(|l| {
-            l.author.is_some() || seen.insert((l.name.to_lowercase(), l.version.clone()))
+            !self.is_unpublished(&l.digest)
+                || seen.insert((l.name.to_lowercase(), l.version.clone()))
         });
         mods
     }
@@ -590,6 +591,14 @@ impl Lobby {
                 .map_or_else(|| vec![*d], |r| r.copies)
         };
         all.retain(|d| self.installed_mod(d).is_some());
+        // the rest can go while one is played with
+        if all.len() > 1 {
+            let used = self.room_mods().unwrap_or_default();
+            let unused = |d: &Digest| !used.iter().any(|m| m.digest == *d);
+            if all.iter().any(unused) {
+                all.retain(unused);
+            }
+        }
         all
     }
 
@@ -631,25 +640,64 @@ impl Lobby {
         out
     }
 
+    /// Whether the relays have said that nobody publishes this mod.
+    pub fn is_unpublished(&self, d: &Digest) -> bool {
+        self.mods.found.get(d).is_some_and(Vec::is_empty)
+            && !self.known_versions().any(|v| v.digest == *d)
+    }
+
+    /// Asks who published the installed mods that nothing is known of yet.
+    pub(super) fn find_installed(&self) -> Option<Effect> {
+        if !matches!(self.connection, super::Connection::Online(_)) {
+            return None;
+        }
+        let known: HashSet<Digest> = self.known_versions().map(|v| v.digest).collect();
+        let mods = self.installed_mods().into_iter().map(|l| l.digest);
+        self.find(mods.filter(|d| !known.contains(d) && !self.mods.found.contains_key(d)))
+    }
+
     /// The mod the player is asked about, and whether anyone publishes it, so that it can be
-    /// downloaded again: `None` until the relays have said.
+    /// downloaded again: `None` until the relays have said, for every copy that would go.
     pub fn uninstalling(&self) -> Option<(Digest, Option<bool>)> {
         let d = self.mods.uninstalling?;
         let known = self.known_versions().any(|v| v.digest == d);
-        let asked = self.mods.found.contains_key(&d);
-        Some((d, (known || asked).then_some(known)))
+        let asked = || {
+            let mut all = self.to_uninstall(&d).into_iter().chain([d]);
+            all.all(|d| self.mods.found.contains_key(&d))
+        };
+        Some((d, (known || asked()).then_some(known)))
+    }
+
+    /// How many installed mods would go with the one the player is asked about.
+    pub fn uninstall_count(&self) -> usize {
+        let d = self.mods.uninstalling.as_ref();
+        d.map_or(0, |d| self.to_uninstall(d).len())
+    }
+
+    /// Whether the player can say yes now. Copies share a row by their name alone, so several go
+    /// only once it is known that none of them is someone's published mod.
+    pub fn can_uninstall(&self) -> bool {
+        let answer = self.uninstalling();
+        answer.is_some_and(|(_, known)| known.is_some() || self.uninstall_count() < 2)
     }
 
     fn ask_uninstall(&mut self, d: Option<Digest>) -> Vec<Effect> {
         self.mods.uninstalling = d;
         let online = matches!(self.connection, super::Connection::Online(_));
         match self.uninstalling() {
-            Some((d, None)) if online => self.find(self.to_uninstall(&d)).into_iter().collect(),
+            Some((d, None)) if online => {
+                let all = self.to_uninstall(&d).into_iter().chain([d]);
+                let all: BTreeSet<Digest> = all.collect();
+                self.find(all).into_iter().collect()
+            }
             _ => Vec::new(),
         }
     }
 
     fn uninstall(&mut self) -> Vec<Effect> {
+        if self.mods.uninstalling.is_some() && !self.can_uninstall() {
+            return Vec::new();
+        }
         let Some(d) = self.mods.uninstalling.take() else {
             return Vec::new();
         };
@@ -1681,6 +1729,9 @@ impl Lobby {
             ModMsg::Show(filter) => {
                 self.mods.filter = filter;
                 self.mods.page = 0;
+                if filter == ModFilter::Installed {
+                    return self.find_installed().into_iter().collect();
+                }
             }
             ModMsg::Search(v) => {
                 self.mods.search = v;
@@ -1826,7 +1877,13 @@ impl Lobby {
                     return vec![self.scan_mods()];
                 }
                 self.mods.fresh = true;
-                return self.tell_mods_ready();
+                let mut fx = self.tell_mods_ready();
+                if self.host_form.is_some()
+                    || (self.page == Page::Mods && self.mods.filter == ModFilter::Installed)
+                {
+                    fx.extend(self.find_installed());
+                }
+                return fx;
             }
             ModMsg::Scanned(Err(e)) => self.mods.problem = Some(e),
             ModMsg::Catalog { token, result } => {

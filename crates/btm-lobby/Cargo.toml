@@ -18,7 +18,7 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 dirs = "6"
 btm-files = { git = "https://github.com/ozgb/btm", tag = "v0.2.0" }
 futures = "0.3"
-iced = { version = "0.14", features = ["tokio", "image-without-codecs"] }
+iced = { version = "0.14", features = ["advanced", "tokio", "image-without-codecs"] }
 lobby-core = { path = "../lobby-core" }
 lobby-net = { path = "../lobby-net" }
 percent-encoding = "2"

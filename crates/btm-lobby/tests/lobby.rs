@@ -3239,6 +3239,20 @@ fn copies_nobody_publishes_share_a_row() {
     let all: Vec<_> = builds.iter().map(|m| m.digest).collect();
     assert_eq!(rows[1].copies, all);
     assert_eq!(l.versions_among(&rows[1].copies), ["3", "2"]);
+    assert_eq!(l.mods_to_add().len(), 5, "any may be someone's mod");
+    l.update(Msg::Mods(ModMsg::AskUninstall(Some(builds[0].digest))));
+    assert!(!l.can_uninstall(), "nor are they deleted yet");
+    assert!(l.update(Msg::Mods(ModMsg::Uninstall)).is_empty());
+    // knowing of one says nothing of the others
+    let found = |digests: &[Digest], versions| {
+        Msg::Mods(ModMsg::Found {
+            digests: digests.to_vec(),
+            versions,
+        })
+    };
+    l.update(found(&all[..1], vec![]));
+    assert!(!l.is_unpublished(&all[1]) && !l.can_uninstall());
+    l.update(found(&all, vec![]));
     let add: Vec<_> = l.mods_to_add().iter().map(|m| m.digest).collect();
     let once = [
         builds[0].digest,
@@ -3248,18 +3262,20 @@ fn copies_nobody_publishes_share_a_row() {
     ];
     assert_eq!(add, once, "the newest copy of each version");
 
-    let ask = Msg::Mods(ModMsg::AskUninstall(Some(builds[0].digest)));
-    assert_eq!(kinds(&l.update(ask)), ["mod-find"]);
+    assert!(l.can_uninstall());
+    assert_eq!(l.uninstall_count(), 3);
     // one of them turns out to be published after all
     let (_, version) = published(&Identity::generate(), &builds[2], NOW);
-    l.update(Msg::Mods(ModMsg::Found {
-        digests: all.clone(),
-        versions: vec![version],
-    }));
+    l.update(found(&all, vec![version]));
+    // and one is in a game
+    l.update(Msg::OpenHostForm);
+    l.update(Msg::Mods(ModMsg::Add(builds[1].digest)));
+    l.update(Msg::Tab(Tab::Mods));
+    l.update(Msg::Mods(ModMsg::AskUninstall(Some(builds[0].digest))));
     assert_eq!(l.uninstalling(), Some((builds[0].digest, Some(false))));
     let fx = l.update(Msg::Mods(ModMsg::Uninstall));
     assert!(
-        matches!(&fx[..], [Effect::Mods(ModEffect::Uninstall(d))] if d[..] == all[..2]),
+        matches!(&fx[..], [Effect::Mods(ModEffect::Uninstall(d))] if d[..] == all[..1]),
         "{fx:?}"
     );
 }
