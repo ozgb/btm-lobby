@@ -17,7 +17,7 @@ use lobby_core::protocol::ListingContent;
 use lobby_core::room::Outgoing;
 use lobby_core::settings::{BtmConfig, LOGS_DIR, VERSIONS_DIR};
 use lobby_core::{Identity, LobbyClient, PublicKey};
-use lobby_net::{Endpoint, Mode, PortMapping, Running};
+use lobby_net::{Endpoint, ModSet, Mode, PortMapping, Running, SingleLaunch};
 
 use crate::btm_config;
 use crate::builds::{self, Release};
@@ -95,6 +95,8 @@ struct Inner {
     outbox: Mutex<VecDeque<Write>>,
     writing: tokio::sync::Mutex<()>,
     btm: Mutex<Option<Arc<Mutex<Running>>>>,
+    /// Ends the check of the mods a single-player btm is about to start with.
+    single_check: Mutex<Arc<AtomicBool>>,
     mapping: Mutex<Option<PortMapping>>,
 }
 
@@ -238,6 +240,7 @@ impl Services {
                 outbox: Mutex::new(VecDeque::new()),
                 writing: tokio::sync::Mutex::new(()),
                 btm: Mutex::new(None),
+                single_check: Mutex::default(),
                 mapping: Mutex::new(None),
             }),
         }
@@ -517,12 +520,7 @@ impl Services {
                 let (p, m) = (program.clone(), set.clone());
                 let quit = CancelOnDrop::default();
                 let cancel = quit.0.clone();
-                let result = blocking(move || {
-                    lobby_net::btm_check_mods(&p, &m, &cancel)
-                        .map_err(|e| e.to_string())
-                        .and_then(|j| interfaces::set_refusal(&j))
-                })
-                .await;
+                let result = blocking(move || check_set(&p, &m, false, &cancel)).await;
                 mods(ModMsg::SetChecked {
                     program,
                     set,
@@ -533,6 +531,12 @@ impl Services {
                 let id = release.id.clone();
                 let result = blocking(move || builds::fetch_mods(&release)).await;
                 mods(ModMsg::ReleaseMods { id, result })
+            }),
+            ModEffect::OpenLink(url) => Box::pin(async move {
+                let failed = crate::browser::open(&url).err()?;
+                Some(Msg::Failed(format!(
+                    "Could not open your browser: {failed}"
+                )))
             }),
         }
     }
@@ -866,6 +870,23 @@ impl Services {
                 .await;
                 Some(Msg::BtmStarted(result))
             }),
+            Effect::StartSingle(launch) => {
+                let quit = CancelOnDrop::default();
+                let cancel = quit.0.clone();
+                *self.inner.single_check.lock().unwrap() = cancel.clone();
+                Box::pin(async move {
+                    let _quit = quit;
+                    let s2 = s.clone();
+                    let result = blocking(move || {
+                        check_single(&launch, &cancel)?;
+                        let running = launch.spawn(&s2.inner.logs).map_err(|e| e.to_string())?;
+                        *s2.inner.btm.lock().unwrap() = Some(Arc::new(Mutex::new(running)));
+                        Ok(())
+                    })
+                    .await;
+                    Some(Msg::BtmStarted(result))
+                })
+            }
             Effect::WaitBtm => Box::pin(async move {
                 let running = s.inner.btm.lock().unwrap().clone();
                 let Some(running) = running else {
@@ -891,6 +912,8 @@ impl Services {
                 Some(Msg::BtmEnded(result))
             }),
             Effect::KillBtm => Box::pin(async move {
+                let check = s.inner.single_check.lock().unwrap().clone();
+                check.store(true, Ordering::Relaxed);
                 let running = s.inner.btm.lock().unwrap().clone()?;
                 blocking(move || {
                     running
@@ -1015,6 +1038,30 @@ fn mod_support(program: &Path) -> Result<Option<Interfaces>, String> {
         .map_err(|e| e.to_string())?
         .map(|json| Interfaces::parse(&json))
         .transpose()
+}
+
+fn check_set(
+    program: &Path,
+    set: &ModSet,
+    alone: bool,
+    cancel: &AtomicBool,
+) -> Result<Result<(), String>, String> {
+    lobby_net::btm_check_mods(program, set, cancel)
+        .map_err(|e| e.to_string())
+        .and_then(|j| interfaces::set_refusal(&j, alone))
+}
+
+/// Why btm would refuse the mods of a single-player game: started with them, it would only say so
+/// in its log.
+fn check_single(launch: &SingleLaunch, cancel: &AtomicBool) -> Result<(), String> {
+    if launch.mods.mods.is_empty() {
+        return Ok(());
+    }
+    if mod_support(&launch.btm)?.is_none() {
+        return Err("this build can't play mods.".into());
+    }
+    check_set(&launch.btm, &launch.mods, true, cancel)?
+        .map_err(|e| format!("it refuses these mods: {e}"))
 }
 
 #[cfg(test)]

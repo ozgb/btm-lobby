@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use btm_lobby::builds::Installed;
 use btm_lobby::lobby::mods::{ModEffect, ModFilter, ModMsg, ModScan};
+use btm_lobby::lobby::readme::ReadmeMsg;
 use btm_lobby::lobby::{JoinRule, NetInfo, Tab};
 use btm_lobby::manifest::read_checked;
 use btm_lobby::maps::{MapInfo, Picture};
@@ -21,7 +22,7 @@ use iced::Size;
 use iced::widget::image::Handle;
 use iced_test::Simulator;
 use lobby_core::client::Profile;
-use lobby_core::mods::{Digest, ModDraft, ModVersion, PartSources, Topic};
+use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, Topic};
 use lobby_core::protocol::{Incoming, Listing, ListingContent, ListingState, Seat, SeatKind, Side};
 use lobby_core::settings::BtmConfig;
 use lobby_core::{Identity, PublicKey, Settings};
@@ -222,7 +223,10 @@ fn list(l: &mut Lobby) {
     l.update(game(4, d, "Dev build test", "Iron Coast", [1, 2], "v0.2.0"));
 }
 
-/// Opens the mod list, with four made-up mods.
+/// Its end pretends to be the lobby.
+const README: &str = "# Hotkeys\n\nA key for every order, and **groups** that keep their units.\n\n![The keys on a keyboard](https://mods.example/keys.png)\n\n## Keys\n\n| Key | Order |\n| --- | --- |\n| `P` | Patrol |\n| `G` | Guard |\n\n- Press `F9` in a match to see them all.\n- [Change a key](https://mods.example/guide#keys) in the settings.\n\n```\nkeys = { patrol = \"P\", guard = \"G\" }\n```\n\n### You follow the author\n\nbtm-lobby has checked this mod.\n";
+
+/// Opens the mod list, with made-up mods.
 fn mods(l: &mut Lobby) {
     l.update(Msg::Tab(Tab::Mods));
     let fx = l.update(Msg::Mods(ModMsg::Everyone(true)));
@@ -230,7 +234,8 @@ fn mods(l: &mut Lobby) {
         Effect::Mods(ModEffect::Catalog { token, .. }) => Some(token),
         _ => None,
     });
-    let one = |n: u8, name: &str, says: &str, topics: &[Topic]| {
+    let mut listings = Vec::new();
+    let mut one = |n: u8, name: &str, says: &str, topics: &[Topic]| {
         let draft = ModDraft {
             mod_id: format!("mod-{n}"),
             digest: Digest([n; 32]),
@@ -241,11 +246,13 @@ fn mods(l: &mut Lobby) {
             sources: PartSources::default(),
             description: says.into(),
             topics: topics.to_vec(),
+            readme: (n < 3).then(|| README.into()),
         };
         let keys = Identity::generate();
-        let (v, _) = draft
+        let (v, listing) = draft
             .to_events(keys.keys(), NOW.into(), NOW.into())
             .unwrap();
+        listings.push(ModListing::from_event(&listing).unwrap());
         ModVersion::from_event(&v).unwrap()
     };
     let long = "Settling snow with tracks, hats, lights on trees and buildings, snowball guns, presents for bombs, jingles and festive music. F10 in a match switches each of them.";
@@ -273,7 +280,7 @@ fn mods(l: &mut Lobby) {
     }));
     l.update(Msg::Mods(ModMsg::Catalog {
         token: token.expect("a catalog query"),
-        result: Ok((Vec::new(), versions)),
+        result: Ok((listings, versions)),
     }));
 }
 
@@ -399,6 +406,7 @@ fn shots_of_setup_and_games() {
     shot("games", "Rust", WIDE, &l);
     shot("games-large", "Lagoon", Size::new(1916.0, 1159.0), &l);
     shot("games-narrow", "Frost", Size::new(360.0, 640.0), &l);
+    shot("games-short", "Frost", Size::new(760.0, 640.0), &l);
     shot("games-smallest", "Ember", Size::new(360.0, 320.0), &l);
     l.update(Msg::PointGame(format!("{:016x}", 3)));
     shot("games-pointed", "Lagoon", WIDE, &l);
@@ -408,6 +416,13 @@ fn shots_of_setup_and_games() {
     l.update(Msg::PickMap("Painted Shelf".into()));
     shot("map-picker", "Rust", WIDE, &l);
     shot("map-picker-narrow", "Rust", Size::new(360.0, 640.0), &l);
+    let (mut l, _) = lobby("Vesper");
+    l.update(Msg::OpenSinglePlayer);
+    shot("single", "Lagoon", WIDE, &l);
+    shot("single-narrow", "Frost", Size::new(360.0, 640.0), &l);
+    l.update(Msg::PlaySingle);
+    l.update(Msg::BtmStarted(Ok(())));
+    shot("single-running", "Ember", WIDE, &l);
     let (mut l, _) = lobby("Vesper");
     l.update(Msg::Connected(Err("no relay answered".into())));
     shot("games-offline", "Eclipse", WIDE, &l);
@@ -478,6 +493,18 @@ fn shots_of_people_mods_and_settings() {
     shot("friends", "Lagoon", WIDE, &l);
     mods(&mut l);
     shot("mods", "Rust", WIDE, &l);
+    let row = l.mod_rows().into_iter().find(|r| r.label.name == "Hotkeys");
+    let row = row.unwrap();
+    let readme = |m| Msg::Mods(ModMsg::Readme(m));
+    l.update(readme(ReadmeMsg::Open(row.label, row.readme.unwrap())));
+    shot("readme", "Rust", WIDE, &l);
+    shot("readme-large", "Eclipse", Size::new(1916.0, 1159.0), &l);
+    shot("readme-narrow", "Frost", Size::new(360.0, 640.0), &l);
+    l.update(readme(ReadmeMsg::Link(
+        "https://mods.example/guide#keys".into(),
+    )));
+    shot("readme-link", "Lagoon", WIDE, &l);
+    l.update(readme(ReadmeMsg::Close));
     shot("mods-large", "Lagoon", Size::new(1916.0, 1159.0), &l);
     l.update(Msg::Mods(ModMsg::Page(2)));
     shot("mods-page-3", "Ember", WIDE, &l);

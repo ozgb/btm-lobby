@@ -1,5 +1,5 @@
 //! The mod manifest (btm's `specs/mods.md`, section 2): reading and checking it. From btm's core/src/mods/manifest.rs at
-//! v0.2.0, and `description` from after it, so that the lobby takes and refuses the same manifests as the btm that will load them.
+//! v0.2.0, and `description` and `readme` from after it, so that the lobby takes and refuses the same manifests as the btm that will load them.
 mod json;
 
 use std::collections::BTreeMap;
@@ -120,6 +120,8 @@ pub struct Manifest {
     pub version: String,
     /// Empty when the manifest has none.
     pub description: String,
+    /// The path of the mod's README in its folder: not a part, so the store never has it.
+    pub readme: Option<String>,
     pub parts: Vec<Part>,
     pub requires: Vec<(String, i64)>,
     /// Each option with its integers, `None` when it isn't made of them, and one inside another as
@@ -330,6 +332,13 @@ fn check(v: &Json) -> Result<Manifest, String> {
                 "key description is not 1 to {DESCRIPTION_MAX} characters of text"
             ));
         }
+    }
+    if let Some(r) = o.get("readme") {
+        let path = o.str_of("readme", r)?;
+        if !data_path(path) {
+            return Err("key readme is not a path in the mod's folder, such as README.md".into());
+        }
+        m.readme = Some(path.to_string());
     }
     for (i, p) in o
         .arr_of("parts", o.need("parts")?, 4096)?
@@ -860,6 +869,26 @@ mod tests {
             .err()
             .unwrap_or_else(|| panic!("{t} was read"))
             .what
+    }
+
+    #[test]
+    fn a_readme_is_a_path_in_the_mods_folder() {
+        let with = |v: &str| {
+            format!(r#"{{"format": 1, "name": "a", "version": "1", "parts": [], "readme": {v}}}"#)
+        };
+        let m = ok(&with(r#""docs/README.md""#));
+        assert_eq!(m.readme.as_deref(), Some("docs/README.md"));
+        for v in [
+            r#""""#,
+            r#""/README.md""#,
+            r#""../README.md""#,
+            r#""a//b""#,
+            r#""a\\b""#,
+            r#""https://a.example/b""#,
+            "1",
+        ] {
+            assert!(bad(&with(v)).contains("key readme"), "{v}");
+        }
     }
 
     #[test]

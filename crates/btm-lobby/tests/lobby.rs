@@ -18,6 +18,7 @@ use btm_lobby::lobby::mods::{
     SetAnswer,
 };
 use btm_lobby::lobby::profile::{Loaded, PROFILE_MODS_MAX, ProfileEffect, ProfileMsg};
+use btm_lobby::lobby::readme::{Body as ReadmeBody, Link, Readme, ReadmeMsg};
 use btm_lobby::lobby::{
     BtmChoice, BtmSettingsState, BtmState, Connection, Effect, GameSearch, GuestPhase, HostPhase,
     JOIN_TRIES, JoinRule, Lobby, MapList, Msg, NetInfo, Page, ReleaseList, RoomBuild, Session, Sub,
@@ -135,6 +136,7 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
                 ModEffect::Support(_) => "mod-support",
                 ModEffect::CheckSet(..) => "mod-check",
                 ModEffect::ReleaseMods(_) => "release-mods",
+                ModEffect::OpenLink(_) => "open-link",
             },
             Effect::Profile(p) => match p {
                 ProfileEffect::Follows { .. } => "person-follows",
@@ -171,6 +173,7 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
             Effect::StartHost { .. } => "start-host",
             Effect::StartGuest { .. } => "start-guest",
             Effect::RestartGuest(_) => "restart-guest",
+            Effect::StartSingle(_) => "start-single",
             Effect::WaitBtm => "wait",
             Effect::KillBtm => "kill",
             Effect::Copy(_) => "copy",
@@ -2519,6 +2522,7 @@ fn published(author: &Identity, m: &InstalledMod, at: u64) -> (ModListing, ModVe
         url: "https://mods.example/v1/mod.json".parse().unwrap(),
         sources: PartSources::default(),
         description: "Keys for all".into(),
+        readme: None,
         topics: Vec::new(),
     };
     let (v, l) = draft
@@ -2975,6 +2979,171 @@ fn the_mod_list_marks_who_is_followed_and_offers_updates() {
 }
 
 #[test]
+fn a_mod_whose_listing_was_cut_off_is_shown_once() {
+    let (mut l, _) = ready("Me");
+    let ann = Identity::generate();
+    l.update(Msg::Follows(Ok(vec![ann.public_key()])));
+    let token = catalog_of(&l.update(Msg::Tab(Tab::Mods)));
+    let (_, old) = published(&ann, &a_mod("Keys", "1"), NOW);
+    let (_, new) = published(&ann, &a_mod("Keys", "2"), NOW + 5);
+    let (_, mut other) = published(&ann, &a_mod("Cobs", "1"), NOW);
+    other.mod_id = Some("cobs".into());
+    assert_eq!(old.mod_id, new.mod_id);
+    assert_ne!(old.mod_id, other.mod_id);
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token,
+        result: Ok((Vec::new(), vec![old, new, other])),
+    }));
+    let rows = l.mod_rows();
+    let shown: Vec<_> = rows
+        .iter()
+        .map(|r| (r.label.name.as_str(), r.label.version.as_str()))
+        .collect();
+    assert_eq!(shown, [("Cobs", "1"), ("Keys", "2")]);
+}
+
+fn readme(m: ReadmeMsg) -> Msg {
+    Msg::Mods(ModMsg::Readme(m))
+}
+
+/// A mod's listing with a README, and its version.
+fn described(author: &Identity, m: &InstalledMod) -> (ModListing, ModVersion) {
+    let (mut listing, version) = published(author, m, NOW);
+    listing.readme = Some("# Keys\n\n[site](https://a.example/x)".into());
+    (listing, version)
+}
+
+#[test]
+fn a_readme_is_read_from_the_list_without_asking_anyone() {
+    let (mut l, _) = ready("Me");
+    let ann = Identity::generate();
+    let fx = l.update(Msg::Tab(Tab::Mods));
+    let (listing, version) = described(&ann, &a_mod("Keys", "1"));
+    let (_, mut unlisted) = published(&ann, &a_mod("Cobs", "1"), NOW);
+    unlisted.mod_id = None;
+    l.update(Msg::Mods(ModMsg::Everyone(true)));
+    let token = catalog_of(&l.update(Msg::Mods(ModMsg::Refresh)));
+    assert_ne!(token, catalog_of(&fx));
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token,
+        result: Ok((vec![listing], vec![version, unlisted])),
+    }));
+    let rows = l.mod_rows();
+    assert_eq!(rows[0].readme, None, "a version without a listing");
+    let open = readme(ReadmeMsg::Open(
+        rows[1].label.clone(),
+        rows[1].readme.clone().unwrap(),
+    ));
+    assert!(l.update(open.clone()).is_empty());
+    let shown = |l: &Lobby| l.readme_label(l.page_readme().unwrap()).unwrap();
+    assert!(matches!(
+        l.page_readme().unwrap().body,
+        ReadmeBody::Markdown(_)
+    ));
+    assert!(!shown(&l).followed);
+    l.update(Msg::Follows(Ok(vec![ann.public_key()])));
+    assert!(shown(&l).followed, "followed while it is open");
+
+    l.update(open_profile(ann.public_key()));
+    assert!(l.page_readme().is_some(), "kept below the profile");
+    l.update(BACK);
+    assert!(l.page_readme().is_some());
+    l.update(readme(ReadmeMsg::Close));
+    assert!(l.page_readme().is_none());
+
+    l.update(open);
+    l.update(Msg::Tab(Tab::Games));
+    l.update(Msg::Tab(Tab::Mods));
+    assert!(l.page_readme().is_none(), "another page closes it");
+}
+
+#[test]
+fn a_profiles_readme_stays_with_that_profile() {
+    let (mut l, _) = ready("Me");
+    let (ann, bob) = (Identity::generate(), Identity::generate());
+    let (listing, version) = described(&ann, &a_mod("Keys", "1"));
+    l.update(Msg::Tab(Tab::Mods));
+    l.update(open_profile(ann.public_key()));
+    let token = profile_token(&l);
+    l.update(Msg::Profile(ProfileMsg::Mods {
+        token,
+        result: Ok((vec![listing], vec![version])),
+    }));
+    let p = l.profile().unwrap();
+    let Loaded::Ready(m) = &p.mods else {
+        panic!("{:?}", p.mods);
+    };
+    let row = l.profile_mods(p, m).0.remove(0);
+    l.update(readme(ReadmeMsg::Open(row.label, row.readme.unwrap())));
+    assert!(l.profile().unwrap().readme.is_some() && l.page_readme().is_none());
+    l.update(open_profile(bob.public_key()));
+    assert!(l.profile().unwrap().readme.is_none());
+    l.update(BACK);
+    l.update(readme(ReadmeMsg::Close));
+    assert!(l.profile().unwrap().readme.is_none());
+}
+
+#[test]
+fn a_link_of_a_readme_opens_only_after_its_address_is_shown() {
+    let (mut l, _) = ready("Me");
+    l.update(Msg::Tab(Tab::Mods));
+    let label = l.mod_label(&sha256(b"x"));
+    l.update(readme(ReadmeMsg::Open(label, "text".into())));
+    let link = |l: &Lobby| l.page_readme().and_then(|r: &Readme| r.link.clone());
+    let to = |s: &str| readme(ReadmeMsg::Link(s.into()));
+
+    assert!(l.update(to("https://b\u{fc}cher.example/a?b")).is_empty());
+    let url: url::Url = "https://xn--bcher-kva.example/a?b".parse().unwrap();
+    assert_eq!(link(&l), Some(Link::Asking(url.clone())));
+    assert!(matches!(
+        &l.update(readme(ReadmeMsg::CopyLink))[..],
+        [Effect::Copy(s)] if s == url.as_str()
+    ));
+    assert!(matches!(
+        &l.update(readme(ReadmeMsg::OpenLink))[..],
+        [Effect::Mods(ModEffect::OpenLink(u))] if *u == url
+    ));
+    assert_eq!(link(&l), None);
+    assert!(l.update(readme(ReadmeMsg::OpenLink)).is_empty(), "once");
+
+    for bad in [
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "docs/more.md",
+        "https://a.example@b.example/",
+        "#top",
+    ] {
+        l.update(to(bad));
+        assert_eq!(link(&l), Some(Link::Refused(bad.into())));
+        assert!(l.update(readme(ReadmeMsg::OpenLink)).is_empty(), "{bad}");
+    }
+}
+
+#[test]
+fn the_publish_form_previews_the_readme() {
+    let (mut l, _) = ready("Me");
+    l.update(Msg::Tab(Tab::Mods));
+    l.update(Msg::Mods(ModMsg::OpenPublish));
+    let token = look_up(&mut l, LINK);
+    l.update(link_read(token, linked("Keys")));
+    l.update(readme(ReadmeMsg::Preview));
+    assert!(l.page_readme().is_none(), "it has none");
+    let token = look_up(&mut l, LINK);
+    let with = LinkedMod {
+        readme: Some("# Keys".into()),
+        ..linked("Keys")
+    };
+    l.update(link_read(token, with));
+    l.update(readme(ReadmeMsg::Preview));
+    assert!(l.readme_label(l.page_readme().unwrap()).is_none());
+    l.update(readme(ReadmeMsg::Close));
+    assert!(
+        l.publish_form().unwrap().can_check(),
+        "the form is as it was"
+    );
+}
+
+#[test]
 fn a_failed_download_is_said_and_a_cancelled_one_stops() {
     let (mut l, _) = ready("Me");
     l.update(Msg::Tab(Tab::Mods));
@@ -3084,6 +3253,7 @@ fn linked(name: &str) -> LinkedMod {
         unsearched: None,
         repo: "o/r".into(),
         description: "From mod.json".into(),
+        readme: None,
     }
 }
 
@@ -3439,6 +3609,7 @@ fn publishing_a_version_number_again_warns() {
         url: "https://mods.example/keys/mod.json".parse().unwrap(),
         sources: PartSources::default(),
         description: String::new(),
+        readme: None,
         topics: Vec::new(),
     };
     let fx = l.update(Msg::Mods(ModMsg::Checked {
@@ -4075,6 +4246,202 @@ fn a_match_that_starts_closes_the_mods_page() {
     assert_eq!(w.get(&gk).page(), Page::Match);
 }
 
+fn single_launch(fx: &[Effect]) -> &lobby_net::SingleLaunch {
+    fx.iter()
+        .find_map(|e| match e {
+            Effect::StartSingle(l) => Some(l),
+            _ => None,
+        })
+        .expect("a StartSingle")
+}
+
+fn ended(outcome: Outcome, code: Option<i32>) -> Msg {
+    Msg::BtmEnded(Ok(Ended {
+        outcome,
+        code,
+        lockstep: None,
+        log: None,
+    }))
+}
+
+#[test]
+fn single_player_needs_no_relay_and_goes_back_to_its_form() {
+    let (mut l, _) = ready("Solo");
+    l.update(Msg::Connected(Err("no relay".into())));
+    assert!(!l.can_host());
+    assert_eq!(
+        kinds(&l.update(Msg::OpenSinglePlayer)),
+        ["releases", "mods"]
+    );
+    let m = asking(
+        "Snow",
+        r#""settings": [{"name": "deep", "type": "bool", "default": false}, {"name": "tracks", "type": "bool", "default": true, "scope": "client"}]"#,
+    );
+    l.update(scanned(&[&m]));
+    l.update(Msg::Mods(ModMsg::Add(m.digest)));
+    l.update(Msg::Mods(ModMsg::Set(0, "deep".into(), "1".into())));
+
+    l.update(Msg::Mods(ModMsg::Set(0, "tracks".into(), "0".into())));
+    let fx = l.update(Msg::PlaySingle);
+    assert_eq!(kinds(&fx), ["save", "start-single"]);
+    let launch = single_launch(&fx);
+    assert_eq!(launch.btm, PathBuf::from(BTM));
+    assert_eq!(launch.game_dir, PathBuf::from("/games/ta"));
+    assert_eq!(launch.mods.mods.len(), 1);
+    assert_eq!(launch.mods.mods[0].digest, m.digest.to_string());
+    assert_eq!(
+        launch.mods.mods[0].settings,
+        [("deep".to_string(), "1".to_string())]
+    );
+    assert_eq!(
+        launch.mods.mods[0].client_settings,
+        [("tracks".to_string(), "0".to_string())]
+    );
+    assert_eq!(l.page(), Page::Match);
+    assert!(l.is_playing_alone());
+    assert!(l.update(Msg::PlaySingle).is_empty(), "one btm at a time");
+
+    assert_eq!(kinds(&l.update(Msg::BtmStarted(Ok(())))), ["wait"]);
+    assert!(l.update(ended(Outcome::Finished, Some(0))).is_empty());
+    assert_eq!(l.page(), Page::Games);
+    assert_eq!(l.outcome(), None);
+    assert!(!l.is_playing_alone());
+    assert_eq!(l.host_form().unwrap().mods.len(), 1);
+    assert!(l.can_play_single());
+
+    l.update(Msg::CloseHostForm);
+    l.update(Msg::Connected(Ok(2)));
+    l.update(Msg::OpenHostForm);
+    l.update(Msg::Mods(ModMsg::Add(m.digest)));
+    l.update(Msg::Mods(ModMsg::Set(0, "tracks".into(), "0".into())));
+    let row = &l.room_mod_rows()[0];
+    assert_eq!(row.settings.len(), 1, "a room leaves out each player's own");
+    assert!(l.room_mods().unwrap()[0].settings.is_empty());
+}
+
+#[test]
+fn a_single_player_btm_that_fails_says_why() {
+    let (mut l, _) = ready("Solo");
+    l.update(Msg::OpenSinglePlayer);
+    l.update(Msg::PlaySingle);
+    l.update(Msg::BtmStarted(Err("it refuses these mods: no".into())));
+    assert_eq!(l.page(), Page::Games);
+    assert_eq!(
+        l.notice(),
+        Some("btm could not start: it refuses these mods: no")
+    );
+
+    l.update(Msg::PlaySingle);
+    assert_eq!(l.notice(), None);
+    l.update(Msg::BtmStarted(Ok(())));
+    l.update(ended(Outcome::Error, Some(1)));
+    assert_eq!(l.page(), Page::Outcome);
+    assert_eq!(l.outcome().unwrap().code, Some(1));
+    l.update(Msg::CloseOutcome);
+    assert!(l.host_form().is_some_and(|f| f.single));
+}
+
+#[test]
+fn stopping_a_single_player_btm_is_not_a_failure() {
+    let (mut l, _) = ready("Solo");
+    l.update(Msg::OpenSinglePlayer);
+    l.update(Msg::PlaySingle);
+    assert_eq!(kinds(&l.update(Msg::StopBtm)), ["kill"]);
+    l.update(Msg::BtmStarted(Err("cancelled".into())));
+    assert_eq!((l.page(), l.notice()), (Page::Games, None));
+
+    l.update(Msg::PlaySingle);
+    l.update(Msg::BtmStarted(Ok(())));
+    l.update(Msg::StopBtm);
+    l.update(ended(Outcome::Stopped, None));
+    assert_eq!((l.page(), l.outcome()), (Page::Games, None));
+}
+
+#[test]
+fn single_player_downloads_its_release_first() {
+    let (mut l, _) = bare("Solo");
+    l.update(Msg::OpenSinglePlayer);
+    l.update(releases(&["v0.2.0"]));
+    let fx = l.update(Msg::PlaySingle);
+    let token = download_token(&fx);
+    assert!(!l.can_play_single());
+    let fx = l.update(Msg::Downloaded {
+        token,
+        result: Ok(kept("v0.2.0")),
+    });
+    assert_eq!(kinds(&fx), ["builds", "save", "start-single"]);
+    assert_eq!(single_launch(&fx).btm, kept("v0.2.0").program);
+    assert!(matches!(l.session(), Session::None));
+}
+
+#[test]
+fn playing_alone_does_not_change_what_the_next_room_opens_on() {
+    let (mut l, _) = ready("Solo");
+    l.update(Msg::Builds(vec![kept("v0.2.0"), kept(RELEASE)]));
+    let pick = |l: &Lobby| l.host_form().unwrap().btm.clone();
+    let hosted = Some(BtmChoice::Release(RELEASE.into()));
+    let tried = BtmChoice::Release("v0.2.0".into());
+    l.update(Msg::OpenSinglePlayer);
+    assert_eq!(pick(&l), hosted);
+    l.update(Msg::HostBtm(tried.clone()));
+    l.update(Msg::PlaySingle);
+    l.update(Msg::BtmStarted(Ok(())));
+    l.update(ended(Outcome::Finished, Some(0)));
+    l.update(Msg::CloseHostForm);
+    l.update(Msg::OpenHostForm);
+    assert_eq!(pick(&l), hosted);
+    l.update(Msg::CloseHostForm);
+    l.update(Msg::OpenSinglePlayer);
+    assert_eq!(pick(&l), Some(tried));
+}
+
+#[test]
+fn single_player_mods_may_be_too_large_to_send() {
+    let (mut l, _) = ready("Solo");
+    let settings: Vec<String> = (0..64)
+        .map(|i| {
+            format!(
+                r#"{{"name": "s{i}_{}", "type": "bool", "default": true}}"#,
+                "x".repeat(50)
+            )
+        })
+        .collect();
+    let more = format!(r#""settings": [{}]"#, settings.join(","));
+    let mods: Vec<InstalledMod> = (0..5).map(|i| asking(&format!("M{i}"), &more)).collect();
+    let fill = |l: &mut Lobby| {
+        l.update(scanned(&mods.iter().collect::<Vec<_>>()));
+        for (at, m) in mods.iter().enumerate() {
+            l.update(Msg::Mods(ModMsg::Add(m.digest)));
+            for s in &m.manifest.settings {
+                l.update(Msg::Mods(ModMsg::Set(at, s.name.clone(), "0".into())));
+            }
+        }
+    };
+    l.update(Msg::OpenSinglePlayer);
+    fill(&mut l);
+    assert_eq!(l.notice(), None);
+    let fx = l.update(Msg::PlaySingle);
+    let set = &single_launch(&fx).mods.mods;
+    assert!(set.iter().all(|m| m.settings.len() == 64));
+    l.update(Msg::BtmStarted(Ok(())));
+    l.update(ended(Outcome::Finished, Some(0)));
+    l.update(Msg::CloseHostForm);
+    l.update(Msg::OpenHostForm);
+    fill(&mut l);
+    assert!(l.notice().unwrap().contains("too large to send"));
+}
+
+#[test]
+fn the_settings_page_asks_the_single_player_forms_btm() {
+    let (mut l, _) = ready("Solo");
+    l.update(Msg::Builds(vec![kept("v0.2.0"), kept(RELEASE)]));
+    l.update(Msg::OpenSinglePlayer);
+    let fx = l.update(Msg::Tab(Tab::Settings));
+    assert!(matches!(&fx[..], [Effect::ReadBtmSettings(p)] if p.as_path() == BTM));
+    l.update(Msg::Tab(Tab::Games));
+    assert!(l.host_form().is_some());
+}
+
 fn open_profile(pk: PublicKey) -> Msg {
     Msg::Profile(ProfileMsg::Open(pk))
 }
@@ -4383,7 +4750,7 @@ fn the_players_own_profile_keeps_up_with_its_follows() {
     let token = profile_token(&l);
     l.update(person_follows(token, &[ann], false));
     l.update(open_profile(ann));
-    assert_eq!(l.profile_depth(), 2);
+    assert_eq!(l.profiles().len(), 2);
     l.update(Msg::Follows(Ok(vec![bob])));
     l.update(BACK);
     let p = l.profile().unwrap();

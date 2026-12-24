@@ -1,6 +1,6 @@
 # btm-lobby
 
-The lobby program for [btm](https://github.com/ozgb/btm): internet play, friends and lobby chat over Nostr. It sets up a match and then starts `btm-playtest` with it. LAN play doesn't need the lobby.
+The lobby program for [btm](https://github.com/ozgb/btm): internet play, friends and lobby chat over Nostr. It sets up a match and then starts `btm-playtest` with it. LAN play doesn't need the lobby. It also starts btm for single player, with the build, mods and mod settings you pick.
 
 Design: [#1](https://github.com/ozgb/btm-lobby/issues/1) and [docs/DESIGN.md](docs/DESIGN.md).
 

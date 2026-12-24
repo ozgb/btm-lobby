@@ -6,6 +6,7 @@ use lobby_core::identity::npub;
 use lobby_core::mods::{ModListing, ModVersion};
 
 use super::mods::ModRow;
+use super::readme::Readme;
 use super::{Effect, Lobby, Page, Trust, short_npub};
 
 /// The most mods a profile shows.
@@ -75,6 +76,8 @@ pub struct Profile {
     pub follows: Loaded<FollowList>,
     pub followers: Loaded<KeyList>,
     pub mods: Loaded<Published>,
+    /// The README open over it.
+    pub readme: Option<Readme>,
 }
 
 impl Profile {
@@ -85,6 +88,7 @@ impl Profile {
             follows: Loaded::Asking,
             followers: Loaded::Asking,
             mods: Loaded::Asking,
+            readme: None,
         }
     }
 }
@@ -112,9 +116,13 @@ impl Lobby {
         last.filter(|_| self.page == Page::Profile)
     }
 
-    /// How many profiles Back goes through before the page.
-    pub fn profile_depth(&self) -> usize {
-        self.profile().map_or(0, |_| self.trail.profiles.len())
+    /// The open profiles, the one on the screen last.
+    pub fn profiles(&self) -> &[Profile] {
+        self.profile().map_or(&[], |_| &self.trail.profiles)
+    }
+
+    pub(super) fn last_profile(&mut self) -> Option<&mut Profile> {
+        self.trail.profiles.last_mut()
     }
 
     /// Whether Back can still lead to the profile with this token.
