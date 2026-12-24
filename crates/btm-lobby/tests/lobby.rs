@@ -14,7 +14,8 @@ use btm_lobby::interfaces::Interfaces;
 use btm_lobby::lobby::bans::BanMsg;
 use btm_lobby::lobby::install::{InstallEffect, InstallMsg, InstallState, UpdateState};
 use btm_lobby::lobby::mods::{
-    ModEffect, ModJob, ModMsg, ModScan, ModState, Offer, PromptStage, PublishStage, SetAnswer,
+    ModEffect, ModFilter, ModJob, ModMsg, ModScan, ModState, Offer, PromptStage, PublishStage,
+    SetAnswer,
 };
 use btm_lobby::lobby::profile::{Loaded, PROFILE_MODS_MAX, ProfileEffect, ProfileMsg};
 use btm_lobby::lobby::readme::{Body as ReadmeBody, Link, Readme, ReadmeMsg};
@@ -27,7 +28,7 @@ use btm_lobby::maps::MapInfo;
 use btm_lobby::store::{InstalledMod, Store, sha256};
 use btm_lobby::units::{UnitInfo, keep_ban_mod};
 use lobby_core::client::{FollowList, KeyList, Profile};
-use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources};
+use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, Topic};
 use lobby_core::protocol::{
     Body, Build, Incoming, Listing, ListingContent, ListingState, Message, SeatKind, Side,
 };
@@ -121,6 +122,7 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
             Effect::SaveSettings(_) => "save",
             Effect::ReadBtmConfig => "btm-config",
             Effect::FindGameDir => "find-game",
+            Effect::SearchDisks => "search-disks",
             Effect::ReadBtmSettings(_) => "btm-settings",
             Effect::SaveBtmSettings(_) => "save-btm-settings",
             Effect::Mods(m) => match m {
@@ -129,6 +131,7 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
                 ModEffect::Find { .. } => "mod-find",
                 ModEffect::LookUp { .. } => "mod-look-up",
                 ModEffect::Run { .. } => "mod-run",
+                ModEffect::Uninstall(_) => "mod-uninstall",
                 ModEffect::Publish(_) => "mod-publish",
                 ModEffect::Support(_) => "mod-support",
                 ModEffect::CheckSet(..) => "mod-check",
@@ -722,13 +725,30 @@ fn first_run_looks_for_the_game_when_btm_has_no_directory() {
 }
 
 #[test]
-fn several_copies_are_offered_and_none_is_chosen() {
+fn the_first_of_several_copies_is_chosen_and_the_others_offered() {
     let mut l = first_run();
     l.update(Msg::FindGameDir);
     let found: Vec<PathBuf> = vec!["/steam/ta".into(), "/gog/ta".into()];
     l.update(Msg::GameDirsFound(found.clone()));
-    assert_eq!(l.form().game_dir, "");
+    assert_eq!(l.form().game_dir, "/steam/ta");
     assert_eq!(l.game_search(), &GameSearch::Done(found));
+}
+
+#[test]
+fn the_disks_are_searched_when_the_usual_places_have_no_game() {
+    let mut l = first_run();
+    l.update(Msg::FindGameDir);
+    let fx = l.update(Msg::GameDirsFound(Vec::new()));
+    assert_eq!(kinds(&fx), ["search-disks"]);
+    assert_eq!(l.game_search(), &GameSearch::Further);
+    assert!(l.update(Msg::FindGameDir).is_empty(), "still looking");
+    assert!(l.update(Msg::GameDirsFound(Vec::new())).is_empty());
+    assert_eq!(l.game_search(), &GameSearch::Done(Vec::new()));
+
+    let mut l = first_run();
+    l.update(Msg::FindGameDir);
+    l.update(Msg::FormGameDir("/typed/meanwhile".into()));
+    assert!(l.update(Msg::GameDirsFound(Vec::new())).is_empty());
 }
 
 #[test]
@@ -749,6 +769,13 @@ fn finding_the_game_never_replaces_the_players_directory() {
         &GameSearch::Done(vec!["/steam/ta".into()]),
         "offered instead"
     );
+}
+
+#[test]
+fn the_world_is_saved_as_it_is_chosen() {
+    let (mut l, _) = ready("x");
+    assert_eq!(kinds(&l.update(Msg::World("Ember".into()))), ["save"]);
+    assert_eq!(l.settings().world, "Ember");
 }
 
 #[test]
@@ -2495,6 +2522,7 @@ fn published(author: &Identity, m: &InstalledMod, at: u64) -> (ModListing, ModVe
         sources: PartSources::default(),
         description: "Keys for all".into(),
         readme: None,
+        topics: Vec::new(),
     };
     let (v, l) = draft
         .to_events(author.keys(), at.into(), at.into())
@@ -3303,6 +3331,158 @@ fn a_link_fills_in_the_publish_form() {
 }
 
 #[test]
+fn a_mod_is_uninstalled_with_its_older_versions_after_a_question() {
+    let (mut l, _) = ready("Me");
+    let author = Identity::generate();
+    let (old, new, other) = (a_mod("Keys", "1"), a_mod("Keys", "2"), a_mod("Mine", "1"));
+    l.update(scanned(&[&old, &new, &other]));
+    l.update(Msg::Tab(Tab::Mods));
+    let fx = l.update(Msg::Mods(ModMsg::Everyone(true)));
+    let (listing, latest) = published(&author, &new, NOW);
+    let (_, before) = published(&author, &old, NOW - 1);
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token: catalog_of(&fx),
+        result: Ok((vec![listing], vec![latest, before])),
+    }));
+    l.update(Msg::Mods(ModMsg::Show(ModFilter::Installed)));
+    let shown: Vec<_> = l.mod_rows().iter().map(|r| r.label.digest).collect();
+    assert_eq!(
+        shown,
+        [new.digest, other.digest],
+        "the old version is Keys too"
+    );
+
+    let ask = |d| Msg::Mods(ModMsg::AskUninstall(d));
+    assert!(
+        l.update(Msg::Mods(ModMsg::Uninstall)).is_empty(),
+        "not asked"
+    );
+    let fx = l.update(ask(Some(other.digest)));
+    assert_eq!(kinds(&fx), ["mod-find"], "the list may not have it");
+    assert_eq!(l.uninstalling(), Some((other.digest, None)));
+    l.update(Msg::Mods(ModMsg::Found {
+        digests: vec![other.digest],
+        versions: Vec::new(),
+    }));
+    assert_eq!(l.uninstalling(), Some((other.digest, Some(false))));
+    l.update(ask(None));
+    assert!(l.update(Msg::Mods(ModMsg::Uninstall)).is_empty(), "kept");
+
+    l.update(ask(Some(new.digest)));
+    assert_eq!(l.uninstalling(), Some((new.digest, Some(true))));
+    let fx = l.update(Msg::Mods(ModMsg::Uninstall));
+    let [Effect::Mods(ModEffect::Uninstall(gone))] = &fx[..] else {
+        panic!("{fx:?}");
+    };
+    let mut both = vec![old.digest, new.digest];
+    both.sort();
+    assert_eq!(*gone, both);
+    let fx = l.update(Msg::Mods(ModMsg::Uninstalled(Ok(()))));
+    assert_eq!(kinds(&fx), ["mods"], "reads the store again");
+}
+
+#[test]
+fn a_profiles_mod_is_uninstalled_by_the_version_that_is_installed() {
+    let (mut l, _) = ready("Me");
+    let author = Identity::generate();
+    let (old, new) = (a_mod("Keys", "1"), a_mod("Keys", "2"));
+    l.update(scanned(&[&old]));
+    let fx = l.update(Msg::Profile(ProfileMsg::Open(author.public_key())));
+    let token = fx.iter().find_map(|e| match e {
+        Effect::Profile(ProfileEffect::Mods { token, .. }) => Some(*token),
+        _ => None,
+    });
+    let (listing, latest) = published(&author, &new, NOW);
+    let (_, before) = published(&author, &old, NOW - 1);
+    l.update(Msg::Profile(ProfileMsg::Mods {
+        token: token.unwrap(),
+        result: Ok((vec![listing], vec![latest, before])),
+    }));
+    l.update(Msg::Mods(ModMsg::AskUninstall(Some(new.digest))));
+    let fx = l.update(Msg::Mods(ModMsg::Uninstall));
+    assert!(
+        matches!(&fx[..], [Effect::Mods(ModEffect::Uninstall(d))] if *d == [old.digest]),
+        "{fx:?}"
+    );
+}
+
+#[test]
+fn a_mod_of_the_game_being_hosted_is_kept() {
+    let (mut l, _) = ready("Me");
+    let keys = a_mod("Keys", "1");
+    l.update(scanned(&[&keys]));
+    l.update(Msg::OpenHostForm);
+    l.update(Msg::Mods(ModMsg::Add(keys.digest)));
+    l.update(Msg::Mods(ModMsg::AskUninstall(Some(keys.digest))));
+    assert!(l.update(Msg::Mods(ModMsg::Uninstall)).is_empty());
+    assert!(l.notice().unwrap().contains("plays with this mod"));
+}
+
+#[test]
+fn mods_are_shown_by_topic() {
+    let (mut l, _) = ready("Me");
+    l.update(Msg::Tab(Tab::Mods));
+    let about = |name: &str, topics: &[Topic]| {
+        let (_, mut v) = published(&Identity::generate(), &a_mod(name, "1"), NOW);
+        v.topics = topics.to_vec();
+        v
+    };
+    let versions = vec![
+        about("Tanks", &[Topic::Units, Topic::Sound]),
+        about("Bells", &[Topic::Sound]),
+        about("Plain", &[]),
+    ];
+    let fx = l.update(Msg::Mods(ModMsg::Everyone(true)));
+    let token = catalog_of(&fx);
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token,
+        result: Ok((vec![], versions)),
+    }));
+    let names =
+        |l: &Lobby| -> Vec<String> { l.mod_rows().into_iter().map(|r| r.label.name).collect() };
+    assert_eq!(names(&l), ["Bells", "Plain", "Tanks"]);
+    let chips = [
+        ModFilter::All,
+        ModFilter::Installed,
+        ModFilter::Topic(Topic::Units),
+        ModFilter::Topic(Topic::Sound),
+    ];
+    assert_eq!(l.mod_filters(), chips, "the topics in use");
+    l.update(Msg::Mods(ModMsg::Page(1)));
+    l.update(Msg::Mods(ModMsg::Show(ModFilter::Topic(Topic::Units))));
+    assert_eq!(names(&l), ["Tanks"]);
+    assert_eq!(l.mod_page(), 0, "another list starts at its first page");
+    l.update(Msg::Mods(ModMsg::Show(ModFilter::Topic(Topic::Maps))));
+    assert!(names(&l).is_empty());
+    let maps = ModFilter::Topic(Topic::Maps);
+    assert!(l.mod_filters().contains(&maps), "to see what is chosen");
+    l.update(Msg::Mods(ModMsg::Show(ModFilter::All)));
+    assert_eq!(names(&l).len(), 3);
+    l.update(Msg::Mods(ModMsg::Search(" bEl".into())));
+    assert_eq!(names(&l), ["Bells"]);
+}
+
+#[test]
+fn a_mod_to_publish_takes_three_topics() {
+    let (mut l, _) = ready("Me");
+    l.update(Msg::Tab(Tab::Mods));
+    l.update(Msg::Mods(ModMsg::OpenPublish));
+    for t in [Topic::Sound, Topic::Units, Topic::Maps, Topic::Graphics] {
+        l.update(Msg::Mods(ModMsg::PublishTopic(t, true)));
+    }
+    let topics = |l: &Lobby| l.publish_form().unwrap().topics.clone();
+    assert_eq!(topics(&l), [Topic::Units, Topic::Maps, Topic::Sound]);
+    l.update(Msg::Mods(ModMsg::PublishTopic(Topic::Maps, false)));
+    let token = look_up(&mut l, LINK);
+    l.update(link_read(token, linked("Keys")));
+    assert_eq!(
+        topics(&l),
+        [Topic::Units, Topic::Sound],
+        "a link doesn't replace what the player picked"
+    );
+}
+
+#[test]
 fn another_link_replaces_only_what_the_last_one_filled_in() {
     let (mut l, _) = ready("Me");
     l.update(Msg::Tab(Tab::Mods));
@@ -3429,6 +3609,7 @@ fn publishing_a_version_number_again_warns() {
         sources: PartSources::default(),
         description: String::new(),
         readme: None,
+        topics: Vec::new(),
     };
     let fx = l.update(Msg::Mods(ModMsg::Checked {
         token,

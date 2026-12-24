@@ -10,7 +10,7 @@ use lobby_core::client::PEOPLE_MAX;
 use lobby_core::identity::npub;
 
 use super::{mod_row, trust_badge};
-use crate::theme::{GAP, Tone, badge, button, group, section, title};
+use crate::theme::{self, GAP, PAD, Tone, badge, button, heading, quiet, small, strip};
 
 fn act(m: ProfileMsg) -> Msg {
     Msg::Profile(m)
@@ -25,18 +25,19 @@ pub(super) fn person_link(name: String, size: f32, pk: PublicKey) -> Element<'st
         .into()
 }
 
-fn small(t: impl text::IntoFragment<'static>) -> Element<'static, Msg> {
-    text(t).size(13).style(text::secondary).into()
+/// The same in the display font, for the names a page is about.
+pub(super) fn name_link(name: String, size: f32, pk: PublicKey) -> Element<'static, Msg> {
+    button(heading(name, size))
+        .padding(0)
+        .style(button::text)
+        .on_press(act(ProfileMsg::Open(pk)))
+        .into()
 }
 
 fn failed(what: &str, why: &str) -> Element<'static, Msg> {
     row![
-        text(format!("Could not read {what}: {why}"))
-            .size(13)
-            .style(text::danger),
-        button(text("Try again").size(13))
-            .style(button::secondary)
-            .on_press(act(ProfileMsg::Reload)),
+        text(format!("Could not read {what}: {why}")).style(text::danger),
+        quiet("Try again").on_press(act(ProfileMsg::Reload)),
     ]
     .spacing(GAP)
     .align_y(Alignment::Center)
@@ -44,44 +45,35 @@ fn failed(what: &str, why: &str) -> Element<'static, Msg> {
     .into()
 }
 
-pub(super) fn profile(lobby: &Lobby, p: &Profile) -> Element<'static, Msg> {
+pub(super) fn profile(lobby: &Lobby, p: &Profile, narrow: bool) -> Element<'static, Msg> {
     let pk = p.pubkey;
     let mine = pk == lobby.me();
-    let mut name = row![title(lobby.person_label(&pk))]
-        .spacing(GAP)
+    let mut name = row![heading(lobby.person_label(&pk), theme::TITLE)]
+        .spacing(GAP * 2.0)
         .align_y(Alignment::Center);
     if let Some(t) = lobby.profile_trust(p) {
         name = name.push(trust_badge(t));
     }
-    let about = column![
-        name.wrap(),
-        row![
-            text(npub(&pk))
-                .size(13)
-                .wrapping(text::Wrapping::Glyph)
-                .width(Fill),
-            button("Copy")
-                .style(button::secondary)
-                .on_press(act(ProfileMsg::CopyNpub)),
+    let about = row![
+        column![
+            name.wrap(),
+            if mine {
+                text("This is you.").into()
+            } else {
+                relation(lobby, p)
+            },
+            small(npub(&pk)).wrapping(text::Wrapping::Glyph),
         ]
-        .spacing(GAP)
-        .align_y(Alignment::Center),
-        if mine {
-            text("This is you.").into()
-        } else {
-            relation(lobby, p)
-        },
+        .spacing(4.0)
+        .width(Fill),
+        quiet("Copy key").on_press(act(ProfileMsg::CopyNpub)),
+        button("Back").on_press(act(ProfileMsg::Back)),
     ]
-    .spacing(GAP);
-    let mut col = column![
-        button("Back")
-            .style(button::secondary)
-            .on_press(act(ProfileMsg::Back)),
-        group(about),
-    ]
-    .spacing(GAP * 2.0);
+    .spacing(GAP * 3.0)
+    .align_y(Alignment::Center);
+    let mut col = column![].spacing(GAP * 3.0);
 
-    let mut mods = column![section("Published mods")].spacing(GAP);
+    let mut mods = column![].spacing(PAD);
     match &p.mods {
         Loaded::Asking => mods = mods.push(small("Asking the relays for mods…")),
         Loaded::Failed(e) => mods = mods.push(failed("the mods", e)),
@@ -98,13 +90,13 @@ pub(super) fn profile(lobby: &Lobby, p: &Profile) -> Element<'static, Msg> {
                 mods = mods.push(small(format!("Only {PROFILE_MODS_MAX} are shown.")));
             }
             if warn {
-                mods = mods.push(text(WARNING).size(13).style(text::warning));
+                mods = mods.push(text(WARNING).style(text::warning));
             }
         }
     }
-    col = col.push(group(mods));
+    col = col.push(theme::field("Mods", "", mods, narrow));
 
-    let mut follows = column![section("Follows")].spacing(4.0);
+    let mut follows = column![].spacing(4.0);
     match &p.follows {
         Loaded::Asking => follows = follows.push(small("Asking the relays for the follow list…")),
         Loaded::Failed(e) => follows = follows.push(failed("the follow list", e)),
@@ -122,12 +114,11 @@ pub(super) fn profile(lobby: &Lobby, p: &Profile) -> Element<'static, Msg> {
             }
         }
     }
-    col = col.push(group(follows));
+    col = col.push(theme::field("Follows", "", follows, narrow));
 
-    let mut followers = column![
-        section("Followed by"),
-        small("The followers the relays asked know of. There can be others."),
-    ]
+    let mut followers = column![small(
+        "The followers the relays asked know of. There can be others."
+    ),]
     .spacing(4.0);
     match &p.followers {
         Loaded::Asking => followers = followers.push(small("Asking the relays for followers…")),
@@ -147,7 +138,12 @@ pub(super) fn profile(lobby: &Lobby, p: &Profile) -> Element<'static, Msg> {
             }
         }
     }
-    col.push(group(followers)).into()
+    col = col.push(theme::field("Followed by", "", followers, narrow));
+    column![
+        theme::light(about, narrow),
+        strip(col, narrow).padding([GAP * 2.0, 0.0]),
+    ]
+    .into()
 }
 
 fn relation(lobby: &Lobby, p: &Profile) -> Element<'static, Msg> {
@@ -166,13 +162,11 @@ fn relation(lobby: &Lobby, p: &Profile) -> Element<'static, Msg> {
     };
     let online = matches!(lobby.connection(), Connection::Online(_));
     let action = if following {
-        button("Unfollow")
-            .style(button::secondary)
-            .on_press_maybe(online.then_some(Msg::Unfollow(pk)))
+        quiet("Unfollow").on_press_maybe(online.then_some(Msg::Unfollow(pk)))
     } else {
         button("Follow").on_press_maybe(online.then_some(Msg::FollowBack(pk)))
     };
-    row![action, text(mine).size(14), text(theirs).size(14)]
+    row![action, text(mine), text(theirs)]
         .spacing(GAP)
         .align_y(Alignment::Center)
         .wrap()
@@ -185,7 +179,7 @@ fn person(lobby: &Lobby, pk: PublicKey) -> Element<'static, Msg> {
         .spacing(GAP)
         .align_y(Alignment::Center);
     if named {
-        line = line.push(text(short_npub(&pk)).size(12).style(text::secondary));
+        line = line.push(text(short_npub(&pk)).style(text::secondary));
     }
     if pk == lobby.me() {
         line = line.push(badge("you", Tone::Good));

@@ -10,9 +10,11 @@ use crate::interfaces::Interfaces;
 use lobby_core::PublicKey;
 use lobby_core::mods::{
     Digest, GithubRelease, MOD_WORD_MAX, ModDraft, ModListing, ModVersion, PartSources, RoomMod,
-    base_url, check_room_mods, is_mod_id, source_url,
+    TOPICS_MAX, Topic, base_url, check_room_mods, is_mod_id, source_url,
 };
 use lobby_core::text::clean_text;
+
+use super::profile::Loaded;
 use lobby_net::{ModArg, ModSet};
 
 use url::Url;
@@ -84,6 +86,8 @@ pub enum ModEffect {
         token: u64,
         job: ModJob,
     },
+    /// Deletes these from the store; answered by `ModMsg::Uninstalled`.
+    Uninstall(Vec<Digest>),
     /// Answered by `ModMsg::Published`.
     Publish(Box<ModDraft>),
     /// Asks a btm which mods it plays; answered by `ModMsg::Support`.
@@ -102,9 +106,19 @@ pub enum ModEffect {
 pub enum ModMsg {
     /// Shows mods by keys the player doesn't follow too.
     Everyone(bool),
+    /// Shows only some of the mods.
+    Show(ModFilter),
+    /// Shows only the mods with this in their name or description.
+    Search(String),
+    /// Turns to a page of the list, counted from 0.
+    Page(usize),
     Refresh,
     /// Opens the download prompt for a mod of the list, as this key publishes it.
     Install(Digest, Option<PublicKey>),
+    /// Asks whether to uninstall a mod, or takes the question back.
+    AskUninstall(Option<Digest>),
+    /// Uninstalls the mod asked about.
+    Uninstall,
     /// Opens the download prompt for the room's missing mods.
     Download,
     /// Starts the download the prompt shows.
@@ -133,6 +147,8 @@ pub enum ModMsg {
     PublishUrl(String),
     PublishId(String),
     PublishDescription(String),
+    /// Whether the mod to publish is about this.
+    PublishTopic(Topic, bool),
     PublishBase(String),
     PublishRepo(String),
     PublishTag(String),
@@ -141,6 +157,7 @@ pub enum ModMsg {
     Readme(ReadmeMsg),
 
     Scanned(Result<ModScan, String>),
+    Uninstalled(Result<(), String>),
     Catalog {
         token: u64,
         result: Result<(Vec<ModListing>, Vec<ModVersion>), String>,
@@ -265,6 +282,9 @@ pub struct PublishForm {
     pub changes_id: bool,
     pub description: String,
     description_typed: bool,
+    /// At most [`TOPICS_MAX`].
+    pub topics: Vec<Topic>,
+    topics_picked: bool,
     pub base: String,
     /// The player typed a `base`, so it no longer follows the URL.
     base_typed: bool,
@@ -287,6 +307,8 @@ impl PublishForm {
             changes_id: false,
             description: String::new(),
             description_typed: false,
+            topics: Vec::new(),
+            topics_picked: false,
             base: String::new(),
             base_typed: false,
             repo: String::new(),
@@ -326,7 +348,10 @@ impl PublishForm {
         self.linked = Some(linked);
     }
 
-    fn suggest(&mut self, mod_id: String, description: String) {
+    fn suggest(&mut self, mod_id: String, description: String, topics: Vec<Topic>) {
+        if !self.topics_picked {
+            self.topics = topics;
+        }
         if !self.id_typed {
             self.mod_id = mod_id;
         }
@@ -361,6 +386,7 @@ impl PublishForm {
             url,
             mod_id,
             description: self.description.trim().to_string(),
+            topics: self.topics.clone(),
             sources: PartSources {
                 base,
                 github,
@@ -377,6 +403,7 @@ pub struct OwnMod {
     /// Its name and version, for showing.
     pub title: String,
     pub description: String,
+    pub topics: Vec<Topic>,
 }
 
 /// A mod id made of a name, empty when nothing of the name can be in one.
@@ -409,11 +436,22 @@ pub enum Offer {
     Update,
 }
 
+/// Which mods the list shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ModFilter {
+    #[default]
+    All,
+    /// Those of the store, whoever published them.
+    Installed,
+    Topic(Topic),
+}
+
 /// A mod of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModRow {
     pub label: ModLabel,
     pub description: String,
+    pub topics: Vec<Topic>,
     pub offer: Offer,
     /// The README of its listing.
     pub readme: Option<Arc<str>>,
@@ -448,6 +486,11 @@ pub(super) struct Mods {
     fresh: bool,
     problem: Option<String>,
     everyone: bool,
+    filter: ModFilter,
+    search: String,
+    page: usize,
+    /// The mod the player is asked about before it is uninstalled.
+    uninstalling: Option<Digest>,
     listings: Vec<ModListing>,
     listed: Vec<ModVersion>,
     /// The relays have been asked for the player's own mods, and answered.
@@ -483,6 +526,95 @@ impl Lobby {
         mods.filter(|m| !is_ban_mod(&m.manifest))
             .map(|m| self.mod_label(&m.digest))
             .collect()
+    }
+
+    /// The mods of the store that aren't in the list: by keys the player doesn't follow, or
+    /// published by nobody the relays know of.
+    fn unlisted_mods(&self) -> Vec<ModRow> {
+        let listed: HashSet<Digest> = self
+            .all_mod_rows()
+            .iter()
+            .flat_map(|r| self.with_versions(&r.label.digest))
+            .collect();
+        self.installed_mods()
+            .into_iter()
+            .filter(|l| !listed.contains(&l.digest))
+            .map(|label| ModRow {
+                description: self
+                    .installed_mod(&label.digest)
+                    .map_or_else(String::new, |m| {
+                        clean_text(&m.manifest.description, lobby_core::mods::DESCRIPTION_MAX)
+                    }),
+                label,
+                topics: Vec::new(),
+                offer: Offer::Installed,
+                readme: None,
+            })
+            .collect()
+    }
+
+    /// Every mod version the lobby has heard of: from the list, the open profile and the relays'
+    /// answers about single digests.
+    fn known_versions(&self) -> impl Iterator<Item = &ModVersion> {
+        let profile = match self.profile().map(|p| &p.mods) {
+            Some(Loaded::Ready((_, versions))) => &versions[..],
+            _ => &[],
+        };
+        let found = self.mods.found.values().flatten();
+        self.mods.listed.iter().chain(profile).chain(found)
+    }
+
+    /// A mod with the other versions of it the lobby knows its author published.
+    fn with_versions(&self, d: &Digest) -> Vec<Digest> {
+        let mut out = vec![*d];
+        for v in self
+            .known_versions()
+            .filter(|v| v.digest == *d && v.mod_id.is_some())
+        {
+            let same = |o: &&ModVersion| o.author == v.author && o.mod_id == v.mod_id;
+            out.extend(self.known_versions().filter(same).map(|o| o.digest));
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// The mod the player is asked about, and whether anyone publishes it, so that it can be
+    /// downloaded again: `None` until the relays have said.
+    pub fn uninstalling(&self) -> Option<(Digest, Option<bool>)> {
+        let d = self.mods.uninstalling?;
+        let known = self.known_versions().any(|v| v.digest == d);
+        let asked = self.mods.found.contains_key(&d);
+        Some((d, (known || asked).then_some(known)))
+    }
+
+    fn ask_uninstall(&mut self, d: Option<Digest>) -> Vec<Effect> {
+        self.mods.uninstalling = d;
+        let online = matches!(self.connection, super::Connection::Online(_));
+        match self.uninstalling() {
+            Some((d, None)) if online => self.find([d]).into_iter().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn uninstall(&mut self) -> Vec<Effect> {
+        let Some(d) = self.mods.uninstalling.take() else {
+            return Vec::new();
+        };
+        // a download counts files as there that this could delete
+        if self.is_downloading_mods() || self.is_publishing_mod() {
+            return self.fail("Wait until the lobby has finished with the other mod.");
+        }
+        let mut all = self.with_versions(&d);
+        all.retain(|d| self.installed_mod(d).is_some());
+        if all.is_empty() {
+            return self.fail("That mod isn't installed any more.");
+        }
+        let used = |m: &RoomMod| all.contains(&m.digest);
+        if self.room_mods().is_some_and(|mods| mods.iter().any(used)) {
+            return self.fail("Your game plays with this mod. Remove it there first.");
+        }
+        vec![Effect::Mods(ModEffect::Uninstall(all))]
     }
 
     /// Why the store can't be read.
@@ -569,6 +701,7 @@ impl Lobby {
                 id: id.to_string(),
                 title: format!("{} {}", v.shown_name(), v.shown_version()),
                 description: v.description.clone(),
+                topics: v.topics.clone(),
             });
         // the relays may have lost the versions
         version.or_else(|| {
@@ -577,6 +710,7 @@ impl Lobby {
                 id: l.mod_id.clone(),
                 title: l.shown_name(),
                 description: String::new(),
+                topics: Vec::new(),
             })
         })
     }
@@ -641,9 +775,50 @@ impl Lobby {
     /// The mod list: each listing's latest version, then the newest version of each mod with no
     /// listing, those by followed keys first.
     pub fn mod_rows(&self) -> Vec<ModRow> {
+        let mut rows = self.all_mod_rows();
+        match self.mods.filter {
+            ModFilter::All => {}
+            ModFilter::Installed => {
+                rows.retain(|r| r.offer != Offer::Install);
+                rows.extend(self.unlisted_mods());
+            }
+            ModFilter::Topic(t) => rows.retain(|r| r.topics.contains(&t)),
+        }
+        let search = self.mods.search.trim().to_lowercase();
+        let has = |s: &str| s.to_lowercase().contains(&search);
+        rows.retain(|r| has(&r.label.name) || has(&r.description));
+        rows
+    }
+
+    fn all_mod_rows(&self) -> Vec<ModRow> {
         self.rows_of(&self.mods.listings, &self.mods.listed, |pk| {
             self.mods.everyone || self.follows_author(pk)
         })
+    }
+
+    /// The filters to choose from: topics only when some mod of the list has them, or when chosen.
+    pub fn mod_filters(&self) -> Vec<ModFilter> {
+        let rows = self.all_mod_rows();
+        let topics = Topic::ALL.into_iter().filter(|t| {
+            self.mods.filter == ModFilter::Topic(*t) || rows.iter().any(|r| r.topics.contains(t))
+        });
+        [ModFilter::All, ModFilter::Installed]
+            .into_iter()
+            .chain(topics.map(ModFilter::Topic))
+            .collect()
+    }
+
+    pub fn mod_filter(&self) -> ModFilter {
+        self.mods.filter
+    }
+
+    pub fn mod_search(&self) -> &str {
+        &self.mods.search
+    }
+
+    /// The page of the list to show, counted from 0. The list may have become shorter since.
+    pub fn mod_page(&self) -> usize {
+        self.mods.page
     }
 
     pub(super) fn rows_of(
@@ -699,6 +874,7 @@ impl Lobby {
                     followed: self.follows_author(&v.author),
                 },
                 description: v.description.clone(),
+                topics: v.topics.clone(),
                 offer: if self.installed_mod(&v.digest).is_some() {
                     Offer::Installed
                 } else if v.mod_id.is_some()
@@ -1382,16 +1558,16 @@ impl Lobby {
             return;
         };
         let before = self.own_mod(|_, name| name == linked.name);
-        let (id, last) = match before {
-            Some(own) => (own.id, own.description),
-            None => (self.new_id(linked), String::new()),
+        let (id, last, topics) = match before {
+            Some(own) => (own.id, own.description, own.topics),
+            None => (self.new_id(linked), String::new(), Vec::new()),
         };
         let description = if linked.description.is_empty() {
             last
         } else {
             linked.description.clone()
         };
-        self.edit_publish(|f| f.suggest(id, description));
+        self.edit_publish(|f| f.suggest(id, description, topics));
     }
 
     /// An id for a mod the player hasn't published: none of the player's other mods has it.
@@ -1465,6 +1641,15 @@ impl Lobby {
 
     pub(super) fn update_mods(&mut self, msg: ModMsg) -> Vec<Effect> {
         match msg {
+            ModMsg::Show(filter) => {
+                self.mods.filter = filter;
+                self.mods.page = 0;
+            }
+            ModMsg::Search(v) => {
+                self.mods.search = v;
+                self.mods.page = 0;
+            }
+            ModMsg::Page(page) => self.mods.page = page,
             ModMsg::Everyone(on) => {
                 self.mods.everyone = on;
                 if on {
@@ -1550,7 +1735,7 @@ impl Lobby {
             ModMsg::PublishUrl(v) => self.edit_publish(|f| {
                 // what was suggested is for the mod at the old URL
                 f.linked = None;
-                f.suggest(String::new(), String::new());
+                f.suggest(String::new(), String::new(), Vec::new());
                 if !f.base_typed {
                     let folder = source_url(v.trim()).and_then(|u| u.join(".").ok());
                     f.base = folder.map(|u| u.to_string()).unwrap_or_default();
@@ -1566,6 +1751,14 @@ impl Lobby {
                 f.description_typed = true;
                 f.description = v;
             }),
+            ModMsg::PublishTopic(topic, on) => self.edit_publish(|f| {
+                f.topics_picked = true;
+                f.topics.retain(|t| *t != topic);
+                if on && f.topics.len() < TOPICS_MAX {
+                    f.topics.push(topic);
+                    f.topics.sort();
+                }
+            }),
             ModMsg::PublishBase(v) => self.edit_publish(|f| {
                 f.base = v;
                 f.base_typed = true;
@@ -1575,6 +1768,15 @@ impl Lobby {
             ModMsg::Publish => return self.publish(),
             ModMsg::Readme(m) => return self.update_readme(m),
 
+            ModMsg::AskUninstall(d) => return self.ask_uninstall(d),
+            ModMsg::Uninstall => return self.uninstall(),
+            ModMsg::Uninstalled(result) => {
+                if let Err(e) = result {
+                    self.notice = Some(format!("Could not uninstall the mod: {e}"));
+                }
+                self.mods.fresh = false;
+                return vec![self.scan_mods()];
+            }
             ModMsg::Scanned(Ok(scan)) => {
                 self.mods.store = Some(scan.store);
                 self.mods.installed = scan.mods;
@@ -1602,8 +1804,9 @@ impl Lobby {
                         self.mods.listed = versions;
                         self.mods.own_known = true;
                         self.suggest_publish();
+                        // whatever the filter hides now
                         let authors: Vec<PublicKey> = self
-                            .mod_rows()
+                            .all_mod_rows()
                             .iter()
                             .filter_map(|r| r.label.author)
                             .collect();

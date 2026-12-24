@@ -22,6 +22,7 @@ iced = { version = "0.14", features = ["tokio", "image-without-codecs", "markdow
 lobby-core = { path = "../lobby-core" }
 lobby-net = { path = "../lobby-net" }
 percent-encoding = "2"
+png = "0.18"
 # the version iced's markdown widget uses
 pulldown-cmark = { version = "0.12", default-features = false }
 toml_edit = "0.25"
@@ -33,4 +34,5 @@ windows-registry = "0.101"
 
 [dev-dependencies]
 btm-files = { git = "https://github.com/ozgb/btm", tag = "v0.2.0", features = ["write"] }
+iced_test = "0.14"
 tempfile = "3"

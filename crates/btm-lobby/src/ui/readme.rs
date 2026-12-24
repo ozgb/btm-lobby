@@ -8,15 +8,14 @@ use btm_lobby::lobby::readme::{Body, Link, Readme, ReadmeMsg};
 use btm_lobby::lobby::{Lobby, Msg};
 use iced::widget::markdown::{self, HeadingLevel, Settings, Style, Text, Uri};
 use iced::widget::text::{Span, Wrapping};
-use iced::widget::{column, container, rich_text, row, span, text};
-use iced::{Element, Fill, Font, Padding, Pixels};
+use iced::widget::{column, container, rich_text, row, scrollable, span, text};
+use iced::{Alignment, Element, Fill, Font, Padding, Pixels, Theme};
 use lobby_core::mods::source_url;
 use lobby_core::text::{clean_lines, has_hidden_in_lines};
 
-use super::{covering, mod_author, mod_title, scrolled};
-use crate::theme::{self, GAP, PAD, button, title};
-
-const TEXT: f32 = 14.0;
+use super::{covering, mod_author, mod_title, over_landscape};
+use crate::theme::{self, GAP, PAD, TEXT, button, quiet, small, strip, title};
+use crate::worlds;
 
 fn act(m: ReadmeMsg) -> Msg {
     Msg::Mods(ModMsg::Readme(m))
@@ -27,46 +26,45 @@ pub(super) fn layer<'a>(
     lobby: &Lobby,
     readme: Option<&'a Readme>,
     covered: bool,
+    narrow: bool,
 ) -> Element<'a, Msg> {
     let Some(r) = readme else {
         return column![].into();
     };
     if covered {
-        return covering(column![column![], scrolled(column![].into())]);
+        return covering(column![column![], over_landscape(scrollable(column![]))]);
     }
+    let framed = strip(body(&r.body), narrow).padding([PAD, 0.0]);
     let mut page = column![
-        container(container(head(lobby, r)).max_width(theme::PAGE_WIDTH))
-            .padding(Padding::new(PAD).bottom(GAP))
-            .center_x(Fill),
-        scrolled(body(&r.body)),
+        theme::light(head(lobby, r), narrow),
+        over_landscape(scrollable(framed)),
     ];
     if let Some(l) = &r.link {
-        page = page.push(theme::bar(link(l)));
+        page = page.push(theme::news(link(l), narrow));
     }
     covering(page)
 }
 
 fn head(lobby: &Lobby, r: &Readme) -> Element<'static, Msg> {
-    let back = button("Back")
-        .style(button::secondary)
-        .on_press(act(ReadmeMsg::Close));
     let (name, whose) = match lobby.readme_label(r) {
         Some(l) => (mod_title(&l), mod_author(lobby, &l)),
         None => (
             "Preview".to_string(),
-            text("Players see your README like this.").size(13).into(),
+            text("Players see your README like this.").into(),
         ),
     };
-    column![
-        back,
-        title(name),
-        whose,
-        text("The README in the frame is the author's own text. btm-lobby hasn't checked it.")
-            .size(13)
-            .style(text::secondary),
+    row![
+        column![
+            title(name).wrapping(Wrapping::WordOrGlyph),
+            whose,
+            small("The README in the frame is the author's own text. btm-lobby hasn't checked it."),
+        ]
+        .spacing(4.0)
+        .width(Fill),
+        button("Back").on_press(act(ReadmeMsg::Close)),
     ]
-    .spacing(GAP)
-    .width(Fill)
+    .spacing(GAP * 3.0)
+    .align_y(Alignment::Center)
     .into()
 }
 
@@ -84,27 +82,23 @@ fn body(body: &Body) -> Element<'_, Msg> {
 }
 
 fn link(l: &Link) -> Element<'_, Msg> {
-    let close = |label| {
-        button(label)
-            .style(button::secondary)
-            .on_press(act(ReadmeMsg::CloseLink))
-    };
-    let address = |s: String| text(s).size(13).wrapping(Wrapping::Glyph);
+    let close = |label| quiet(label).on_press(act(ReadmeMsg::CloseLink));
+    let address = |s: String| text(s).wrapping(Wrapping::Glyph);
     match l {
         Link::Asking(url) => column![
             text(format!(
                 "Open {} in your browser?",
                 url.host_str().unwrap_or_default()
-            )),
+            ))
+            .wrapping(Wrapping::WordOrGlyph),
             address(url.to_string()),
             row![
                 button("Open").on_press(act(ReadmeMsg::OpenLink)),
-                button("Copy")
-                    .style(button::secondary)
-                    .on_press(act(ReadmeMsg::CopyLink)),
+                quiet("Copy").on_press(act(ReadmeMsg::CopyLink)),
                 close("Cancel"),
             ]
-            .spacing(GAP),
+            .spacing(GAP * 3.0)
+            .align_y(Alignment::Center),
         ],
         Link::Refused(to) => column![
             text("The lobby opens only links to web addresses. This one leads to:"),
@@ -117,15 +111,20 @@ fn link(l: &Link) -> Element<'_, Msg> {
 }
 
 fn settings() -> Settings {
+    // iced's links have the colour of the main button, which is too dark for words
+    let style = Style {
+        link_color: worlds::world().mark,
+        ..Style::from(worlds::theme())
+    };
     Settings {
-        h1_size: Pixels(20.0),
-        h2_size: Pixels(18.0),
-        h3_size: Pixels(16.0),
-        h4_size: Pixels(15.0),
+        h1_size: Pixels(22.0),
+        h2_size: Pixels(19.0),
+        h3_size: Pixels(17.0),
+        h4_size: Pixels(16.0),
         h5_size: Pixels(TEXT),
         h6_size: Pixels(TEXT),
         code_size: Pixels(13.0),
-        ..Settings::with_text_size(TEXT, Style::from(theme::theme()))
+        ..Settings::with_text_size(TEXT, style)
     }
 }
 
@@ -188,7 +187,9 @@ impl<'a> markdown::Viewer<'a, Msg> for Reader {
         )
         .padding(GAP)
         .width(Fill)
-        .style(theme::panel)
+        .style(|theme: &Theme| {
+            container::background(theme.extended_palette().background.weakest.color)
+        })
         .into()
     }
 }
@@ -236,6 +237,14 @@ mod tests {
         assert!(raw.iter().any(|s| s.text.contains('\u{202E}')));
         let shown: String = visible(raw).iter().map(|s| s.text.to_string()).collect();
         assert_eq!(shown, "abc & d");
+    }
+
+    #[test]
+    fn links_are_readable_in_every_world() {
+        for w in &worlds::WORLDS {
+            let c = w.mark.relative_contrast(w.ground);
+            assert!(c >= 4.5, "{}: {c:.2}", w.name);
+        }
     }
 
     #[test]

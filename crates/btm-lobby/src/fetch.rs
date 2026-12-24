@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use lobby_core::PublicKey;
 use lobby_core::mods::{
-    Digest, GithubRelease, ModDraft, ModVersion, PartSources, readme_problem, source_url,
+    Digest, GithubRelease, ModDraft, ModVersion, PartSources, Topic, readme_problem, source_url,
 };
 use serde::Deserialize;
 use url::Url;
@@ -721,6 +721,7 @@ impl<'a> Fetcher<'a> {
                 r.description.clone()
             },
             readme,
+            topics: r.topics.clone(),
         })
     }
 }
@@ -768,6 +769,7 @@ pub struct PublishRequest {
     pub url: Url,
     pub mod_id: String,
     pub description: String,
+    pub topics: Vec<Topic>,
     pub sources: PartSources,
 }
 

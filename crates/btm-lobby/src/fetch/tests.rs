@@ -111,6 +111,7 @@ fn version(url: Url, sources: PartSources) -> ModVersion {
         sources,
         description: String::new(),
         readme: None,
+        topics: Vec::new(),
     };
     let (v, _) = draft.to_events(keys, 100.into(), 100.into()).unwrap();
     ModVersion::from_event(&v).unwrap()
@@ -436,6 +437,7 @@ fn publishing_checks_every_part_from_the_sources_alone() {
         mod_id: "keys".into(),
         description: "d".into(),
         sources: c.base(),
+        topics: Vec::new(),
     };
     c.server
         .put("/m/mod.json", manifest())
@@ -763,6 +765,7 @@ fn a_release_is_searched_for_the_parts_by_digest() {
         mod_id: "keys".into(),
         description: String::new(),
         sources: got.sources,
+        topics: Vec::new(),
     };
     assert!(c.run(|f| f.check(&request)).is_ok());
 
@@ -794,6 +797,7 @@ fn a_manifests_description_is_published_unless_another_is_given() {
         mod_id: "keys".into(),
         description: String::new(),
         sources: got.sources,
+        topics: Vec::new(),
     };
     let draft = c.run(|f| f.check(&request)).unwrap();
     assert_eq!(draft.description, "Better keys");
@@ -836,6 +840,7 @@ fn a_readme_comes_from_the_commit_of_the_manifest() {
         mod_id: "keys".into(),
         description: String::new(),
         sources: got.sources,
+        topics: Vec::new(),
     };
     let draft = c.run(|f| f.check(&request)).unwrap();
     assert_eq!(draft.readme, got.readme);
@@ -872,6 +877,7 @@ fn a_readme_of_a_release_is_its_file_of_that_name() {
         mod_id: "keys".into(),
         description: String::new(),
         sources: got.sources,
+        topics: Vec::new(),
     };
     let draft = c.run(|f| f.check(&request)).unwrap();
     assert_eq!(draft.readme.as_deref(), Some("# Keys"));
@@ -915,6 +921,7 @@ fn a_readme_that_cannot_be_published_stops_the_check_before_the_parts() {
         mod_id: "keys".into(),
         description: String::new(),
         sources: PartSources::default(),
+        topics: Vec::new(),
     };
     let refused = |why: &str| {
         let e = c.run(|f| f.check(&request)).unwrap_err();

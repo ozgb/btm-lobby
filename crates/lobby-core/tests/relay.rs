@@ -524,6 +524,7 @@ async fn a_published_mod_is_listed_and_found_by_digest() {
         sources: PartSources::default(),
         description: "Keys for all".into(),
         readme: None,
+        topics: Vec::new(),
     };
     let (one, two) = (draft(1, "1"), draft(2, "2"));
     author.client.publish_mod(&one).await.unwrap();
@@ -564,6 +565,7 @@ async fn a_long_readme_goes_through_and_can_be_corrected() {
         sources: PartSources::default(),
         description: "\u{1F980}".repeat(500),
         readme: readme.map(Into::into),
+        topics: Vec::new(),
     };
     for readme in [Some(first.as_str()), Some("# Corrected"), None] {
         author.client.publish_mod(&draft(readme)).await.unwrap();
@@ -599,6 +601,7 @@ async fn a_flood_of_readmes_is_cut_off() {
             sources: PartSources::default(),
             description: String::new(),
             readme: Some(readme.as_str().into()),
+            topics: Vec::new(),
         };
         // old, so that they don't stand before what other tests publish
         let at = Timestamp::now() - (86_400 - n);
