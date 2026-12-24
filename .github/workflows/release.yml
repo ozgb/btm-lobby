@@ -92,7 +92,7 @@ jobs:
           set -eu
           out="dist/$NAME"
           mkdir -p "$out"
-          cp LICENSE crates/btm-lobby/fonts/ChakraPetch-OFL.txt "$out/"
+          cp LICENSE crates/btm-lobby/fonts/*-OFL.txt "$out/"
           case "$RUNNER_OS" in
             Windows) cp "target/$TARGETS/release/btm-lobby.exe" "$out/" ;;
             macOS) lipo -create -output "$out/btm-lobby" target/*/release/btm-lobby ;;

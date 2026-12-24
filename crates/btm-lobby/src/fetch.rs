@@ -11,7 +11,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::time::{Duration, Instant};
 
 use lobby_core::PublicKey;
-use lobby_core::mods::{Digest, GithubRelease, ModDraft, ModVersion, PartSources, source_url};
+use lobby_core::mods::{
+    Digest, GithubRelease, ModDraft, ModVersion, PartSources, Topic, source_url,
+};
 use serde::Deserialize;
 use url::Url;
 
@@ -651,6 +653,7 @@ impl<'a> Fetcher<'a> {
             } else {
                 r.description.clone()
             },
+            topics: r.topics.clone(),
         })
     }
 }
@@ -698,6 +701,7 @@ pub struct PublishRequest {
     pub url: Url,
     pub mod_id: String,
     pub description: String,
+    pub topics: Vec<Topic>,
     pub sources: PartSources,
 }
 

@@ -17,6 +17,8 @@ use crate::text::clean_text;
 pub const MOD_LISTING_KIND: u16 = 30778;
 /// The `t` tag of every mod version and listing.
 pub const MOD_TAG: &str = "btm-mod";
+/// The most [`Topic`]s a mod can have.
+pub const TOPICS_MAX: usize = 3;
 /// The most mods a room can have.
 pub const MODS_MAX: usize = 64;
 /// The longest JSON of a room's mods, in bytes: a `room` message must stay well under NIP-44's 65535.
@@ -290,6 +292,56 @@ pub struct ModVersion {
     /// The id of the author's own listing this is a version of.
     pub mod_id: Option<String>,
     pub description: String,
+    pub topics: Vec<Topic>,
+}
+
+/// What a mod is about, as its author says. The list is fixed, so that the mods of one kind are
+/// found together and no author can make up a word that misleads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Topic {
+    Units,
+    Gameplay,
+    Maps,
+    Interface,
+    Graphics,
+    Sound,
+    Conversion,
+}
+
+impl Topic {
+    pub const ALL: [Self; 7] = [
+        Self::Units,
+        Self::Gameplay,
+        Self::Maps,
+        Self::Interface,
+        Self::Graphics,
+        Self::Sound,
+        Self::Conversion,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Units => "Units",
+            Self::Gameplay => "Gameplay",
+            Self::Maps => "Maps",
+            Self::Interface => "Interface",
+            Self::Graphics => "Graphics",
+            Self::Sound => "Sound",
+            Self::Conversion => "Conversion",
+        }
+    }
+
+    /// Its `t` tag, such as `btm-mod:units`.
+    fn hashtag(self) -> String {
+        format!("{MOD_TAG}:{}", self.name().to_lowercase())
+    }
+
+    /// The first [`TOPICS_MAX`] of an event, in the order of [`Topic::ALL`]; tags of no topic
+    /// this lobby knows are passed over.
+    fn of(event: &Event) -> Vec<Self> {
+        let has = |t: &Self| event.tags.hashtags().any(|h| h == t.hashtag());
+        Self::ALL.into_iter().filter(has).take(TOPICS_MAX).collect()
+    }
 }
 
 fn values<'a>(event: &'a Event, name: &'a str) -> impl Iterator<Item = &'a [String]> {
@@ -346,6 +398,7 @@ impl ModVersion {
                 .filter(|id| is_mod_id(id))
                 .map(str::to_string),
             description: clean_text(&event.content, DESCRIPTION_MAX),
+            topics: Topic::of(event),
             name,
             version,
         })
@@ -427,6 +480,8 @@ pub struct ModDraft {
     pub url: Url,
     pub sources: PartSources,
     pub description: String,
+    /// At most [`TOPICS_MAX`].
+    pub topics: Vec<Topic>,
 }
 
 impl ModDraft {
@@ -440,6 +495,10 @@ impl ModDraft {
         if !is_mod_id(&self.mod_id) {
             return Err(Error::Protocol("bad mod id".into()));
         }
+        if self.topics.len() > TOPICS_MAX {
+            return Err(Error::Protocol(format!("more than {TOPICS_MAX} topics")));
+        }
+        let topics = || self.topics.iter().map(|t| Tag::hashtag(t.hashtag()));
         let digest = self.digest.to_string();
         let description = clean_text(&self.description, DESCRIPTION_MAX);
         let coordinate = format!(
@@ -457,6 +516,7 @@ impl ModDraft {
             Tag::custom("name", [self.name.as_str()]),
             Tag::custom("version", [self.version.as_str()]),
         ];
+        tags.extend(topics());
         if let Some(base) = &self.sources.base {
             tags.push(Tag::custom("base", [base.as_str()]));
         }
@@ -476,6 +536,7 @@ impl ModDraft {
             .tag(Tag::custom("x", [digest]))
             .tag(Tag::custom("e", [version.id.to_hex()]))
             .tag(Tag::custom("name", [self.name.as_str()]))
+            .tags(topics())
             .custom_created_at(listing_at)
             .finalize(keys)?;
         Ok((version, listing))
@@ -504,6 +565,7 @@ mod tests {
                 parts: vec![(digest(2), source_url("https://example.com/p").unwrap())],
             },
             description: "Keys\u{202E} from TADR".into(),
+            topics: vec![Topic::Units, Topic::Sound],
         }
     }
 
@@ -638,5 +700,31 @@ mod tests {
         for bad in [d.to_string().to_uppercase(), "ab".into(), "é".repeat(32)] {
             assert!(bad.parse::<Digest>().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn topics_go_with_both_events_and_unknown_ones_are_passed_over() {
+        let keys = Keys::generate();
+        let at = Timestamp::from(1_800_000_000);
+        let (version, listing) = draft().to_events(&keys, at, at).unwrap();
+        for event in [&version, &listing] {
+            assert_eq!(Topic::of(event), [Topic::Units, Topic::Sound]);
+        }
+        assert_eq!(
+            ModVersion::from_event(&version).unwrap().topics,
+            draft().topics
+        );
+
+        let odd = EventBuilder::new(mod_version_kind(), "")
+            .tag(Tag::hashtag("btm-mod:official"))
+            .tag(Tag::hashtag("units"))
+            .tags(Topic::ALL.map(|t| Tag::hashtag(t.hashtag())))
+            .finalize(&keys)
+            .unwrap();
+        assert_eq!(Topic::of(&odd), Topic::ALL[..TOPICS_MAX]);
+
+        let mut many = draft();
+        many.topics = Topic::ALL.to_vec();
+        assert!(many.to_events(&keys, at, at).is_err());
     }
 }

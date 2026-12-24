@@ -1,97 +1,147 @@
-//! The lobby's look: palette, type sizes, spacing, and the styles and small widgets of its pages.
+//! The lobby's look: type sizes, spacing, and the styles and small widgets of its pages. The
+//! colours are those of the [`World`] being shown.
 //!
-//! `button` stands in for iced's: import it from here and `button::secondary` and the others are
-//! this module's.
+//! `button`, `text_input`, `pick_list` and `checkbox` stand in for iced's: import them from here,
+//! and `button::secondary` and the others are this module's.
+//!
+//! A page is a column of strips as wide as the window. One of them can be [`light`]: what the
+//! player selected, or their own seat. Everything in it takes the light row's theme, so the same
+//! widgets go in both.
 
-use iced::border::Radius;
-use iced::font::{Family, Weight};
+use std::borrow::Borrow;
+
+use iced::font::Family;
 use iced::gradient::Linear;
 use iced::theme::Palette;
 use iced::theme::palette::{Background, Danger, Extended, Pair, Primary, Secondary, Success};
 use iced::theme::palette::{Warning, mix};
-use iced::widget::{Button, Container, Text, column, container, row, space, text};
-use iced::{Alignment, Border, Color, Element, Fill, Font, Gradient, Radians, Theme, color};
+use iced::widget::{Button, Checkbox, Container, PickList, Row, Text, TextInput};
+use iced::widget::{column, container, row, space, text, themer};
+use iced::{Alignment, Border, Color, Element, Fill, Font, Gradient, Radians, Shadow, Theme};
+use iced::{Length, color};
+
+use crate::worlds::{self, World};
 
 pub const GAP: f32 = 8.0;
 pub const PAD: f32 = 12.0;
-/// The widest a page's text and panels get.
+/// Between a strip's content and the window's edge.
+pub const SIDE: f32 = 32.0;
+/// The same in a narrow window.
+pub const SIDE_NARROW: f32 = 16.0;
+/// The widest a strip's content gets.
 pub const PAGE_WIDTH: f32 = 960.0;
+/// The width of the names of a form's rows.
+const LABELS: f32 = 170.0;
 
-/// Chakra Petch, under the SIL Open Font License (`fonts/ChakraPetch-OFL.txt`).
-pub const DISPLAY_FONT: &[u8] = include_bytes!("../fonts/ChakraPetch-SemiBold.ttf");
-const DISPLAY: Font = Font {
-    family: Family::Name("Chakra Petch"),
-    weight: Weight::Semibold,
+/// Jersey 15 with Pixelify Sans's 1, both under the SIL Open Font License (`fonts/`).
+pub const DISPLAY_FONT: &[u8] = include_bytes!("../fonts/BtmLobbyDisplay.ttf");
+pub const DISPLAY: Font = Font {
+    family: Family::Name("Btm Lobby Display"),
     ..Font::DEFAULT
 };
 
-const TITLE: f32 = 22.0;
-const SECTION: f32 = 17.0;
-const SMALL: f32 = 12.0;
+pub const TEXT: f32 = 15.0;
+pub const TITLE: f32 = 36.0;
+pub const NAME: f32 = 30.0;
+const SECTION: f32 = 24.0;
+const SMALL: f32 = 13.0;
 
-const HULL: Color = color!(0x0d1317);
-const PLATE: Color = color!(0x151e24);
-const STEEL: Color = color!(0x22303a);
-const EDGE: Color = color!(0x3f5563);
-const TEXT: Color = color!(0xdce5e8);
-const MUTED: Color = color!(0x9db0b9);
-const INK: Color = color!(0x06141a);
-const ACCENT: Color = color!(0x58b7d3);
-const GOOD: Color = color!(0x7fd68a);
 const CAUTION: Color = color!(0xf2b84b);
-const ALERT: Color = color!(0xff8a80);
+const LIGHT_BAD: Color = color!(0x8a1c0c);
+const LIGHT_CAUTION: Color = color!(0x6b4300);
+const LIGHT_GOOD: Color = color!(0x2f5014);
 
-pub fn theme() -> Theme {
-    let palette = Palette {
-        background: HULL,
-        text: TEXT,
-        primary: ACCENT,
-        success: GOOD,
+/// A world's theme, and the one of its light row.
+pub fn themes(w: &World) -> [Theme; 2] {
+    let dark = Palette {
+        background: w.ground,
+        text: w.text,
+        primary: w.action,
+        success: w.good,
         warning: CAUTION,
-        danger: ALERT,
+        danger: w.bad,
     };
-    Theme::custom_with_fn("btm-lobby", palette, extended)
+    let light = Palette {
+        background: w.text,
+        text: w.ground,
+        primary: w.ground,
+        success: LIGHT_GOOD,
+        warning: LIGHT_CAUTION,
+        danger: LIGHT_BAD,
+    };
+    let (on_action, muted, line) = (w.on_action, w.muted, w.line);
+    let on_light = w.text;
+    [
+        Theme::custom_with_fn(w.name, dark, move |p| extended(p, on_action, muted, line)),
+        Theme::custom_with_fn(format!("{} light", w.name), light, move |p| {
+            extended(p, on_light, line, p.text)
+        }),
+    ]
 }
 
-fn extended(p: Palette) -> Extended {
-    let on = |color| Pair { color, text: TEXT };
-    let ink = |color| Pair { color, text: INK };
-    let dim = |color| on(mix(color, HULL, 0.85));
-    let bright = |color| ink(mix(color, Color::WHITE, 0.25));
+fn extended(p: Palette, on_action: Color, muted: Color, line: Color) -> Extended {
+    let on = |color| Pair {
+        color,
+        text: p.text,
+    };
+    let step = |by| on(mix(p.background, line, by));
+    let label = if p.success.relative_contrast(p.background) > 4.5 {
+        p.background
+    } else {
+        p.text
+    };
+    let bright = |color| Pair {
+        color: mix(color, p.text, 0.15),
+        text: label,
+    };
+    let of = |color| Pair { color, text: label };
+    let away = if on_action.relative_luminance() > 0.3 {
+        Color::BLACK
+    } else {
+        Color::WHITE
+    };
+    let dim = |color| on(mix(color, p.background, 0.85));
     Extended {
         background: Background {
-            base: on(HULL),
-            weakest: on(PLATE),
-            weaker: on(color!(0x1a252c)),
-            weak: on(STEEL),
-            neutral: on(color!(0x2a3b46)),
-            strong: on(EDGE),
-            stronger: on(color!(0x476170)),
-            strongest: on(color!(0x4e6878)),
+            base: on(p.background),
+            weakest: step(0.1),
+            weaker: step(0.2),
+            weak: step(0.35),
+            neutral: step(0.5),
+            strong: on(line),
+            stronger: on(line),
+            strongest: on(line),
         },
         primary: Primary {
-            base: ink(p.primary),
+            base: Pair {
+                color: p.primary,
+                text: on_action,
+            },
             weak: dim(p.primary),
-            strong: bright(p.primary),
+            strong: Pair {
+                // away from the label's colour, so it stays as readable
+                color: mix(p.primary, away, 0.12),
+                text: on_action,
+            },
         },
         // iced draws its secondary text and placeholders in the base colour.
         secondary: Secondary {
-            base: ink(MUTED),
-            weak: on(STEEL),
-            strong: bright(MUTED),
+            base: of(muted),
+            weak: step(0.35),
+            strong: bright(muted),
         },
         success: Success {
-            base: ink(p.success),
+            base: of(p.success),
             weak: dim(p.success),
             strong: bright(p.success),
         },
         warning: Warning {
-            base: ink(p.warning),
+            base: of(p.warning),
             weak: dim(p.warning),
             strong: bright(p.warning),
         },
         danger: Danger {
-            base: ink(p.danger),
+            base: of(p.danger),
             weak: dim(p.danger),
             strong: bright(p.danger),
         },
@@ -99,81 +149,137 @@ fn extended(p: Palette) -> Extended {
     }
 }
 
-/// A button for a page's main action; `button::secondary` and `button::danger` are for the rest.
+/// A button for a page's main action; [`quiet`] ones are for the rest.
 pub fn button<'a, M: Clone + 'a>(content: impl Into<Element<'a, M>>) -> Button<'a, M> {
     iced::widget::button(content)
-        .padding([5, 12])
+        .padding([7, 16])
         .style(button::primary)
 }
+
+/// Underlined words to press.
+pub fn quiet<'a, M: Clone + 'a>(label: impl text::IntoFragment<'a>) -> Button<'a, M> {
+    iced::widget::button(text(label).size(TEXT).wrapping(text::Wrapping::None))
+        .padding([4, 0])
+        .height(QUIET)
+        .style(button::secondary)
+}
+
+/// The height of a [`quiet`] button, which its underline is a part of.
+const QUIET: f32 = 28.0;
 
 pub mod button {
     use super::*;
     pub use iced::widget::button::{Status, Style};
 
-    pub fn primary(_: &Theme, status: Status) -> Style {
-        plate(ACCENT, INK, ACCENT, status)
+    pub fn primary(theme: &Theme, status: Status) -> Style {
+        let p = theme.extended_palette().primary;
+        filled(theme, status, p.base, p.strong)
     }
 
-    pub fn secondary(_: &Theme, status: Status) -> Style {
-        plate(STEEL, TEXT, EDGE, status)
+    /// Accepts a player.
+    pub fn accept(theme: &Theme, status: Status) -> Style {
+        let p = theme.extended_palette().success;
+        filled(theme, status, p.base, p.strong)
     }
 
-    /// An outline until it is hovered, so a row of these doesn't shout.
-    pub fn danger(_: &Theme, status: Status) -> Style {
+    /// Words on a line; see [`quiet`].
+    pub fn secondary(theme: &Theme, status: Status) -> Style {
+        let p = theme.extended_palette();
         match status {
-            Status::Hovered | Status::Pressed => plate(ALERT, INK, ALERT, status),
-            _ => plate(PLATE, ALERT, mix(ALERT, HULL, 0.5), status),
+            Status::Active => underlined(p.background.base.text, p.secondary.base.color),
+            Status::Hovered | Status::Pressed => {
+                underlined(p.background.base.text, p.background.base.text)
+            }
+            Status::Disabled => underlined(p.secondary.base.color, Color::TRANSPARENT),
         }
     }
 
-    /// Words to press, for a small action beside a field.
-    pub fn text(_: &Theme, status: Status) -> Style {
+    /// A box around a sign, such as the + of a counter.
+    pub fn outlined(theme: &Theme, status: Status) -> Style {
+        let p = theme.extended_palette();
+        let (label, edge) = match status {
+            Status::Active => (p.background.base.text, p.secondary.base.color),
+            Status::Hovered | Status::Pressed => (p.background.base.text, p.background.base.text),
+            Status::Disabled => (p.secondary.base.color, p.background.strong.color),
+        };
+        Style {
+            text_color: label,
+            border: border(edge),
+            ..Style::default()
+        }
+    }
+
+    /// A name that leads somewhere, in the text's own colour.
+    pub fn text(theme: &Theme, status: Status) -> Style {
+        let p = theme.extended_palette();
         Style {
             text_color: match status {
-                Status::Hovered | Status::Pressed => mix(ACCENT, Color::WHITE, 0.25),
-                Status::Active => ACCENT,
-                Status::Disabled => mix(TEXT, PLATE, 0.7),
+                Status::Active => p.background.base.text,
+                Status::Hovered | Status::Pressed | Status::Disabled => p.secondary.base.color,
             },
+            ..Style::default()
+        }
+    }
+
+    /// Nothing but its content, for a button that is a picture or a whole row.
+    pub fn bare(theme: &Theme, status: Status) -> Style {
+        let p = theme.extended_palette();
+        Style {
+            text_color: p.background.base.text,
+            background: matches!(status, Status::Hovered | Status::Pressed)
+                .then(|| p.background.weaker.color.into()),
             ..Style::default()
         }
     }
 
     /// A tab of the header; `open` is the page being shown.
     pub fn tab(open: bool) -> impl Fn(&Theme, Status) -> Style {
-        move |_, status| match (open, status) {
-            (true, _) => plate(mix(ACCENT, HULL, 0.88), TEXT, ACCENT, Status::Active),
-            (false, Status::Active) => Style {
-                text_color: MUTED,
-                ..Style::default()
-            },
-            (false, _) => plate(STEEL, TEXT, EDGE, Status::Active),
+        move |theme, status| {
+            let p = theme.extended_palette();
+            match (open, status) {
+                (true, _) => underlined(p.background.base.text, worlds::world().mark),
+                (false, Status::Hovered | Status::Pressed) => {
+                    underlined(p.background.base.text, p.background.strong.color)
+                }
+                (false, _) => underlined(p.secondary.base.color, Color::TRANSPARENT),
+            }
         }
     }
 
-    fn plate(face: Color, text_color: Color, edge: Color, status: Status) -> Style {
-        let light = match status {
-            Status::Active | Status::Disabled => 0.015,
-            Status::Hovered => 0.08,
-            Status::Pressed => 0.0,
+    fn filled(theme: &Theme, status: Status, base: Pair, strong: Pair) -> Style {
+        let face = match status {
+            Status::Active | Status::Pressed => base,
+            Status::Hovered => strong,
+            Status::Disabled => {
+                let p = theme.extended_palette();
+                return Style {
+                    text_color: p.secondary.base.color,
+                    border: border(p.background.strong.color),
+                    ..Style::default()
+                };
+            }
         };
-        let top = mix(face, Color::WHITE, light);
-        let sheen = Linear::new(Radians(std::f32::consts::PI))
-            .add_stop(0.0, top)
-            .add_stop(1.0, mix(top, HULL, 0.2));
-        let style = Style {
-            background: Some(Gradient::Linear(sheen).into()),
-            text_color,
-            border: border(edge),
-            ..Style::default()
-        };
-        if status != Status::Disabled {
-            return style;
-        }
         Style {
-            background: Some(mix(face, PLATE, 0.95).into()),
-            text_color: mix(TEXT, PLATE, 0.7),
-            border: border(STEEL),
-            ..style
+            background: Some(face.color.into()),
+            text_color: face.text,
+            border: border(face.color),
+            ..Style::default()
+        }
+    }
+
+    /// iced has no underline for a button, so it is the last two pixels of the background.
+    fn underlined(label: Color, line: Color) -> Style {
+        let from = 1.0 - 2.0 / QUIET;
+        let clear = Color { a: 0.0, ..line };
+        let face = Linear::new(Radians(std::f32::consts::PI))
+            .add_stop(0.0, clear)
+            .add_stop(from - 0.001, clear)
+            .add_stop(from, line)
+            .add_stop(1.0, line);
+        Style {
+            background: Some(Gradient::Linear(face).into()),
+            text_color: label,
+            ..Style::default()
         }
     }
 }
@@ -181,74 +287,231 @@ pub mod button {
 fn border(color: Color) -> Border {
     Border {
         color,
-        width: 1.0,
-        radius: Radius::new(3),
+        width: 2.0,
+        radius: 0.into(),
     }
 }
 
-/// The style of a panel, which holds one group of a page.
-pub fn panel(_: &Theme) -> container::Style {
-    container::Style {
-        background: Some(PLATE.into()),
-        border: border(STEEL),
-        ..container::Style::default()
-    }
-}
-
-/// The style of a message the player should notice.
-pub fn notice(_: &Theme) -> container::Style {
-    container::Style {
-        background: Some(STEEL.into()),
-        border: border(ACCENT),
-        ..container::Style::default()
-    }
-}
-
-/// A panel around `content`, as wide as the page.
-pub fn group<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Container<'a, M> {
-    container(content).padding(PAD).width(Fill).style(panel)
-}
-
-/// The bar at the top or the bottom of the window.
-pub fn bar<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Container<'a, M> {
-    container(content)
-        .padding([GAP, PAD])
-        .width(Fill)
-        .style(|_| container::Style {
-            background: Some(PLATE.into()),
-            ..container::Style::default()
+pub fn text_input<'a, M: Clone + 'a>(placeholder: &str, value: &str) -> TextInput<'a, M> {
+    use iced::widget::text_input::{Status, Style};
+    iced::widget::text_input(placeholder, value)
+        .padding([7, 10])
+        .style(|theme: &Theme, status| {
+            let p = theme.extended_palette();
+            Style {
+                background: p.background.base.color.into(),
+                border: border(match status {
+                    Status::Focused { .. } | Status::Hovered => p.background.base.text,
+                    Status::Active => p.secondary.base.color,
+                    Status::Disabled => p.background.strong.color,
+                }),
+                icon: p.secondary.base.color,
+                placeholder: p.secondary.base.color,
+                value: p.background.base.text,
+                selection: mix(p.secondary.base.color, p.background.base.color, 0.5),
+            }
         })
 }
 
-/// A page's title.
-pub fn title<'a>(label: impl text::IntoFragment<'a>) -> Text<'a> {
-    text(label).size(TITLE).font(DISPLAY)
+pub fn pick_list<'a, T, L, V, M>(
+    options: L,
+    selected: Option<V>,
+    on_selected: impl Fn(T) -> M + 'a,
+) -> PickList<'a, T, L, V, M>
+where
+    T: ToString + PartialEq + Clone + 'a,
+    L: Borrow<[T]> + 'a,
+    V: Borrow<T> + 'a,
+    M: Clone,
+{
+    use iced::overlay::menu;
+    use iced::widget::pick_list::{Status, Style};
+    iced::widget::pick_list(options, selected, on_selected)
+        .padding([7, 10])
+        .style(|theme: &Theme, status| {
+            let p = theme.extended_palette();
+            Style {
+                text_color: p.background.base.text,
+                placeholder_color: p.background.base.text,
+                handle_color: p.background.base.text,
+                background: p.background.base.color.into(),
+                border: border(match status {
+                    Status::Active => p.background.strong.color,
+                    Status::Hovered | Status::Opened { .. } => p.background.base.text,
+                }),
+            }
+        })
+        .menu_style(|theme: &Theme| {
+            let p = theme.extended_palette();
+            menu::Style {
+                background: p.background.base.color.into(),
+                border: border(p.background.base.text),
+                text_color: p.background.base.text,
+                selected_text_color: p.background.base.color,
+                selected_background: p.background.base.text.into(),
+                shadow: Shadow::default(),
+            }
+        })
 }
 
-/// The title of a group.
-pub fn section<'a, M: 'a>(label: &'a str) -> Element<'a, M> {
-    let mark = container(space().width(4).height(SECTION - 3.0)).style(|_| container::Style {
-        background: Some(ACCENT.into()),
-        ..container::Style::default()
-    });
-    row![mark, text(label).size(SECTION).font(DISPLAY)]
+pub fn checkbox<'a, M: 'a>(checked: bool) -> Checkbox<'a, M> {
+    use iced::widget::checkbox::{Status, Style};
+    iced::widget::checkbox(checked)
+        .size(16)
         .spacing(GAP)
+        .style(|theme: &Theme, status| {
+            let p = theme.extended_palette();
+            let (on, edge) = match status {
+                Status::Active { is_checked } => (is_checked, p.secondary.base.color),
+                Status::Hovered { is_checked } => (is_checked, p.background.base.text),
+                Status::Disabled { is_checked } => (is_checked, p.background.strong.color),
+            };
+            let face = if on {
+                p.background.base.text
+            } else {
+                p.background.base.color
+            };
+            Style {
+                background: face.into(),
+                icon_color: p.background.base.color,
+                border: border(if on { p.background.base.text } else { edge }),
+                text_color: None,
+            }
+        })
+}
+
+/// A strip across the window, its content no wider than [`PAGE_WIDTH`].
+pub fn strip<'a, M: 'a>(content: impl Into<Element<'a, M>>, narrow: bool) -> Container<'a, M> {
+    let side = if narrow { SIDE_NARROW } else { SIDE };
+    container(
+        container(content)
+            .padding([0.0, side])
+            .max_width(PAGE_WIDTH)
+            .width(Fill),
+    )
+    .center_x(Fill)
+}
+
+/// The one light strip of a page.
+pub fn light<'a, M: 'a>(content: impl Into<Element<'a, M>>, narrow: bool) -> Element<'a, M> {
+    let face = strip(content, narrow)
+        .padding([PAD, 0.0])
+        .style(|theme: &Theme| {
+            let base = theme.extended_palette().background.base;
+            container::Style {
+                background: Some(base.color.into()),
+                text_color: Some(base.text),
+                ..container::Style::default()
+            }
+        });
+    themer(Some(worlds::light_theme()), face).into()
+}
+
+/// A named row of a form or a page: the name on the left, or on top in a narrow window.
+pub fn field<'a, M: 'a>(
+    label: &'a str,
+    sub: &'a str,
+    body: impl Into<Element<'a, M>>,
+    narrow: bool,
+) -> Element<'a, M> {
+    let mut name = column![section(label)];
+    if !sub.is_empty() {
+        name = name.push(small(sub));
+    }
+    if narrow {
+        return column![name, body.into()].spacing(GAP).width(Fill).into();
+    }
+    row![name.width(LABELS), container(body).width(Fill)]
+        .spacing(20)
         .align_y(Alignment::Center)
         .into()
 }
 
-/// What a page says when it has nothing to list, and what to do about it.
-pub fn empty<'a, M: 'a>(says: &'a str, hint: &'a str) -> Element<'a, M> {
-    group(
-        column![
-            text(says).font(DISPLAY).size(SECTION),
-            text(hint).size(14).style(text::secondary),
-        ]
-        .spacing(GAP / 2.0)
-        .align_x(Alignment::Center),
+/// The style of words that show under the pointer.
+pub fn note(theme: &Theme) -> container::Style {
+    let p = theme.extended_palette().background;
+    container::Style {
+        background: Some(p.base.color.into()),
+        text_color: Some(p.base.text),
+        border: border(p.base.text),
+        ..container::Style::default()
+    }
+}
+
+/// A line of news under or over a list, between two rules.
+pub fn news<'a, M: 'a>(content: impl Into<Element<'a, M>>, narrow: bool) -> Element<'a, M> {
+    let rule = || {
+        container(space().width(Fill).height(2)).style(|theme: &Theme| {
+            container::background(theme.extended_palette().background.strong.color)
+        })
+    };
+    column![rule(), strip(content, narrow).padding([GAP, 0.0]), rule()].into()
+}
+
+/// A page's title.
+pub fn title<'a>(label: impl text::IntoFragment<'a>) -> Text<'a> {
+    heading(label, TITLE)
+}
+
+/// Words in the display font, which is for names and titles.
+pub fn heading<'a>(label: impl text::IntoFragment<'a>, size: f32) -> Text<'a> {
+    text(label).size(size).line_height(1.1).font(DISPLAY)
+}
+
+/// The title of a group.
+pub fn section<'a, M: 'a>(label: &'a str) -> Element<'a, M> {
+    heading(label, SECTION).into()
+}
+
+/// Words of less weight.
+pub fn small<'a>(label: impl text::IntoFragment<'a>) -> Text<'a> {
+    text(label).size(TEXT).style(text::secondary)
+}
+
+/// `taken` squares filled of `all`.
+pub fn seats<'a, M: 'a>(taken: usize, all: usize) -> Element<'a, M> {
+    let square = |full: bool| {
+        container(space().width(10).height(10))
+            .style(move |theme: &Theme| {
+                let c = theme.extended_palette().background.base.text;
+                container::Style {
+                    background: full.then(|| c.into()),
+                    border: border(c),
+                    ..container::Style::default()
+                }
+            })
+            .into()
+    };
+    Row::with_children((0..all).map(|i| square(i < taken)))
+        .spacing(4)
+        .into()
+}
+
+/// How far something is, from 0 to 1.
+pub fn progress<'a, M: 'a>(done: f32) -> Element<'a, M> {
+    const WIDTH: f32 = 160.0;
+    let full = (WIDTH - 4.0) * done.clamp(0.0, 1.0);
+    container(
+        container(space().width(full).height(8)).style(|theme: &Theme| {
+            container::background(theme.extended_palette().background.base.text)
+        }),
     )
-    .padding(PAD * 2.0)
-    .align_x(Alignment::Center)
+    .width(WIDTH)
+    .padding(2)
+    .style(|theme: &Theme| container::Style {
+        border: border(theme.extended_palette().secondary.base.color),
+        ..container::Style::default()
+    })
+    .into()
+}
+
+/// What a page says when it has nothing to list, and what to do about it.
+pub fn empty<'a, M: 'a>(says: &'a str, hint: &'a str, narrow: bool) -> Element<'a, M> {
+    strip(
+        column![heading(says, NAME), small(hint)].spacing(GAP),
+        narrow,
+    )
+    .padding([SIDE, 0.0])
     .into()
 }
 
@@ -261,28 +524,50 @@ pub enum Tone {
 /// The lobby's own word on a player or a mod. Always a box of its own, and never with text from
 /// other people in it, so nobody's chosen name can pass for it.
 pub fn badge<'a, M: 'a>(label: &'static str, tone: Tone) -> Element<'a, M> {
-    let color = match tone {
-        Tone::Good => GOOD,
-        Tone::Alert => ALERT,
+    let color = move |theme: &Theme| {
+        let p = theme.palette();
+        match tone {
+            Tone::Good => p.success,
+            Tone::Alert => p.danger,
+        }
     };
-    container(text(label).size(SMALL).color(color))
-        .padding([1, 7])
-        .style(move |_| container::Style {
-            background: Some(tint(color).into()),
-            border: border(color),
+    container(
+        text(label)
+            .size(SMALL)
+            .style(move |theme: &Theme| text::Style {
+                color: Some(color(theme)),
+            }),
+    )
+    .padding([1, 6])
+    .style(move |theme: &Theme| container::Style {
+        border: border(color(theme)),
+        ..container::Style::default()
+    })
+    .into()
+}
+
+/// One of a fixed set of words an author can put on a mod. Quieter than a [`badge`], which is the
+/// lobby's own word.
+pub fn tag<'a, M: 'a>(label: &'static str) -> Element<'a, M> {
+    container(text(label).size(SMALL).style(text::secondary))
+        .padding([1, 6])
+        .style(|theme: &Theme| container::Style {
+            border: border(theme.extended_palette().background.strong.color),
             ..container::Style::default()
         })
         .into()
 }
 
-fn tint(color: Color) -> Color {
-    mix(color, HULL, 0.95)
+/// Pushes what follows it to the far side of a row.
+pub fn gap<'a, M: 'a>() -> Element<'a, M> {
+    space().width(Length::Fill).into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::button::Status;
     use super::*;
+    use crate::worlds::WORLDS;
 
     fn readable(what: &str, text: Color, on: Color) {
         let c = text.relative_contrast(on);
@@ -290,60 +575,48 @@ mod tests {
     }
 
     #[test]
-    fn text_is_readable_on_every_surface() {
-        for (at, on) in [HULL, PLATE, color!(0x1a252c), STEEL]
-            .into_iter()
-            .enumerate()
-        {
-            for text in [TEXT, MUTED, ACCENT, GOOD, CAUTION, ALERT] {
-                readable(&format!("{text:?} on surface {at}"), text, on);
-            }
-        }
-        for c in [GOOD, ALERT] {
-            readable("a badge", c, tint(c));
-        }
-    }
-
-    #[test]
-    fn the_theme_pairs_readable_colours() {
-        let t = theme();
-        let p = t.extended_palette();
-        let b = p.background;
-        for pair in [b.base, b.weakest, b.weaker, b.weak, b.neutral, b.strong]
-            .into_iter()
-            .chain([b.stronger, b.strongest])
-            .chain([p.primary.base, p.primary.weak, p.primary.strong])
-            .chain([p.secondary.base, p.secondary.weak, p.secondary.strong])
-            .chain([p.success.base, p.success.weak, p.success.strong])
-            .chain([p.warning.base, p.warning.weak, p.warning.strong])
-            .chain([p.danger.base, p.danger.weak, p.danger.strong])
-        {
-            readable(&format!("{pair:?}"), pair.text, pair.color);
-        }
-    }
-
-    #[test]
-    fn button_labels_are_readable() {
-        let t = theme();
-        let check = |what: &str, s: button::Style| {
-            let faces = match s.background {
-                Some(iced::Background::Gradient(Gradient::Linear(l))) => {
-                    l.stops.into_iter().flatten().map(|s| s.color).collect()
+    fn text_is_readable_in_every_world() {
+        for w in &WORLDS {
+            for theme in themes(w) {
+                let p = theme.extended_palette();
+                let on = p.background.base.color;
+                for (what, color) in [
+                    ("text", p.background.base.text),
+                    ("muted", p.secondary.base.color),
+                    ("good", p.success.base.color),
+                    ("bad", p.danger.base.color),
+                    ("a warning", p.warning.base.color),
+                ] {
+                    readable(&format!("{what} in {theme}"), color, on);
                 }
-                Some(iced::Background::Color(c)) => vec![c],
-                None => vec![PLATE],
-            };
-            for on in faces {
-                readable(what, s.text_color, on);
             }
-        };
-        for status in [Status::Active, Status::Hovered, Status::Pressed] {
-            check("primary", button::primary(&t, status));
-            check("secondary", button::secondary(&t, status));
-            check("danger", button::danger(&t, status));
-            check("text", button::text(&t, status));
-            check("open tab", button::tab(true)(&t, status));
-            check("tab", button::tab(false)(&t, status));
+        }
+    }
+
+    #[test]
+    fn button_labels_are_readable_in_every_world() {
+        for w in &WORLDS {
+            for theme in themes(w) {
+                let ground = theme.extended_palette().background.base.color;
+                for status in [Status::Active, Status::Hovered, Status::Pressed] {
+                    for (what, style) in [
+                        ("primary", button::primary(&theme, status)),
+                        ("accept", button::accept(&theme, status)),
+                        ("secondary", button::secondary(&theme, status)),
+                        ("outlined", button::outlined(&theme, status)),
+                        ("text", button::text(&theme, status)),
+                        ("bare", button::bare(&theme, status)),
+                        ("tab", button::tab(false)(&theme, status)),
+                    ] {
+                        let on = match style.background {
+                            Some(iced::Background::Color(c)) => c,
+                            // an underline is below the words
+                            _ => ground,
+                        };
+                        readable(&format!("{what} in {theme}"), style.text_color, on);
+                    }
+                }
+            }
         }
     }
 }

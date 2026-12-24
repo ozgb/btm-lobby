@@ -523,6 +523,7 @@ async fn a_published_mod_is_listed_and_found_by_digest() {
             .unwrap(),
         sources: PartSources::default(),
         description: "Keys for all".into(),
+        topics: Vec::new(),
     };
     let (one, two) = (draft(1, "1"), draft(2, "2"));
     author.client.publish_mod(&one).await.unwrap();

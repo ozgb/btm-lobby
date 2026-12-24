@@ -138,6 +138,8 @@ pub enum Effect {
     ReadBtmConfig,
     /// Looks for the game where installers put it; answered by `Msg::GameDirsFound`.
     FindGameDir,
+    /// Looks for the game through the home directory and the other disks.
+    SearchDisks,
     /// Asks a btm for its settings and reads their values; answered by `Msg::BtmSettings`.
     ReadBtmSettings(PathBuf),
     /// Changes values in btm's settings file; answered by `Msg::BtmSettingsSaved`.
@@ -241,6 +243,12 @@ pub enum Msg {
     Bans(BanMsg),
     Install(InstallMsg),
     ShowPrereleases(bool),
+    /// The world the window shows, by name; empty for another one each start.
+    World(String),
+    /// The pointer is over this game in the list.
+    PointGame(String),
+    /// Opens or closes the room's rules.
+    RoomRules(bool),
     /// Asks GitHub for btm's releases again.
     RefreshReleases,
     /// Asks GitHub for btm's newest release and keeps it.
@@ -419,7 +427,10 @@ impl SettingsForm {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GameSearch {
     NotRun,
+    /// In the places installers use.
     Running,
+    /// In the home directory and the other disks, as those places had none.
+    Further,
     Done(Vec<PathBuf>),
 }
 
@@ -689,6 +700,9 @@ pub struct Lobby {
     notice: Option<String>,
     maps: MapList,
     game_search: GameSearch,
+    /// The game the pointer was last over.
+    pointed: Option<String>,
+    rules_open: bool,
     colors: Option<PlayerColors>,
     map_picker: Option<MapPicker>,
     releases: ReleaseList,
@@ -747,6 +761,8 @@ impl Lobby {
             notice: None,
             maps: MapList::None,
             game_search: GameSearch::NotRun,
+            pointed: None,
+            rules_open: false,
             colors: None,
             map_picker: None,
             releases: ReleaseList::NotFetched,
@@ -800,6 +816,18 @@ impl Lobby {
 
     pub fn game_search(&self) -> &GameSearch {
         &self.game_search
+    }
+
+    /// The game of `list` to show as selected: the one last pointed at, else the first.
+    pub fn selected_game<'a>(&self, list: &'a [Listing]) -> Option<&'a str> {
+        let pointed = |l: &&Listing| Some(&l.game) == self.pointed.as_ref();
+        let l = list.iter().find(pointed).or(list.first())?;
+        Some(&l.game)
+    }
+
+    /// Whether the room shows its rules and mods in place of its seats.
+    pub fn is_rules_open(&self) -> bool {
+        self.rules_open
     }
 
     pub fn version(&self) -> &VersionCheck {
@@ -1394,6 +1422,12 @@ impl Lobby {
             Msg::Profile(m) => return self.update_profile(m),
             Msg::Bans(m) => return self.update_bans(m),
             Msg::Install(m) => return self.update_install(m),
+            Msg::World(name) => {
+                self.settings.world = name;
+                return vec![Effect::SaveSettings(self.settings.clone())];
+            }
+            Msg::PointGame(game) => self.pointed = Some(game),
+            Msg::RoomRules(open) => self.rules_open = open,
             Msg::ShowPrereleases(on) => {
                 self.settings.show_prereleases = on;
                 let hidden = match self.host_form.as_ref().and_then(|f| f.btm.as_ref()) {
@@ -1612,13 +1646,23 @@ impl Lobby {
                 }
             }
             Msg::GameDirsFound(found) => {
-                if self.game_search == GameSearch::Running {
-                    if let [dir] = found.as_slice()
-                        && self.form.game_dir.trim().is_empty()
+                match self.game_search {
+                    // a disk is worth reading only for a player who has no directory to offer
+                    GameSearch::Running
+                        if found.is_empty() && self.form.game_dir.trim().is_empty() =>
                     {
-                        self.form.game_dir = dir.display().to_string();
+                        self.game_search = GameSearch::Further;
+                        return vec![Effect::SearchDisks];
                     }
-                    self.game_search = GameSearch::Done(found);
+                    GameSearch::Running | GameSearch::Further => {
+                        if let Some(dir) = found.first()
+                            && self.form.game_dir.trim().is_empty()
+                        {
+                            self.form.game_dir = dir.display().to_string();
+                        }
+                        self.game_search = GameSearch::Done(found);
+                    }
+                    GameSearch::NotRun | GameSearch::Done(_) => {}
                 }
             }
             Msg::BtmSettings(result) => {
@@ -1752,7 +1796,7 @@ impl Lobby {
     }
 
     fn find_game_dir(&mut self) -> Vec<Effect> {
-        if self.game_search == GameSearch::Running {
+        if matches!(self.game_search, GameSearch::Running | GameSearch::Further) {
             return Vec::new();
         }
         self.game_search = GameSearch::Running;
@@ -2600,6 +2644,7 @@ impl Lobby {
             Session::None => None,
         };
         self.session = Session::None;
+        self.rules_open = false;
         self.map_picker = None;
         self.bans.picker = None;
         if !self.is_prompt_over_profile() {

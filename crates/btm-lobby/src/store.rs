@@ -161,19 +161,60 @@ impl Store {
             })
     }
 
-    /// Every whole mod in the store, by name.
-    pub fn scan(&self) -> Vec<InstalledMod> {
+    /// The files that could be manifests.
+    fn json_files(&self) -> impl Iterator<Item = Digest> + '_ {
         let entries = |dir: &Path| {
             fs::read_dir(dir)
                 .into_iter()
                 .flatten()
                 .filter_map(Result::ok)
         };
-        let mut out: Vec<InstalledMod> = entries(&self.root.join("blobs"))
-            .flat_map(|d| entries(&d.path()))
+        entries(&self.root.join("blobs"))
+            .flat_map(move |d| entries(&d.path()))
             .filter(|f| f.metadata().is_ok_and(|m| m.len() <= MANIFEST_MAX))
             .filter_map(|f| f.file_name().to_str()?.parse::<Digest>().ok())
             .filter(|d| self.looks_like_json(d))
+    }
+
+    /// Deletes these mods, and the files of theirs that no other manifest names.
+    ///
+    /// A manifest goes before its files, so that stopping half-way leaves files too many and not
+    /// a mod with some missing.
+    pub fn uninstall(&self, mods: &[Digest]) -> Result<(), String> {
+        let mut parts: Vec<Digest> = mods
+            .iter()
+            .filter_map(|d| manifest::read_checked(&self.small_file(d)?).ok())
+            .flat_map(|m| m.parts.into_iter().map(|p| p.digest))
+            .collect();
+        parts.sort();
+        parts.dedup();
+        for d in mods {
+            self.delete(d)?;
+        }
+        // by their text, as a manifest this lobby can't read may name them too
+        for d in self.json_files() {
+            let text = fs::read(self.path_of(&d)).map_err(|e| e.to_string())?;
+            let text = String::from_utf8_lossy(&text);
+            parts.retain(|p| *p != d && !text.contains(&p.to_string()));
+        }
+        parts.iter().try_for_each(|d| self.delete(d))
+    }
+
+    fn delete(&self, d: &Digest) -> Result<(), String> {
+        self.checked.lock().unwrap().remove(d);
+        let path = self.path_of(d);
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                Err(format!("{}: {e}", path.display()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Every whole mod in the store, by name.
+    pub fn scan(&self) -> Vec<InstalledMod> {
+        let mut out: Vec<InstalledMod> = self
+            .json_files()
             .filter_map(|d| self.installed(&d))
             .collect();
         out.sort_by(|a, b| {
@@ -337,5 +378,38 @@ mod tests {
         );
         let d = s.put(json.as_bytes()).unwrap();
         assert_eq!(s.scan()[0].digest, d);
+    }
+
+    #[test]
+    fn uninstalling_keeps_what_another_mod_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::at(dir.path());
+        let mod_of = |name: &str, parts: &[&Digest]| {
+            let parts: Vec<String> = parts
+                .iter()
+                .enumerate()
+                .map(|(i, d)| format!(r#"{{"kind": "lua", "digest": "{d}", "name": "{i}.lua"}}"#))
+                .collect();
+            let json = format!(
+                r#"{{"format": 1, "name": "{name}", "version": "1", "parts": [{}]}}"#,
+                parts.join(", ")
+            );
+            s.put(json.as_bytes()).unwrap()
+        };
+        let [own, shared, foreign] =
+            ["return 1", "return 2", "return 3"].map(|t| s.put(t.as_bytes()).unwrap());
+        let gone = mod_of("Gone", &[&own, &shared, &foreign]);
+        let kept = mod_of("Kept", &[&shared]);
+        // a manifest of a later btm, which this lobby can't read
+        let later = format!(r#"{{"format": 9, "files": ["{foreign}"]}}"#);
+        s.put(later.as_bytes()).unwrap();
+        assert_eq!(s.scan().len(), 2);
+
+        s.uninstall(&[gone]).unwrap();
+        let left: Vec<Digest> = s.scan().iter().map(|m| m.digest).collect();
+        assert_eq!(left, [kept]);
+        assert!(!s.has(&gone) && !s.has(&own));
+        assert!(s.has(&shared) && s.has(&foreign));
+        s.uninstall(&[gone]).unwrap();
     }
 }
