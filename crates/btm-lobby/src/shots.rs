@@ -259,6 +259,13 @@ fn mods(l: &mut Lobby) {
             &[Topic::Units, Topic::Graphics],
         ),
         one(4, "Untagged", "Published before there were tags", &[]),
+        // as long as a name can be, which must not push the badge out
+        one(
+            19,
+            &"A mod with a name ".repeat(4)[..64],
+            "Long",
+            &[Topic::Maps],
+        ),
     ];
     versions.extend((5..18).map(|n| {
         let name = format!("Tank pack {}", n - 4);
@@ -400,6 +407,7 @@ fn shots_of_setup_and_games() {
     l.update(Msg::OpenMapPicker);
     l.update(Msg::PickMap("Painted Shelf".into()));
     shot("map-picker", "Rust", WIDE, &l);
+    shot("map-picker-narrow", "Rust", Size::new(360.0, 640.0), &l);
     let (mut l, _) = lobby("Vesper");
     l.update(Msg::Connected(Err("no relay answered".into())));
     shot("games-offline", "Eclipse", WIDE, &l);

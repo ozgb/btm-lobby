@@ -229,8 +229,13 @@ const PASSED_OVER: &[&str] = &[
     "caches",
     "node_modules",
     "system volume information",
-    "windows",
 ];
+
+/// Whether this is a directory with many files and never the game. A folder called Windows is one
+/// only when Windows is in it: on Linux it can be where that disk is mounted.
+fn is_passed_over(dir: &Path, name: &str) -> bool {
+    PASSED_OVER.contains(&name) || (name == "windows" && !below(dir, "System32").is_empty())
+}
 
 /// The directories [`search`] starts in: the home directory and the other disks.
 pub fn disks() -> Vec<PathBuf> {
@@ -262,7 +267,7 @@ pub fn search(roots: &[PathBuf], time: Duration) -> Vec<PathBuf> {
             patch |= name == "rev31.gp3";
             if depth < DEEPEST
                 && entry.file_type().is_ok_and(|t| t.is_dir())
-                && !PASSED_OVER.contains(&name.as_str())
+                && !is_passed_over(&entry.path(), &name)
             {
                 next.push_back((entry.path(), depth + 1));
             }
@@ -632,10 +637,16 @@ mod tests {
         let deep = put("old disk/games/strategy/ta");
         let near = put("ta");
         put(".cache/ta");
+        put("os/Windows/ta");
+        fs::create_dir_all(dir.path().join("os/Windows/System32")).unwrap();
+        let mounted = put("windows/ta");
         fs::create_dir_all(dir.path().join("half")).unwrap();
         fs::write(dir.path().join("half/totala1.hpi"), b"").unwrap();
         let roots = [dir.path().to_path_buf()];
-        assert_eq!(search(&roots, Duration::from_secs(20)), [near, deep]);
+        assert_eq!(
+            search(&roots, Duration::from_secs(20)),
+            [near, mounted, deep]
+        );
         assert!(search(&[dir.path().join("none")], Duration::from_secs(1)).is_empty());
     }
 }

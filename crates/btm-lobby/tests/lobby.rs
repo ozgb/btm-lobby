@@ -3188,17 +3188,19 @@ fn a_mod_is_uninstalled_with_its_older_versions_after_a_question() {
         l.update(Msg::Mods(ModMsg::Uninstall)).is_empty(),
         "not asked"
     );
-    l.update(ask(Some(other.digest)));
-    assert_eq!(
-        l.uninstalling(),
-        Some((other.digest, false)),
-        "gone for good"
-    );
+    let fx = l.update(ask(Some(other.digest)));
+    assert_eq!(kinds(&fx), ["mod-find"], "the list may not have it");
+    assert_eq!(l.uninstalling(), Some((other.digest, None)));
+    l.update(Msg::Mods(ModMsg::Found {
+        digests: vec![other.digest],
+        versions: Vec::new(),
+    }));
+    assert_eq!(l.uninstalling(), Some((other.digest, Some(false))));
     l.update(ask(None));
     assert!(l.update(Msg::Mods(ModMsg::Uninstall)).is_empty(), "kept");
 
     l.update(ask(Some(new.digest)));
-    assert_eq!(l.uninstalling(), Some((new.digest, true)));
+    assert_eq!(l.uninstalling(), Some((new.digest, Some(true))));
     let fx = l.update(Msg::Mods(ModMsg::Uninstall));
     let [Effect::Mods(ModEffect::Uninstall(gone))] = &fx[..] else {
         panic!("{fx:?}");
@@ -3208,6 +3210,31 @@ fn a_mod_is_uninstalled_with_its_older_versions_after_a_question() {
     assert_eq!(*gone, both);
     let fx = l.update(Msg::Mods(ModMsg::Uninstalled(Ok(()))));
     assert_eq!(kinds(&fx), ["mods"], "reads the store again");
+}
+
+#[test]
+fn a_profiles_mod_is_uninstalled_by_the_version_that_is_installed() {
+    let (mut l, _) = ready("Me");
+    let author = Identity::generate();
+    let (old, new) = (a_mod("Keys", "1"), a_mod("Keys", "2"));
+    l.update(scanned(&[&old]));
+    let fx = l.update(Msg::Profile(ProfileMsg::Open(author.public_key())));
+    let token = fx.iter().find_map(|e| match e {
+        Effect::Profile(ProfileEffect::Mods { token, .. }) => Some(*token),
+        _ => None,
+    });
+    let (listing, latest) = published(&author, &new, NOW);
+    let (_, before) = published(&author, &old, NOW - 1);
+    l.update(Msg::Profile(ProfileMsg::Mods {
+        token: token.unwrap(),
+        result: Ok((vec![listing], vec![latest, before])),
+    }));
+    l.update(Msg::Mods(ModMsg::AskUninstall(Some(new.digest))));
+    let fx = l.update(Msg::Mods(ModMsg::Uninstall));
+    assert!(
+        matches!(&fx[..], [Effect::Mods(ModEffect::Uninstall(d))] if *d == [old.digest]),
+        "{fx:?}"
+    );
 }
 
 #[test]

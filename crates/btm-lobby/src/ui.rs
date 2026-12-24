@@ -23,8 +23,8 @@ use btm_lobby::manifest::SettingKind;
 use btm_lobby::maps::MapInfo;
 use btm_lobby::units::UnitInfo;
 use iced::widget::{
-    column, container, image, mouse_area, opaque, responsive, row, scrollable, space, stack, text,
-    themer, tooltip,
+    Text, column, container, image, mouse_area, opaque, responsive, row, scrollable, space, stack,
+    text, themer, tooltip,
 };
 use iced::{Alignment, Border, Color, ContentFit, Element, Fill, Length, Theme};
 use lobby_core::PublicKey;
@@ -185,6 +185,9 @@ fn window(lobby: &Lobby, narrow: bool, height: f32) -> Element<'_, Msg> {
         Page::Profile => column![].into(),
     };
     let mut page = column![header(lobby, narrow)];
+    if let Some(says) = missing_relays(lobby) {
+        page = page.push(theme::news(says, narrow));
+    }
     if let Some(n) = lobby.notice() {
         page = page.push(theme::news(
             row![
@@ -479,6 +482,39 @@ fn cover(body: Element<'_, Msg>) -> Element<'_, Msg> {
     )
 }
 
+fn connection(lobby: &Lobby) -> Text<'_> {
+    match lobby.connection() {
+        Connection::Offline => small("Offline"),
+        Connection::Connecting => small("Connecting…"),
+        Connection::Online(_) => {
+            let up = lobby.relays().iter().filter(|r| r.connected).count();
+            if up == lobby.relays().len() {
+                small("Connected")
+            } else {
+                small(format!("{up} of {} relays", lobby.relays().len()))
+            }
+        }
+        Connection::Failed(_) => text("Not connected").style(text::danger),
+    }
+}
+
+/// Says that relays are missing, on the pages whose top has no place for it: chat, requests and
+/// changes of a room go over them.
+fn missing_relays(lobby: &Lobby) -> Option<Element<'_, Msg>> {
+    let missing = match lobby.connection() {
+        Connection::Failed(_) => true,
+        Connection::Online(_) => lobby.relays().iter().any(|r| !r.connected),
+        Connection::Offline | Connection::Connecting => false,
+    };
+    let says = || {
+        row![
+            connection(lobby),
+            small("The room needs a relay to reach the others.")
+        ]
+    };
+    (missing && lobby.is_in_session()).then(|| says().spacing(GAP).into())
+}
+
 /// The top of the window: the tabs, or on a page that leads back to another its title and what
 /// to do there.
 fn header(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
@@ -507,7 +543,7 @@ fn header(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
             Page::Games | Page::Room if let Some(p) = lobby.map_picker() => {
                 let find = text_input("Search maps", &p.filter).on_input(Msg::MapFilter);
                 let actions = vec![
-                    find.width(220).into(),
+                    find.width(if narrow { Fill } else { 220.into() }).into(),
                     back("Reload maps", Msg::ReloadMaps),
                     back("Cancel", Msg::CloseMapPicker),
                 ];
@@ -555,19 +591,7 @@ fn header(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
             _ => {}
         }
     }
-    let status = match lobby.connection() {
-        Connection::Offline => small("Offline"),
-        Connection::Connecting => small("Connecting…"),
-        Connection::Online(_) => {
-            let up = lobby.relays().iter().filter(|r| r.connected).count();
-            if up == lobby.relays().len() {
-                small("Connected")
-            } else {
-                small(format!("{up} of {} relays", lobby.relays().len()))
-            }
-        }
-        Connection::Failed(_) => text("Not connected").style(text::danger),
-    };
+    let status = connection(lobby);
     let mut tabs = row![].spacing(GAP * 3.0).align_y(Alignment::Center);
     for t in lobby.tabs() {
         let (label, page) = match t {
@@ -743,7 +767,12 @@ fn setup(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
                     "This takes a minute at most.",
                 )
             };
-            column![text(what), small(wher)].into()
+            column![
+                column![text(what), small(wher)],
+                theme::field("The game", "Or enter its folder", typed(), narrow),
+            ]
+            .spacing(GAP * 3.0)
+            .into()
         }
         GameSearch::Done(found) if found.iter().any(|d| d.display().to_string() == f.game_dir) => {
             let one = found.len() == 1;
@@ -1003,22 +1032,29 @@ fn download_line(lobby: &Lobby, all: bool) -> Option<Element<'_, Msg>> {
         AfterDownload::Join { .. } => "You join the game when it is done.",
         AfterDownload::Keep => "You can host and join games on it when it is done.",
     };
-    let mut line = row![column![text(format!("Getting btm {}", d.id)), small(then)].width(Fill)]
+    let mut col = column![
+        row![
+            column![text(format!("Getting btm {}", d.id)), small(then)].width(Fill),
+            quiet("Cancel").on_press(Msg::CancelDownload),
+        ]
         .spacing(GAP * 2.0)
-        .align_y(Alignment::Center);
+        .align_y(Alignment::Center)
+    ]
+    .spacing(4.0);
     if d.total > 0 {
-        line = line
-            .push(theme::progress(d.received as f32 / d.total as f32))
-            .push(small(format!(
-                "{:.1} of {:.1} MB",
-                d.received as f64 / 1e6,
-                d.total as f64 / 1e6
-            )));
+        let size = format!(
+            "{:.1} of {:.1} MB",
+            d.received as f64 / 1e6,
+            d.total as f64 / 1e6
+        );
+        let how_far = theme::progress(d.received as f32 / d.total as f32);
+        col = col.push(
+            row![how_far, small(size)]
+                .spacing(GAP * 2.0)
+                .align_y(Alignment::Center),
+        );
     }
-    Some(
-        line.push(quiet("Cancel").on_press(Msg::CancelDownload))
-            .into(),
-    )
+    Some(col.into())
 }
 
 fn map_picture(m: &MapInfo, side: f32) -> Element<'static, Msg> {
@@ -2263,6 +2299,11 @@ fn mods(lobby: &Lobby, narrow: bool, height: f32) -> Element<'_, Msg> {
             .push(text(format!("{} of {pages}", page + 1)))
             .push(turn("Next", (page + 1 < pages).then_some(page + 1)));
     }
+    let show: Element<'_, Msg> = if narrow {
+        show.wrap().into()
+    } else {
+        show.into()
+    };
     let end = column![show]
         .push(strangers.then(|| text(WARNING).style(text::warning)))
         .spacing(GAP);
@@ -2297,14 +2338,14 @@ fn mod_filter(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
 
 /// A mod to install or uninstall.
 fn mod_row(lobby: &Lobby, r: ModRow) -> Element<'static, Msg> {
-    let mut name = row![heading(mod_title(&r.label), theme::NAME)]
-        .spacing(GAP)
-        .align_y(Alignment::Center);
-    for t in &r.topics {
-        name = name.push(theme::tag(t.name()));
-    }
+    let mut name = row![].spacing(GAP).align_y(Alignment::Center);
+    // First, as the rest is as long as its author likes and gets what is left of the line.
     if !r.label.followed {
         name = name.push(badge(NOT_FOLLOWED, Tone::Alert));
+    }
+    name = name.push(heading(mod_title(&r.label), theme::NAME).wrapping(text::Wrapping::None));
+    for t in &r.topics {
+        name = name.push(theme::tag(t.name()));
     }
     let about = row![mod_publisher(lobby, &r.label)]
         .push((!r.description.is_empty()).then(|| description(r.description)))
@@ -2336,7 +2377,9 @@ fn mod_row(lobby: &Lobby, r: ModRow) -> Element<'static, Msg> {
 }
 
 fn name_only(l: &ModLabel) -> Element<'static, Msg> {
-    heading(mod_title(l), theme::NAME).into()
+    heading(mod_title(l), theme::NAME)
+        .wrapping(text::Wrapping::None)
+        .into()
 }
 
 /// The start of a mod's description, and all of it under the pointer.
@@ -2358,15 +2401,17 @@ fn description(says: String) -> Element<'static, Msg> {
 }
 
 /// A mod's row while the player is asked whether to uninstall it.
-fn uninstall_question(name: Element<'static, Msg>, again: bool) -> Element<'static, Msg> {
-    let says = if again {
-        "You can install it again later."
-    } else {
-        "Nobody publishes it, so you can't get it back here."
+fn uninstall_question(name: Element<'static, Msg>, again: Option<bool>) -> Element<'static, Msg> {
+    let says = match again {
+        Some(true) => "Uninstall it? You can install it again later.",
+        Some(false) => {
+            "Uninstall it? Nobody the relays know of publishes it, so it may be gone for good."
+        }
+        None => "Uninstall it? The lobby doesn't know yet whether you could get it again.",
     };
+    // the buttons get their room first, however long the name is
     row![
-        name,
-        column![text("Uninstall this mod?"), small(says)].width(Fill),
+        column![container(name).clip(true), small(says)].width(Fill),
         quiet("Keep").on_press(act(ModMsg::AskUninstall(None))),
         button("Uninstall").on_press(act(ModMsg::Uninstall)),
     ]
@@ -2660,16 +2705,22 @@ fn room_mods(lobby: &Lobby) -> Element<'_, Msg> {
         col = col.push(text(WARNING).style(text::warning));
     }
     if edit {
-        col = col.push(if options.is_empty() && count == 0 {
-            Element::from(
-                text("None. Install mods on the Mods page to play with them.")
-                    .style(text::secondary),
-            )
+        let add: Element<'_, Msg> = if options.is_empty() && count == 0 {
+            small("None installed to play with.").into()
         } else {
             pick_list(options, None::<ModOpt>, |o| act(ModMsg::Add(o.0.digest)))
                 .placeholder("Add a mod")
                 .into()
-        });
+        };
+        // the form is still there on the way back
+        let more =
+            (!lobby.is_in_session()).then(|| quiet("Find mods").on_press(Msg::Tab(Tab::Mods)));
+        col = col.push(
+            row![container(add).width(Fill)]
+                .push(more)
+                .spacing(GAP * 2.0)
+                .align_y(Alignment::Center),
+        );
     }
     if matches!(lobby.session(), Session::Guest(_)) && lobby.can_download_mods() {
         col = col.push(button("Download mods").on_press(act(ModMsg::Download)));

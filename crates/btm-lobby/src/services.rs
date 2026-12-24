@@ -36,6 +36,8 @@ use crate::store::Store;
 pub const PUNCH_TIME: Duration = Duration::from_millis(1000);
 /// The longest the disks are searched for the game.
 const SEARCH_TIME: Duration = Duration::from_secs(60);
+/// How much longer a search is waited for, when a disk doesn't answer.
+const SEARCH_GRACE: Duration = Duration::from_secs(5);
 const WAIT_POLL: Duration = Duration::from_millis(100);
 /// How long a restart waits for the relays to take what was still to be sent.
 const LAST_WRITES: Duration = Duration::from_secs(5);
@@ -638,8 +640,15 @@ impl Services {
                 Some(Msg::GameDirsFound(found.unwrap_or_default()))
             }),
             Effect::SearchDisks => Box::pin(async move {
-                let look = || Ok(find_game::search(&find_game::disks(), SEARCH_TIME));
-                Some(Msg::GameDirsFound(blocking(look).await.unwrap_or_default()))
+                // A thread of its own, not tokio's: closing the lobby waits for those, and a disk
+                // that has gone away can hold one for good.
+                let (found, answer) = tokio::sync::oneshot::channel();
+                std::thread::spawn(move || {
+                    let _ = found.send(find_game::search(&find_game::disks(), SEARCH_TIME));
+                });
+                let answer = tokio::time::timeout(SEARCH_TIME + SEARCH_GRACE, answer).await;
+                let found = answer.ok().and_then(Result::ok);
+                Some(Msg::GameDirsFound(found.unwrap_or_default()))
             }),
             Effect::ReadBtmSettings(program) => Box::pin(async move {
                 let path = s.inner.btm_files.config.clone();
