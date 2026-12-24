@@ -31,7 +31,7 @@ use lobby_core::protocol::{
 use lobby_core::room::DECLINES_MAX;
 use lobby_core::settings::BtmConfig;
 use lobby_core::{Identity, PublicKey, Settings};
-use lobby_net::{BtmVersion, Ended, ModSet, Outcome, Outside, Role};
+use lobby_net::{BtmLog, BtmVersion, Ended, ModSet, Outcome, Outside, Role};
 
 /// The program of [`RELEASE`], as [`kept`] has it.
 const BTM: &str = "/data/versions/v0.1.4/btm-playtest";
@@ -957,6 +957,11 @@ fn host_and_guest_chat_change_seats_and_launch_in_order() {
         outcome,
         code,
         lockstep: Some("lockstep: decided at tick 900\n".into()),
+        log: Some(BtmLog {
+            path: "/data/logs/btm-1.log".into(),
+            errors: 0,
+            warnings: 2,
+        }),
     };
     w.send(gk, Msg::BtmEnded(Ok(ended(Outcome::Finished, Some(0)))));
     assert!(
@@ -970,7 +975,13 @@ fn host_and_guest_chat_change_seats_and_launch_in_order() {
         f.lockstep.as_deref(),
         Some("lockstep: decided at tick 900\n")
     );
+    assert_eq!(f.log.as_ref().unwrap().warnings, 2);
     assert_eq!(w.get(&gk).page(), Page::Outcome);
+    w.send(gk, Msg::CopyLogPath);
+    match &w.take(&gk)[..] {
+        [Effect::Copy(path)] => assert_eq!(path, "/data/logs/btm-1.log"),
+        fx => panic!("{fx:?}"),
+    }
 
     w.send(hk, Msg::BtmEnded(Ok(ended(Outcome::Finished, Some(0)))));
     assert_eq!(kinds(&w.take(&hk)), ["send", "close-listing", "close"]);
@@ -994,6 +1005,7 @@ fn a_guest_whose_btm_never_joined_makes_the_host_stop_its_btm() {
             outcome: Outcome::NeverStarted,
             code: Some(2),
             lockstep: Some("lockstep: no answer from the host's address\n".into()),
+            log: None,
         })),
     );
     assert!(kinds(&w.take(&gk)).contains(&"send"));
@@ -1005,6 +1017,7 @@ fn a_guest_whose_btm_never_joined_makes_the_host_stop_its_btm() {
             outcome: Outcome::Stopped,
             code: None,
             lockstep: None,
+            log: None,
         })),
     );
     let f = w.get(&hk).outcome().unwrap();
@@ -1814,6 +1827,7 @@ fn a_guest_with_no_answer_at_the_lan_address_tries_the_outside_one() {
             outcome: Outcome::NeverStarted,
             code: Some(2),
             lockstep: None,
+            log: None,
         }))
     };
     w.send(gk, Msg::BtmStarted(Ok(())));
