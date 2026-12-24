@@ -399,6 +399,7 @@ fn shots_of_setup_and_games() {
     shot("games", "Rust", WIDE, &l);
     shot("games-large", "Lagoon", Size::new(1916.0, 1159.0), &l);
     shot("games-narrow", "Frost", Size::new(360.0, 640.0), &l);
+    shot("games-short", "Frost", Size::new(760.0, 640.0), &l);
     shot("games-smallest", "Ember", Size::new(360.0, 320.0), &l);
     l.update(Msg::PointGame(format!("{:016x}", 3)));
     shot("games-pointed", "Lagoon", WIDE, &l);
@@ -408,6 +409,13 @@ fn shots_of_setup_and_games() {
     l.update(Msg::PickMap("Painted Shelf".into()));
     shot("map-picker", "Rust", WIDE, &l);
     shot("map-picker-narrow", "Rust", Size::new(360.0, 640.0), &l);
+    let (mut l, _) = lobby("Vesper");
+    l.update(Msg::OpenSinglePlayer);
+    shot("single", "Lagoon", WIDE, &l);
+    shot("single-narrow", "Frost", Size::new(360.0, 640.0), &l);
+    l.update(Msg::PlaySingle);
+    l.update(Msg::BtmStarted(Ok(())));
+    shot("single-running", "Ember", WIDE, &l);
     let (mut l, _) = lobby("Vesper");
     l.update(Msg::Connected(Err("no relay answered".into())));
     shot("games-offline", "Eclipse", WIDE, &l);

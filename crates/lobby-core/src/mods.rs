@@ -137,6 +137,17 @@ fn is_setting_value(s: &str) -> bool {
 
 /// Whether a room can carry these mods.
 pub fn check_room_mods(mods: &[RoomMod]) -> Result<()> {
+    check_mods(mods)?;
+    if serde_json::to_string(mods).map_or(true, |j| j.len() > MODS_JSON_MAX) {
+        return Err(Error::Protocol(
+            "the mods and their settings are too large to send".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// `check_room_mods` without the size of a message, for mods that no room sends.
+pub fn check_mods(mods: &[RoomMod]) -> Result<()> {
     let bad = |why: &str| Err(Error::Protocol(why.into()));
     if mods.len() > MODS_MAX {
         return bad("more than 64 mods");
@@ -164,9 +175,6 @@ pub fn check_room_mods(mods: &[RoomMod]) -> Result<()> {
     });
     if !bans_ok {
         return bad("the banned units can't be sent");
-    }
-    if serde_json::to_string(mods).map_or(true, |j| j.len() > MODS_JSON_MAX) {
-        return bad("the mods and their settings are too large to send");
     }
     Ok(())
 }
@@ -651,6 +659,7 @@ mod tests {
             })
             .collect();
         assert!(check_room_mods(&large).is_err());
+        assert!(check_mods(&large).is_ok(), "nothing is sent");
     }
 
     #[test]

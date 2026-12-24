@@ -20,7 +20,7 @@ use lobby_core::room::{
 use lobby_core::settings::{BtmConfig, Settings, check_relay_url, clean_name, run_dir};
 use lobby_net::{
     BtmLog, BtmVersion, Ended, GuestLaunch, HostLaunch, ModSet, Outcome, Outside, Role, Secret,
-    invite_addr, invite_code, lan_invite,
+    SingleLaunch, invite_addr, invite_code, lan_invite,
 };
 
 use crate::btm_config::{self, BtmSettings};
@@ -210,6 +210,9 @@ pub enum Effect {
     },
     /// Starts btm again on the port `StartGuest` released; answered by `Msg::BtmStarted`.
     RestartGuest(GuestLaunch),
+    /// Has btm check the mods, if any, then starts it on its own menus; answered by
+    /// `Msg::BtmStarted`. `KillBtm` ends the check too.
+    StartSingle(SingleLaunch),
     /// Answered by `Msg::BtmEnded`.
     WaitBtm,
     KillBtm,
@@ -262,6 +265,8 @@ pub enum Msg {
     DismissNotice,
 
     OpenHostForm,
+    /// Opens the host form for playing alone.
+    OpenSinglePlayer,
     CloseHostForm,
     HostTitle(String),
     HostMap(String),
@@ -270,6 +275,7 @@ pub enum Msg {
     HostJoinRule(JoinRule),
     HostBtm(BtmChoice),
     CreateRoom,
+    PlaySingle,
     Join {
         game: String,
         host: PublicKey,
@@ -501,7 +507,7 @@ pub enum ReleaseList {
 /// What to do once a download is kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AfterDownload {
-    /// Open the room of the host form.
+    /// Open the room of the host form, or start btm when the form is for playing alone.
     Host,
     Join {
         game: String,
@@ -541,9 +547,11 @@ pub struct RoomBuild {
     pub program: PathBuf,
 }
 
-/// The "host a game" form.
+/// The "host a game" form, and the single-player one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostForm {
+    /// For playing alone: only `btm` and `mods` count, the rest is chosen in btm's menus.
+    pub single: bool,
     pub title: String,
     pub map: String,
     pub seats: usize,
@@ -683,6 +691,8 @@ pub struct Lobby {
     token: u64,
     btm: BtmState,
     kill_requested: bool,
+    /// The btm starting or running is a single-player one.
+    playing_alone: bool,
     /// The guest whose `leave` made the host stop its btm, and the reason it gave.
     left: Option<(String, Option<String>)>,
     outcome: Option<Finished>,
@@ -744,6 +754,7 @@ impl Lobby {
             token: 0,
             btm: BtmState::Idle,
             kill_requested: false,
+            playing_alone: false,
             left: None,
             outcome: None,
             chat_input: String::new(),
@@ -1093,6 +1104,17 @@ impl Lobby {
         matches!(self.session, Session::None)
             && !self.is_downloading_for_a_game()
             && matches!(self.connection, Connection::Online(_))
+    }
+
+    /// Whether this player can start btm to play alone now; that needs no relay.
+    pub fn can_play_single(&self) -> bool {
+        matches!(self.session, Session::None)
+            && !self.is_downloading_for_a_game()
+            && self.btm == BtmState::Idle
+    }
+
+    pub fn is_playing_alone(&self) -> bool {
+        self.playing_alone
     }
 
     fn is_downloading_for_a_game(&self) -> bool {
@@ -1451,30 +1473,8 @@ impl Lobby {
             }
             Msg::DismissNotice => self.notice = None,
 
-            Msg::OpenHostForm => {
-                if self.host_form.is_none() {
-                    let usable = self.map_list().iter().find(|m| m.room_problem().is_none());
-                    let map = match usable {
-                        Some(first) if self.map_info(DEFAULT_MAP).is_none() => first.name.clone(),
-                        _ => DEFAULT_MAP.into(),
-                    };
-                    self.host_form = Some(HostForm {
-                        title: format!("{}'s game", self.settings.name),
-                        map,
-                        seats: DEFAULT_SEATS,
-                        commander_death: true,
-                        join_rule: JoinRule::default(),
-                        btm: None,
-                        mods: Vec::new(),
-                    });
-                    self.join_prompt = None;
-                    self.choose_default_btm();
-                    let mut fx = self.fill_local_path();
-                    fx.extend(self.fetch_releases());
-                    fx.push(self.scan_mods());
-                    return fx;
-                }
-            }
+            Msg::OpenHostForm => return self.open_host_form(false),
+            Msg::OpenSinglePlayer => return self.open_host_form(true),
             Msg::CloseHostForm => {
                 self.host_form = None;
                 self.map_picker = None;
@@ -1506,6 +1506,7 @@ impl Lobby {
             Msg::HostCommanderDeath(on) => self.edit_host_form(|f| f.commander_death = on),
             Msg::HostJoinRule(rule) => self.edit_host_form(|f| f.join_rule = rule),
             Msg::CreateRoom => return self.create_room(),
+            Msg::PlaySingle => return self.play_single(),
             Msg::Join { game, host } => return self.join(&game, host),
             Msg::JoinLocal => return self.join_local(),
             Msg::CloseJoinPrompt => {
@@ -1938,15 +1939,24 @@ impl Lobby {
         }
     }
 
-    /// Asks the room's btm, else the newest release kept, else the local build, what settings it has.
+    /// The btm of the single-player form, when it is on this machine.
+    fn single_program(&self) -> Option<PathBuf> {
+        match self.host_form.as_ref().filter(|f| f.single)?.btm.as_ref()? {
+            BtmChoice::Release(id) => self.installed_program(id),
+            BtmChoice::Local => self
+                .local_label()
+                .and_then(|_| local_path(&self.local_path)),
+        }
+    }
+
+    /// Asks the room's btm, else the single-player form's, else the newest release kept, else the local build, what settings it has.
     fn read_btm_settings(&mut self) -> Vec<Effect> {
         let program = match &self.session {
             Session::Host(h) => Some(h.build.program.clone()),
             Session::Guest(g) => Some(g.build.program.clone()),
             Session::None => self
-                .installed
-                .first()
-                .map(|i| i.program.clone())
+                .single_program()
+                .or_else(|| self.installed.first().map(|i| i.program.clone()))
                 .or_else(|| self.settings.local_btm.clone()),
         };
         match program {
@@ -1991,11 +2001,38 @@ impl Lobby {
         vec![Effect::SaveBtmSettings(changes)]
     }
 
-    /// Gives the host form a build when it has none: the release last hosted with, else the
-    /// newest offered, else the last local build.
+    fn open_host_form(&mut self, single: bool) -> Vec<Effect> {
+        if self.host_form.is_some() {
+            return Vec::new();
+        }
+        let usable = self.map_list().iter().find(|m| m.room_problem().is_none());
+        let map = match usable {
+            Some(first) if self.map_info(DEFAULT_MAP).is_none() => first.name.clone(),
+            _ => DEFAULT_MAP.into(),
+        };
+        self.host_form = Some(HostForm {
+            single,
+            title: format!("{}'s game", self.settings.name),
+            map,
+            seats: DEFAULT_SEATS,
+            commander_death: true,
+            join_rule: JoinRule::default(),
+            btm: None,
+            mods: Vec::new(),
+        });
+        self.join_prompt = None;
+        self.choose_default_btm();
+        let mut fx = self.fill_local_path();
+        fx.extend(self.fetch_releases());
+        fx.push(self.scan_mods());
+        fx
+    }
+
+    /// Gives the host form a build when it has none: the release last hosted with (for playing
+    /// alone, the one last played alone on, else that), else the newest offered, else the last
+    /// local build.
     fn choose_default_btm(&mut self) {
         let options = self.release_options();
-        let last = self.settings.release.clone();
         let local = self.settings.local_btm.is_some();
         let Some(form) = &mut self.host_form else {
             return;
@@ -2003,6 +2040,8 @@ impl Lobby {
         if form.btm.is_some() {
             return;
         }
+        let alone = self.settings.single_release.clone().filter(|_| form.single);
+        let last = alone.or_else(|| self.settings.release.clone());
         let pick = last
             .filter(|id| options.iter().any(|o| o.id == *id))
             .or_else(|| options.first().map(|o| o.id.clone()));
@@ -2200,6 +2239,9 @@ impl Lobby {
         }
         let mut fx = vec![Effect::ScanBuilds];
         fx.extend(match d.then {
+            AfterDownload::Host if self.host_form.as_ref().is_some_and(|f| f.single) => {
+                self.play_single()
+            }
             AfterDownload::Host => self.create_room(),
             AfterDownload::Join { game, host } => self.join(&game, host),
             AfterDownload::Keep if self.page == Page::Settings => self.read_btm_settings(),
@@ -2267,28 +2309,11 @@ impl Lobby {
         if let Some(why) = self.form_mods_refusal() {
             return self.fail(&why);
         }
-        let build = match &form.btm {
-            None => return self.fail("Choose a btm build."),
-            Some(BtmChoice::Release(id)) => match self.installed_program(id) {
-                Some(program) => RoomBuild {
-                    build: Build::Release(id.clone()),
-                    program,
-                },
-                None => return self.begin_download(id.clone(), AfterDownload::Host),
-            },
-            Some(BtmChoice::Local) => {
-                let (Some(program), Some(label)) =
-                    (local_path(&self.local_path), self.local_label())
-                else {
-                    return self.fail("Check the local build first.");
-                };
-                RoomBuild {
-                    build: Build::Local(label),
-                    program,
-                }
-            }
+        let build = match self.form_build(form.btm.as_ref()) {
+            Ok(b) => b,
+            Err(fx) => return fx,
         };
-        let mut fx = self.remember_build(&build);
+        let mut fx = self.remember_build(&build, false);
         let token = self.next_token();
         self.finding_newest = false;
         self.session = Session::Host(Box::new(HostSession {
@@ -2316,10 +2341,104 @@ impl Lobby {
         fx
     }
 
-    /// Saves the build just used, to offer it first next time.
-    fn remember_build(&mut self, build: &RoomBuild) -> Vec<Effect> {
+    /// The build the host form chose, or what to do instead of going on: its download, or
+    /// nothing after a notice.
+    fn form_build(&mut self, choice: Option<&BtmChoice>) -> Result<RoomBuild, Vec<Effect>> {
+        match choice {
+            None => Err(self.fail("Choose a btm build.")),
+            Some(BtmChoice::Release(id)) => match self.installed_program(id) {
+                Some(program) => Ok(RoomBuild {
+                    build: Build::Release(id.clone()),
+                    program,
+                }),
+                None => Err(self.begin_download(id.clone(), AfterDownload::Host)),
+            },
+            Some(BtmChoice::Local) => match (local_path(&self.local_path), self.local_label()) {
+                (Some(program), Some(label)) => Ok(RoomBuild {
+                    build: Build::Local(label),
+                    program,
+                }),
+                _ => Err(self.fail("Check the local build first.")),
+            },
+        }
+    }
+
+    /// Starts btm on its own menus. The form stays, to change something and play again.
+    fn play_single(&mut self) -> Vec<Effect> {
+        let Some(form) = self.host_form.clone().filter(|f| f.single) else {
+            return Vec::new();
+        };
+        if !self.can_play_single() {
+            return Vec::new();
+        }
+        let Some(game_dir) = self.settings.game_dir.clone() else {
+            return self.fail("Set the game directory first.");
+        };
+        if self.is_downloading_mods() {
+            return self.fail(MODS_FIRST);
+        }
+        if let Some(why) = self.form_mods_refusal() {
+            return self.fail(&why);
+        }
+        let build = match self.form_build(form.btm.as_ref()) {
+            Ok(b) => b,
+            Err(fx) => return fx,
+        };
+        let net_out = match run_dir(&self.config_dir, &new_game_id()) {
+            Ok(dir) => dir,
+            Err(e) => return self.fail(&e.to_string()),
+        };
+        let mut fx = self.remember_build(&build, true);
+        fx.push(Effect::StartSingle(SingleLaunch {
+            btm: build.program,
+            game_dir,
+            mods: self.single_mod_set(&form.mods),
+            net_out,
+        }));
+        self.btm = BtmState::Starting;
+        self.kill_requested = false;
+        self.playing_alone = true;
+        self.notice = None;
+        self.page = Page::Match;
+        fx
+    }
+
+    /// The single-player btm is gone: back to its form, by way of the outcome when it failed.
+    fn single_ended(&mut self, result: Result<Ended, String>) -> Vec<Effect> {
+        self.playing_alone = false;
+        self.page = Page::Games;
+        let stopped = std::mem::take(&mut self.kill_requested);
+        let failed = match result {
+            Ok(e) if stopped || e.outcome == Outcome::Finished => return Vec::new(),
+            Ok(e) => Finished {
+                outcome: Some(e.outcome),
+                text: match e.outcome {
+                    Outcome::Stopped => e.outcome.text(),
+                    _ => "btm stopped with an error.".into(),
+                },
+                code: e.code,
+                lockstep: e.lockstep,
+                log: e.log,
+            },
+            Err(e) => Finished {
+                outcome: None,
+                text: format!("Lost track of btm: {e}"),
+                code: None,
+                lockstep: None,
+                log: None,
+            },
+        };
+        self.outcome = Some(failed);
+        self.page = Page::Outcome;
+        Vec::new()
+    }
+
+    /// Saves the build just used, to offer it first next time. A release played alone on is kept
+    /// apart, so that trying one doesn't change what the next room opens on.
+    fn remember_build(&mut self, build: &RoomBuild, single: bool) -> Vec<Effect> {
         let mut s = self.settings.clone();
         match &build.build {
+            Build::Release(id) if single => s.single_release = Some(id.clone()),
             Build::Release(id) => s.release = Some(id.clone()),
             Build::Local(_) => s.local_btm = Some(build.program.clone()),
         }
@@ -2407,7 +2526,7 @@ impl Lobby {
             build: Build::Local(mine),
             program,
         };
-        let mut fx = self.remember_build(&build);
+        let mut fx = self.remember_build(&build, false);
         fx.extend(self.start_join(listing, build));
         fx
     }
@@ -2961,6 +3080,15 @@ impl Lobby {
                 }
                 fx
             }
+            Err(e) if self.playing_alone => {
+                self.btm = BtmState::Idle;
+                self.playing_alone = false;
+                self.page = Page::Games;
+                if !std::mem::take(&mut self.kill_requested) {
+                    self.notice = Some(format!("btm could not start: {e}"));
+                }
+                Vec::new()
+            }
             Err(e) => {
                 self.btm = BtmState::Idle;
                 self.left = None;
@@ -2987,6 +3115,9 @@ impl Lobby {
             return vec![Effect::RestartGuest(launch)];
         }
         self.btm = BtmState::Idle;
+        if self.playing_alone {
+            return self.single_ended(result);
+        }
         self.kill_requested = false;
         let left = self.left.take();
         let finished = match result {

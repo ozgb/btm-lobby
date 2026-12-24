@@ -102,8 +102,9 @@ impl Interfaces {
     }
 }
 
-/// btm's reason not to play a set, from what `--check-mods --json` prints.
-pub fn set_refusal(json: &str) -> Result<Result<(), String>, String> {
+/// btm's reason not to play a set, from what `--check-mods --json` prints. A set too long for a
+/// match between people can still be played `alone`.
+pub fn set_refusal(json: &str, alone: bool) -> Result<Result<(), String>, String> {
     #[derive(Deserialize)]
     struct Report {
         schema: u32,
@@ -126,7 +127,7 @@ pub fn set_refusal(json: &str) -> Result<Result<(), String>, String> {
         let e = r.error.strip_prefix("mods: ").unwrap_or(&r.error);
         return Ok(Err(e.to_string()));
     }
-    if r.warnings.iter().any(|w| w.kind == "match_text") {
+    if !alone && r.warnings.iter().any(|w| w.kind == "match_text") {
         return Ok(Err(
             "they are too many, or have too many settings, for a match between people".into(),
         ));
@@ -200,17 +201,19 @@ mod tests {
 
     #[test]
     fn btms_answer_about_a_set_is_read() {
-        let read = |more: &str| set_refusal(&format!(r#"{{"schema": 1, {more}}}"#));
+        let answer = |more: &str| format!(r#"{{"schema": 1, {more}}}"#);
+        let read = |more: &str| set_refusal(&answer(more), false);
         let overlap =
             r#""ok": true, "warnings": [{"kind": "data_overlap", "path": "A", "mods": [1, 2]}]"#;
         assert_eq!(read(overlap), Ok(Ok(())));
         let long =
             r#""ok": true, "warnings": [{"kind": "match_text", "bytes": 5000, "max": 4096}]"#;
         assert!(read(long).unwrap().unwrap_err().contains("too many"));
+        assert_eq!(set_refusal(&answer(long), true), Ok(Ok(())));
         let no = r#""ok": false, "error": "mods: A 1 (abc) is wrong""#;
         assert_eq!(read(no), Ok(Err("A 1 (abc) is wrong".into())));
-        assert!(set_refusal(r#"{"schema": 2, "ok": true}"#).is_err());
-        assert!(set_refusal("").is_err());
+        assert!(set_refusal(r#"{"schema": 2, "ok": true}"#, false).is_err());
+        assert!(set_refusal("", false).is_err());
     }
 
     #[test]

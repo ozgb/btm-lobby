@@ -405,6 +405,7 @@ fn the_version_is_read_from_btm() {
         let mods = vec![ModArg {
             digest: "a".repeat(64),
             settings: Vec::new(),
+            client_settings: Vec::new(),
         }];
         let store = store.into();
         let cancel = Arc::new(AtomicBool::new(false));
