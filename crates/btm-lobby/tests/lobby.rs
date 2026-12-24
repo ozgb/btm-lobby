@@ -3046,6 +3046,7 @@ fn linked(name: &str) -> LinkedMod {
     LinkedMod {
         name: name.into(),
         version: "2".into(),
+        digest: sha256(b"2"),
         url: format!("{folder}mod.json").parse().unwrap(),
         sources: PartSources {
             base: Some(folder.parse().unwrap()),
@@ -3206,6 +3207,89 @@ fn a_link_to_a_new_version_keeps_the_mods_id() {
     }));
     let f = l.publish_form().unwrap();
     assert!(f.linked.is_none() && !f.can_check(), "nothing old is left");
+}
+
+#[test]
+fn publishing_a_version_number_again_warns() {
+    let (mut l, me) = ready("Me");
+    let fx = l.update(Msg::Tab(Tab::Mods));
+    let (mut list, mut v) = published(&Identity::generate(), &a_mod("Keys", "2"), NOW);
+    (list.author, v.author) = (me, me);
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token: catalog_of(&fx),
+        result: Ok((vec![list], vec![v.clone()])),
+    }));
+    l.update(Msg::Mods(ModMsg::OpenPublish));
+    let token = look_up(&mut l, LINK);
+    l.update(link_read(token, linked("Keys")));
+    assert_eq!(
+        l.publish_warning().unwrap(),
+        "Warning: version 2 already published. Raise \"version\" in mod.json."
+    );
+    assert!(l.publish_form().unwrap().can_check(), "only a warning");
+
+    l.update(Msg::Mods(ModMsg::PublishId("other".into())));
+    assert!(l.publish_warning().is_none(), "another mod");
+    l.update(Msg::Mods(ModMsg::PublishId("keys".into())));
+    for (version, digest) in [("3", sha256(b"3")), ("2", v.digest)] {
+        let token = look_up(&mut l, LINK);
+        let next = LinkedMod {
+            version: version.into(),
+            digest,
+            ..linked("Keys")
+        };
+        l.update(link_read(token, next));
+        assert!(l.publish_warning().is_none(), "{version}");
+    }
+
+    l.update(Msg::Mods(ModMsg::PublishUrl(
+        "https://mods.example/keys/mod.json".into(),
+    )));
+    assert!(l.publish_warning().is_none(), "not read yet");
+    let token = match &l.update(Msg::Mods(ModMsg::Publish))[..] {
+        [Effect::Mods(ModEffect::Run { token, .. })] => *token,
+        other => panic!("{other:?}"),
+    };
+    let draft = ModDraft {
+        mod_id: "keys".into(),
+        digest: sha256(b"2"),
+        size: 1,
+        name: "Keys".into(),
+        version: "2".into(),
+        url: "https://mods.example/keys/mod.json".parse().unwrap(),
+        sources: PartSources::default(),
+        description: String::new(),
+    };
+    let fx = l.update(Msg::Mods(ModMsg::Checked {
+        token,
+        result: Ok(Box::new(draft)),
+    }));
+    assert!(matches!(&fx[..], [Effect::Mods(ModEffect::Publish(_))]));
+    l.update(Msg::Mods(ModMsg::Published(Ok(()))));
+    assert_eq!(
+        l.notice().unwrap(),
+        "Mod published. Warning: version 2 already published. Raise \"version\" in mod.json."
+    );
+
+    let (_, mut newer) = published(&Identity::generate(), &a_mod("Newer Keys", "2"), NOW + 1);
+    newer.author = me;
+    let fx = l.update(Msg::Mods(ModMsg::Refresh));
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token: catalog_of(&fx),
+        result: Ok((vec![], vec![newer, v.clone()])),
+    }));
+    l.update(Msg::Mods(ModMsg::OpenPublish));
+    let token = look_up(&mut l, LINK);
+    let first = LinkedMod {
+        digest: v.digest,
+        ..linked("Keys")
+    };
+    l.update(link_read(token, first));
+    assert!(l.publish_warning().is_some(), "back to the first of two");
+
+    let fx = l.update(Msg::Mods(ModMsg::Published(Err("no answer".into()))));
+    catalog_of(&fx);
+    assert!(l.notice().unwrap().contains("no answer"));
 }
 
 #[test]

@@ -265,6 +265,8 @@ pub struct PublishForm {
     pub repo: String,
     pub tag: String,
     pub stage: PublishStage,
+    /// The version and digest the check read.
+    checked: Option<(String, Digest)>,
 }
 
 impl PublishForm {
@@ -284,6 +286,7 @@ impl PublishForm {
             repo: String::new(),
             tag: String::new(),
             stage: PublishStage::Editing,
+            checked: None,
         }
     }
 
@@ -518,6 +521,26 @@ impl Lobby {
     pub fn publish_updates(&self) -> Option<OwnMod> {
         let id = self.mods.publish.as_ref()?.mod_id.trim();
         self.own_mod(|own, _| own == id)
+    }
+
+    /// Warns that the linked mod has the version number of another one the player published.
+    pub fn publish_warning(&self) -> Option<String> {
+        let form = self.mods.publish.as_ref()?;
+        let linked = form.linked.as_ref()?;
+        self.repeated_version(form.mod_id.trim(), &linked.version, &linked.digest)
+    }
+
+    fn repeated_version(&self, id: &str, version: &str, digest: &Digest) -> Option<String> {
+        let same = self.mods.listed.iter().filter(|v| {
+            v.author == self.me && v.mod_id.as_deref() == Some(id) && v.version == version
+        });
+        let last = same.max_by_key(|v| (v.created_at, v.id))?;
+        (last.digest != *digest).then(|| {
+            format!(
+                "Warning: version {} already published. Raise \"version\" in mod.json.",
+                last.shown_version()
+            )
+        })
     }
 
     /// Whether the relays have said which mods the player published.
@@ -1405,6 +1428,7 @@ impl Lobby {
         match result {
             Ok(draft) => {
                 form.stage = PublishStage::Publishing;
+                form.checked = Some((draft.version.clone(), draft.digest));
                 vec![Effect::Mods(ModEffect::Publish(draft))]
             }
             Err(e) => {
@@ -1596,15 +1620,25 @@ impl Lobby {
             ModMsg::LinkRead { token, result } => return self.link_read(token, result),
             ModMsg::Checked { token, result } => return self.checked(token, result),
             ModMsg::Published(Ok(())) => {
-                self.mods.publish = None;
-                self.notice = Some("Mod published.".into());
+                // the relays may have answered since the check
+                let repeats = self.mods.publish.take().and_then(|f| {
+                    let (version, digest) = f.checked?;
+                    self.repeated_version(f.mod_id.trim(), &version, &digest)
+                });
+                self.notice = Some(match repeats {
+                    Some(warning) => format!("Mod published. {warning}"),
+                    None => "Mod published.".into(),
+                });
                 return self.refresh_mods();
             }
             ModMsg::Published(Err(e)) => {
                 if let Some(f) = &mut self.mods.publish {
                     f.stage = PublishStage::Editing;
                 }
-                return self.fail(&format!("Could not publish the mod: {e}"));
+                // the version may be on the relays without its listing
+                let mut fx = self.refresh_mods();
+                fx.extend(self.fail(&format!("Could not publish the mod: {e}")));
+                return fx;
             }
             ModMsg::Support { program, result } => {
                 self.mods.support = Some((program, result));
