@@ -50,7 +50,7 @@ fn view(app: &App) -> iced::Element<'_, Msg> {
 }
 
 fn update(app: &mut App, msg: Msg) -> Task<Msg> {
-    let page = app.lobby.page();
+    let page = app.lobby.page_below();
     let sent = matches!(msg, Msg::SendChat);
     let effects = app.lobby.update(msg);
     let mut task = run(&app.services, effects);
@@ -58,7 +58,7 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
         // Pressing Send takes the focus from the input.
         task = Task::batch([task, operation::focus(ui::CHAT_INPUT)]);
     }
-    if app.lobby.page() != page {
+    if app.lobby.page_below() != page {
         // iced would keep the last page's offset.
         task = Task::batch([task, operation::snap_to(ui::PAGE, RelativeOffset::START)]);
     }

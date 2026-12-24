@@ -1,7 +1,7 @@
 //! The lobby's mods: the store's, those on the relays, a room's, the download prompt and
 //! publishing (docs/DESIGN.md 7).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::builds::Release;
@@ -22,6 +22,7 @@ use crate::fetch::{
 };
 use crate::manifest::{PartKind, SettingKind};
 use crate::store::InstalledMod;
+use crate::units::{bans_as_said, is_ban_mod};
 
 /// Shown wherever mods by keys the player doesn't follow are (docs/DESIGN.md 7.5).
 pub const WARNING: &str = "Anyone can publish a mod under any name, including the name of a mod you know. A mod changes the game and runs its code in it. Only install mods from people you trust.";
@@ -34,6 +35,8 @@ pub const NOT_FOLLOWED: &str = "Not from someone you follow";
 pub struct ModScan {
     pub store: PathBuf,
     pub mods: Vec<InstalledMod>,
+    /// The commanders of the mods that change them: btm can't start without them.
+    pub commanders: HashMap<Digest, BTreeSet<String>>,
 }
 
 /// Work on mods' files that reports as it goes, through `Sub::Mods`.
@@ -50,8 +53,9 @@ pub enum ModJob {
 /// Work for the outside world about mods.
 #[derive(Debug)]
 pub enum ModEffect {
-    /// Reads the store; answered by `ModMsg::Scanned`.
-    Scan,
+    /// Reads the store, once the mod that bans these units is in it; answered by
+    /// `ModMsg::Scanned`.
+    Scan(Vec<String>),
     /// Asks the relays for the mods of `authors`, and of everyone too if `everyone`; answered by
     /// `ModMsg::Catalog`.
     Catalog {
@@ -220,6 +224,8 @@ pub enum PromptStage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModPrompt {
     token: u64,
+    /// The profile it was opened on.
+    over: Option<u64>,
     pub stage: PromptStage,
     pub mods: Vec<PromptMod>,
 }
@@ -426,6 +432,7 @@ pub struct RoomModRow {
 pub(super) struct Mods {
     store: Option<PathBuf>,
     installed: Vec<InstalledMod>,
+    commanders: HashMap<Digest, BTreeSet<String>>,
     /// The store has been read since the room's mods last changed.
     fresh: bool,
     problem: Option<String>,
@@ -457,10 +464,12 @@ impl Lobby {
         self.mods.installed.iter().find(|m| m.digest == *d)
     }
 
-    /// Every mod the store has all of.
+    /// Every mod the store has all of, apart from lists of banned units.
     pub fn installed_mods(&self) -> Vec<ModLabel> {
-        let digests = self.mods.installed.iter().map(|m| m.digest);
-        digests.map(|d| self.mod_label(&d)).collect()
+        let mods = self.mods.installed.iter();
+        mods.filter(|m| !is_ban_mod(&m.manifest))
+            .map(|m| self.mod_label(&m.digest))
+            .collect()
     }
 
     /// Why the store can't be read.
@@ -489,8 +498,16 @@ impl Lobby {
 
     /// The download prompt, on the pages it opens over.
     pub fn mod_prompt(&self) -> Option<&ModPrompt> {
-        let over = matches!(self.page, Page::Mods | Page::Room);
-        self.mods.prompt.as_ref().filter(|_| over)
+        let shown = |p: &&ModPrompt| match p.over.filter(|t| self.has_profile(*t)) {
+            Some(token) => self.profile().is_some_and(|p| p.token == token),
+            None => matches!(self.page, Page::Mods | Page::Room),
+        };
+        self.mods.prompt.as_ref().filter(shown)
+    }
+
+    pub(super) fn is_prompt_over_profile(&self) -> bool {
+        let over = self.mods.prompt.as_ref().and_then(|p| p.over);
+        over.is_some_and(|token| self.has_profile(token))
     }
 
     pub fn publish_form(&self) -> Option<&PublishForm> {
@@ -591,23 +608,32 @@ impl Lobby {
     /// The mod list: each listing's latest version, then versions with no listing, those by
     /// followed keys first.
     pub fn mod_rows(&self) -> Vec<ModRow> {
-        let shown = |pk: &PublicKey| self.mods.everyone || self.follows_author(pk);
+        self.rows_of(&self.mods.listings, &self.mods.listed, |pk| {
+            self.mods.everyone || self.follows_author(pk)
+        })
+    }
+
+    pub(super) fn rows_of(
+        &self,
+        listings: &[ModListing],
+        published: &[ModVersion],
+        shown: impl Fn(&PublicKey) -> bool,
+    ) -> Vec<ModRow> {
         let listed = |v: &ModVersion| {
             v.mod_id.as_ref().is_some_and(|id| {
-                self.mods
-                    .listings
+                listings
                     .iter()
                     .any(|l| l.author == v.author && l.mod_id == *id)
             })
         };
-        let latest = self.mods.listings.iter().filter_map(|l| {
+        let latest = listings.iter().filter_map(|l| {
             let of = |v: &&ModVersion| v.author == l.author;
-            let mut versions = self.mods.listed.iter().filter(of);
+            let mut versions = published.iter().filter(of);
             versions
                 .find(|v| v.id == l.version && v.digest == l.digest)
                 .or_else(|| {
                     // the relays lost the version it names
-                    let versions = self.mods.listed.iter().filter(of);
+                    let versions = published.iter().filter(of);
                     versions
                         .filter(|v| v.mod_id.as_ref() == Some(&l.mod_id))
                         .max_by_key(|v| (v.created_at, v.id))
@@ -615,7 +641,7 @@ impl Lobby {
         });
         let mut seen = HashSet::new();
         let mut rows: Vec<ModRow> = latest
-            .chain(self.mods.listed.iter().filter(|v| !listed(v)))
+            .chain(published.iter().filter(|v| !listed(v)))
             .filter(|v| shown(&v.author) && seen.insert((v.author, v.digest)))
             .map(|v| ModRow {
                 label: ModLabel {
@@ -629,7 +655,7 @@ impl Lobby {
                 offer: if self.installed_mod(&v.digest).is_some() {
                     Offer::Installed
                 } else if v.mod_id.is_some()
-                    && self.mods.listed.iter().any(|o| {
+                    && published.iter().any(|o| {
                         o.author == v.author
                             && o.mod_id == v.mod_id
                             && self.installed_mod(&o.digest).is_some()
@@ -664,10 +690,12 @@ impl Lobby {
         }
     }
 
-    /// The mods of the room, or of the host form, as the screen shows them.
+    /// The mods of the room, or of the host form, as the screen shows them; the banned units
+    /// are shown apart.
     pub fn room_mod_rows(&self) -> Vec<RoomModRow> {
         let mods = self.room_mods().unwrap_or_default();
         mods.iter()
+            .filter(|m| m.bans.is_empty())
             .map(|m| {
                 let known = self.installed_mod(&m.digest);
                 let settings = known.map_or(&[][..], |k| &k.manifest.settings);
@@ -695,6 +723,7 @@ impl Lobby {
     fn missing_mods(&self) -> Vec<Digest> {
         let mods = self.room_mods().unwrap_or_default();
         mods.iter()
+            .filter(|m| m.bans.is_empty())
             .map(|m| m.digest)
             .filter(|d| self.installed_mod(d).is_none())
             .collect()
@@ -838,6 +867,12 @@ impl Lobby {
         if !self.mods.fresh {
             return Some("Checking your mods…".into());
         }
+        if !mods.iter().all(bans_as_said) {
+            return Some("This lobby can't ban the room's units. Update btm-lobby.".into());
+        }
+        if let Some(why) = self.banned_commander(mods) {
+            return Some(why);
+        }
         match self.missing_mods().len() {
             0 => {}
             1 => return Some("You don't have one of the mods.".into()),
@@ -870,6 +905,19 @@ impl Lobby {
                 .err()?;
             let name = self.mod_label(&m.digest).name;
             Some(format!("btm would refuse {name}: {e}."))
+        })
+    }
+
+    fn banned_commander(&self, mods: &[RoomMod]) -> Option<String> {
+        let banned = self.banned_units();
+        mods.iter().find_map(|m| {
+            let of = self.mods.commanders.get(&m.digest)?;
+            let unit = banned.iter().find(|u| of.contains(*u))?;
+            let name = self.mod_label(&m.digest).name;
+            Some(format!(
+                "{} is a commander in {name}, so it can't be banned.",
+                self.unit_label(unit)
+            ))
         })
     }
 
@@ -935,9 +983,13 @@ impl Lobby {
         self.mods.drafts.clear();
     }
 
+    pub(super) fn scan_mods(&self) -> Effect {
+        Effect::Mods(ModEffect::Scan(self.banned_units().to_vec()))
+    }
+
     /// What to find out when the mods page opens.
     pub(super) fn refresh_mods(&mut self) -> Vec<Effect> {
-        let mut fx = vec![Effect::Mods(ModEffect::Scan)];
+        let mut fx = vec![self.scan_mods()];
         fx.extend(self.fetch_catalog());
         fx
     }
@@ -978,7 +1030,8 @@ impl Lobby {
         if mods.is_empty() {
             return self.tell_mods_ready();
         }
-        let digests: Vec<Digest> = mods.iter().map(|m| m.digest).collect();
+        let published = mods.iter().filter(|m| m.bans.is_empty());
+        let digests: Vec<Digest> = published.map(|m| m.digest).collect();
         let program = match &self.session {
             Session::Host(h) => h.build.program.clone(),
             Session::Guest(g) => g.build.program.clone(),
@@ -986,8 +1039,11 @@ impl Lobby {
         };
         self.mods.fresh = false;
         self.mods.checked = None;
-        let mut fx = vec![Effect::Mods(ModEffect::Scan)];
+        let mut fx = vec![self.scan_mods()];
         fx.extend(self.find(digests));
+        if !self.banned_units().is_empty() {
+            fx.extend(self.load_units());
+        }
         if !matches!(&self.mods.support, Some((p, Ok(_))) if *p == program) {
             fx.push(Effect::Mods(ModEffect::Support(program)));
         }
@@ -1015,8 +1071,25 @@ impl Lobby {
         send(g.view.set_mods_ready().into_iter().collect())
     }
 
-    /// Changes the mods of the hosted room, or of the host form.
+    /// Changes the mods of the hosted room, or of the host form, apart from its banned units.
     fn edit_mods(&mut self, f: impl FnOnce(&mut Vec<RoomMod>)) -> Vec<Effect> {
+        self.edit_all_mods(|mods| {
+            let bans = mods.pop_if(|m| !m.bans.is_empty());
+            f(mods);
+            mods.extend(bans);
+        })
+    }
+
+    /// Changes the banned units of the hosted room, or of the host form. Their mod comes last,
+    /// so that it also bans a unit another mod changes or adds.
+    pub(super) fn set_ban_mod(&mut self, bans: Option<RoomMod>) -> Vec<Effect> {
+        self.edit_all_mods(|mods| {
+            mods.pop_if(|m| !m.bans.is_empty());
+            mods.extend(bans);
+        })
+    }
+
+    fn edit_all_mods(&mut self, f: impl FnOnce(&mut Vec<RoomMod>)) -> Vec<Effect> {
         if !self.can_edit_mods() {
             return Vec::new();
         }
@@ -1032,7 +1105,8 @@ impl Lobby {
             if let Err(e) = check_room_mods(&mods) {
                 return self.fail(&format!("Those mods can't be used: {e}"));
             }
-            let digests: Vec<Digest> = mods.iter().map(|m| m.digest).collect();
+            let published = mods.iter().filter(|m| m.bans.is_empty());
+            let digests: Vec<Digest> = published.map(|m| m.digest).collect();
             self.edit_host_form(|form| form.mods = mods);
             let added = digests
                 .into_iter()
@@ -1083,8 +1157,11 @@ impl Lobby {
     }
 
     fn open_prompt(&mut self, digests: Vec<Digest>, first: Option<PublicKey>) -> Vec<Effect> {
-        if self.mods.prompt.is_some() || digests.is_empty() {
+        if self.mod_prompt().is_some() || digests.is_empty() {
             return Vec::new();
+        }
+        if self.is_downloading_mods() {
+            return self.fail(super::MODS_FIRST);
         }
         if !matches!(self.connection, super::Connection::Online(_)) {
             return self.fail("Finding mods needs a relay connection.");
@@ -1092,6 +1169,7 @@ impl Lobby {
         let token = self.next_token();
         self.mods.prompt = Some(ModPrompt {
             token,
+            over: self.profile().map(|p| p.token),
             stage: PromptStage::LookingUp,
             mods: Vec::new(),
         });
@@ -1188,7 +1266,7 @@ impl Lobby {
             }
         }
         if ok {
-            fx.push(Effect::Mods(ModEffect::Scan));
+            fx.push(self.scan_mods());
             fx.extend(self.tell_mods_ready());
         }
         fx
@@ -1350,7 +1428,8 @@ impl Lobby {
                 let missing = self.missing_mods();
                 // the prompt says which of the room's mods are there already
                 let mods = self.room_mods().unwrap_or_default();
-                let all = mods.iter().map(|m| m.digest).collect();
+                let published = mods.iter().filter(|m| m.bans.is_empty());
+                let all = published.map(|m| m.digest).collect();
                 return self.open_prompt(if missing.is_empty() { missing } else { all }, None);
             }
             ModMsg::Confirm => {
@@ -1449,7 +1528,15 @@ impl Lobby {
             ModMsg::Scanned(Ok(scan)) => {
                 self.mods.store = Some(scan.store);
                 self.mods.installed = scan.mods;
+                self.mods.commanders = scan.commanders;
                 self.mods.problem = None;
+                // an answer to a scan from before the banned units last changed
+                let bans = self.room_mods().and_then(|mods| mods.last());
+                let bans = bans.filter(|m| !m.bans.is_empty() && bans_as_said(m));
+                if bans.is_some_and(|m| self.installed_mod(&m.digest).is_none()) {
+                    self.mods.fresh = false;
+                    return vec![self.scan_mods()];
+                }
                 self.mods.fresh = true;
                 return self.tell_mods_ready();
             }

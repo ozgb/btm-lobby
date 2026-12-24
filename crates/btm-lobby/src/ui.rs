@@ -1,11 +1,14 @@
 //! The window: a view of the lobby's state that only turns input into messages.
 
+mod profile;
+
 use std::fmt;
 
 use btm_lobby::btm_config::{Kind, Setting, Value};
 use btm_lobby::colors::{COLORS, NAMES};
 use btm_lobby::fetch::LinkedMod;
 use btm_lobby::install::Place;
+use btm_lobby::lobby::bans::{BanMsg, BanPicker, UnitList};
 use btm_lobby::lobby::install::{InstallMsg, InstallState, UpdateState};
 use btm_lobby::lobby::mods::{
     ModLabel, ModMsg, ModPrompt, ModRow, ModState, NOT_FOLLOWED, Offer, PromptStage, PublishForm,
@@ -18,17 +21,19 @@ use btm_lobby::lobby::{
 };
 use btm_lobby::manifest::SettingKind;
 use btm_lobby::maps::MapInfo;
+use btm_lobby::units::UnitInfo;
 use iced::widget::{
-    checkbox, column, container, image, pick_list, responsive, row, rule, scrollable, stack, text,
-    text_input, tooltip,
+    checkbox, column, container, image, opaque, pick_list, responsive, row, rule, scrollable,
+    stack, text, text_input, tooltip,
 };
 use iced::{Alignment, Border, Color, ContentFit, Element, Fill, Length, Size, Theme};
 use lobby_core::protocol::{Build, Listing, MAP_MAX, MAX_TEAM, SeatKind, Side};
 use lobby_core::room::DECLINES_MAX;
 use lobby_net::BtmLog;
 
-use crate::theme::{self, GAP, PAD, Tone, badge, bar, button, empty, group, panel, section, title};
+use profile::person_link;
 
+use crate::theme::{self, GAP, PAD, Tone, badge, bar, button, empty, group, panel, section, title};
 const CHAT_SHOWN: usize = 60;
 pub const CHAT_INPUT: &str = "chat-input";
 pub const PAGE: &str = "page";
@@ -36,6 +41,7 @@ const TILE: f32 = 96.0;
 const CARD_PICTURE: f32 = 128.0;
 const BIG_PICTURE: f32 = 252.0;
 const ROW_PICTURE: f32 = 56.0;
+const UNIT_WIDTH: f32 = 250.0;
 const SWATCH: f32 = 20.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,13 +124,16 @@ fn join_rule_picker(rule: JoinRule, on: fn(JoinRule) -> Msg) -> Element<'static,
 }
 
 pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
-    // The picker scrolls only its grid, so its details stay in view.
-    let picking = matches!(lobby.page(), Page::Games | Page::Room) && lobby.map_picker().is_some();
-    let body: Element<'_, Msg> = match lobby.page() {
+    // The pickers scroll only their grid, so what is above it stays in view.
+    let below = lobby.page_below();
+    let picking = matches!(below, Page::Games | Page::Room)
+        && (lobby.map_picker().is_some() || lobby.ban_picker().is_some());
+    let body: Element<'_, Msg> = match below {
         Page::Setup => setup(lobby),
-        Page::Games => match lobby.map_picker() {
-            Some(p) => responsive(move |size| map_picker(lobby, p, size)).into(),
-            None => games(lobby),
+        Page::Games => match (lobby.map_picker(), lobby.ban_picker()) {
+            (Some(p), _) => responsive(move |size| map_picker(lobby, p, size)).into(),
+            (None, Some(p)) => ban_picker(lobby, p),
+            (None, None) => games(lobby),
         },
         Page::Mods => match lobby.mod_prompt() {
             Some(p) => mod_prompt(lobby, p),
@@ -132,13 +141,15 @@ pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
         },
         Page::Friends => friends(lobby),
         Page::Settings => settings(lobby),
-        Page::Room => match (lobby.map_picker(), lobby.mod_prompt()) {
-            (Some(p), _) => responsive(move |size| map_picker(lobby, p, size)).into(),
-            (None, Some(p)) => mod_prompt(lobby, p),
-            (None, None) => room(lobby),
+        Page::Room => match (lobby.map_picker(), lobby.ban_picker(), lobby.mod_prompt()) {
+            (Some(p), _, _) => responsive(move |size| map_picker(lobby, p, size)).into(),
+            (None, Some(p), _) => ban_picker(lobby, p),
+            (None, None, Some(p)) => mod_prompt(lobby, p),
+            (None, None, None) => room(lobby),
         },
         Page::Match => running(lobby),
         Page::Outcome => outcome(lobby),
+        Page::Profile => column![].into(),
     };
     let mut page = column![header(lobby), rule::horizontal(1)];
     if let Some(n) = lobby.notice() {
@@ -157,23 +168,47 @@ pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
             .style(theme::notice),
         );
     }
-    let body = if picking {
+    // Open profiles lie over the page, one layer each, so that Back finds every scroll position
+    // as it was. Those covered by another profile are empty: only their position is needed.
+    let mut layers = stack![if picking {
         Element::from(container(body).padding(PAD).width(Fill).height(Fill))
     } else {
-        let body = container(body).max_width(theme::PAGE_WIDTH).width(Fill);
-        scrollable(container(body).padding(PAD).center_x(Fill))
-            .id(PAGE)
-            .height(Fill)
-            .into()
-    };
+        scrolled(body).id(PAGE).into()
+    }];
+    if let Some(p) = lobby.profile() {
+        for _ in 1..lobby.profile_depth() {
+            layers = layers.push(cover(column![].into()));
+        }
+        layers = layers.push(cover(match lobby.mod_prompt() {
+            Some(prompt) => mod_prompt(lobby, prompt),
+            None => profile::profile(lobby, p),
+        }));
+    }
     // iced keeps focus and scrolling by position in the tree, which a notice must not move.
-    let mut window = column![page, body];
+    let mut window = column![page, layers.width(Fill).height(Fill)];
     if lobby.page() == Page::Room && !picking && lobby.mod_prompt().is_none() {
         window = window
             .push(rule::horizontal(1))
             .push(bar(room_actions(lobby)));
     }
     window.into()
+}
+
+/// A scrolled layer that hides what is below it.
+fn cover(body: Element<'_, Msg>) -> Element<'_, Msg> {
+    opaque(
+        container(scrolled(body))
+            .width(Fill)
+            .height(Fill)
+            .style(|theme: &Theme| {
+                container::background(theme.extended_palette().background.base.color)
+            }),
+    )
+}
+
+fn scrolled(body: Element<'_, Msg>) -> scrollable::Scrollable<'_, Msg> {
+    let body = container(body).max_width(theme::PAGE_WIDTH).width(Fill);
+    scrollable(container(body).padding(PAD).center_x(Fill)).height(Fill)
 }
 
 fn header(lobby: &Lobby) -> Element<'_, Msg> {
@@ -199,7 +234,7 @@ fn header(lobby: &Lobby) -> Element<'_, Msg> {
         };
         tabs = tabs.push(
             button(label)
-                .style(button::tab(page == lobby.page()))
+                .style(button::tab(page == lobby.page_below()))
                 .on_press(Msg::Tab(*t)),
         );
     }
@@ -384,6 +419,7 @@ fn host_form<'a>(lobby: &'a Lobby, form: &'a HostForm) -> Element<'a, Msg> {
             checkbox(form.commander_death)
                 .label("Commander death ends the game for that player")
                 .on_toggle(Msg::HostCommanderDeath),
+            banned_units(lobby),
             room_mods(lobby),
             join_rule_picker(form.join_rule, Msg::HostJoinRule),
             text("Anyone else asks, and you accept or decline them in the room.")
@@ -827,6 +863,111 @@ fn map_picker<'a>(lobby: &'a Lobby, p: &'a MapPicker, size: Size) -> Element<'a,
     .into()
 }
 
+/// The banned units of the host form or the room.
+fn banned_units(lobby: &Lobby) -> Element<'_, Msg> {
+    let banned = lobby.banned_units();
+    let list = if banned.is_empty() {
+        text("None. Nobody can build a unit you ban, and computer players can't either.")
+            .style(text::secondary)
+    } else {
+        let mut names: Vec<String> = banned.iter().map(|u| lobby.unit_label(u)).collect();
+        names.sort_by_key(|n| n.to_lowercase());
+        text(names.join(", "))
+    };
+    let mut col = column![section("Banned units"), list.size(13)].spacing(GAP);
+    if lobby.can_edit_mods() {
+        col = col.push(
+            button("Choose banned units")
+                .style(button::secondary)
+                .on_press(Msg::Bans(BanMsg::Open)),
+        );
+    }
+    col.into()
+}
+
+fn unit_tile(u: &UnitInfo, banned: bool) -> Element<'static, Msg> {
+    let id = u.id.clone();
+    column![
+        checkbox(banned)
+            .label(u.name.clone())
+            .size(16)
+            .text_size(14)
+            .on_toggle(move |on| Msg::Bans(BanMsg::Ban(id.clone(), on))),
+        text(format!("{} · {}", u.id, u.description))
+            .size(12)
+            .style(text::secondary),
+    ]
+    .spacing(2.0)
+    .width(UNIT_WIDTH)
+    .into()
+}
+
+fn ban_picker<'a>(lobby: &'a Lobby, p: &'a BanPicker) -> Element<'a, Msg> {
+    let act = |m| Msg::Bans(m);
+    let loading = matches!(lobby.units(), UnitList::Loading(_));
+    let top = row![
+        text_input("Search units", &p.filter).on_input(move |v| act(BanMsg::Filter(v))),
+        button("Reload units")
+            .style(button::secondary)
+            .on_press_maybe((!loading).then(|| act(BanMsg::Reload))),
+        button("Cancel")
+            .style(button::secondary)
+            .on_press(act(BanMsg::Close)),
+    ]
+    .spacing(GAP)
+    .align_y(Alignment::Center);
+    let chosen = row![
+        text(format!("{} banned", p.banned.len())).width(Fill),
+        button("Clear")
+            .style(button::secondary)
+            .on_press_maybe((!p.banned.is_empty()).then(|| act(BanMsg::Clear))),
+        button("Use this list").on_press(act(BanMsg::Use)),
+    ]
+    .spacing(GAP)
+    .align_y(Alignment::Center);
+    let mut col = column![title("Choose banned units"), top, chosen,].spacing(GAP);
+
+    let status = match lobby.units() {
+        UnitList::None => Some("Set the game directory in the settings to see its units.".into()),
+        UnitList::Loading(_) => Some("Reading the game's units…".into()),
+        UnitList::Failed(dir, e) => {
+            Some(format!("Could not read units from {}: {e}", dir.display()))
+        }
+        UnitList::Ready(dir, l) if l.is_empty() => Some(format!("No units in {}.", dir.display())),
+        UnitList::Ready(..) => None,
+    };
+    if let Some(s) = status {
+        col = col.push(text(s));
+    }
+    let shown: Vec<&UnitInfo> = lobby
+        .unit_list()
+        .iter()
+        .filter(|u| u.matches(&p.filter))
+        .collect();
+    if shown.is_empty() && !lobby.unit_list().is_empty() {
+        col = col.push(text("No unit matches."));
+    }
+    let sides = shown.chunk_by(|a, b| a.side == b.side).map(|units| {
+        let side = &units[0].side;
+        let tiles = units.iter().map(|u| unit_tile(u, p.banned.contains(&u.id)));
+        group(
+            column![
+                section(if side.is_empty() { "No side" } else { side }),
+                row(tiles).spacing(GAP).wrap().vertical_spacing(GAP),
+            ]
+            .spacing(GAP),
+        )
+        .into()
+    });
+    col.push(
+        scrollable(column(sides).spacing(GAP * 2.0).width(Fill))
+            .height(Fill)
+            .spacing(GAP),
+    )
+    .height(Fill)
+    .into()
+}
+
 fn game_row(lobby: &Lobby, l: Listing) -> Element<'_, Msg> {
     let host = lobby.host_label(&l);
     let taken = l
@@ -839,7 +980,7 @@ fn game_row(lobby: &Lobby, l: Listing) -> Element<'_, Msg> {
     if let Some(t) = lobby.trust(&l.host) {
         who = who.push(trust_badge(t));
     }
-    who = who.push(text(host.clone()).size(13));
+    who = who.push(person_link(host.clone(), 13.0, l.host));
     if let Some(seat) = l.content.seats.first().and_then(|s| s.name.clone())
         && seat != host
     {
@@ -867,13 +1008,20 @@ fn game_row(lobby: &Lobby, l: Listing) -> Element<'_, Msg> {
     .spacing(2.0)
     .width(Fill);
     let mods = match &l.content.mods {
-        Some(m) if m.is_empty() => None,
-        Some(m) if m.len() == 1 => Some("1 mod".to_string()),
-        Some(m) => Some(format!("{} mods", m.len())),
+        Some(m) => match m.iter().filter(|m| m.bans.is_empty()).count() {
+            0 => None,
+            1 => Some("1 mod".to_string()),
+            n => Some(format!("{n} mods")),
+        },
         None => Some("Mods this lobby can't read: update btm-lobby to join".to_string()),
     };
     if let Some(m) = mods {
         info = info.push(text(m).size(13));
+    }
+    match l.content.mods.iter().flatten().map(|m| m.bans.len()).sum() {
+        0 => {}
+        1 => info = info.push(text("1 banned unit").size(13)),
+        n => info = info.push(text(format!("{n} banned units")).size(13)),
     }
     if l.content.ask {
         info = info.push(text("Ask to join").size(13).style(text::secondary));
@@ -957,7 +1105,13 @@ fn room(lobby: &Lobby) -> Element<'_, Msg> {
         )));
     }
 
-    if lobby.can_edit_mods() || lobby.room_mods().is_none_or(|m| !m.is_empty()) {
+    if lobby.can_edit_mods() || !lobby.banned_units().is_empty() {
+        col = col.push(group(banned_units(lobby)));
+    }
+    if lobby.can_edit_mods()
+        || !lobby.room_mod_rows().is_empty()
+        || lobby.room_mods_problem().is_some()
+    {
         col = col.push(group(room_mods(lobby)));
     }
 
@@ -995,9 +1149,7 @@ fn room(lobby: &Lobby) -> Element<'_, Msg> {
     for line in lines.into_iter().skip(skip) {
         chat = chat.push(
             row![
-                text(format!("{}:", lobby.name_of(&line.from)))
-                    .size(14)
-                    .style(text::primary),
+                person_link(format!("{}:", lobby.name_of(&line.from)), 14.0, line.from),
                 text(line.text).size(14).width(Fill),
             ]
             .spacing(GAP / 2.0),
@@ -1122,14 +1274,18 @@ fn color_picker(lobby: &Lobby, slot: u8, current: u8) -> Element<'static, Msg> {
 
 fn seat_row(lobby: &Lobby, r: SeatRow) -> Element<'static, Msg> {
     let slot = r.seat.slot;
+    let label = if r.mine {
+        format!("{} (you)", r.label)
+    } else {
+        r.label.clone()
+    };
+    let name = match r.seat.pubkey {
+        Some(pk) if r.seat.kind == SeatKind::Human => person_link(label, 16.0, pk),
+        _ => text(label).into(),
+    };
     let mut line = row![
         text(format!("{}.", slot + 1)).width(Length::Fixed(28.0)),
-        text(if r.mine {
-            format!("{} (you)", r.label)
-        } else {
-            r.label.clone()
-        })
-        .width(Length::Fixed(140.0)),
+        container(name).width(Length::Fixed(140.0)),
     ]
     .spacing(GAP)
     .align_y(Alignment::Center);
@@ -1179,7 +1335,7 @@ fn seat_row(lobby: &Lobby, r: SeatRow) -> Element<'static, Msg> {
 }
 
 fn request_row(r: RequestRow) -> Element<'static, Msg> {
-    let mut who = row![text(r.label.clone())]
+    let mut who = row![person_link(r.label.clone(), 16.0, r.pubkey)]
         .spacing(GAP / 2.0)
         .align_y(Alignment::Center);
     // Its own widget, like trust_badge, so the requester's chosen name can't pass for it.
@@ -1343,7 +1499,7 @@ fn person_row<'a>(
         .map_or_else(|| short_npub(&pk), str::to_string);
     row![
         column![
-            text(name),
+            person_link(name, 16.0, pk),
             text(lobby_core::identity::npub(&pk))
                 .size(12)
                 .wrapping(text::Wrapping::Glyph)
@@ -1733,15 +1889,20 @@ fn mod_author(lobby: &Lobby, l: &ModLabel) -> Element<'static, Msg> {
     if !l.followed {
         line = line.push(badge(NOT_FOLLOWED, Tone::Alert));
     }
-    let who = match &l.author {
-        Some(pk) if *pk == lobby.me() => "by you".to_string(),
+    let who: Element<'static, Msg> = match l.author {
         Some(pk) => {
-            let name = lobby.profile_name(pk);
-            format!("by {}", name.map_or_else(|| short_npub(pk), str::to_string))
+            let name = if pk == lobby.me() {
+                "you".to_string()
+            } else {
+                lobby.person_label(&pk)
+            };
+            row![text("by ").size(13), person_link(name, 13.0, pk)].into()
         }
-        None => "nobody the relays know of publishes it".to_string(),
+        None => text("nobody the relays know of publishes it")
+            .size(13)
+            .into(),
     };
-    line.push(text(who).size(13))
+    line.push(who)
         .push(text(l.digest.short()).size(12).style(text::secondary))
         .wrap()
         .into()
