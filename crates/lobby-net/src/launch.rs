@@ -58,6 +58,8 @@ pub struct ModArg {
     pub digest: String,
     /// Names and values, the values as text.
     pub settings: Vec<(String, String)>,
+    /// This player's values of the settings each player picks for itself, likewise.
+    pub client_settings: Vec<(String, String)>,
 }
 
 impl ModSet {
@@ -80,6 +82,12 @@ impl ModSet {
                 check_line("mod setting's value", value)?;
                 settings.push("--mod-setting".into());
                 settings.push(format!("{}:{name}={value}", i + 1).into());
+            }
+            for (name, value) in &m.client_settings {
+                check_line("mod setting's name", name)?;
+                check_line("mod setting's value", value)?;
+                settings.push("--client-setting".into());
+                settings.push(format!("{}:{name}={value}", m.digest).into());
             }
         }
         let mut a: Vec<OsString> = vec!["--mod-set".into(), digests.join(",").into()];
@@ -120,6 +128,17 @@ pub struct GuestLaunch {
     pub name: String,
     pub net_out: PathBuf,
     pub invite: String,
+}
+
+/// A btm that opens its own menus, for playing alone (docs/DESIGN.md 3.8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SingleLaunch {
+    /// `btm-playtest`.
+    pub btm: PathBuf,
+    pub game_dir: PathBuf,
+    pub mods: ModSet,
+    /// Where a match started from btm's multiplayer menu leaves its record.
+    pub net_out: PathBuf,
 }
 
 fn bad(why: impl Into<String>) -> Error {
@@ -221,7 +240,7 @@ impl HostLaunch {
             &self.btm,
             self.args()?,
             &self.net_out,
-            &self.secret.hex(),
+            Some(&self.secret.hex()),
             true,
         )
     }
@@ -259,9 +278,28 @@ impl GuestLaunch {
             &self.btm,
             self.args()?,
             &self.net_out,
-            self.invite.trim(),
+            Some(self.invite.trim()),
             false,
         )
+    }
+}
+
+impl SingleLaunch {
+    /// btm's arguments, after the program name.
+    pub fn args(&self) -> Result<Vec<OsString>, Error> {
+        let mut a: Vec<OsString> = vec![
+            "--game".into(),
+            self.game_dir.clone().into(),
+            "--net-out".into(),
+            self.net_out.clone().into(),
+        ];
+        a.extend(self.mods.args()?);
+        Ok(a)
+    }
+
+    /// Starts btm. Returns once it is started.
+    pub fn spawn(&self) -> Result<Running, Error> {
+        start(&self.btm, self.args()?, &self.net_out, None, false)
     }
 }
 
@@ -269,7 +307,7 @@ fn start(
     btm: &Path,
     args: Vec<OsString>,
     net_out: &Path,
-    first_line: &str,
+    first_line: Option<&str>,
     keep_stdin: bool,
 ) -> Result<Running, Error> {
     std::fs::create_dir_all(net_out)
@@ -287,11 +325,15 @@ fn start(
     let mut child = Command::new(btm)
         .args(&args)
         .args(extra_args(std::env::var(EXTRA_ARGS_ENV).ok().as_deref()))
-        .stdin(Stdio::piped())
+        .stdin(if first_line.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .spawn()
         .map_err(|e| io(format_args!("cannot start {}", btm.display()), e))?;
     let mut stdin = child.stdin.take();
-    if let Some(s) = stdin.as_mut() {
+    if let (Some(s), Some(first_line)) = (stdin.as_mut(), first_line) {
         // a btm that already exited shows why through its exit code
         if let Err(e) = s
             .write_all(format!("{first_line}\n").as_bytes())
@@ -553,6 +595,44 @@ mod tests {
     }
 
     #[test]
+    fn a_single_player_btm_gets_no_match() {
+        let mut s = SingleLaunch {
+            btm: "btm-playtest".into(),
+            game_dir: "/games/t a".into(),
+            mods: ModSet::default(),
+            net_out: "/runs/x".into(),
+        };
+        let plain = ["--game", "/games/t a", "--net-out", "/runs/x"];
+        assert_eq!(strs(s.args().unwrap()), plain);
+        s.mods = ModSet {
+            store: "/s".into(),
+            mods: vec![ModArg {
+                digest: "a".repeat(64),
+                settings: vec![("snow".into(), "1".into())],
+                client_settings: vec![("tracks".into(), "0".into())],
+            }],
+        };
+        let all = strs(s.args().unwrap());
+        assert_eq!(all[..4], plain);
+        let digest = "a".repeat(64);
+        assert_eq!(
+            all[4..],
+            [
+                "--mod-set",
+                &digest,
+                "--mod-setting",
+                "1:snow=1",
+                "--client-setting",
+                &format!("{digest}:tracks=0"),
+                "--mod-store",
+                "/s",
+            ]
+        );
+        s.mods.mods[0].digest = "x".into();
+        assert!(s.args().is_err());
+    }
+
+    #[test]
     fn mods_come_after_the_other_arguments() {
         let digest = |c: &str| c.repeat(64);
         let arg = |c, settings: &[(&str, &str)]| ModArg {
@@ -561,6 +641,7 @@ mod tests {
                 .iter()
                 .map(|(n, v)| (n.to_string(), v.to_string()))
                 .collect(),
+            client_settings: Vec::new(),
         };
         let mut h = host();
         let plain = strs(h.args().unwrap());

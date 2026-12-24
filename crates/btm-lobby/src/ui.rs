@@ -254,11 +254,18 @@ fn setup(lobby: &Lobby) -> Element<'_, Msg> {
 fn games(lobby: &Lobby) -> Element<'_, Msg> {
     let mut col = column![].spacing(GAP * 2.0);
     match (lobby.host_form(), lobby.join_prompt()) {
+        (Some(form), _) if form.single => col = col.push(single_form(lobby, form)),
         (Some(form), _) => col = col.push(host_form(lobby, form)),
         (None, Some(p)) => col = col.push(join_prompt(lobby, p)),
         (None, None) => {
             col = col.push(
-                button("Host a game").on_press_maybe(lobby.can_host().then_some(Msg::OpenHostForm)),
+                row![
+                    button("Host a game")
+                        .on_press_maybe(lobby.can_host().then_some(Msg::OpenHostForm)),
+                    button("Single player")
+                        .on_press_maybe(lobby.can_play_single().then_some(Msg::OpenSinglePlayer)),
+                ]
+                .spacing(GAP),
             );
         }
     }
@@ -302,6 +309,32 @@ fn host_form<'a>(lobby: &'a Lobby, form: &'a HostForm) -> Element<'a, Msg> {
             row![
                 button("Open the room").on_press_maybe(can.then_some(Msg::CreateRoom)),
                 button("Cancel")
+                    .style(button::secondary)
+                    .on_press(Msg::CloseHostForm),
+            ]
+            .spacing(GAP),
+        ]
+        .spacing(GAP),
+    )
+    .padding(PAD)
+    .style(container::rounded_box)
+    .into()
+}
+
+fn single_form<'a>(lobby: &'a Lobby, form: &'a HostForm) -> Element<'a, Msg> {
+    let can = lobby.can_play_single() && form.btm.is_some() && lobby.form_mods_refusal().is_none();
+    container(
+        column![
+            text("Single player").size(18),
+            text("btm opens on its own menus, where you pick a campaign or a skirmish.").size(13),
+            btm_chooser(lobby, form),
+            room_mods(lobby),
+            row![
+                button("Play").on_press_maybe(can.then_some(Msg::PlaySingle)),
+                button("btm settings")
+                    .style(button::secondary)
+                    .on_press(Msg::Tab(Tab::Settings)),
+                button("Close")
                     .style(button::secondary)
                     .on_press(Msg::CloseHostForm),
             ]
@@ -385,9 +418,13 @@ fn btm_chooser<'a>(lobby: &'a Lobby, form: &'a HostForm) -> Element<'a, Msg> {
         Some(BtmChoice::Local) => col = col.push(local_build_field(lobby)),
         Some(BtmChoice::Release(id)) if !lobby.installed().iter().any(|i| i.id == *id) => {
             col = col.push(
-                text("Opening the room downloads this release first.")
-                    .size(13)
-                    .style(text::secondary),
+                text(if form.single {
+                    "Play downloads this release first."
+                } else {
+                    "Opening the room downloads this release first."
+                })
+                .size(13)
+                .style(text::secondary),
             );
         }
         _ => {}
@@ -448,6 +485,9 @@ fn download_line(lobby: &Lobby, all: bool) -> Option<Element<'_, Msg>> {
         Some(_) => format!("Downloading btm {}…", d.id),
     };
     let then = match d.then {
+        AfterDownload::Host if lobby.host_form().is_some_and(|f| f.single) => {
+            "btm starts when it is done."
+        }
         AfterDownload::Host => "The room opens when it is done.",
         AfterDownload::Join { .. } => "You join the game when it is done.",
     };
@@ -1020,6 +1060,7 @@ fn request_row(r: RequestRow) -> Element<'static, Msg> {
 fn running(lobby: &Lobby) -> Element<'_, Msg> {
     let state = match lobby.btm() {
         BtmState::Starting => "Starting btm…",
+        BtmState::Running if lobby.is_playing_alone() => "btm is running.",
         BtmState::Running => "btm is running. The lobby shows how the match ended when btm exits.",
         BtmState::Idle => "btm has stopped.",
     };
@@ -1029,7 +1070,12 @@ fn running(lobby: &Lobby) -> Element<'_, Msg> {
         "Stop btm"
     };
     column![
-        text("Match").size(22),
+        text(if lobby.is_playing_alone() {
+            "Single player"
+        } else {
+            "Match"
+        })
+        .size(22),
         text(state),
         button(stop)
             .style(button::danger)

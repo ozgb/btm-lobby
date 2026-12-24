@@ -148,6 +148,7 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
             Effect::StartHost { .. } => "start-host",
             Effect::StartGuest { .. } => "start-guest",
             Effect::RestartGuest(_) => "restart-guest",
+            Effect::StartSingle(_) => "start-single",
             Effect::WaitBtm => "wait",
             Effect::KillBtm => "kill",
             Effect::Copy(_) => "copy",
@@ -3278,4 +3279,142 @@ fn a_room_that_ends_leaves_the_settings_page_open() {
     assert_eq!(w.get(&gk).page(), Page::Settings);
     assert!(w.get(&gk).tabs().contains(&Tab::Games));
     assert!(w.get(&gk).notice().is_some());
+}
+
+fn single_launch(fx: &[Effect]) -> &lobby_net::SingleLaunch {
+    fx.iter()
+        .find_map(|e| match e {
+            Effect::StartSingle(l) => Some(l),
+            _ => None,
+        })
+        .expect("a StartSingle")
+}
+
+fn ended(outcome: Outcome, code: Option<i32>) -> Msg {
+    Msg::BtmEnded(Ok(Ended {
+        outcome,
+        code,
+        lockstep: None,
+    }))
+}
+
+#[test]
+fn single_player_needs_no_relay_and_goes_back_to_its_form() {
+    let (mut l, _) = ready("Solo");
+    l.update(Msg::Connected(Err("no relay".into())));
+    assert!(!l.can_host());
+    assert_eq!(
+        kinds(&l.update(Msg::OpenSinglePlayer)),
+        ["releases", "mods"]
+    );
+    let m = asking(
+        "Snow",
+        r#""settings": [{"name": "deep", "type": "bool", "default": false}, {"name": "tracks", "type": "bool", "default": true, "scope": "client"}]"#,
+    );
+    l.update(scanned(&[&m]));
+    l.update(Msg::Mods(ModMsg::Add(m.digest)));
+    l.update(Msg::Mods(ModMsg::Set(0, "deep".into(), "1".into())));
+
+    l.update(Msg::Mods(ModMsg::Set(0, "tracks".into(), "0".into())));
+    let fx = l.update(Msg::PlaySingle);
+    assert_eq!(kinds(&fx), ["start-single"]);
+    let launch = single_launch(&fx);
+    assert_eq!(launch.btm, PathBuf::from(BTM));
+    assert_eq!(launch.game_dir, PathBuf::from("/games/ta"));
+    assert_eq!(launch.mods.mods.len(), 1);
+    assert_eq!(launch.mods.mods[0].digest, m.digest.to_string());
+    assert_eq!(
+        launch.mods.mods[0].settings,
+        [("deep".to_string(), "1".to_string())]
+    );
+    assert_eq!(
+        launch.mods.mods[0].client_settings,
+        [("tracks".to_string(), "0".to_string())]
+    );
+    assert_eq!(l.page(), Page::Match);
+    assert!(l.is_playing_alone());
+    assert!(l.update(Msg::PlaySingle).is_empty(), "one btm at a time");
+
+    assert_eq!(kinds(&l.update(Msg::BtmStarted(Ok(())))), ["wait"]);
+    assert!(l.update(ended(Outcome::Finished, Some(0))).is_empty());
+    assert_eq!(l.page(), Page::Games);
+    assert_eq!(l.outcome(), None);
+    assert!(!l.is_playing_alone());
+    assert_eq!(l.host_form().unwrap().mods.len(), 1);
+    assert!(l.can_play_single());
+
+    l.update(Msg::CloseHostForm);
+    l.update(Msg::Connected(Ok(2)));
+    l.update(Msg::OpenHostForm);
+    l.update(Msg::Mods(ModMsg::Add(m.digest)));
+    l.update(Msg::Mods(ModMsg::Set(0, "tracks".into(), "0".into())));
+    let row = &l.room_mod_rows()[0];
+    assert_eq!(row.settings.len(), 1, "a room leaves out each player's own");
+    assert!(l.room_mods().unwrap()[0].settings.is_empty());
+}
+
+#[test]
+fn a_single_player_btm_that_fails_says_why() {
+    let (mut l, _) = ready("Solo");
+    l.update(Msg::OpenSinglePlayer);
+    l.update(Msg::PlaySingle);
+    l.update(Msg::BtmStarted(Err("it refuses these mods: no".into())));
+    assert_eq!(l.page(), Page::Games);
+    assert_eq!(
+        l.notice(),
+        Some("btm could not start: it refuses these mods: no")
+    );
+
+    l.update(Msg::PlaySingle);
+    assert_eq!(l.notice(), None);
+    l.update(Msg::BtmStarted(Ok(())));
+    l.update(ended(Outcome::Error, Some(1)));
+    assert_eq!(l.page(), Page::Outcome);
+    assert_eq!(l.outcome().unwrap().code, Some(1));
+    l.update(Msg::CloseOutcome);
+    assert!(l.host_form().is_some_and(|f| f.single));
+}
+
+#[test]
+fn stopping_a_single_player_btm_is_not_a_failure() {
+    let (mut l, _) = ready("Solo");
+    l.update(Msg::OpenSinglePlayer);
+    l.update(Msg::PlaySingle);
+    assert_eq!(kinds(&l.update(Msg::StopBtm)), ["kill"]);
+    l.update(Msg::BtmStarted(Err("cancelled".into())));
+    assert_eq!((l.page(), l.notice()), (Page::Games, None));
+
+    l.update(Msg::PlaySingle);
+    l.update(Msg::BtmStarted(Ok(())));
+    l.update(Msg::StopBtm);
+    l.update(ended(Outcome::Stopped, None));
+    assert_eq!((l.page(), l.outcome()), (Page::Games, None));
+}
+
+#[test]
+fn single_player_downloads_its_release_first() {
+    let (mut l, _) = bare("Solo");
+    l.update(Msg::OpenSinglePlayer);
+    l.update(releases(&["v0.2.0"]));
+    let fx = l.update(Msg::PlaySingle);
+    let token = download_token(&fx);
+    assert!(!l.can_play_single());
+    let fx = l.update(Msg::Downloaded {
+        token,
+        result: Ok(kept("v0.2.0")),
+    });
+    assert_eq!(kinds(&fx), ["builds", "save", "start-single"]);
+    assert_eq!(single_launch(&fx).btm, kept("v0.2.0").program);
+    assert!(matches!(l.session(), Session::None));
+}
+
+#[test]
+fn the_settings_page_asks_the_single_player_forms_btm() {
+    let (mut l, _) = ready("Solo");
+    l.update(Msg::Builds(vec![kept("v0.2.0"), kept(RELEASE)]));
+    l.update(Msg::OpenSinglePlayer);
+    let fx = l.update(Msg::Tab(Tab::Settings));
+    assert!(matches!(&fx[..], [Effect::ReadBtmSettings(p)] if p.as_path() == BTM));
+    l.update(Msg::Tab(Tab::Games));
+    assert!(l.host_form().is_some());
 }
