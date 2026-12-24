@@ -2,6 +2,7 @@
 //!
 //! Needs a tokio runtime (iced's, or a test's). Blocking lobby-net calls run on blocking threads.
 
+use std::collections::HashSet;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -478,6 +479,31 @@ impl Services {
                 };
                 let result = list.await;
                 mods(ModMsg::Catalog { token, result })
+            }),
+            ModEffect::Marks {
+                mods: of,
+                friends,
+                follows,
+            } => Box::pin(async move {
+                let c = s.client()?;
+                // without it the counts still hold for those the player follows
+                let known_to_friends = c.followed_by(&friends).await.unwrap_or_default();
+                let mut first: HashSet<_> = known_to_friends.clone();
+                first.extend(follows);
+                let first: Vec<_> = first.into_iter().collect();
+                let marks = c.mod_marks(&of, &first).await.ok()?;
+                mods(ModMsg::Marks {
+                    mods: of,
+                    known_to_friends,
+                    marks,
+                })
+            }),
+            ModEffect::Mark { of, change } => Box::pin(async move {
+                let mark = async {
+                    let c = s.client().ok_or("not connected to a relay")?;
+                    c.mark_mod(&of, change).await.map_err(|e| e.to_string())
+                };
+                mods(ModMsg::Marked(change, mark.await))
             }),
             ModEffect::Find { digests, followed } => Box::pin(async move {
                 let versions = s.client()?.mod_versions(&digests, &followed).await.ok()?;

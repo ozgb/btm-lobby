@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use lobby_core::client::{PEOPLE_MAX, Updates};
+use lobby_core::marks::{MarkChange, ModKey};
 use lobby_core::mods::{ModDraft, PartSources, README_MAX};
 use lobby_core::protocol::{
     Body, Incoming, ListingBoard, ListingState, Message, RefuseReason, new_game_id,
@@ -636,4 +637,57 @@ async fn a_keys_blossom_servers_are_read() {
     let servers = other.client.blossom_servers(&[me]).await.unwrap();
     assert_eq!(servers[&me].len(), 1);
     assert_eq!(servers[&me][0].as_str(), "https://blossom.example/");
+}
+
+#[tokio::test]
+async fn downloads_and_likes_are_counted_and_taken_back() {
+    let Some(relay) = relay() else { return };
+    let author = player(&relay).await;
+    let (ann, bob) = (player(&relay).await, player(&relay).await);
+    let key = |id: &str| ModKey {
+        author: author.identity.public_key(),
+        id: id.into(),
+    };
+    let (keys, other) = (key("keys"), key("other"));
+    // at once, as a like pressed while a download ends
+    let (one, two) = tokio::join!(
+        ann.client.mark_mod(&keys, MarkChange::Downloaded),
+        ann.client.mark_mod(&keys, MarkChange::Like(true)),
+    );
+    one.unwrap();
+    assert!(two.unwrap().liked);
+    bob.client
+        .mark_mod(&keys, MarkChange::Downloaded)
+        .await
+        .unwrap();
+    let marks = async |first: &[PublicKey]| {
+        let all = [keys.clone(), other.clone()];
+        author.client.mod_marks(&all, first).await.unwrap()
+    };
+    let got = marks(&[]).await;
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got.iter().all(|m| m.downloaded && m.of == keys));
+    assert_eq!(got.iter().filter(|m| m.liked).count(), 1);
+
+    let off = MarkChange::Like(false);
+    let m = ann.client.mark_mod(&keys, off).await.unwrap();
+    assert!(m.downloaded && !m.liked);
+    let got = marks(&[ann.identity.public_key()]).await;
+    assert_eq!(got.len(), 2);
+    assert!(got.iter().all(|m| !m.liked));
+}
+
+#[tokio::test]
+async fn the_people_a_friend_follows_are_found() {
+    let Some(relay) = relay() else { return };
+    let (me, ann, bob) = (
+        player(&relay).await,
+        player(&relay).await,
+        player(&relay).await,
+    );
+    let pk = |p: &Player| p.identity.public_key();
+    ann.client.follow(pk(&bob)).await.unwrap();
+    let got = me.client.followed_by(&[pk(&ann)]).await.unwrap();
+    assert_eq!(got, [pk(&bob)].into());
+    assert!(me.client.followed_by(&[]).await.unwrap().is_empty());
 }

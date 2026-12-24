@@ -28,6 +28,7 @@ use btm_lobby::maps::MapInfo;
 use btm_lobby::store::{InstalledMod, Store, sha256};
 use btm_lobby::units::{UnitInfo, keep_ban_mod};
 use lobby_core::client::{FollowList, KeyList, Profile};
+use lobby_core::marks::{MarkChange, ModKey, ModMark};
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, Topic};
 use lobby_core::protocol::{
     Body, Build, Incoming, Listing, ListingContent, ListingState, Message, SeatKind, Side,
@@ -132,6 +133,8 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
                 ModEffect::LookUp { .. } => "mod-look-up",
                 ModEffect::Run { .. } => "mod-run",
                 ModEffect::Uninstall(_) => "mod-uninstall",
+                ModEffect::Marks { .. } => "mod-marks",
+                ModEffect::Mark { .. } => "mod-mark",
                 ModEffect::Publish(_) => "mod-publish",
                 ModEffect::Support(_) => "mod-support",
                 ModEffect::CheckSet(..) => "mod-check",
@@ -3124,6 +3127,7 @@ fn a_link_of_a_readme_opens_only_after_its_address_is_shown() {
     l.update(Msg::Tab(Tab::Mods));
     let label = l.mod_label(&sha256(b"x"));
     l.update(readme(ReadmeMsg::Open(Box::new(ModRow {
+        key: None,
         label,
         description: String::new(),
         topics: Vec::new(),
@@ -5089,4 +5093,137 @@ fn the_banned_units_stay_in_the_store_under_a_profile() {
     assert_eq!(bans_kept(&w.take(&gk)), ["ARMLLT"]);
     w.send(gk, BACK);
     assert_eq!(w.get(&gk).page(), Page::Room);
+}
+
+#[test]
+fn downloads_and_likes_are_told_apart_by_circle() {
+    let (mut l, me) = ready("Me");
+    let keys: Vec<PublicKey> = (0..5).map(|_| Identity::generate().public_key()).collect();
+    let [friend, followed, known, stranger, _] = keys[..] else {
+        panic!()
+    };
+    l.update(Msg::Follows(Ok(vec![friend, followed])));
+    l.update(Msg::Followers(Ok(vec![friend])));
+    let ann = Identity::generate();
+    let author = ann.public_key();
+    let fx = l.update(Msg::Tab(Tab::Mods));
+    drop(fx);
+    let fx = l.update(Msg::Mods(ModMsg::Everyone(true)));
+    let (listing, version) = published(&ann, &a_mod("Keys", "1"), NOW);
+    let bob = Identity::generate();
+    let (popular, popular_version) = published(&bob, &a_mod("Zebra", "1"), NOW);
+    let of = ModKey::from(&listing);
+    let fx = l.update(Msg::Mods(ModMsg::Catalog {
+        token: catalog_of(&fx),
+        result: Ok((
+            vec![listing, popular.clone()],
+            vec![version, popular_version],
+        )),
+    }));
+    let asked = fx.iter().find_map(|e| match e {
+        Effect::Mods(ModEffect::Marks { mods, friends, .. }) => Some((mods.len(), friends.clone())),
+        _ => None,
+    });
+    assert_eq!(asked, Some((2, vec![friend])));
+    assert_eq!(l.tally(&of), None, "not known yet");
+
+    let mark = |by, downloaded, liked| ModMark {
+        created_at: NOW,
+        downloaded,
+        liked,
+        ..ModMark::none(by, of.clone())
+    };
+    let zebra = ModKey::from(&popular);
+    let mut marks = vec![
+        mark(friend, true, true),
+        mark(followed, true, false),
+        mark(known, true, true),
+        mark(stranger, true, true),
+        mark(me, true, false),
+        mark(author, true, true),
+    ];
+    let names =
+        |l: &Lobby| -> Vec<String> { l.mod_rows().into_iter().map(|r| r.label.name).collect() };
+    assert_eq!(names(&l), ["Keys", "Zebra"]);
+    marks.extend((0..9).map(|_| ModMark {
+        downloaded: true,
+        ..ModMark::none(Identity::generate().public_key(), zebra.clone())
+    }));
+    l.update(Msg::Mods(ModMsg::Marks {
+        mods: vec![of.clone(), zebra],
+        known_to_friends: [known, me, author].into(),
+        marks,
+    }));
+    let t = l.tally(&of).unwrap();
+    assert_eq!((t.downloads.all, t.downloads.circle), (5, 3), "{t:?}");
+    assert_eq!((t.likes.all, t.likes.circle), (3, 2), "{t:?}");
+    assert!(!t.liked);
+    assert_eq!(names(&l), ["Zebra", "Keys"], "the most downloaded first");
+
+    let fx = l.update(Msg::Mods(ModMsg::Like(of.clone(), true)));
+    let [Effect::Mods(ModEffect::Mark { change, .. })] = &fx[..] else {
+        panic!("{fx:?}")
+    };
+    l.update(Msg::Mods(ModMsg::Marked(
+        *change,
+        Ok(ModMark {
+            created_at: NOW + 1,
+            ..mark(me, true, true)
+        }),
+    )));
+    assert!(l.tally(&of).unwrap().liked);
+    // a relay that hasn't got it yet doesn't take it back
+    l.update(Msg::Mods(ModMsg::Marks {
+        mods: vec![of.clone()],
+        known_to_friends: Default::default(),
+        marks: vec![mark(me, true, false)],
+    }));
+    let t = l.tally(&of).unwrap();
+    assert!(t.liked);
+    assert_eq!(t.downloads.all, 1);
+}
+
+#[test]
+fn a_download_is_counted_unless_the_player_turns_that_off() {
+    for on in [true, false] {
+        let (mut l, me) = ready("Me");
+        l.update(Msg::CountDownloads(on));
+        l.update(Msg::Tab(Tab::Mods));
+        let ann = Identity::generate();
+        let keys = a_mod("Keys", "1");
+        let (_, version) = published(&ann, &keys, NOW);
+        let mut get = |v: ModVersion| {
+            let fx = l.update(Msg::Mods(ModMsg::Install(keys.digest, Some(v.author))));
+            let [Effect::Mods(ModEffect::LookUp { token, .. })] = &fx[..] else {
+                panic!("{fx:?}")
+            };
+            let token = *token;
+            l.update(Msg::Mods(ModMsg::LookedUp {
+                token,
+                result: Ok(vec![fetch_of(keys.digest, vec![v])]),
+            }));
+            l.update(Msg::Mods(ModMsg::Confirm));
+            let fx = l.update(Msg::Mods(ModMsg::Fetched {
+                token,
+                digest: keys.digest,
+                result: Ok(keys.clone()),
+            }));
+            l.update(scanned(&[]));
+            fx.into_iter().find_map(|e| match e {
+                Effect::Mods(ModEffect::Mark { of, change }) => Some((of, change)),
+                _ => None,
+            })
+        };
+        let of = ModKey {
+            author: ann.public_key(),
+            id: "keys".into(),
+        };
+        let said = get(version.clone());
+        assert_eq!(said, on.then_some((of, MarkChange::Downloaded)));
+        let own = ModVersion {
+            author: me,
+            ..version
+        };
+        assert_eq!(get(own), None, "one's own mod");
+    }
 }

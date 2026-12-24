@@ -22,6 +22,7 @@ use iced::Size;
 use iced::widget::image::Handle;
 use iced_test::Simulator;
 use lobby_core::client::Profile;
+use lobby_core::marks::{ModKey, ModMark};
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, Topic};
 use lobby_core::protocol::{Incoming, Listing, ListingContent, ListingState, Seat, SeatKind, Side};
 use lobby_core::settings::BtmConfig;
@@ -281,6 +282,24 @@ fn mods(l: &mut Lobby) {
     l.update(Msg::Mods(ModMsg::Catalog {
         token: token.expect("a catalog query"),
         result: Ok((listings, versions)),
+    }));
+    let keys: Vec<ModKey> = l.mod_rows().into_iter().filter_map(|r| r.key).collect();
+    let circle = [key(), key(), key()];
+    let marks = keys.iter().filter(|k| k.id.as_str() < "mod-5");
+    let marks = marks.flat_map(|k| {
+        let n = 3 + k.id.len() * k.id.bytes().map(usize::from).sum::<usize>() % 40;
+        let by: Vec<PublicKey> = (0..n).map(|_| key()).chain(circle).collect();
+        by.into_iter().enumerate().map(|(i, by)| ModMark {
+            downloaded: true,
+            liked: i % 3 == 0,
+            ..ModMark::none(by, k.clone())
+        })
+    });
+    let marks = marks.collect();
+    l.update(Msg::Mods(ModMsg::Marks {
+        mods: keys.clone(),
+        known_to_friends: circle.into(),
+        marks,
     }));
 }
 

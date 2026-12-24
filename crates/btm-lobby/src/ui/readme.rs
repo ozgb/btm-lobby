@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use btm_lobby::lobby::marks::Count;
 use btm_lobby::lobby::mods::{ModMsg, ModRow};
 use btm_lobby::lobby::readme::{Body, Link, Readme, ReadmeMsg};
 use btm_lobby::lobby::{Lobby, Msg};
@@ -116,6 +117,35 @@ fn facts(lobby: &Lobby, m: &ModRow, narrow: bool) -> Vec<Element<'static, Msg>> 
         lines = lines.push(small(format!("Before that: {}", some(others))));
     }
     out.push(theme::field("Version", "", lines, narrow));
+    if let Some(key) = &m.key
+        && let Some(t) = lobby.tally(key)
+    {
+        let says = |c: Count| {
+            row![
+                text(format!("{} in all", c.all)),
+                small(format!("{} in your circle", c.circle)),
+            ]
+            .spacing(GAP * 2.0)
+        };
+        out.push(theme::field("Downloads", "", says(t.downloads), narrow));
+        let like = (key.author != lobby.me()).then(|| {
+            let label = if t.liked {
+                "Take back your like"
+            } else {
+                "Like it"
+            };
+            quiet(label).on_press(Msg::Mods(ModMsg::Like(key.clone(), !t.liked)))
+        });
+        let likes = column![
+            row![says(t.likes)]
+                .push(like)
+                .spacing(GAP * 3.0)
+                .align_y(Alignment::Center),
+            small("Your circle is whom you follow and whom your friends follow. Likes are public."),
+        ]
+        .spacing(4.0);
+        out.push(theme::field("Likes", "", likes, narrow));
+    }
     let installed = lobby.installed_mod(&m.label.digest);
     if let Some(manifest) = installed.map(|i| &i.manifest) {
         let all = manifest.settings.iter().chain(&manifest.client_settings);

@@ -3,6 +3,7 @@
 use lobby_core::PublicKey;
 use lobby_core::client::{FollowList, KeyList, PEOPLE_MAX};
 use lobby_core::identity::npub;
+use lobby_core::marks::ModKey;
 use lobby_core::mods::{ModListing, ModVersion};
 
 use super::mods::ModRow;
@@ -237,8 +238,13 @@ impl Lobby {
                 return self.fetch_unknown_profiles(keys).into_iter().collect();
             }
             ProfileMsg::Mods { token, result } => {
+                let keys = match &result {
+                    Ok((listings, _)) => listings.iter().map(ModKey::from).collect(),
+                    Err(_) => Vec::new(),
+                };
                 if let Some(p) = self.waiting_profile(token) {
                     p.mods = result.into();
+                    return self.ask_marks(keys).into_iter().collect();
                 }
             }
         }

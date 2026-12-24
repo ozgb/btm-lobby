@@ -30,6 +30,7 @@ use crate::maps::{self, MapInfo};
 
 pub mod bans;
 pub mod install;
+pub mod marks;
 pub mod mods;
 pub mod profile;
 pub mod readme;
@@ -245,6 +246,8 @@ pub enum Msg {
     Install(InstallMsg),
     ShowPrereleases(bool),
     /// The world the window shows, by name; empty for another one each start.
+    /// Whether to say in public which mods the player downloads.
+    CountDownloads(bool),
     World(String),
     /// The pointer is over this game in the list.
     PointGame(String),
@@ -714,6 +717,7 @@ pub struct Lobby {
     local_path: String,
     join_prompt: Option<JoinPrompt>,
     mods: Mods,
+    marks: marks::Marks,
     trail: Trail,
     bans: Bans,
     btm_settings: BtmSettingsState,
@@ -773,6 +777,7 @@ impl Lobby {
             local_path: String::new(),
             join_prompt: None,
             mods: Mods::default(),
+            marks: marks::Marks::default(),
             trail: Trail::default(),
             bans: Bans::default(),
             btm_settings: BtmSettingsState::NoBtm,
@@ -1423,6 +1428,10 @@ impl Lobby {
             Msg::Profile(m) => return self.update_profile(m),
             Msg::Bans(m) => return self.update_bans(m),
             Msg::Install(m) => return self.update_install(m),
+            Msg::CountDownloads(on) => {
+                self.settings.count_downloads = on;
+                return vec![Effect::SaveSettings(self.settings.clone())];
+            }
             Msg::World(name) => {
                 self.settings.world = name;
                 return vec![Effect::SaveSettings(self.settings.clone())];

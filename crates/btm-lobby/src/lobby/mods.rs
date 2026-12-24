@@ -1,6 +1,7 @@
 //! The lobby's mods: the store's, those on the relays, a room's, the download prompt and
 //! publishing (docs/DESIGN.md 7).
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,6 +9,7 @@ use std::sync::Arc;
 use crate::builds::Release;
 use crate::interfaces::Interfaces;
 use lobby_core::PublicKey;
+use lobby_core::marks::{MarkChange, ModKey, ModMark};
 use lobby_core::mods::{
     Digest, GithubRelease, MOD_WORD_MAX, ModDraft, ModListing, ModVersion, PartSources, RoomMod,
     TOPICS_MAX, Topic, base_url, check_mods, check_room_mods, is_mod_id, source_url,
@@ -71,6 +73,19 @@ pub enum ModEffect {
     Find {
         digests: Vec<Digest>,
         followed: Vec<PublicKey>,
+    },
+    /// Asks the relays what players say of these mods, and whom the friends follow; answered by
+    /// `ModMsg::Marks`.
+    Marks {
+        mods: Vec<ModKey>,
+        friends: Vec<PublicKey>,
+        follows: Vec<PublicKey>,
+    },
+    /// Says in public that the player downloaded a mod, or likes it; answered by
+    /// `ModMsg::Marked`.
+    Mark {
+        of: ModKey,
+        change: MarkChange,
     },
     /// Finds every source of these for the download prompt; answered by `ModMsg::LookedUp`.
     LookUp {
@@ -158,7 +173,14 @@ pub enum ModMsg {
     Publish,
 
     Readme(ReadmeMsg),
+    Like(ModKey, bool),
 
+    Marks {
+        mods: Vec<ModKey>,
+        known_to_friends: HashSet<PublicKey>,
+        marks: Vec<ModMark>,
+    },
+    Marked(MarkChange, Result<ModMark, String>),
     Scanned(Result<ModScan, String>),
     Uninstalled(Result<(), String>),
     Catalog {
@@ -458,6 +480,8 @@ pub enum ModFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModRow {
     pub label: ModLabel,
+    /// The mod through all its versions, when its author published it as one.
+    pub key: Option<ModKey>,
     pub description: String,
     pub topics: Vec<Topic>,
     pub offer: Offer,
@@ -509,7 +533,7 @@ pub(super) struct Mods {
     fetching: Option<u64>,
     /// Who published a digest, for those asked about.
     found: HashMap<Digest, Vec<ModVersion>>,
-    prompt: Option<ModPrompt>,
+    pub(super) prompt: Option<ModPrompt>,
     publish: Option<PublishForm>,
     /// The mod page open over the mods page.
     pub(super) readme: Option<Readme>,
@@ -577,6 +601,11 @@ impl Lobby {
                     .map_or_else(String::new, |m| {
                         clean_text(&m.manifest.description, lobby_core::mods::DESCRIPTION_MAX)
                     }),
+                key: self
+                    .known_versions()
+                    .find(|v| v.digest == label.digest && Some(v.author) == label.author)
+                    .and_then(|v| Some((v.author, v.mod_id.clone()?)))
+                    .map(|(author, id)| ModKey { author, id }),
                 label,
                 topics: Vec::new(),
                 offer: Offer::Installed,
@@ -904,6 +933,9 @@ impl Lobby {
     /// listing, those by followed keys first.
     pub fn mod_rows(&self) -> Vec<ModRow> {
         let mut rows = self.all_mod_rows();
+        if self.mods.filter != ModFilter::Installed {
+            rows.sort_by_cached_key(|r| Reverse(self.downloads(r.key.as_ref())));
+        }
         match self.mods.filter {
             // the player's own builds can go in a game too, and what is here already comes first
             ModFilter::All if self.can_edit_mods() => {
@@ -999,6 +1031,10 @@ impl Lobby {
             .chain(unlisted)
             .filter(|(v, _)| shown(&v.author) && seen.insert((v.author, v.digest)))
             .map(|(v, readme)| ModRow {
+                key: v.mod_id.clone().map(|id| ModKey {
+                    author: v.author,
+                    id,
+                }),
                 label: ModLabel {
                     digest: v.digest,
                     name: v.shown_name(),
@@ -1663,6 +1699,7 @@ impl Lobby {
         result: Result<InstalledMod, String>,
     ) -> Vec<Effect> {
         let ok = result.is_ok();
+        let count = ok.then(|| self.count_download(&digest)).flatten();
         let state = match result {
             Ok(m) => {
                 self.mods.installed.retain(|i| i.digest != m.digest);
@@ -1671,7 +1708,7 @@ impl Lobby {
             }
             Err(e) => ModState::Failed(e),
         };
-        let mut fx = Vec::new();
+        let mut fx: Vec<Effect> = count.into_iter().collect();
         let mut add = None;
         if let Some(p) = self.mods.prompt.as_mut().filter(|p| p.token == token) {
             if let Some(m) = p.mods.iter_mut().find(|m| m.fetch.digest == digest) {
@@ -1971,6 +2008,18 @@ impl Lobby {
             ModMsg::PublishTag(v) => self.edit_publish(|f| f.tag = v),
             ModMsg::Publish => return self.publish(),
             ModMsg::Readme(m) => return self.update_readme(m),
+            ModMsg::Like(of, on) => return self.like(of, on),
+            ModMsg::Marks {
+                mods,
+                known_to_friends,
+                marks,
+            } => self.got_marks(mods, known_to_friends, marks),
+            ModMsg::Marked(_, Ok(mark)) => self.keep_mark(mark),
+            ModMsg::Marked(MarkChange::Like(_), Err(e)) => {
+                return self.fail(&format!("Could not save that: {e}"));
+            }
+            // only a count is lost, which is no news to the player
+            ModMsg::Marked(MarkChange::Downloaded, Err(_)) => {}
 
             ModMsg::AskUninstall(d) => return self.ask_uninstall(d),
             ModMsg::Uninstall => return self.uninstall(),
@@ -2021,7 +2070,11 @@ impl Lobby {
                             .iter()
                             .filter_map(|r| r.label.author)
                             .collect();
-                        return self.fetch_unknown_profiles(authors).into_iter().collect();
+                        let keys = self.all_mod_rows().into_iter().filter_map(|r| r.key);
+                        let mut fx: Vec<Effect> =
+                            self.ask_marks(keys.collect()).into_iter().collect();
+                        fx.extend(self.fetch_unknown_profiles(authors));
+                        return fx;
                     }
                     Err(e) => return self.fail(&format!("Could not list mods: {e}")),
                 }

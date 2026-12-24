@@ -2057,9 +2057,18 @@ fn settings(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
     .align_y(Alignment::Center)
     .wrap();
 
+    let counted = column![
+        checkbox(lobby.settings().count_downloads)
+            .label("Count the mods I download")
+            .on_toggle(Msg::CountDownloads),
+        small("Anyone can then see which mods your key downloaded from now on."),
+    ]
+    .spacing(4.0);
+
     let rest = column![
         theme::field("Background", "", background, narrow),
         theme::field("btm versions", "", builds, narrow),
+        theme::field("Mods", "", counted, narrow),
         btm_settings(lobby, narrow),
     ]
     .push(update_settings(lobby, narrow))
@@ -2541,6 +2550,7 @@ fn mod_row(lobby: &Lobby, r: ModRow, narrow: bool) -> Element<'static, Msg> {
     // its own widget and look, as a version is any text its author likes
     let several = (versions.len() > 1).then(|| description(versions.join(", ")));
     let about = row![by]
+        .push(downloads(lobby, &r))
         .push(several)
         .push((!r.description.is_empty()).then(|| description(r.description.clone())))
         .spacing(GAP * 2.0)
@@ -2567,6 +2577,18 @@ fn mod_row(lobby: &Lobby, r: ModRow, narrow: bool) -> Element<'static, Msg> {
         .spacing(GAP * 3.0)
         .align_y(Alignment::Center)
         .into()
+}
+
+/// How many downloaded a mod, when anyone did.
+fn downloads(lobby: &Lobby, r: &ModRow) -> Option<Element<'static, Msg>> {
+    let n = lobby.tally(r.key.as_ref()?)?.downloads.all;
+    let says = match n {
+        0 => return None,
+        1 => "1 download".to_string(),
+        n => format!("{n} downloads"),
+    };
+    let says = text(says).style(text::success);
+    Some(says.wrapping(text::Wrapping::None).into())
 }
 
 /// A mod's name, with its version when the row stands for only one.
@@ -2947,7 +2969,14 @@ fn mod_prompt<'a>(lobby: &'a Lobby, p: &'a ModPrompt, narrow: bool) -> Element<'
     if p.to_fetch().next().is_some() {
         let says =
             "Each address below may be contacted, and learns your IP address. Nothing else is.";
-        col = col.push(strip(text(says), narrow).padding([PAD, 0.0]));
+        let counted = p
+            .to_fetch()
+            .any(|m| lobby.counts_download(&m.fetch).is_some());
+        let counted = counted.then(|| {
+            small("Your download is counted in public, under your key. The settings can turn that off.")
+        });
+        let says = column![text(says)].push(counted).spacing(4.0);
+        col = col.push(strip(says, narrow).padding([PAD, 0.0]));
     }
     let mut warn = false;
     for m in &p.mods {

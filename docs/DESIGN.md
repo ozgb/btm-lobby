@@ -8,7 +8,7 @@ MVP: internet play, friends, room chat, mods (7). Not in the MVP: logging in wit
 
 - Config directory: `dirs::config_dir()/btm-lobby` (`~/.config/btm-lobby` on Linux). `BTM_LOBBY_CONFIG_DIR` replaces it, so two lobbies can run on one machine for tests.
 - `identity.nsec`: the player's Nostr secret key, bech32 `nsec1…`, one line. Made on first run; mode 0600 on Unix. Never logged.
-- `settings.toml`: `name` (shown in btm, at most 12 characters), `game_dir`, `relays` (list of `ws://` or `wss://` URLs), `local_btm` (the local build last used, 6), `release` (the release last hosted with), `single_release` (the release last played alone on), `show_prereleases`, `blossom_servers` (list of URLs where mods are looked for too, 7.4; empty by default and only set in the file), `check_updates` (an installed lobby asks for a newer one at its start, 8; on by default), `world` (the landscape and colours of the window, by name; empty, the default, for one at random at each start). `BTM_LOBBY_RELAYS` (comma-separated) replaces `relays`. An older file's `btm` (the path of `btm-playtest`) is read as `local_btm`. There is no default build: each room says which build it runs (6).
+- `settings.toml`: `name` (shown in btm, at most 12 characters), `game_dir`, `relays` (list of `ws://` or `wss://` URLs), `local_btm` (the local build last used, 6), `release` (the release last hosted with), `single_release` (the release last played alone on), `show_prereleases`, `blossom_servers` (list of URLs where mods are looked for too, 7.4; empty by default and only set in the file), `check_updates` (an installed lobby asks for a newer one at its start, 8; on by default), `world` (the landscape and colours of the window, by name; empty, the default, for one at random at each start), `count_downloads` (says in public which mods the player downloads, 7.10; on by default). `BTM_LOBBY_RELAYS` (comma-separated) replaces `relays`. An older file's `btm` (the path of `btm-playtest`) is read as `local_btm`. There is no default build: each room says which build it runs (6).
 - `runs/<game id>/`: the `--net-out` directory of each match.
 - Data directory: `dirs::data_dir()/btm-lobby` (`~/.local/share/btm-lobby` on Linux, `$XDG_DATA_HOME`). `BTM_LOBBY_DATA_DIR` replaces it. `versions/<release id>/` holds one downloaded release (6): `btm-playtest` (`btm-playtest.exe` on Windows) and the archive's `LICENSE*` files from the archive, and `published`, the release's publish date (RFC 3339), which the lobby writes to sort by. `logs/` holds what btm printed in the last matches (3.8).
 - An installed lobby (8): its program, menu entry, icon and command, in the player's own XDG folders. `BTM_LOBBY_DATA_DIR` doesn't move them.
@@ -364,7 +364,22 @@ btm has no option for this, so the lobby makes a mod of the list, and every btm 
 
 Code: `btm_lobby::units` and `btm_lobby::lobby::bans`.
 
-### 7.10 Later
+### 7.10 Downloads and likes: kind 30779 (addressable), signed by the player
+
+There is no server to count, so each player says it in public. One event for each player and mod, so that nobody counts twice and what was said can be taken back:
+
+- Tags: `["d", <the listing's address: 30778:<author's hex key>:<mod id>>]`, `["a", <the same>]`, `["t", "btm-mod"]`, and `["mark", "downloaded"]`, `["mark", "liked"]` for what holds. The content is empty. An address in any other spelling is ignored.
+- The lobby changes its own by reading the newest first and keeping the other mark, and refuses when no relay answers.
+- **Downloaded** is said once a mod is fetched through the download prompt, unless `count_downloads` is off in the settings (it is on by default). The prompt says that it will be. It stays when the mod is uninstalled. It shows anyone which mods a key downloaded.
+- **Liked** is said only when the player presses it on the mod's page.
+- The author's own marks don't count.
+- Keys cost nothing, so a total can be made up. Each count is therefore shown twice: of everyone, and of the player's circle, which is whom the player follows and whom the player's friends (2.3) follow, by their newest kind 3 (at most 1000 keys of each). The marks of the circle are asked for apart, so that a flood can't crowd them out.
+- The lobby asks for up to 5000 marks per 100 mods, 500 at a time. More aren't counted.
+- The mods list shows the total and, except under Installed, puts the most downloaded first. Whether a mod is listed at all, and its marker (7.5), don't depend on any count.
+
+Code: `lobby_core::marks` and `btm_lobby::lobby::marks`.
+
+### 7.11 Later
 
 Mod presets (ozgb/btm#237); client mods (`--client-mod`, spec 4.16) and the host's `client_mod_policy`; sending a missing file between seated players over the room's connection; dependencies between mods; uploading to Blossom from the lobby; removing files no mod the player keeps uses.
 

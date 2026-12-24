@@ -20,6 +20,7 @@ use url::Url;
 
 use crate::error::{Error, Result};
 use crate::identity::Identity;
+use crate::marks::{MarkChange, ModKey, ModMark, mod_mark_kind};
 use crate::mods::{
     Digest, MOD_TAG, ModDraft, ModListing, ModVersion, mod_listing_kind, mod_version_kind,
     source_url,
@@ -46,6 +47,13 @@ const MODS_FETCH_MAX: usize = 500;
 /// What a relay may answer to one question about mods, in bytes: 500 listings with a README each could be 32 MB.
 const MODS_BYTES_MAX: usize = 8 << 20;
 const BLOSSOM_SERVERS_MAX: usize = 8;
+/// The most marks asked for at once, of at most so many mods.
+const MARKS_PAGE: usize = 500;
+const MARKED_MODS: usize = 100;
+/// The most questions about the marks of those mods.
+const MARK_PAGES: usize = 10;
+/// The most keys of one player's follow list that count as people a friend knows.
+const CIRCLE_FOLLOWS_MAX: usize = 1000;
 
 /// A kind 0 profile, the parts the lobby shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +92,9 @@ pub struct LobbyClient {
     client: Client,
     keys: Keys,
     contacts: Arc<Mutex<Option<Event>>>,
+    /// The player's own marks as last published. Held through a change, so that a like and a
+    /// download at once don't undo each other.
+    marks: Arc<tokio::sync::Mutex<HashMap<ModKey, ModMark>>>,
 }
 
 impl std::fmt::Debug for LobbyClient {
@@ -115,6 +126,7 @@ impl LobbyClient {
             client,
             keys: identity.keys().clone(),
             contacts: Arc::new(Mutex::new(None)),
+            marks: Arc::default(),
         })
     }
 
@@ -543,6 +555,88 @@ impl LobbyClient {
         let (version, listing) = draft.to_events(&self.keys, now, listing_at)?;
         self.publish(&version).await?;
         self.publish(&listing).await
+    }
+
+    /// Everyone these players follow.
+    pub async fn followed_by(&self, players: &[PublicKey]) -> Result<HashSet<PublicKey>> {
+        if players.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let filter = Filter::new()
+            .kind(Kind::ContactList)
+            .authors(players.iter().copied());
+        let (events, _) = self.ask_some(filter, usize::MAX).await?;
+        let lists = newest_by_author(events.into_iter().filter(|e| players.contains(&e.pubkey)));
+        Ok(lists
+            .values()
+            .flat_map(|e| e.tags.public_keys().take(CIRCLE_FOLLOWS_MAX))
+            .collect())
+    }
+
+    /// What players say of these mods. The marks by `first` are asked for on their own, so that a
+    /// flood by strangers can't crowd them out.
+    pub async fn mod_marks(&self, mods: &[ModKey], first: &[PublicKey]) -> Result<Vec<ModMark>> {
+        let mut events = Vec::new();
+        for some in mods.chunks(MARKED_MODS) {
+            let of = Filter::new().kind(mod_mark_kind()).custom_tags(
+                SingleLetterTag::LOWERCASE_A,
+                some.iter().map(ModKey::address),
+            );
+            events.extend(self.pages(of.clone()).await?);
+            for authors in first.chunks(MARKS_PAGE) {
+                let theirs = of.clone().authors(authors.iter().copied());
+                events.extend(self.pages(theirs).await?);
+            }
+        }
+        let marks = events.iter().filter_map(ModMark::from_event);
+        Ok(ModMark::newest(marks.filter(|m| mods.contains(&m.of))))
+    }
+
+    /// The events of `filter`, newest first, asking again for older ones while a relay may have
+    /// more.
+    async fn pages(&self, filter: Filter) -> Result<Vec<Event>> {
+        let mut out: HashMap<EventId, Event> = HashMap::new();
+        let mut until = None;
+        for _ in 0..MARK_PAGES {
+            let mut ask = filter.clone().limit(MARKS_PAGE);
+            if let Some(t) = until {
+                ask = ask.until(t);
+            }
+            let (mut page, _) = self.ask_some(ask, MODS_BYTES_MAX).await?;
+            page.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+            // each relay sent its newest, so of all of them the newest this many are here
+            let last = page.get(MARKS_PAGE - 1).map(|e| e.created_at);
+            let before = out.len();
+            out.extend(page.into_iter().map(|e| (e.id, e)));
+            if last.is_none() || last == until || out.len() == before {
+                break;
+            }
+            until = last;
+        }
+        Ok(out.into_values().collect())
+    }
+
+    /// Changes what the player says of a mod, and gives how it stands then.
+    pub async fn mark_mod(&self, of: &ModKey, change: MarkChange) -> Result<ModMark> {
+        let me = self.public_key();
+        let mut own = self.marks.lock().await;
+        let filter = Filter::new()
+            .kind(mod_mark_kind())
+            .author(me)
+            .identifier(of.address());
+        let (events, _) = self.ask_some(filter, usize::MAX).await?;
+        let known = events.iter().filter_map(ModMark::from_event);
+        let known = known.filter(|m| m.by == me && m.of == *of);
+        let old = ModMark::newest(known.chain(own.get(of).cloned())).pop();
+        let old = old.unwrap_or_else(|| ModMark::none(me, of.clone()));
+        let mut new = old.clone().with(change);
+        if new != old {
+            // relays keep the one with the later created_at, as with the follow list
+            new.created_at = Timestamp::now().as_secs().max(old.created_at + 1);
+            self.publish(&new.to_event(&self.keys)?).await?;
+        }
+        own.insert(of.clone(), new.clone());
+        Ok(new)
     }
 
     /// Asks every connected relay once, waiting for each one's EOSE up to [`FETCH_TIMEOUT`], or
