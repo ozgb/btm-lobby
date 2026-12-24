@@ -3,38 +3,26 @@
 use btm_lobby::lobby::mods::WARNING;
 use btm_lobby::lobby::profile::{Loaded, PROFILE_MODS_MAX, Profile, ProfileMsg};
 use btm_lobby::lobby::{Connection, Lobby, Msg, short_npub};
-use iced::widget::{button, column, container, row, text};
-use iced::{Alignment, Element, Fill, Theme};
+use iced::widget::{column, row, text};
+use iced::{Alignment, Element, Fill};
 use lobby_core::PublicKey;
 use lobby_core::client::PEOPLE_MAX;
 use lobby_core::identity::npub;
 
-use super::{GAP, mod_row, trust_badge};
+use super::{mod_row, trust_badge};
+use crate::theme::{GAP, Tone, badge, button, group, section, title};
 
 fn act(m: ProfileMsg) -> Msg {
     Msg::Profile(m)
 }
 
-/// A person's name, which opens the profile of `pk`.
+/// A person's name, which opens the profile of `pk`. It has no box, as a `badge` does.
 pub(super) fn person_link(name: String, size: f32, pk: PublicKey) -> Element<'static, Msg> {
     button(text(name).size(size))
         .padding(0)
-        .style(link)
+        .style(button::text)
         .on_press(act(ProfileMsg::Open(pk)))
         .into()
-}
-
-// No box and not the badges' colour, so a name can't pass for a trust badge.
-fn link(theme: &Theme, status: button::Status) -> button::Style {
-    let palette = theme.extended_palette();
-    let color = match status {
-        button::Status::Hovered | button::Status::Pressed => palette.background.base.text,
-        _ => palette.primary.strong.color,
-    };
-    button::Style {
-        text_color: color,
-        ..button::Style::default()
-    }
 }
 
 fn small(t: impl text::IntoFragment<'static>) -> Element<'static, Msg> {
@@ -59,32 +47,41 @@ fn failed(what: &str, why: &str) -> Element<'static, Msg> {
 pub(super) fn profile(lobby: &Lobby, p: &Profile) -> Element<'static, Msg> {
     let pk = p.pubkey;
     let mine = pk == lobby.me();
-    let mut name = row![text(lobby.person_label(&pk)).size(22)]
+    let mut name = row![title(lobby.person_label(&pk))]
         .spacing(GAP)
         .align_y(Alignment::Center);
     if let Some(t) = lobby.profile_trust(p) {
         name = name.push(trust_badge(t));
     }
+    let about = column![
+        name.wrap(),
+        row![
+            text(npub(&pk))
+                .size(13)
+                .wrapping(text::Wrapping::Glyph)
+                .width(Fill),
+            button("Copy")
+                .style(button::secondary)
+                .on_press(act(ProfileMsg::CopyNpub)),
+        ]
+        .spacing(GAP)
+        .align_y(Alignment::Center),
+        if mine {
+            text("This is you.").into()
+        } else {
+            relation(lobby, p)
+        },
+    ]
+    .spacing(GAP);
     let mut col = column![
         button("Back")
             .style(button::secondary)
             .on_press(act(ProfileMsg::Back)),
-        name.wrap(),
-        row![
-            text(npub(&pk)).size(13).width(Fill),
-            button("Copy").on_press(act(ProfileMsg::CopyNpub)),
-        ]
-        .spacing(GAP)
-        .align_y(Alignment::Center),
+        group(about),
     ]
     .spacing(GAP * 2.0);
-    col = col.push(if mine {
-        text("This is you.").into()
-    } else {
-        relation(lobby, p)
-    });
 
-    let mut mods = column![text("Published mods").size(18)].spacing(GAP);
+    let mut mods = column![section("Published mods")].spacing(GAP);
     match &p.mods {
         Loaded::Asking => mods = mods.push(small("Asking the relays for mods…")),
         Loaded::Failed(e) => mods = mods.push(failed("the mods", e)),
@@ -105,9 +102,9 @@ pub(super) fn profile(lobby: &Lobby, p: &Profile) -> Element<'static, Msg> {
             }
         }
     }
-    col = col.push(mods);
+    col = col.push(group(mods));
 
-    let mut follows = column![text("Follows").size(18)].spacing(4.0);
+    let mut follows = column![section("Follows")].spacing(4.0);
     match &p.follows {
         Loaded::Asking => follows = follows.push(small("Asking the relays for the follow list…")),
         Loaded::Failed(e) => follows = follows.push(failed("the follow list", e)),
@@ -125,10 +122,10 @@ pub(super) fn profile(lobby: &Lobby, p: &Profile) -> Element<'static, Msg> {
             }
         }
     }
-    col = col.push(follows);
+    col = col.push(group(follows));
 
     let mut followers = column![
-        text("Followed by").size(18),
+        section("Followed by"),
         small("The followers the relays asked know of. There can be others."),
     ]
     .spacing(4.0);
@@ -150,7 +147,7 @@ pub(super) fn profile(lobby: &Lobby, p: &Profile) -> Element<'static, Msg> {
             }
         }
     }
-    col.push(followers).into()
+    col.push(group(followers)).into()
 }
 
 fn relation(lobby: &Lobby, p: &Profile) -> Element<'static, Msg> {
@@ -191,11 +188,7 @@ fn person(lobby: &Lobby, pk: PublicKey) -> Element<'static, Msg> {
         line = line.push(text(short_npub(&pk)).size(12).style(text::secondary));
     }
     if pk == lobby.me() {
-        line = line.push(
-            container(text("you").size(12).style(text::success))
-                .padding([0, 6])
-                .style(container::rounded_box),
-        );
+        line = line.push(badge("you", Tone::Good));
     } else if let Some(t) = lobby.trust(&pk) {
         line = line.push(trust_badge(t));
     }

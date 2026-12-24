@@ -28,9 +28,11 @@ use crate::builds::{Installed, Release};
 use crate::colors::{self, PlayerColors};
 use crate::maps::{self, MapInfo};
 
+pub mod install;
 pub mod mods;
 pub mod profile;
 
+use install::{InstallEffect, InstallMsg, Own};
 use mods::{ModEffect, ModMsg, Mods};
 use profile::{ProfileEffect, ProfileMsg, Trail};
 
@@ -122,6 +124,8 @@ pub enum Sub {
     Download(u64),
     /// The progress and end of the work on mods `ModEffect::Run` with this token started.
     Mods(u64),
+    /// The progress and end of the update `InstallEffect::Update` with this token started.
+    Update(u64),
 }
 
 /// Work for the outside world; its result, if any, comes back as a `Msg`.
@@ -130,12 +134,16 @@ pub enum Effect {
     SaveSettings(Settings),
     /// Reads btm's own settings for first-run defaults; answered by `Msg::BtmDefaults`.
     ReadBtmConfig,
+    /// Looks for the game where installers put it; answered by `Msg::GameDirsFound`.
+    FindGameDir,
     /// Asks a btm for its settings and reads their values; answered by `Msg::BtmSettings`.
     ReadBtmSettings(PathBuf),
     /// Changes values in btm's settings file; answered by `Msg::BtmSettingsSaved`.
     SaveBtmSettings(Vec<btm_config::Change>),
     Mods(ModEffect),
     Profile(ProfileEffect),
+    /// Installing and updating the lobby itself.
+    Install(InstallEffect),
     /// Runs a local build's `--version`; answered by `Msg::VersionChecked`.
     CheckBtm(PathBuf),
     /// Asks GitHub for btm's releases; answered by `Msg::Releases`.
@@ -212,6 +220,7 @@ pub enum Effect {
 pub enum Msg {
     FormName(String),
     FormGameDir(String),
+    FindGameDir,
     FormRelays(String),
     FinishSetup,
     SaveSettings,
@@ -222,6 +231,7 @@ pub enum Msg {
     SaveBtmSettings,
     Mods(ModMsg),
     Profile(ProfileMsg),
+    Install(InstallMsg),
     ShowPrereleases(bool),
     /// Asks GitHub for btm's releases again.
     RefreshReleases,
@@ -293,6 +303,7 @@ pub enum Msg {
         result: Result<BtmVersion, String>,
     },
     BtmDefaults(BtmConfig),
+    GameDirsFound(Vec<PathBuf>),
     BtmSettings(Result<BtmSettings, String>),
     BtmSettingsSaved(Result<(), String>),
     Releases(Result<Arc<Vec<Release>>, String>),
@@ -390,6 +401,14 @@ impl SettingsForm {
         s.relays = relays;
         Ok(s)
     }
+}
+
+/// The search for the game directory, for the page that asks for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GameSearch {
+    NotRun,
+    Running,
+    Done(Vec<PathBuf>),
 }
 
 /// The state of the local build's `--version` check.
@@ -652,6 +671,7 @@ pub struct Lobby {
     chat_input: String,
     notice: Option<String>,
     maps: MapList,
+    game_search: GameSearch,
     colors: Option<PlayerColors>,
     map_picker: Option<MapPicker>,
     releases: ReleaseList,
@@ -668,6 +688,7 @@ pub struct Lobby {
     btm_changes: BTreeMap<String, Option<btm_config::Value>>,
     /// Those being saved now.
     btm_saving: Vec<btm_config::Change>,
+    own: Own,
 }
 
 impl Lobby {
@@ -706,6 +727,7 @@ impl Lobby {
             chat_input: String::new(),
             notice: None,
             maps: MapList::None,
+            game_search: GameSearch::NotRun,
             colors: None,
             map_picker: None,
             releases: ReleaseList::NotFetched,
@@ -719,6 +741,7 @@ impl Lobby {
             btm_settings: BtmSettingsState::NoBtm,
             btm_changes: BTreeMap::new(),
             btm_saving: Vec::new(),
+            own: Own::default(),
         };
         let mut fx = vec![Effect::ScanBuilds];
         if complete {
@@ -727,6 +750,7 @@ impl Lobby {
             fx.push(Effect::ReadBtmConfig);
         }
         fx.extend(lobby.load_maps());
+        fx.push(Effect::Install(InstallEffect::Look));
         (lobby, fx)
     }
 
@@ -752,6 +776,10 @@ impl Lobby {
 
     pub fn form(&self) -> &SettingsForm {
         &self.form
+    }
+
+    pub fn game_search(&self) -> &GameSearch {
+        &self.game_search
     }
 
     pub fn version(&self) -> &VersionCheck {
@@ -1305,6 +1333,7 @@ impl Lobby {
             subs.push(Sub::Download(token));
         }
         subs.extend(self.mod_subscriptions());
+        subs.extend(self.update_subscription());
         subs
     }
 
@@ -1313,6 +1342,7 @@ impl Lobby {
         match msg {
             Msg::FormName(v) => self.form.name = v,
             Msg::FormGameDir(v) => self.form.game_dir = v,
+            Msg::FindGameDir => return self.find_game_dir(),
             Msg::FormRelays(v) => self.form.relays = v,
             Msg::FinishSetup => return self.finish_setup(),
             Msg::SaveSettings => return self.save_settings(),
@@ -1331,6 +1361,7 @@ impl Lobby {
             Msg::SaveBtmSettings => return self.save_btm_settings(),
             Msg::Mods(m) => return self.update_mods(m),
             Msg::Profile(m) => return self.update_profile(m),
+            Msg::Install(m) => return self.update_install(m),
             Msg::ShowPrereleases(on) => {
                 self.settings.show_prereleases = on;
                 let hidden = match self.host_form.as_ref().and_then(|f| f.btm.as_ref()) {
@@ -1554,11 +1585,21 @@ impl Lobby {
                 }
             }
             Msg::BtmDefaults(c) => {
-                if self.page == Page::Setup
-                    && self.form.game_dir.trim().is_empty()
-                    && let Some(d) = c.game_dir
-                {
-                    self.form.game_dir = d.display().to_string();
+                if self.page == Page::Setup && self.form.game_dir.trim().is_empty() {
+                    match c.game_dir {
+                        Some(d) => self.form.game_dir = d.display().to_string(),
+                        None => return self.find_game_dir(),
+                    }
+                }
+            }
+            Msg::GameDirsFound(found) => {
+                if self.game_search == GameSearch::Running {
+                    if let [dir] = found.as_slice()
+                        && self.form.game_dir.trim().is_empty()
+                    {
+                        self.form.game_dir = dir.display().to_string();
+                    }
+                    self.game_search = GameSearch::Done(found);
                 }
             }
             Msg::BtmSettings(result) => {
@@ -1691,6 +1732,14 @@ impl Lobby {
         Vec::new()
     }
 
+    fn find_game_dir(&mut self) -> Vec<Effect> {
+        if self.game_search == GameSearch::Running {
+            return Vec::new();
+        }
+        self.game_search = GameSearch::Running;
+        vec![Effect::FindGameDir]
+    }
+
     fn check_btm(&mut self, path: PathBuf) -> Effect {
         self.version = VersionCheck::Checking(path.clone());
         Effect::CheckBtm(path)
@@ -1746,6 +1795,7 @@ impl Lobby {
         self.settings = settings.clone();
         self.form = SettingsForm::from_settings(&settings);
         self.page = Page::Games;
+        self.game_search = GameSearch::NotRun;
         let mut fx = vec![Effect::SaveSettings(settings)];
         fx.extend(self.connect());
         fx.extend(self.load_maps());
@@ -1797,6 +1847,7 @@ impl Lobby {
         }
         if tab == Tab::Settings && self.page != Page::Settings {
             self.form = SettingsForm::from_settings(&self.settings);
+            self.game_search = GameSearch::NotRun;
         }
         let from = self.page;
         self.page = match tab {
