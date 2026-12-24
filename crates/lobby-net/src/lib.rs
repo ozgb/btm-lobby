@@ -21,7 +21,7 @@ pub use error::Error;
 pub use invite::{Secret, invite_addr, invite_code, lan_invite};
 pub use launch::{
     EXTRA_ARGS_ENV, Ended, GuestLaunch, HostLaunch, LOCKSTEP_FILE, ModArg, ModSet, Outcome,
-    Running, Seat, Side,
+    Running, Seat, Side, SingleLaunch,
 };
 pub use portmap::{PortMapping, Router};
 pub use version::{
