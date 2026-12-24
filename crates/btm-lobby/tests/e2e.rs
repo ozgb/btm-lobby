@@ -373,6 +373,14 @@ fn two_lobbies_host_join_chat_and_play_a_match() {
                 "{who}: outcome {:?}, exit code {:?}, \"{}\"\n{who}: lockstep.txt: {:?}",
                 f.outcome, f.code, f.text, f.lockstep
             );
+            let log = f.log.as_ref().unwrap();
+            let text = std::fs::read_to_string(&log.path).unwrap();
+            eprintln!(
+                "{who}: {} errors, {} warnings, log:\n{text}",
+                log.errors, log.warnings
+            );
+            assert!(text.contains("netplay: "));
+            assert_eq!(text.contains("BTM-[hidden]"), who == "host");
         }
         for d in [&host, &guest] {
             let f = d.lobby().outcome().unwrap();

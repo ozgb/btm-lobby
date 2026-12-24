@@ -19,7 +19,7 @@ use lobby_core::room::{
 };
 use lobby_core::settings::{BtmConfig, Settings, check_relay_url, clean_name, run_dir};
 use lobby_net::{
-    BtmVersion, Ended, GuestLaunch, HostLaunch, ModSet, Outcome, Outside, Role, Secret,
+    BtmLog, BtmVersion, Ended, GuestLaunch, HostLaunch, ModSet, Outcome, Outside, Role, Secret,
     invite_addr, invite_code, lan_invite,
 };
 
@@ -240,6 +240,7 @@ pub enum Msg {
     CancelDownload,
     Tab(Tab),
     CopyNpub,
+    CopyLogPath,
     DismissNotice,
 
     OpenHostForm,
@@ -608,6 +609,7 @@ pub struct Finished {
     pub code: Option<i32>,
     /// `lockstep.txt`, as btm wrote it.
     pub lockstep: Option<String>,
+    pub log: Option<BtmLog>,
 }
 
 /// A seat as the room screen shows it, with what this player may do to it.
@@ -1390,6 +1392,13 @@ impl Lobby {
             Msg::CancelDownload => self.download = None,
             Msg::Tab(tab) => return self.open_tab(tab),
             Msg::CopyNpub => return vec![Effect::Copy(self.npub.clone())],
+            Msg::CopyLogPath => {
+                let log = self.outcome.as_ref().and_then(|f| f.log.as_ref());
+                return log
+                    .map(|l| Effect::Copy(l.path.display().to_string()))
+                    .into_iter()
+                    .collect();
+            }
             Msg::DismissNotice => self.notice = None,
 
             Msg::OpenHostForm => {
@@ -2885,6 +2894,7 @@ impl Lobby {
                     text: format!("btm could not start: {e}"),
                     code: None,
                     lockstep: None,
+                    log: None,
                 })
             }
         }
@@ -2912,6 +2922,7 @@ impl Lobby {
                     text: format!("The match never started: {name}'s btm didn't join."),
                     code: e.code,
                     lockstep: e.lockstep.or(why),
+                    log: e.log,
                 }
             }
             Ok(e) => Finished {
@@ -2919,12 +2930,14 @@ impl Lobby {
                 text: e.outcome.text(),
                 code: e.code,
                 lockstep: e.lockstep,
+                log: e.log,
             },
             Err(e) => Finished {
                 outcome: None,
                 text: format!("Lost track of btm: {e}"),
                 code: None,
                 lockstep: None,
+                log: None,
             },
         };
         self.finish(finished)

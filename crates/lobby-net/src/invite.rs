@@ -56,6 +56,11 @@ pub fn invite_code(outside: &Outside, secret: &Secret) -> String {
     .encode()
 }
 
+/// The secret in an invite code, or `None` when the code can't be read.
+pub(crate) fn invite_secret(code: &str) -> Option<Secret> {
+    Invite::decode(code).ok().map(|i| Secret(i.secret))
+}
+
 /// The host address an invite code names, or `None` when the code can't be read.
 pub fn invite_addr(code: &str) -> Option<SocketAddrV4> {
     let invite = Invite::decode(code).ok()?;

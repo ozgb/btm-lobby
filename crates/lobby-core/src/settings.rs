@@ -10,7 +10,7 @@ use crate::text::clean_text;
 
 /// Replaces the config directory, so two lobbies can run on one machine.
 pub const CONFIG_DIR_ENV: &str = "BTM_LOBBY_CONFIG_DIR";
-/// Replaces the data directory, where downloaded btm releases are kept.
+/// Replaces the data directory, where downloaded btm releases and btm's logs are kept.
 pub const DATA_DIR_ENV: &str = "BTM_LOBBY_DATA_DIR";
 /// Comma-separated relay URLs that replace `Settings::relays`.
 pub const RELAYS_ENV: &str = "BTM_LOBBY_RELAYS";
@@ -18,6 +18,8 @@ pub const SETTINGS_FILE: &str = "settings.toml";
 pub const RUNS_DIR: &str = "runs";
 /// Under the data directory: one folder per downloaded btm release.
 pub const VERSIONS_DIR: &str = "versions";
+/// Under the data directory: what btm printed in the last matches.
+pub const LOGS_DIR: &str = "logs";
 /// btm's own settings, under `<platform config dir>/btm`.
 pub const BTM_CONFIG_FILE: &str = "btm-config.toml";
 /// The longest name btm shows, in characters.
