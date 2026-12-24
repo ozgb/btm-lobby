@@ -1,6 +1,7 @@
 //! The window: a view of the lobby's state that only turns input into messages.
 
 mod profile;
+mod readme;
 mod swatches;
 
 use std::fmt;
@@ -15,6 +16,7 @@ use btm_lobby::lobby::mods::{
     ModFilter, ModLabel, ModMsg, ModPrompt, ModRow, ModState, NOT_FOLLOWED, Offer, PromptStage,
     PublishForm, PublishStage, RoomModRow, SettingRow, WARNING,
 };
+use btm_lobby::lobby::readme::ReadmeMsg;
 use btm_lobby::lobby::{
     AfterDownload, BtmChoice, BtmSettingsState, BtmState, Connection, GameSearch, GuestPhase,
     HostForm, JoinPrompt, JoinRule, Lobby, MapList, MapPicker, Msg, Page, ReleaseList,
@@ -27,7 +29,7 @@ use iced::widget::{
     Text, column, container, image, mouse_area, opaque, responsive, row, scrollable, space, stack,
     text, themer, tooltip,
 };
-use iced::{Alignment, Border, Color, ContentFit, Element, Fill, Length, Theme};
+use iced::{Alignment, Border, Color, ContentFit, Element, Fill, Length, Size, Theme};
 use lobby_core::PublicKey;
 use lobby_core::mods::{TOPICS_MAX, Topic};
 use lobby_core::protocol::{Build, Listing, MAP_MAX, MAX_TEAM, SeatKind, Side};
@@ -49,6 +51,8 @@ pub const PAGE: &str = "page";
 pub const SETUP_NAME: &str = "setup-name";
 /// A window less wide than this stacks its rows.
 const NARROW: f32 = 700.0;
+/// A window less wide than this has shorter labels for the buttons beside the tabs.
+const FULL_HEADER: f32 = 860.0;
 /// Above and below the header's line.
 const HEADER: f32 = 18.0;
 const TILE: f32 = 112.0;
@@ -165,7 +169,8 @@ impl fmt::Display for WorldOpt {
     }
 }
 
-fn window(lobby: &Lobby, narrow: bool, height: f32) -> Element<'_, Msg> {
+fn window(lobby: &Lobby, size: Size) -> Element<'_, Msg> {
+    let narrow = size.width < NARROW;
     // The pickers scroll only their grid, so what is above it stays in view.
     let below = lobby.page_below();
     let picking = is_picking(lobby);
@@ -178,7 +183,7 @@ fn window(lobby: &Lobby, narrow: bool, height: f32) -> Element<'_, Msg> {
         },
         Page::Mods => match lobby.mod_prompt() {
             Some(p) => mod_prompt(lobby, p, narrow),
-            None => mods(lobby, narrow, height),
+            None => mods(lobby, narrow, size.height),
         },
         Page::Friends => friends(lobby, narrow),
         Page::Settings => settings(lobby, narrow),
@@ -193,7 +198,7 @@ fn window(lobby: &Lobby, narrow: bool, height: f32) -> Element<'_, Msg> {
         Page::Outcome => outcome(lobby, narrow),
         Page::Profile => column![].into(),
     };
-    let mut page = column![header(lobby, narrow)];
+    let mut page = column![header(lobby, narrow, size.width < FULL_HEADER)];
     if let Some(says) = missing_relays(lobby) {
         page = page.push(theme::news(says, narrow));
     }
@@ -210,19 +215,27 @@ fn window(lobby: &Lobby, narrow: bool, height: f32) -> Element<'_, Msg> {
     }
     // Open profiles lie over the page, one layer each, so that Back finds every scroll position
     // as it was. Those covered by another profile are empty: only their position is needed.
+    // The page and each profile have a layer above them for a README.
     let mut layers = stack![if picking {
         Element::from(container(body).width(Fill).height(Fill))
     } else {
         over_landscape(scrollable(body).id(PAGE))
     }];
-    if let Some(p) = lobby.profile() {
-        for _ in 1..lobby.profile_depth() {
-            layers = layers.push(cover(column![].into()));
-        }
+    let profiles = lobby.profiles();
+    layers = layers.push(readme::layer(
+        lobby,
+        lobby.page_readme(),
+        !profiles.is_empty(),
+        narrow,
+    ));
+    for (i, p) in profiles.iter().enumerate() {
+        let covered = i + 1 < profiles.len();
         layers = layers.push(cover(match lobby.mod_prompt() {
+            _ if covered => column![].into(),
             Some(prompt) => mod_prompt(lobby, prompt, narrow),
             None => profile::profile(lobby, p, narrow),
         }));
+        layers = layers.push(readme::layer(lobby, p.readme.as_ref(), covered, narrow));
     }
     // iced keeps focus and scrolling by position in the tree, which a notice must not move.
     column![page, layers.width(Fill).height(Fill)].into()
@@ -289,6 +302,10 @@ fn can_open(lobby: &Lobby, form: &HostForm) -> bool {
         && !form.map.trim().is_empty()
         && form.btm.is_some()
         && lobby.form_mods_refusal().is_none()
+}
+
+fn can_play(lobby: &Lobby, form: &HostForm) -> bool {
+    lobby.can_play_single() && form.btm.is_some() && lobby.form_mods_refusal().is_none()
 }
 
 /// One step of a number.
@@ -481,13 +498,18 @@ fn join_rule_picker(rule: JoinRule, on: fn(JoinRule) -> Msg) -> Element<'static,
 }
 
 pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
-    responsive(move |size| window(lobby, size.width < NARROW, size.height)).into()
+    responsive(move |size| window(lobby, size)).into()
 }
 
 /// A scrolled layer that hides what is below it.
 fn cover(body: Element<'_, Msg>) -> Element<'_, Msg> {
+    covering(over_landscape(scrollable(body)))
+}
+
+/// A layer that hides what is below it.
+fn covering<'a>(content: impl Into<Element<'a, Msg>>) -> Element<'a, Msg> {
     opaque(
-        container(over_landscape(scrollable(body)))
+        container(content)
             .width(Fill)
             .height(Fill)
             .style(|theme: &Theme| {
@@ -531,7 +553,7 @@ fn missing_relays(lobby: &Lobby) -> Option<Element<'_, Msg>> {
 
 /// The top of the window: the tabs, or on a page that leads back to another its title and what
 /// to do there.
-fn header(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
+fn header(lobby: &Lobby, narrow: bool, short: bool) -> Element<'_, Msg> {
     let back = |label: &'static str, on: Msg| Element::from(quiet(label).on_press(on));
     if let Some(p) = lobby.mod_prompt() {
         return mod_prompt_header(p, narrow);
@@ -563,7 +585,14 @@ fn header(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
                 return top(title.into(), vec![done.into()], narrow);
             }
             Page::Setup => return top("Welcome to btm-lobby".into(), vec![], narrow),
-            Page::Match => return top("Match".into(), vec![stop_button(lobby)], narrow),
+            Page::Match => {
+                let what = if lobby.is_playing_alone() {
+                    "Single player"
+                } else {
+                    "Match"
+                };
+                return top(what.into(), vec![stop_button(lobby)], narrow);
+            }
             Page::Outcome => {
                 let done = button("Back to games").on_press(Msg::CloseOutcome);
                 return top(outcome_title(lobby), vec![done.into()], narrow);
@@ -586,6 +615,15 @@ fn header(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
                 ];
                 let title = format!("Ban units ({})", p.banned.len());
                 return top(title, actions, narrow);
+            }
+            Page::Games if let Some(form) = lobby.host_form().filter(|f| f.single) => {
+                let can = can_play(lobby, form).then_some(Msg::PlaySingle);
+                let actions = vec![
+                    back("btm settings", Msg::Tab(Tab::Settings)),
+                    back("Close", Msg::CloseHostForm),
+                    button("Play").on_press_maybe(can).into(),
+                ];
+                return top("Single player".into(), actions, narrow);
             }
             Page::Games if let Some(form) = lobby.host_form() => {
                 let can = can_open(lobby, form).then_some(Msg::CreateRoom);
@@ -637,7 +675,7 @@ fn header(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
     }
     let action: Option<Element<'_, Msg>> = match lobby.page() {
         Page::Games => Some(
-            button(if narrow { "Host" } else { "Host a game" })
+            button(if short { "Host" } else { "Host a game" })
                 .on_press_maybe(lobby.can_host().then_some(Msg::OpenHostForm))
                 .into(),
         ),
@@ -648,6 +686,10 @@ fn header(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
         ),
         _ => None,
     };
+    let single = (lobby.page() == Page::Games).then(|| {
+        quiet(if short { "Solo" } else { "Single player" })
+            .on_press_maybe(lobby.can_play_single().then_some(Msg::OpenSinglePlayer))
+    });
     let name = title("btm-lobby").wrapping(text::Wrapping::None);
     let line: Element<'_, Msg> = if narrow {
         column![
@@ -655,14 +697,15 @@ fn header(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
                 .push(action)
                 .spacing(GAP * 2.0)
                 .align_y(Alignment::Center),
-            tabs,
+            row![tabs, gap()].push(single).align_y(Alignment::Center),
         ]
         .spacing(GAP)
         .into()
     } else {
-        row![name, tabs, gap(), status]
+        row![name, container(tabs).width(Fill), status]
+            .push(single)
             .push(action)
-            .spacing(GAP * 4.0)
+            .spacing(GAP * 2.5)
             .align_y(Alignment::Center)
             .into()
     };
@@ -856,6 +899,7 @@ fn setup(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
 
 fn games(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
     match (lobby.host_form(), lobby.join_prompt()) {
+        (Some(form), _) if form.single => return single_form(lobby, form, narrow),
         (Some(form), _) => return host_form(lobby, form, narrow),
         (None, Some(p)) => return join_prompt(lobby, p, narrow),
         (None, None) => {}
@@ -951,6 +995,22 @@ fn host_form<'a>(lobby: &'a Lobby, form: &'a HostForm, narrow: bool) -> Element<
     col.push(strip(fields, narrow).padding([PAD, 0.0])).into()
 }
 
+fn single_form<'a>(lobby: &'a Lobby, form: &'a HostForm, narrow: bool) -> Element<'a, Msg> {
+    let fields = column![
+        theme::field("Mods", "", room_mods(lobby), narrow),
+        theme::field("btm version", "", btm_chooser(lobby, form), narrow),
+    ]
+    .spacing(PAD);
+    let mut col = column![theme::light(
+        text("btm opens on its own menus, where you pick a campaign or a skirmish."),
+        narrow
+    )];
+    if let Some(d) = download_line(lobby, false) {
+        col = col.push(theme::news(d, narrow));
+    }
+    col.push(strip(fields, narrow).padding([PAD, 0.0])).into()
+}
+
 /// The local build's path field, its Check button and what the check found.
 fn local_build_field(lobby: &Lobby) -> Element<'_, Msg> {
     column![
@@ -1019,7 +1079,12 @@ fn btm_chooser<'a>(lobby: &'a Lobby, form: &'a HostForm) -> Element<'a, Msg> {
         Some(BtmChoice::Local) => col = col.push(local_build_field(lobby)),
         Some(BtmChoice::Release(id)) if !lobby.installed().iter().any(|i| i.id == *id) => {
             col = col.push(
-                text("Opening the room downloads this release first.").style(text::secondary),
+                text(if form.single {
+                    "Play downloads this release first."
+                } else {
+                    "Opening the room downloads this release first."
+                })
+                .style(text::secondary),
             );
         }
         _ => {}
@@ -1055,6 +1120,9 @@ fn download_line(lobby: &Lobby, all: bool) -> Option<Element<'_, Msg>> {
         return None;
     }
     let then = match d.then {
+        AfterDownload::Host if lobby.host_form().is_some_and(|f| f.single) => {
+            "btm starts when it is done."
+        }
         AfterDownload::Host => "The room opens when it is done.",
         AfterDownload::Join { .. } => "You join the game when it is done.",
         AfterDownload::Keep => "You can host and join games on it when it is done.",
@@ -1728,19 +1796,24 @@ fn request_row(r: RequestRow) -> Element<'static, Msg> {
 fn running(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
     let state = match lobby.btm() {
         BtmState::Starting => "Starting btm…",
+        BtmState::Running if lobby.is_playing_alone() => "btm is running",
         BtmState::Running => "The match is running",
         BtmState::Idle => "btm has stopped",
     };
-    column![
-        theme::light(
-            column![heading(state, theme::NAME), small(lobby.room_title())],
-            narrow
-        ),
-        strip(
-            small("Leave the lobby open. It says how the match ended when you close the game."),
-            narrow
+    let (about, hint) = if lobby.is_playing_alone() {
+        (
+            None,
+            "Leave the lobby open. It goes back to the single-player page when you close the game.",
         )
-        .padding([GAP * 3.0, 0.0]),
+    } else {
+        (
+            Some(small(lobby.room_title())),
+            "Leave the lobby open. It says how the match ended when you close the game.",
+        )
+    };
+    column![
+        theme::light(column![heading(state, theme::NAME)].push(about), narrow),
+        strip(small(hint), narrow).padding([GAP * 3.0, 0.0]),
     ]
     .into()
 }
@@ -2520,7 +2593,13 @@ fn mod_row(lobby: &Lobby, r: ModRow, narrow: bool) -> Element<'static, Msg> {
         };
         quiet(label).on_press(act(ModMsg::AskUninstall(Some(digest))))
     });
-    row![info, get]
+    let readme = r.readme.map(|text| {
+        let open = ReadmeMsg::Open(r.label.clone(), text);
+        quiet("README").on_press(act(ModMsg::Readme(open)))
+    });
+    row![info]
+        .push(readme)
+        .push(get)
         .push(ask)
         .spacing(GAP * 3.0)
         .align_y(Alignment::Center)
@@ -2716,7 +2795,10 @@ fn publish_form<'a>(lobby: &Lobby, f: &'a PublishForm, narrow: bool) -> Element<
         col = col.push(text(warning).style(text::warning));
     }
     let status = match f.stage {
-        PublishStage::Editing if f.by_hand || f.linked.is_some() => {
+        PublishStage::Editing if f.by_hand => {
+            "The lobby first downloads the mod from these places, as other players would. If mod.json names a README, its whole text is published too.".into()
+        }
+        PublishStage::Editing if f.linked.is_some() => {
             "The lobby first downloads the mod from these places, as other players would.".into()
         }
         PublishStage::Editing => "The lobby fills in the rest from the link.".to_string(),
@@ -2791,6 +2873,20 @@ fn linked_mod<'a>(l: &'a LinkedMod, f: &'a PublishForm) -> Element<'a, Msg> {
     let mut col = column![text(format!("{} {}", l.name, l.version))].spacing(4.0);
     if !l.description.is_empty() {
         col = col.push(text(&f.description));
+    }
+    if let Some(readme) = &l.readme {
+        let size = (readme.len() as f64 / 1e3).max(0.1);
+        col = col.push(
+            row![
+                text(format!(
+                    "The whole README ({size:.1} KB) is published too, for players to read in the lobby."
+                )),
+                quiet("Preview").on_press(act(ModMsg::Readme(ReadmeMsg::Preview))),
+            ]
+            .spacing(GAP * 2.0)
+            .align_y(Alignment::Center)
+            .wrap(),
+        );
     }
     col = col.push(line(format!("Manifest: {}", l.url)));
     if !f.repo.is_empty() {

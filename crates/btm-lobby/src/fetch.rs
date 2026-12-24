@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use lobby_core::PublicKey;
 use lobby_core::mods::{
-    Digest, GithubRelease, ModDraft, ModVersion, PartSources, Topic, source_url,
+    Digest, GithubRelease, ModDraft, ModVersion, PartSources, Topic, readme_problem, source_url,
 };
 use serde::Deserialize;
 use url::Url;
@@ -26,6 +26,8 @@ pub use link::{GithubLink, LinkedMod};
 const PART_MAX: u64 = 64 << 20;
 const MOD_MAX: u64 = 512 << 20;
 const RELEASE_MAX: u64 = 8 << 20;
+/// Enough of a README to say how much too long it is.
+const README_READ_MAX: u64 = 1 << 20;
 const REDIRECTS_MAX: usize = 5;
 const PROGRESS_STEP: u64 = 256 << 10;
 /// A body has to bring `SLOW_BYTES` in this time, or the next source is tried.
@@ -155,6 +157,31 @@ fn base_file(base: &Url, part: &Part) -> Option<Url> {
     let url = Url::parse(&format!("{base}{}", encode_path(file_name(part)))).ok()?;
     // a part named `..` would climb out of the folder the player was shown
     (url.as_str().starts_with(base.as_str()) && url != *base).then_some(url)
+}
+
+fn is_in_release(manifest: &Url) -> bool {
+    matches!(
+        GithubLink::parse(manifest.as_str()),
+        Some(GithubLink::Release { .. })
+    )
+}
+
+/// Whether a release has a file attached under the same name: GitHub changes others.
+fn is_release_name(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or_default();
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+    name.bytes().all(plain) && !name.starts_with('.') && !name.ends_with('.')
+}
+
+/// Where the README at `path` of a mod's folder is: a release has files and no folders.
+fn readme_url(manifest: &Url, base: Option<&Url>, path: &str) -> Option<Url> {
+    let (folder, path) = if is_in_release(manifest) {
+        (manifest.join(".").ok()?, path.rsplit('/').next()?)
+    } else {
+        let folder = base.cloned().or_else(|| manifest.join(".").ok())?;
+        (folder, path)
+    };
+    source_url(&format!("{folder}{}", encode_path(path)))
 }
 
 impl ModFetch {
@@ -629,17 +656,57 @@ impl<'a> Fetcher<'a> {
         }
     }
 
+    /// The README that a manifest names, as text that can be published.
+    fn readme(
+        &mut self,
+        m: &Manifest,
+        manifest: &Url,
+        base: Option<&Url>,
+    ) -> Result<Option<Arc<str>>, Miss> {
+        let Some(path) = &m.readme else {
+            return Ok(None);
+        };
+        let bad = |why: String| Miss::Stop(format!("its README {path} can't be published: {why}."));
+        if is_in_release(manifest) && !is_release_name(path) {
+            return Err(bad(
+                "GitHub changes such a file name in a release. Use only A-Z, a-z, 0-9, - _ and . \
+                 inside the name, such as README.md"
+                    .into(),
+            ));
+        }
+        let url = readme_url(manifest, base, path)
+            .ok_or_else(|| bad("its address is too long".into()))?;
+        let mut bytes = Vec::new();
+        let hosts = hosts_for(&url);
+        match self.get_as(|_| false, &url, &hosts, README_READ_MAX, &mut bytes) {
+            Err(Miss::Source(e)) => {
+                return Err(bad(format!(
+                    "{url} gives no such file ({e}). Put it there, or take the key readme out of mod.json"
+                )));
+            }
+            got => got?,
+        };
+        let text = String::from_utf8(bytes)
+            .map_err(|_| bad("it isn't UTF-8 text. Save it as UTF-8".into()))?;
+        let text = text.trim_start_matches('\u{FEFF}');
+        match readme_problem(text) {
+            Some(why) => Err(bad(why)),
+            None => Ok(Some(text.into())),
+        }
+    }
+
     /// Does all a player's lobby would to get the mod, without Blossom, and makes what to publish.
     pub fn check(&mut self, r: &PublishRequest) -> Result<ModDraft, String> {
         let mut bytes = Vec::new();
         let mut run = |f: &mut Self| {
             let digest = f.get(&r.url, &hosts_for(&r.url), MANIFEST_MAX, &mut bytes)?;
             let m = checked(&bytes)?;
+            let readme = f.readme(&m, &r.url, r.sources.base.as_ref())?;
             f.parts(&m, &[&r.sources], &[], true)?;
             f.store.put(&bytes).map_err(Miss::Stop)?;
-            Ok((digest, m))
+            Ok((digest, m, readme))
         };
-        let (digest, m) = run(self).map_err(|e: Miss| e.to_string())?;
+        let (digest, m, readme) = run(self).map_err(|e: Miss| e.to_string())?;
         Ok(ModDraft {
             mod_id: r.mod_id.clone(),
             digest,
@@ -653,6 +720,7 @@ impl<'a> Fetcher<'a> {
             } else {
                 r.description.clone()
             },
+            readme,
             topics: r.topics.clone(),
         })
     }
