@@ -18,10 +18,12 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 dirs = "6"
 btm-files = { git = "https://github.com/ozgb/btm", tag = "v0.2.0" }
 futures = "0.3"
-iced = { version = "0.14", features = ["tokio", "image-without-codecs"] }
+iced = { version = "0.14", features = ["tokio", "image-without-codecs", "markdown"] }
 lobby-core = { path = "../lobby-core" }
 lobby-net = { path = "../lobby-net" }
 percent-encoding = "2"
+# the version iced's markdown widget uses
+pulldown-cmark = { version = "0.12", default-features = false }
 toml_edit = "0.25"
 url = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }

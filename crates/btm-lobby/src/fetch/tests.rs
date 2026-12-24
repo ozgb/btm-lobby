@@ -110,6 +110,7 @@ fn version(url: Url, sources: PartSources) -> ModVersion {
         url,
         sources,
         description: String::new(),
+        readme: None,
     };
     let (v, _) = draft.to_events(keys, 100.into(), 100.into()).unwrap();
     ModVersion::from_event(&v).unwrap()
@@ -804,4 +805,141 @@ fn a_manifests_description_is_published_unless_another_is_given() {
         let json = json.replace("Better keys", &bad);
         assert!(manifest::read_checked(json.as_bytes()).is_err(), "{bad}");
     }
+}
+
+/// The manifest, with a README at `path`.
+fn with_readme(path: &str) -> String {
+    manifest().replacen('{', &format!(r#"{{"readme": "{path}","#), 1)
+}
+
+#[test]
+fn a_readme_comes_from_the_commit_of_the_manifest() {
+    let c = Case::new();
+    let folder = format!("/raw/o/r/{COMMIT}/m");
+    c.server
+        .put(
+            "/repos/o/r/commits?per_page=1&sha=main",
+            format!(r#"[{{"sha": "{COMMIT}"}}]"#),
+        )
+        .put(
+            &format!("{folder}/mod.json"),
+            with_readme("docs/READ ME.md"),
+        )
+        .put(&format!("{folder}/docs/READ%20ME.md"), "\u{FEFF}# Keys\n")
+        .put(&format!("{folder}/main.lua"), SCRIPT)
+        .put(&format!("{folder}/units/A%2BB%231.fbi"), DATA)
+        .put("/repos/o/r/releases?per_page=30", "[]");
+    let got = linked(&c, "https://github.com/o/r/blob/main/m/mod.json").unwrap();
+    assert_eq!(got.readme.as_deref(), Some("# Keys\n"));
+    let request = PublishRequest {
+        url: got.url,
+        mod_id: "keys".into(),
+        description: String::new(),
+        sources: got.sources,
+    };
+    let draft = c.run(|f| f.check(&request)).unwrap();
+    assert_eq!(draft.readme, got.readme);
+    let readme = sha256("\u{FEFF}# Keys\n".as_bytes());
+    assert!(!c.store().has(&readme), "the store holds only parts");
+}
+
+#[test]
+fn a_readme_of_a_release_is_its_file_of_that_name() {
+    let c = Case::new();
+    let files = [
+        ("mod.json", with_readme("README.md")),
+        ("main.lua", SCRIPT.into()),
+        ("unit.fbi", DATA.into()),
+    ];
+    let mut assets = Vec::new();
+    for (name, body) in &files {
+        let path = format!("/dl/{name}");
+        c.server.put(&path, body.clone());
+        assets.push(asset(&c.server.url(&path), body));
+    }
+    c.server.put(
+        "/repos/o/r/releases/tags/v1",
+        format!(r#"{{"assets": [{}]}}"#, assets.join(",")),
+    );
+    let link = "https://github.com/o/r/releases/download/v1/mod.json";
+    let e = linked(&c, link).unwrap_err();
+    assert!(e.contains("README.md") && e.contains("404"), "{e}");
+    c.server.put("/dl/README.md", "# Keys");
+    let got = linked(&c, link).unwrap();
+    assert_eq!(got.readme.as_deref(), Some("# Keys"));
+    let request = PublishRequest {
+        url: got.url,
+        mod_id: "keys".into(),
+        description: String::new(),
+        sources: got.sources,
+    };
+    let draft = c.run(|f| f.check(&request)).unwrap();
+    assert_eq!(draft.readme.as_deref(), Some("# Keys"));
+}
+
+#[test]
+fn a_readmes_address_follows_the_manifests() {
+    let url = |s: &str| source_url(s).unwrap();
+    let at = |manifest: &str, base: Option<&str>| {
+        let base = base.map(url);
+        let at = readme_url(&url(manifest), base.as_ref(), "docs/a b.md");
+        at.unwrap().to_string()
+    };
+    let release = "https://github.com/o/r/releases/download/m%2Fv1/mod.json";
+    let asset = "https://github.com/o/r/releases/download/m%2Fv1/a%20b.md";
+    assert_eq!(at(release, None), asset);
+    assert_eq!(at(release, Some("https://b.example/m/")), asset);
+    let hand = "https://a.example/m/mod.json";
+    assert_eq!(at(hand, None), "https://a.example/m/docs/a%20b.md");
+    assert_eq!(
+        at(hand, Some("https://b.example/x/")),
+        "https://b.example/x/docs/a%20b.md"
+    );
+}
+
+#[test]
+fn a_readme_that_cannot_be_published_stops_the_check_before_the_parts() {
+    let c = Case::new();
+    c.server.put("/m/mod.json", with_readme("README.md"));
+    let request = PublishRequest {
+        url: c.server.url("/m/mod.json"),
+        mod_id: "keys".into(),
+        description: String::new(),
+        sources: PartSources::default(),
+    };
+    let refused = |why: &str| {
+        let e = c.run(|f| f.check(&request)).unwrap_err();
+        assert!(e.contains("README.md") && e.contains(why), "{e}");
+        assert_eq!(c.server.asked()[0], "/m/mod.json");
+    };
+    refused("404");
+    c.server.put("/m/README.md", "x".repeat(33_000));
+    refused("33000 bytes");
+    c.server.put("/m/README.md", "x".repeat((1 << 20) + 1));
+    refused("larger than 1 MB");
+    c.server.put("/m/README.md", " \n");
+    refused("empty");
+
+    let other = Server::new();
+    other.put("/README.md", "# Elsewhere");
+    c.server
+        .redirect("/m/README.md", other.url("/README.md").to_string());
+    refused("redirects");
+    assert!(other.asked().is_empty());
+}
+
+#[test]
+fn a_readme_that_is_not_utf_8_is_refused() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/mod.json", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        let mut lines = BufReader::new(conn.try_clone().unwrap()).lines();
+        while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
+        conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nGr\xFC\xDF")
+            .unwrap();
+    });
+    let m = manifest::read_checked(with_readme("README.md").as_bytes()).unwrap();
+    let e = Case::new().run(|f| f.readme(&m, &source_url(&url).unwrap(), None));
+    assert!(matches!(e, Err(Miss::Stop(w)) if w.contains("UTF-8")));
 }

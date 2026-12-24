@@ -17,6 +17,7 @@ use btm_lobby::lobby::mods::{
     ModEffect, ModJob, ModMsg, ModScan, ModState, Offer, PromptStage, PublishStage, SetAnswer,
 };
 use btm_lobby::lobby::profile::{Loaded, PROFILE_MODS_MAX, ProfileEffect, ProfileMsg};
+use btm_lobby::lobby::readme::{Body as ReadmeBody, Link, Readme, ReadmeMsg};
 use btm_lobby::lobby::{
     BtmChoice, BtmSettingsState, BtmState, Connection, Effect, GameSearch, GuestPhase, HostPhase,
     JOIN_TRIES, JoinRule, Lobby, MapList, Msg, NetInfo, Page, ReleaseList, RoomBuild, Session, Sub,
@@ -132,6 +133,7 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
                 ModEffect::Support(_) => "mod-support",
                 ModEffect::CheckSet(..) => "mod-check",
                 ModEffect::ReleaseMods(_) => "release-mods",
+                ModEffect::OpenLink(_) => "open-link",
             },
             Effect::Profile(p) => match p {
                 ProfileEffect::Follows { .. } => "person-follows",
@@ -2492,6 +2494,7 @@ fn published(author: &Identity, m: &InstalledMod, at: u64) -> (ModListing, ModVe
         url: "https://mods.example/v1/mod.json".parse().unwrap(),
         sources: PartSources::default(),
         description: "Keys for all".into(),
+        readme: None,
     };
     let (v, l) = draft
         .to_events(author.keys(), at.into(), at.into())
@@ -2946,6 +2949,147 @@ fn the_mod_list_marks_who_is_followed_and_offers_updates() {
     assert_eq!(rows[0].label.version, "1", "the listed version is lost");
 }
 
+fn readme(m: ReadmeMsg) -> Msg {
+    Msg::Mods(ModMsg::Readme(m))
+}
+
+/// A mod's listing with a README, and its version.
+fn described(author: &Identity, m: &InstalledMod) -> (ModListing, ModVersion) {
+    let (mut listing, version) = published(author, m, NOW);
+    listing.readme = Some("# Keys\n\n[site](https://a.example/x)".into());
+    (listing, version)
+}
+
+#[test]
+fn a_readme_is_read_from_the_list_without_asking_anyone() {
+    let (mut l, _) = ready("Me");
+    let ann = Identity::generate();
+    let fx = l.update(Msg::Tab(Tab::Mods));
+    let (listing, version) = described(&ann, &a_mod("Keys", "1"));
+    let (_, mut unlisted) = published(&ann, &a_mod("Cobs", "1"), NOW);
+    unlisted.mod_id = None;
+    l.update(Msg::Mods(ModMsg::Everyone(true)));
+    let token = catalog_of(&l.update(Msg::Mods(ModMsg::Refresh)));
+    assert_ne!(token, catalog_of(&fx));
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token,
+        result: Ok((vec![listing], vec![version, unlisted])),
+    }));
+    let rows = l.mod_rows();
+    assert_eq!(rows[0].readme, None, "a version without a listing");
+    let open = readme(ReadmeMsg::Open(
+        rows[1].label.clone(),
+        rows[1].readme.clone().unwrap(),
+    ));
+    assert!(l.update(open.clone()).is_empty());
+    let shown = |l: &Lobby| l.readme_label(l.page_readme().unwrap()).unwrap();
+    assert!(matches!(
+        l.page_readme().unwrap().body,
+        ReadmeBody::Markdown(_)
+    ));
+    assert!(!shown(&l).followed);
+    l.update(Msg::Follows(Ok(vec![ann.public_key()])));
+    assert!(shown(&l).followed, "followed while it is open");
+
+    l.update(open_profile(ann.public_key()));
+    assert!(l.page_readme().is_some(), "kept below the profile");
+    l.update(BACK);
+    assert!(l.page_readme().is_some());
+    l.update(readme(ReadmeMsg::Close));
+    assert!(l.page_readme().is_none());
+
+    l.update(open);
+    l.update(Msg::Tab(Tab::Games));
+    l.update(Msg::Tab(Tab::Mods));
+    assert!(l.page_readme().is_none(), "another page closes it");
+}
+
+#[test]
+fn a_profiles_readme_stays_with_that_profile() {
+    let (mut l, _) = ready("Me");
+    let (ann, bob) = (Identity::generate(), Identity::generate());
+    let (listing, version) = described(&ann, &a_mod("Keys", "1"));
+    l.update(Msg::Tab(Tab::Mods));
+    l.update(open_profile(ann.public_key()));
+    let token = profile_token(&l);
+    l.update(Msg::Profile(ProfileMsg::Mods {
+        token,
+        result: Ok((vec![listing], vec![version])),
+    }));
+    let p = l.profile().unwrap();
+    let Loaded::Ready(m) = &p.mods else {
+        panic!("{:?}", p.mods);
+    };
+    let row = l.profile_mods(p, m).0.remove(0);
+    l.update(readme(ReadmeMsg::Open(row.label, row.readme.unwrap())));
+    assert!(l.profile().unwrap().readme.is_some() && l.page_readme().is_none());
+    l.update(open_profile(bob.public_key()));
+    assert!(l.profile().unwrap().readme.is_none());
+    l.update(BACK);
+    l.update(readme(ReadmeMsg::Close));
+    assert!(l.profile().unwrap().readme.is_none());
+}
+
+#[test]
+fn a_link_of_a_readme_opens_only_after_its_address_is_shown() {
+    let (mut l, _) = ready("Me");
+    l.update(Msg::Tab(Tab::Mods));
+    let label = l.mod_label(&sha256(b"x"));
+    l.update(readme(ReadmeMsg::Open(label, "text".into())));
+    let link = |l: &Lobby| l.page_readme().and_then(|r: &Readme| r.link.clone());
+    let to = |s: &str| readme(ReadmeMsg::Link(s.into()));
+
+    assert!(l.update(to("https://b\u{fc}cher.example/a?b")).is_empty());
+    let url: url::Url = "https://xn--bcher-kva.example/a?b".parse().unwrap();
+    assert_eq!(link(&l), Some(Link::Asking(url.clone())));
+    assert!(matches!(
+        &l.update(readme(ReadmeMsg::CopyLink))[..],
+        [Effect::Copy(s)] if s == url.as_str()
+    ));
+    assert!(matches!(
+        &l.update(readme(ReadmeMsg::OpenLink))[..],
+        [Effect::Mods(ModEffect::OpenLink(u))] if *u == url
+    ));
+    assert_eq!(link(&l), None);
+    assert!(l.update(readme(ReadmeMsg::OpenLink)).is_empty(), "once");
+
+    for bad in [
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "docs/more.md",
+        "https://a.example@b.example/",
+        "#top",
+    ] {
+        l.update(to(bad));
+        assert_eq!(link(&l), Some(Link::Refused(bad.into())));
+        assert!(l.update(readme(ReadmeMsg::OpenLink)).is_empty(), "{bad}");
+    }
+}
+
+#[test]
+fn the_publish_form_previews_the_readme() {
+    let (mut l, _) = ready("Me");
+    l.update(Msg::Tab(Tab::Mods));
+    l.update(Msg::Mods(ModMsg::OpenPublish));
+    let token = look_up(&mut l, LINK);
+    l.update(link_read(token, linked("Keys")));
+    l.update(readme(ReadmeMsg::Preview));
+    assert!(l.page_readme().is_none(), "it has none");
+    let token = look_up(&mut l, LINK);
+    let with = LinkedMod {
+        readme: Some("# Keys".into()),
+        ..linked("Keys")
+    };
+    l.update(link_read(token, with));
+    l.update(readme(ReadmeMsg::Preview));
+    assert!(l.readme_label(l.page_readme().unwrap()).is_none());
+    l.update(readme(ReadmeMsg::Close));
+    assert!(
+        l.publish_form().unwrap().can_check(),
+        "the form is as it was"
+    );
+}
+
 #[test]
 fn a_failed_download_is_said_and_a_cancelled_one_stops() {
     let (mut l, _) = ready("Me");
@@ -3056,6 +3200,7 @@ fn linked(name: &str) -> LinkedMod {
         unsearched: None,
         repo: "o/r".into(),
         description: "From mod.json".into(),
+        readme: None,
     }
 }
 
@@ -3259,6 +3404,7 @@ fn publishing_a_version_number_again_warns() {
         url: "https://mods.example/keys/mod.json".parse().unwrap(),
         sources: PartSources::default(),
         description: String::new(),
+        readme: None,
     };
     let fx = l.update(Msg::Mods(ModMsg::Checked {
         token,
@@ -4138,7 +4284,7 @@ fn the_players_own_profile_keeps_up_with_its_follows() {
     let token = profile_token(&l);
     l.update(person_follows(token, &[ann], false));
     l.update(open_profile(ann));
-    assert_eq!(l.profile_depth(), 2);
+    assert_eq!(l.profiles().len(), 2);
     l.update(Msg::Follows(Ok(vec![bob])));
     l.update(BACK);
     let p = l.profile().unwrap();

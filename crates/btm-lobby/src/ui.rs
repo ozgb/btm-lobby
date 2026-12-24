@@ -1,6 +1,7 @@
 //! The window: a view of the lobby's state that only turns input into messages.
 
 mod profile;
+mod readme;
 
 use std::fmt;
 
@@ -14,6 +15,7 @@ use btm_lobby::lobby::mods::{
     ModLabel, ModMsg, ModPrompt, ModRow, ModState, NOT_FOLLOWED, Offer, PromptStage, PublishForm,
     PublishStage, RoomModRow, SettingRow, WARNING,
 };
+use btm_lobby::lobby::readme::ReadmeMsg;
 use btm_lobby::lobby::{
     AfterDownload, BtmChoice, BtmSettingsState, BtmState, Connection, GameSearch, GuestPhase,
     HostForm, JoinPrompt, JoinRule, Lobby, MapList, MapPicker, Msg, Page, ReleaseList,
@@ -170,19 +172,26 @@ pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
     }
     // Open profiles lie over the page, one layer each, so that Back finds every scroll position
     // as it was. Those covered by another profile are empty: only their position is needed.
+    // The page and each profile have a layer above them for a README.
     let mut layers = stack![if picking {
         Element::from(container(body).padding(PAD).width(Fill).height(Fill))
     } else {
         scrolled(body).id(PAGE).into()
     }];
-    if let Some(p) = lobby.profile() {
-        for _ in 1..lobby.profile_depth() {
-            layers = layers.push(cover(column![].into()));
-        }
+    let profiles = lobby.profiles();
+    layers = layers.push(readme::layer(
+        lobby,
+        lobby.page_readme(),
+        !profiles.is_empty(),
+    ));
+    for (i, p) in profiles.iter().enumerate() {
+        let covered = i + 1 < profiles.len();
         layers = layers.push(cover(match lobby.mod_prompt() {
+            _ if covered => column![].into(),
             Some(prompt) => mod_prompt(lobby, prompt),
             None => profile::profile(lobby, p),
         }));
+        layers = layers.push(readme::layer(lobby, p.readme.as_ref(), covered));
     }
     // iced keeps focus and scrolling by position in the tree, which a notice must not move.
     let mut window = column![page, layers.width(Fill).height(Fill)];
@@ -196,8 +205,13 @@ pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
 
 /// A scrolled layer that hides what is below it.
 fn cover(body: Element<'_, Msg>) -> Element<'_, Msg> {
+    covering(scrolled(body))
+}
+
+/// A layer that hides what is below it.
+fn covering<'a>(content: impl Into<Element<'a, Msg>>) -> Element<'a, Msg> {
     opaque(
-        container(scrolled(body))
+        container(content)
             .width(Fill)
             .height(Fill)
             .style(|theme: &Theme| {
@@ -1964,6 +1978,15 @@ fn mod_row(lobby: &Lobby, r: ModRow) -> Element<'static, Msg> {
     if !r.description.is_empty() {
         info = info.push(text(r.description).size(13));
     }
+    if let Some(readme) = r.readme {
+        let open = ReadmeMsg::Open(r.label.clone(), readme);
+        info = info.push(
+            button(text("Read the README").size(13))
+                .padding(0)
+                .style(button::text)
+                .on_press(act(ModMsg::Readme(open))),
+        );
+    }
     let label = match r.offer {
         Offer::Installed => "Installed".to_string(),
         Offer::Install => "Install".to_string(),
@@ -2065,7 +2088,10 @@ fn publish_form<'a>(lobby: &Lobby, f: &'a PublishForm) -> Element<'a, Msg> {
         col = col.push(text(warning).size(13).style(text::warning));
     }
     let status = match f.stage {
-        PublishStage::Editing if f.by_hand || f.linked.is_some() => {
+        PublishStage::Editing if f.by_hand => {
+            "The lobby first downloads the mod from these places, as other players would. If mod.json names a README, its whole text is published too.".into()
+        }
+        PublishStage::Editing if f.linked.is_some() => {
             "The lobby first downloads the mod from these places, as other players would.".into()
         }
         PublishStage::Editing => "The lobby fills in the rest from the link.".to_string(),
@@ -2132,6 +2158,22 @@ fn linked_mod<'a>(l: &'a LinkedMod, f: &'a PublishForm) -> Element<'a, Msg> {
     let mut col = column![text(format!("{} {}", l.name, l.version)).size(16)].spacing(4.0);
     if !l.description.is_empty() {
         col = col.push(text(&f.description).size(13));
+    }
+    if let Some(readme) = &l.readme {
+        let size = (readme.len() as f64 / 1e3).max(0.1);
+        col = col.push(
+            row![
+                text(format!(
+                    "The whole README ({size:.1} KB) is published too, for players to read in the lobby."
+                ))
+                .size(13),
+                button(text("Preview").size(12))
+                    .style(button::secondary)
+                    .on_press(act(ModMsg::Readme(ReadmeMsg::Preview))),
+            ]
+            .spacing(GAP)
+            .align_y(Alignment::Center),
+        );
     }
     col = col.push(line(format!("Manifest: {}", l.url)));
     if !f.repo.is_empty() {

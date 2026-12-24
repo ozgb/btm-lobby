@@ -175,6 +175,7 @@ mod tests {
         for (more, why) in [
             (r#""store": 8"#, "its key store"),
             (r#""colour": 8"#, "its key colour"),
+            (r#""readme": "README.md""#, "its key readme"),
             (r#""options": {"sizes": {}}"#, "option sizes"),
             (r#""options": {"search_steps": "a"}"#, "option search_steps"),
             (

@@ -30,6 +30,7 @@ const SECTION: f32 = 17.0;
 const SMALL: f32 = 12.0;
 
 const HULL: Color = color!(0x0d1317);
+const PAPER: Color = color!(0x05080a);
 const PLATE: Color = color!(0x151e24);
 const STEEL: Color = color!(0x22303a);
 const EDGE: Color = color!(0x3f5563);
@@ -204,6 +205,19 @@ pub fn notice(_: &Theme) -> container::Style {
     }
 }
 
+/// The style of a frame around a page of someone else's text; nothing of the lobby's looks like it.
+pub fn foreign(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(PAPER.into()),
+        border: Border {
+            color: CAUTION,
+            width: 2.0,
+            radius: Radius::new(0),
+        },
+        ..container::Style::default()
+    }
+}
+
 /// A panel around `content`, as wide as the page.
 pub fn group<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Container<'a, M> {
     container(content).padding(PAD).width(Fill).style(panel)
@@ -291,7 +305,7 @@ mod tests {
 
     #[test]
     fn text_is_readable_on_every_surface() {
-        for (at, on) in [HULL, PLATE, color!(0x1a252c), STEEL]
+        for (at, on) in [HULL, PAPER, PLATE, color!(0x1a252c), STEEL]
             .into_iter()
             .enumerate()
         {

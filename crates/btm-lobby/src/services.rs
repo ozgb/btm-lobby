@@ -523,6 +523,12 @@ impl Services {
                 let result = blocking(move || builds::fetch_mods(&release)).await;
                 mods(ModMsg::ReleaseMods { id, result })
             }),
+            ModEffect::OpenLink(url) => Box::pin(async move {
+                let failed = crate::browser::open(&url).err()?;
+                Some(Msg::Failed(format!(
+                    "Could not open your browser: {failed}"
+                )))
+            }),
         }
     }
 

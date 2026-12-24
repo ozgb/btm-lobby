@@ -4,6 +4,7 @@
 //! [`services::Services`] runs the effects and subscriptions; [`driver::Driver`] ties the two
 //! together without a window, the way the iced app does with one.
 
+pub mod browser;
 pub mod btm_config;
 pub mod builds;
 pub mod colors;

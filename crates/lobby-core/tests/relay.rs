@@ -5,13 +5,13 @@ use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use lobby_core::client::{PEOPLE_MAX, Updates};
-use lobby_core::mods::{ModDraft, PartSources};
+use lobby_core::mods::{ModDraft, PartSources, README_MAX};
 use lobby_core::protocol::{
     Body, Incoming, ListingBoard, ListingState, Message, RefuseReason, new_game_id,
 };
 use lobby_core::room::{Admit, GuestEvent, GuestStatus, GuestView, Room, RoomSetup};
 use lobby_core::{Identity, LobbyClient, PublicKey, Settings, settings};
-use nostr::prelude::{Event, EventBuilder, Filter, FinalizeEvent, Kind, Tag};
+use nostr::prelude::{Event, EventBuilder, Filter, FinalizeEvent, Kind, Tag, Timestamp};
 
 const WAIT: Duration = Duration::from_secs(10);
 static ENV: Mutex<()> = Mutex::new(());
@@ -523,6 +523,7 @@ async fn a_published_mod_is_listed_and_found_by_digest() {
             .unwrap(),
         sources: PartSources::default(),
         description: "Keys for all".into(),
+        readme: None,
     };
     let (one, two) = (draft(1, "1"), draft(2, "2"));
     author.client.publish_mod(&one).await.unwrap();
@@ -543,6 +544,75 @@ async fn a_published_mod_is_listed_and_found_by_digest() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].author, me);
     assert_eq!(found[0].urls, [one.url]);
+}
+
+#[tokio::test]
+async fn a_long_readme_goes_through_and_can_be_corrected() {
+    let Some(relay) = relay() else { return };
+    let author = player(&relay).await;
+    let other = player(&relay).await;
+    let me = author.identity.public_key();
+    // about 60 KB as JSON
+    let first = "\"\n".repeat(14_000) + &"x".repeat(README_MAX - 28_000);
+    let draft = |readme: Option<&str>| ModDraft {
+        mod_id: "keys".into(),
+        digest: me.to_hex().parse().unwrap(),
+        size: 10,
+        name: "Keys".into(),
+        version: "1".into(),
+        url: "https://mods.example/mod.json".parse().unwrap(),
+        sources: PartSources::default(),
+        description: "\u{1F980}".repeat(500),
+        readme: readme.map(Into::into),
+    };
+    for readme in [Some(first.as_str()), Some("# Corrected"), None] {
+        author.client.publish_mod(&draft(readme)).await.unwrap();
+        let (listings, _) = other.client.mod_catalog(Some(&[me])).await.unwrap();
+        assert_eq!(listings.len(), 1);
+        assert_eq!(listings[0].readme.as_deref(), readme);
+        assert_eq!(listings[0].digest, draft(None).digest);
+    }
+    let too_long = "x".repeat(README_MAX + 1);
+    let e = author.client.publish_mod(&draft(Some(&too_long))).await;
+    assert!(e.unwrap_err().to_string().contains("Shorten it"));
+}
+
+#[tokio::test]
+async fn a_flood_of_readmes_is_cut_off() {
+    let Some(relay) = relay() else { return };
+    let author = player(&relay).await;
+    let other = player(&relay).await;
+    let me = author.identity.public_key();
+    let raw = nostr_sdk::client::Client::default();
+    raw.add_relay(&relay).await.unwrap();
+    raw.connect().and_wait(WAIT).await;
+    let readme = "x".repeat(README_MAX);
+    // 300 of 32 KiB are 9.4 MiB
+    let publish = (0..300).map(|n| {
+        let draft = ModDraft {
+            mod_id: format!("mod-{n}"),
+            digest: me.to_hex().parse().unwrap(),
+            size: 10,
+            name: "Flood".into(),
+            version: "1".into(),
+            url: "https://mods.example/mod.json".parse().unwrap(),
+            sources: PartSources::default(),
+            description: String::new(),
+            readme: Some(readme.as_str().into()),
+        };
+        // old, so that they don't stand before what other tests publish
+        let at = Timestamp::now() - (86_400 - n);
+        let (_, listing) = draft.to_events(author.identity.keys(), at, at).unwrap();
+        let raw = raw.clone();
+        async move { raw.send_event(&listing).await.unwrap() }
+    });
+    futures::stream::iter(publish)
+        .buffer_unordered(20)
+        .collect::<Vec<_>>()
+        .await;
+    let (listings, _) = other.client.mod_catalog(Some(&[me])).await.unwrap();
+    assert!((250..300).contains(&listings.len()), "{}", listings.len());
+    assert!(listings.iter().any(|l| l.mod_id == "mod-299"), "the newest");
 }
 
 #[tokio::test]
