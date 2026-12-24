@@ -93,6 +93,8 @@ pub struct LinkedMod {
     pub repo: String,
     /// The manifest's, empty when it has none.
     pub description: String,
+    /// The text of the file that the manifest names.
+    pub readme: Option<Arc<str>>,
 }
 
 #[derive(Deserialize)]
@@ -274,6 +276,7 @@ impl Fetcher<'_> {
                 (release.repo(), url, bytes, m, sources)
             }
         };
+        let readme = self.readme(&m, &url, sources.base.as_ref())?;
         Ok(LinkedMod {
             name: m.name,
             version: m.version,
@@ -284,6 +287,7 @@ impl Fetcher<'_> {
             unsearched,
             repo,
             description: m.description,
+            readme,
         })
     }
 }

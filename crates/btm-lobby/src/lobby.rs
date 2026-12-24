@@ -32,6 +32,7 @@ pub mod bans;
 pub mod install;
 pub mod mods;
 pub mod profile;
+pub mod readme;
 
 use bans::{BanMsg, Bans};
 use install::{InstallEffect, InstallMsg, Own};
@@ -1923,6 +1924,7 @@ impl Lobby {
             Tab::Settings => Page::Settings,
             Tab::Room => Page::Room,
         };
+        self.mods.readme = None;
         match tab {
             // A subscription would miss unfollows: the new list no longer carries our p tag.
             Tab::Friends if matches!(self.connection, Connection::Online(_)) => {

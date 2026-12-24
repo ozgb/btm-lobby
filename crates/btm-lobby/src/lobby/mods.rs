@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::builds::Release;
 use crate::interfaces::Interfaces;
@@ -18,6 +19,7 @@ use lobby_net::{ModArg, ModSet};
 
 use url::Url;
 
+use super::readme::{Readme, ReadmeMsg};
 use super::{BtmChoice, Effect, GuestPhase, HostPhase, Lobby, Page, Session, Sub, send};
 use crate::fetch::{
     GithubLink, LinkedMod, ModFetch, Progress, PublishRequest, SourceLine, check_pinned,
@@ -95,6 +97,8 @@ pub enum ModEffect {
     /// Reads what a release not kept yet publishes of the mods it plays; answered by
     /// `ModMsg::ReleaseMods`.
     ReleaseMods(Release),
+    /// Opens a web address in the player's browser.
+    OpenLink(Url),
 }
 
 /// What happens to the lobby's mods.
@@ -149,6 +153,8 @@ pub enum ModMsg {
     PublishRepo(String),
     PublishTag(String),
     Publish,
+
+    Readme(ReadmeMsg),
 
     Scanned(Result<ModScan, String>),
     Uninstalled(Result<(), String>),
@@ -447,6 +453,8 @@ pub struct ModRow {
     pub description: String,
     pub topics: Vec<Topic>,
     pub offer: Offer,
+    /// The README of its listing.
+    pub readme: Option<Arc<str>>,
 }
 
 /// A setting of a mod in a room.
@@ -493,6 +501,8 @@ pub(super) struct Mods {
     found: HashMap<Digest, Vec<ModVersion>>,
     prompt: Option<ModPrompt>,
     publish: Option<PublishForm>,
+    /// The README open over the mods page.
+    pub(super) readme: Option<Readme>,
     drafts: HashMap<(Digest, String), String>,
     support: Option<(PathBuf, Result<Option<Interfaces>, String>)>,
     /// What the room's btm says of these mods.
@@ -538,6 +548,7 @@ impl Lobby {
                 label,
                 topics: Vec::new(),
                 offer: Offer::Installed,
+                readme: None,
             })
             .collect()
     }
@@ -705,7 +716,7 @@ impl Lobby {
     }
 
     /// Whether the player vouches for a key's mods: a key it follows, or its own.
-    fn follows_author(&self, pk: &PublicKey) -> bool {
+    pub(super) fn follows_author(&self, pk: &PublicKey) -> bool {
         *pk == self.me || self.is_following(pk)
     }
 
@@ -761,8 +772,8 @@ impl Lobby {
         label
     }
 
-    /// The mod list: each listing's latest version, then versions with no listing, those by
-    /// followed keys first.
+    /// The mod list: each listing's latest version, then the newest version of each mod with no
+    /// listing, those by followed keys first.
     pub fn mod_rows(&self) -> Vec<ModRow> {
         let mut rows = self.all_mod_rows();
         match self.mods.filter {
@@ -835,12 +846,26 @@ impl Lobby {
                         .filter(|v| v.mod_id.as_ref() == Some(&l.mod_id))
                         .max_by_key(|v| (v.created_at, v.id))
                 })
+                .map(|v| (v, l.readme.clone()))
         });
+        // a listing can be lost, or cut off with a long answer (7.3), and its versions not
+        let replaced = |v: &ModVersion| {
+            v.mod_id.is_some()
+                && published.iter().any(|o| {
+                    o.author == v.author
+                        && o.mod_id == v.mod_id
+                        && (o.created_at, o.id) > (v.created_at, v.id)
+                })
+        };
+        let unlisted = published
+            .iter()
+            .filter(|v| !listed(v) && !replaced(v))
+            .map(|v| (v, None));
         let mut seen = HashSet::new();
         let mut rows: Vec<ModRow> = latest
-            .chain(published.iter().filter(|v| !listed(v)))
-            .filter(|v| shown(&v.author) && seen.insert((v.author, v.digest)))
-            .map(|v| ModRow {
+            .chain(unlisted)
+            .filter(|(v, _)| shown(&v.author) && seen.insert((v.author, v.digest)))
+            .map(|(v, readme)| ModRow {
                 label: ModLabel {
                     digest: v.digest,
                     name: v.shown_name(),
@@ -863,6 +888,7 @@ impl Lobby {
                 } else {
                     Offer::Install
                 },
+                readme,
             })
             .collect();
         rows.sort_by_key(|r| (!r.label.followed, r.label.name.to_lowercase()));
@@ -1773,6 +1799,7 @@ impl Lobby {
             ModMsg::PublishRepo(v) => self.edit_publish(|f| f.repo = v),
             ModMsg::PublishTag(v) => self.edit_publish(|f| f.tag = v),
             ModMsg::Publish => return self.publish(),
+            ModMsg::Readme(m) => return self.update_readme(m),
 
             ModMsg::AskUninstall(d) => return self.ask_uninstall(d),
             ModMsg::Uninstall => return self.uninstall(),

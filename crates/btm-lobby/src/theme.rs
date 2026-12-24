@@ -292,6 +292,15 @@ fn border(color: Color) -> Border {
     }
 }
 
+/// The style of a frame around someone else's page of text; nothing of the lobby's looks like it.
+pub fn foreign(theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(theme.extended_palette().background.base.color.into()),
+        border: border(CAUTION),
+        ..container::Style::default()
+    }
+}
+
 pub fn text_input<'a, M: Clone + 'a>(placeholder: &str, value: &str) -> TextInput<'a, M> {
     use iced::widget::text_input::{Status, Style};
     iced::widget::text_input(placeholder, value)
