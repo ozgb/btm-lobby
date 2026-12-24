@@ -511,7 +511,7 @@ pub(super) struct Mods {
     found: HashMap<Digest, Vec<ModVersion>>,
     prompt: Option<ModPrompt>,
     publish: Option<PublishForm>,
-    /// The README open over the mods page.
+    /// The mod page open over the mods page.
     pub(super) readme: Option<Readme>,
     drafts: HashMap<(Digest, String), String>,
     support: Option<(PathBuf, Result<Option<Interfaces>, String>)>,
@@ -639,7 +639,7 @@ impl Lobby {
 
     /// Every mod version the lobby has heard of: from the list, the open profile and the relays'
     /// answers about single digests.
-    fn known_versions(&self) -> impl Iterator<Item = &ModVersion> {
+    pub(super) fn known_versions(&self) -> impl Iterator<Item = &ModVersion> {
         let profile = match self.profile().map(|p| &p.mods) {
             Some(Loaded::Ready((_, versions))) => &versions[..],
             _ => &[],
@@ -649,7 +649,7 @@ impl Lobby {
     }
 
     /// A mod with the other versions of it the lobby knows its author published.
-    fn with_versions(&self, d: &Digest) -> Vec<Digest> {
+    pub(super) fn with_versions(&self, d: &Digest) -> Vec<Digest> {
         let mut out = vec![*d];
         for v in self
             .known_versions()
@@ -1986,6 +1986,7 @@ impl Lobby {
                 self.mods.installed = scan.mods;
                 self.mods.commanders = scan.commanders;
                 self.mods.problem = None;
+                self.close_page_of_gone_mod();
                 // an answer to a scan from before the banned units last changed
                 let bans = self.room_mods().and_then(|mods| mods.last());
                 let bans = bans.filter(|m| !m.bans.is_empty() && bans_as_said(m));

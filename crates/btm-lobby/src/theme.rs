@@ -232,6 +232,17 @@ pub mod button {
         }
     }
 
+    /// A row of a list that opens something: its words keep their colours, and a line under it
+    /// shows that it can be pressed.
+    pub fn row(theme: &Theme, status: Status) -> Style {
+        let p = theme.extended_palette();
+        let text = p.background.base.text;
+        match status {
+            Status::Hovered | Status::Pressed => underlined(text, worlds::world().mark),
+            _ => underlined(text, Color::TRANSPARENT),
+        }
+    }
+
     /// A tab of the header; `open` is the page being shown.
     pub fn tab(open: bool) -> impl Fn(&Theme, Status) -> Style {
         move |theme, status| {

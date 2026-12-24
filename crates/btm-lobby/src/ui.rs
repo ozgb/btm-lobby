@@ -215,7 +215,7 @@ fn window(lobby: &Lobby, size: Size) -> Element<'_, Msg> {
     }
     // Open profiles lie over the page, one layer each, so that Back finds every scroll position
     // as it was. Those covered by another profile are empty: only their position is needed.
-    // The page and each profile have a layer above them for a README.
+    // The page and each profile have a layer above them for a mod's page.
     let mut layers = stack![if picking {
         Element::from(container(body).width(Fill).height(Fill))
     } else {
@@ -225,7 +225,7 @@ fn window(lobby: &Lobby, size: Size) -> Element<'_, Msg> {
     layers = layers.push(readme::layer(
         lobby,
         lobby.page_readme(),
-        !profiles.is_empty(),
+        !profiles.is_empty() || lobby.mod_prompt().is_some(),
         narrow,
     ));
     for (i, p) in profiles.iter().enumerate() {
@@ -235,6 +235,7 @@ fn window(lobby: &Lobby, size: Size) -> Element<'_, Msg> {
             Some(prompt) => mod_prompt(lobby, prompt, narrow),
             None => profile::profile(lobby, p, narrow),
         }));
+        let covered = covered || lobby.mod_prompt().is_some();
         layers = layers.push(readme::layer(lobby, p.readme.as_ref(), covered, narrow));
     }
     // iced keeps focus and scrolling by position in the tree, which a notice must not move.
@@ -2530,28 +2531,13 @@ fn mod_row(lobby: &Lobby, r: ModRow, narrow: bool) -> Element<'static, Msg> {
         (None, marker)
     };
     name = name.push(marker);
-    let versions = lobby.versions_among(&r.copies);
-    let title = if versions.len() > 1 {
-        r.label.name.clone()
-    } else {
-        mod_title(&r.label)
-    };
+    let title = row_title(lobby, &r);
     name = name.push(heading(title.clone(), theme::NAME).wrapping(text::Wrapping::None));
     for t in &r.topics {
         name = name.push(theme::tag(t.name()));
     }
-    let unknown = if is_local(lobby, &r) {
-        "not published"
-    } else {
-        "publisher unknown"
-    };
-    let by = if r.label.author.is_some() || r.copies.is_empty() {
-        mod_publisher(lobby, &r.label)
-    } else if r.copies.len() == 1 {
-        text(unknown).into()
-    } else {
-        text(format!("{} copies, {unknown}", r.copies.len())).into()
-    };
+    let by = row_publisher(lobby, &r);
+    let versions = lobby.versions_among(&r.copies);
     // its own widget and look, as a version is any text its author likes
     let several = (versions.len() > 1).then(|| description(versions.join(", ")));
     let about = row![by]
@@ -2566,18 +2552,62 @@ fn mod_row(lobby: &Lobby, r: ModRow, narrow: bool) -> Element<'static, Msg> {
         .push(container(about).clip(true))
         .spacing(2.0)
         .width(Fill);
-    let digest = r.label.digest;
+    let open = act(ModMsg::Readme(ReadmeMsg::Open(Box::new(r.clone()))));
+    let info = button(info)
+        .padding(0)
+        .width(Fill)
+        .style(button::row)
+        .on_press(open.clone());
+    if let Some(question) = asked_to_uninstall(lobby, &r) {
+        return question;
+    }
+    row![info]
+        .push((!narrow).then(|| quiet("Details").on_press(open)))
+        .push(mod_actions(lobby, &r))
+        .spacing(GAP * 3.0)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// A mod's name, with its version when the row stands for only one.
+fn row_title(lobby: &Lobby, r: &ModRow) -> String {
+    if lobby.versions_among(&r.copies).len() > 1 {
+        r.label.name.clone()
+    } else {
+        mod_title(&r.label)
+    }
+}
+
+fn row_publisher(lobby: &Lobby, r: &ModRow) -> Element<'static, Msg> {
+    let unknown = if is_local(lobby, r) {
+        "not published"
+    } else {
+        "publisher unknown"
+    };
+    if r.label.author.is_some() || r.copies.is_empty() {
+        mod_publisher(lobby, &r.label)
+    } else if r.copies.len() == 1 {
+        text(unknown).into()
+    } else {
+        text(format!("{} copies, {unknown}", r.copies.len())).into()
+    }
+}
+
+/// The question in place of a mod's row, when the player is asked about that mod.
+fn asked_to_uninstall(lobby: &Lobby, r: &ModRow) -> Option<Element<'static, Msg>> {
+    let (d, again) = lobby.uninstalling()?;
+    let this = d == r.label.digest || r.copies.contains(&d);
+    (this && !lobby.can_edit_mods())
+        .then(|| uninstall_question(lobby, row_title(lobby, r), r.copies.len(), again))
+}
+
+/// What the player can do with a mod: put it in the game they are setting up, or else install
+/// and uninstall it.
+fn mod_actions(lobby: &Lobby, r: &ModRow) -> Element<'static, Msg> {
     if lobby.can_edit_mods() {
-        return row![info, game_action(lobby, &r)]
-            .spacing(GAP * 3.0)
-            .align_y(Alignment::Center)
-            .into();
+        return game_action(lobby, r);
     }
-    let asked = |d: &_| *d == digest || r.copies.contains(d);
-    if let Some((_, again)) = lobby.uninstalling().filter(|(d, _)| asked(d)) {
-        return uninstall_question(lobby, title, r.copies.len(), again);
-    }
-    let install = act(ModMsg::Install(digest, r.label.author));
+    let install = act(ModMsg::Install(r.label.digest, r.label.author));
     let get: Element<'static, Msg> = match r.offer {
         Offer::Installed => small("Installed").into(),
         Offer::Install => quiet("Install").on_press(install).into(),
@@ -2591,15 +2621,9 @@ fn mod_row(lobby: &Lobby, r: ModRow, narrow: bool) -> Element<'static, Msg> {
         } else {
             "Uninstall"
         };
-        quiet(label).on_press(act(ModMsg::AskUninstall(Some(digest))))
+        quiet(label).on_press(act(ModMsg::AskUninstall(Some(r.label.digest))))
     });
-    let readme = r.readme.map(|text| {
-        let open = ReadmeMsg::Open(r.label.clone(), text);
-        quiet("README").on_press(act(ModMsg::Readme(open)))
-    });
-    row![info]
-        .push(readme)
-        .push(get)
+    row![get]
         .push(ask)
         .spacing(GAP * 3.0)
         .align_y(Alignment::Center)

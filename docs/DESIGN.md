@@ -296,7 +296,7 @@ A mod's author is the key that signed its 1063 or 30778. The mod list shows only
 
 Below the list, a checkbox "Show mods from authors you don't follow", off at every start and not saved. Next to it, always visible, a warning: "Anyone can publish a mod under any name, including the name of a mod you know. A mod changes the game and runs its code in it. Only install mods from people you trust."
 
-"README", on a mod with one in the list or on a profile, opens it over the page (`btm_lobby::lobby::readme`), from the listing alone: nothing is fetched. It is a stranger's text, so:
+A mod in the list or on a profile opens its own page over that one when it is pressed (`btm_lobby::lobby::readme`): its name, author and what can be done with it, its description, topics, versions and, once installed, the names of its settings, then its README. All of it is from the listing and the store: nothing is fetched. The README is a stranger's text, so:
 
 - What the lobby says of the mod, its author and the marker below stays above it and doesn't scroll away. The README is in a frame unlike anything else in the lobby.
 - An image is never loaded, since that would show its host who reads the README. Its alternative text and a link are there instead. HTML isn't shown.

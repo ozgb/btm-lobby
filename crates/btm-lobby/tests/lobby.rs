@@ -14,8 +14,8 @@ use btm_lobby::interfaces::Interfaces;
 use btm_lobby::lobby::bans::BanMsg;
 use btm_lobby::lobby::install::{InstallEffect, InstallMsg, InstallState, UpdateState};
 use btm_lobby::lobby::mods::{
-    ModEffect, ModFilter, ModJob, ModMsg, ModScan, ModState, Offer, PromptStage, PublishStage,
-    SetAnswer,
+    ModEffect, ModFilter, ModJob, ModMsg, ModRow, ModScan, ModState, Offer, PromptStage,
+    PublishStage, SetAnswer,
 };
 use btm_lobby::lobby::profile::{Loaded, PROFILE_MODS_MAX, ProfileEffect, ProfileMsg};
 use btm_lobby::lobby::readme::{Body as ReadmeBody, Link, Readme, ReadmeMsg};
@@ -3030,15 +3030,12 @@ fn a_readme_is_read_from_the_list_without_asking_anyone() {
     }));
     let rows = l.mod_rows();
     assert_eq!(rows[0].readme, None, "a version without a listing");
-    let open = readme(ReadmeMsg::Open(
-        rows[1].label.clone(),
-        rows[1].readme.clone().unwrap(),
-    ));
+    let open = readme(ReadmeMsg::Open(Box::new(rows[1].clone())));
     assert!(l.update(open.clone()).is_empty());
-    let shown = |l: &Lobby| l.readme_label(l.page_readme().unwrap()).unwrap();
+    let shown = |l: &Lobby| l.page_mod(l.page_readme().unwrap()).unwrap().label;
     assert!(matches!(
         l.page_readme().unwrap().body,
-        ReadmeBody::Markdown(_)
+        Some(ReadmeBody::Markdown(_))
     ));
     assert!(!shown(&l).followed);
     l.update(Msg::Follows(Ok(vec![ann.public_key()])));
@@ -3058,6 +3055,44 @@ fn a_readme_is_read_from_the_list_without_asking_anyone() {
 }
 
 #[test]
+fn a_mods_page_follows_what_happens_to_the_mod() {
+    let (mut l, _) = ready("Me");
+    let ann = Identity::generate();
+    let (old, new) = (a_mod("Keys", "1"), a_mod("Keys", "2"));
+    let build = a_mod("Mine", "1");
+    l.update(scanned(&[&old, &build]));
+    l.update(Msg::Tab(Tab::Mods));
+    let fx = l.update(Msg::Mods(ModMsg::Everyone(true)));
+    let day = 24 * 60 * 60;
+    let (listing, latest) = published(&ann, &new, NOW - 3 * day);
+    let (_, before) = published(&ann, &old, NOW - 9 * day);
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token: catalog_of(&fx),
+        result: Ok((vec![listing], vec![latest, before])),
+    }));
+    l.update(Msg::Mods(ModMsg::Show(ModFilter::Installed)));
+    let rows = l.mod_rows();
+    l.update(readme(ReadmeMsg::Open(Box::new(rows[0].clone()))));
+    let shown = |l: &Lobby| l.page_mod(l.page_readme().unwrap()).unwrap();
+    assert!(
+        l.page_readme().unwrap().body.is_none(),
+        "a page without one"
+    );
+    assert_eq!(shown(&l).offer, Offer::Update);
+    assert_eq!(l.published_days_ago(&rows[0].label), Some(3));
+    assert_eq!(l.other_versions(&rows[0].label), ["1"]);
+    l.update(scanned(&[&new, &build]));
+    assert_eq!(shown(&l).offer, Offer::Installed);
+    l.update(scanned(&[&build]));
+    assert_eq!(shown(&l).offer, Offer::Install, "it can be had again");
+
+    l.update(readme(ReadmeMsg::Open(Box::new(rows[1].clone()))));
+    assert_eq!(shown(&l).label.digest, build.digest);
+    l.update(scanned(&[]));
+    assert!(l.page_readme().is_none(), "nothing is left of it");
+}
+
+#[test]
 fn a_profiles_readme_stays_with_that_profile() {
     let (mut l, _) = ready("Me");
     let (ann, bob) = (Identity::generate(), Identity::generate());
@@ -3074,7 +3109,7 @@ fn a_profiles_readme_stays_with_that_profile() {
         panic!("{:?}", p.mods);
     };
     let row = l.profile_mods(p, m).0.remove(0);
-    l.update(readme(ReadmeMsg::Open(row.label, row.readme.unwrap())));
+    l.update(readme(ReadmeMsg::Open(Box::new(row))));
     assert!(l.profile().unwrap().readme.is_some() && l.page_readme().is_none());
     l.update(open_profile(bob.public_key()));
     assert!(l.profile().unwrap().readme.is_none());
@@ -3088,7 +3123,14 @@ fn a_link_of_a_readme_opens_only_after_its_address_is_shown() {
     let (mut l, _) = ready("Me");
     l.update(Msg::Tab(Tab::Mods));
     let label = l.mod_label(&sha256(b"x"));
-    l.update(readme(ReadmeMsg::Open(label, "text".into())));
+    l.update(readme(ReadmeMsg::Open(Box::new(ModRow {
+        label,
+        description: String::new(),
+        topics: Vec::new(),
+        offer: Offer::Install,
+        copies: Vec::new(),
+        readme: Some("text".into()),
+    }))));
     let link = |l: &Lobby| l.page_readme().and_then(|r: &Readme| r.link.clone());
     let to = |s: &str| readme(ReadmeMsg::Link(s.into()));
 
@@ -3135,7 +3177,7 @@ fn the_publish_form_previews_the_readme() {
     };
     l.update(link_read(token, with));
     l.update(readme(ReadmeMsg::Preview));
-    assert!(l.readme_label(l.page_readme().unwrap()).is_none());
+    assert!(l.page_mod(l.page_readme().unwrap()).is_none());
     l.update(readme(ReadmeMsg::Close));
     assert!(
         l.publish_form().unwrap().can_check(),

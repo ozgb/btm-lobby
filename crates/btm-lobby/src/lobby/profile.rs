@@ -76,7 +76,7 @@ pub struct Profile {
     pub follows: Loaded<FollowList>,
     pub followers: Loaded<KeyList>,
     pub mods: Loaded<Published>,
-    /// The README open over it.
+    /// The mod page open over it.
     pub readme: Option<Readme>,
 }
 

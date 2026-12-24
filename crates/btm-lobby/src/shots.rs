@@ -575,7 +575,7 @@ fn shots_of_people_mods_and_settings() {
     let row = l.mod_rows().into_iter().find(|r| r.label.name == "Hotkeys");
     let row = row.unwrap();
     let readme = |m| Msg::Mods(ModMsg::Readme(m));
-    l.update(readme(ReadmeMsg::Open(row.label, row.readme.unwrap())));
+    l.update(readme(ReadmeMsg::Open(Box::new(row))));
     shot("readme", "Rust", WIDE, &l);
     shot("readme-large", "Eclipse", Size::new(1916.0, 1159.0), &l);
     shot("readme-narrow", "Frost", Size::new(360.0, 640.0), &l);
@@ -593,7 +593,6 @@ fn shots_of_people_mods_and_settings() {
         manifest: Arc::new(read_checked(json).unwrap()),
     };
     let mine = installed(json);
-    let digest = mine.digest;
     let mut store = vec![mine];
     for i in 0..40 {
         let json = format!(
@@ -603,6 +602,9 @@ fn shots_of_people_mods_and_settings() {
         store.push(installed(json.as_bytes()));
     }
     let build = store[1].digest;
+    let with_settings = br#"{"format": 1, "name": "Manual control", "version": "0.4", "description": "Drive one unit yourself with the keyboard", "parts": [], "settings": [{"name": "range_ring", "type": "bool", "default": true}, {"name": "look_ahead", "type": "bool", "default": true}]}"#;
+    store[0] = installed(with_settings);
+    let digest = store[0].digest;
     let all: Vec<_> = store.iter().map(|m| m.digest).collect();
     l.update(Msg::Mods(ModMsg::Scanned(Ok(ModScan {
         store: "/store".into(),
@@ -615,6 +617,10 @@ fn shots_of_people_mods_and_settings() {
         versions: Vec::new(),
     }));
     shot("mods-installed", "Eclipse", WIDE, &l);
+    let row = l.mod_rows().remove(0);
+    l.update(readme(ReadmeMsg::Open(Box::new(row))));
+    shot("mod-page-local", "Lagoon", WIDE, &l);
+    l.update(readme(ReadmeMsg::Close));
     l.update(Msg::Mods(ModMsg::AskUninstall(Some(digest))));
     shot("mods-uninstall", "Rust", WIDE, &l);
     l.update(Msg::Mods(ModMsg::AskUninstall(Some(build))));
@@ -629,4 +635,25 @@ fn shots_of_people_mods_and_settings() {
     l.update(Msg::Tab(Tab::Settings));
     shot("settings", "Frost", Size::new(860.0, 900.0), &l);
     shot("settings-narrow", "Rust", Size::new(360.0, 640.0), &l);
+}
+
+/// The whole row opens the mod's page, apart from its author's name, which lies in it.
+#[test]
+fn a_mod_is_opened_from_its_row() {
+    let (mut l, _) = lobby("Vesper");
+    mods(&mut l);
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let press = |x: f32, y: f32| -> Vec<Msg> {
+        let mut ui = Simulator::with_size(iced::Settings::default(), WIDE, ui::view(&l));
+        ui.point_at(iced::Point::new(x, y));
+        ui.simulate(iced_test::simulator::click());
+        ui.into_messages().collect()
+    };
+    let name = press(260.0, 208.0);
+    assert!(
+        matches!(&name[..], [Msg::Mods(ModMsg::Readme(ReadmeMsg::Open(r)))] if r.label.name == "Christmas"),
+        "{name:?}"
+    );
+    let author = press(90.0, 236.0);
+    assert!(matches!(&author[..], [Msg::Profile(_)]), "{author:?}");
 }
