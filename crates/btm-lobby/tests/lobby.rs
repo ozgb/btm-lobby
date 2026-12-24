@@ -3213,6 +3213,58 @@ fn a_mod_is_uninstalled_with_its_older_versions_after_a_question() {
 }
 
 #[test]
+fn copies_nobody_publishes_share_a_row() {
+    let (mut l, _) = ready("Me");
+    let author = Identity::generate();
+    let builds = [a_mod("Keys", "3"), a_mod("keys", "3"), a_mod("Keys", "2")];
+    let (theirs, other) = (a_mod("Keys", "1"), a_mod("Mine", "1"));
+    l.update(scanned(&[
+        &builds[0], &builds[1], &builds[2], &theirs, &other,
+    ]));
+    l.update(Msg::Tab(Tab::Mods));
+    let fx = l.update(Msg::Mods(ModMsg::Everyone(true)));
+    let (listing, version) = published(&author, &theirs, NOW);
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token: catalog_of(&fx),
+        result: Ok((vec![listing], vec![version])),
+    }));
+    l.update(Msg::Mods(ModMsg::Show(ModFilter::Installed)));
+    let rows = l.mod_rows();
+    let shown: Vec<_> = rows.iter().map(|r| r.label.digest).collect();
+    assert_eq!(
+        shown,
+        [theirs.digest, builds[0].digest, other.digest],
+        "a published mod of the same name stays apart"
+    );
+    let all: Vec<_> = builds.iter().map(|m| m.digest).collect();
+    assert_eq!(rows[1].copies, all);
+    assert_eq!(l.versions_among(&rows[1].copies), ["3", "2"]);
+    let add: Vec<_> = l.mods_to_add().iter().map(|m| m.digest).collect();
+    let once = [
+        builds[0].digest,
+        builds[2].digest,
+        theirs.digest,
+        other.digest,
+    ];
+    assert_eq!(add, once, "the newest copy of each version");
+
+    let ask = Msg::Mods(ModMsg::AskUninstall(Some(builds[0].digest)));
+    assert_eq!(kinds(&l.update(ask)), ["mod-find"]);
+    // one of them turns out to be published after all
+    let (_, version) = published(&Identity::generate(), &builds[2], NOW);
+    l.update(Msg::Mods(ModMsg::Found {
+        digests: all.clone(),
+        versions: vec![version],
+    }));
+    assert_eq!(l.uninstalling(), Some((builds[0].digest, Some(false))));
+    let fx = l.update(Msg::Mods(ModMsg::Uninstall));
+    assert!(
+        matches!(&fx[..], [Effect::Mods(ModEffect::Uninstall(d))] if d[..] == all[..2]),
+        "{fx:?}"
+    );
+}
+
+#[test]
 fn a_profiles_mod_is_uninstalled_by_the_version_that_is_installed() {
     let (mut l, _) = ready("Me");
     let author = Identity::generate();

@@ -2262,7 +2262,7 @@ fn mods(lobby: &Lobby, narrow: bool, height: f32) -> Element<'_, Msg> {
         };
         col = col.push(empty(says, "", narrow));
     }
-    let strangers = rows.iter().any(|r| !r.label.followed);
+    let strangers = rows.iter().any(|r| is_strangers(&r.label));
     // As many as fit over the landscape. A narrow window's rows have no one height, so it scrolls.
     let taken = MODS_AROUND + if strangers { WARNING_HEIGHT } else { 0.0 };
     let per = if narrow {
@@ -2336,18 +2336,36 @@ fn mod_filter(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
         .into()
 }
 
+/// Whether a mod is by someone the player doesn't follow, and not just of unknown origin.
+fn is_strangers(l: &ModLabel) -> bool {
+    l.author.is_some() && !l.followed
+}
+
 /// A mod to install or uninstall.
 fn mod_row(lobby: &Lobby, r: ModRow) -> Element<'static, Msg> {
     let mut name = row![].spacing(GAP).align_y(Alignment::Center);
     // First, as the rest is as long as its author likes and gets what is left of the line.
-    if !r.label.followed {
+    if is_strangers(&r.label) {
         name = name.push(badge(NOT_FOLLOWED, Tone::Alert));
     }
-    name = name.push(heading(mod_title(&r.label), theme::NAME).wrapping(text::Wrapping::None));
+    let versions = lobby.versions_among(&r.copies);
+    let title = if versions.len() > 1 {
+        r.label.name.clone()
+    } else {
+        mod_title(&r.label)
+    };
+    name = name.push(heading(title.clone(), theme::NAME).wrapping(text::Wrapping::None));
     for t in &r.topics {
         name = name.push(theme::tag(t.name()));
     }
-    let about = row![mod_publisher(lobby, &r.label)]
+    let by = if r.label.author.is_some() || r.copies.is_empty() {
+        mod_publisher(lobby, &r.label)
+    } else if r.copies.len() == 1 {
+        text("publisher unknown").into()
+    } else {
+        text(copies_line(r.copies.len(), &versions)).into()
+    };
+    let about = row![by]
         .push((!r.description.is_empty()).then(|| description(r.description)))
         .spacing(GAP * 2.0)
         .align_y(Alignment::Center);
@@ -2356,8 +2374,9 @@ fn mod_row(lobby: &Lobby, r: ModRow) -> Element<'static, Msg> {
         .spacing(2.0)
         .width(Fill);
     let digest = r.label.digest;
-    if let Some((_, again)) = lobby.uninstalling().filter(|(d, _)| *d == digest) {
-        return uninstall_question(name_only(&r.label), again);
+    let asked = |d: &_| *d == digest || r.copies.contains(d);
+    if let Some((_, again)) = lobby.uninstalling().filter(|(d, _)| asked(d)) {
+        return uninstall_question(title, r.copies.len(), again);
     }
     let install = act(ModMsg::Install(digest, r.label.author));
     let get: Element<'static, Msg> = match r.offer {
@@ -2367,8 +2386,14 @@ fn mod_row(lobby: &Lobby, r: ModRow) -> Element<'static, Msg> {
             .on_press(install)
             .into(),
     };
-    let ask = (r.offer != Offer::Install)
-        .then(|| quiet("Uninstall").on_press(act(ModMsg::AskUninstall(Some(digest)))));
+    let ask = (r.offer != Offer::Install).then(|| {
+        let label = if r.copies.len() > 1 {
+            "Uninstall all"
+        } else {
+            "Uninstall"
+        };
+        quiet(label).on_press(act(ModMsg::AskUninstall(Some(digest))))
+    });
     row![info, get]
         .push(ask)
         .spacing(GAP * 3.0)
@@ -2376,10 +2401,16 @@ fn mod_row(lobby: &Lobby, r: ModRow) -> Element<'static, Msg> {
         .into()
 }
 
-fn name_only(l: &ModLabel) -> Element<'static, Msg> {
-    heading(mod_title(l), theme::NAME)
-        .wrapping(text::Wrapping::None)
-        .into()
+/// What a row says of several copies: how many, and the newest few of their versions.
+fn copies_line(count: usize, versions: &[String]) -> String {
+    const SHOWN: usize = 4;
+    let mut says = format!("{count} copies, publisher unknown");
+    if versions.len() > 1 {
+        let more = if versions.len() > SHOWN { "…" } else { "" };
+        let some = &versions[..versions.len().min(SHOWN)];
+        says = format!("{says}: {}{more}", some.join(", "));
+    }
+    says
 }
 
 /// The start of a mod's description, and all of it under the pointer.
@@ -2401,13 +2432,19 @@ fn description(says: String) -> Element<'static, Msg> {
 }
 
 /// A mod's row while the player is asked whether to uninstall it.
-fn uninstall_question(name: Element<'static, Msg>, again: Option<bool>) -> Element<'static, Msg> {
+fn uninstall_question(name: String, copies: usize, again: Option<bool>) -> Element<'static, Msg> {
+    let name = heading(name, theme::NAME).wrapping(text::Wrapping::None);
+    let (what, them) = if copies > 1 {
+        (format!("Uninstall all {copies} copies?"), "them")
+    } else {
+        ("Uninstall it?".to_string(), "it")
+    };
     let says = match again {
-        Some(true) => "Uninstall it? You can install it again later.",
+        Some(true) => format!("{what} You can install {them} again later."),
         Some(false) => {
-            "Uninstall it? Nobody the relays know of publishes it, so it may be gone for good."
+            format!("{what} Nobody the relays know of publishes {them}, so this may be for good.")
         }
-        None => "Uninstall it? The lobby doesn't know yet whether you could get it again.",
+        None => format!("{what} The lobby doesn't know yet whether you could get {them} again."),
     };
     // the buttons get their room first, however long the name is
     row![
@@ -2693,7 +2730,7 @@ fn room_mods(lobby: &Lobby) -> Element<'_, Msg> {
     let count = rows.len();
     let warn = rows.iter().any(|r| !r.label.followed);
     let options: Vec<ModOpt> = lobby
-        .installed_mods()
+        .mods_to_add()
         .into_iter()
         .filter(|m| !rows.iter().any(|r| r.label.digest == m.digest))
         .map(ModOpt)

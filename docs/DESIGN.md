@@ -234,7 +234,7 @@ The lobby writes to the store btm reads by default (spec 4.2: `BTM_MOD_STORE`, e
 
 Uninstalling a mod, on the mods screen and after a question, deletes its manifest and those of its other versions the lobby knows, then the parts that no other manifest in the store names. Any small JSON file counts as one that may name them, so a manifest of a later btm keeps its files. The question says when nobody publishes the mod, as it can't be downloaded again. A mod of the host form isn't uninstalled.
 
-The mods screen shows as many mods as fit over the landscape, in pages; a narrow window scrolls instead. Filters: all, installed (whoever published them, or nobody), and the topics (7.2) of the mods listed; and a search in names and descriptions.
+The mods screen shows as many mods as fit over the landscape, in pages; a narrow window scrolls instead. Filters: all, installed (whoever published them, or nobody), and the topics (7.2) of the mods listed; and a search in names and descriptions. Installed mods of one name that nobody is known to publish (a modder's own builds) share a row, and are uninstalled together after a question that says how many they are. When choosing mods for a game, only the newest copy of each of their versions is offered.
 
 ### 7.2 Mod version: kind 1063 (NIP-94), signed by the author
 

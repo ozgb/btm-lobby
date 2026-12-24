@@ -447,6 +447,8 @@ pub struct ModRow {
     pub description: String,
     pub topics: Vec<Topic>,
     pub offer: Offer,
+    /// The installed mods this row stands for, when it isn't in the list itself.
+    pub copies: Vec<Digest>,
 }
 
 /// A setting of a mod in a room.
@@ -519,17 +521,39 @@ impl Lobby {
     }
 
     /// The mods of the store that aren't in the list: by keys the player doesn't follow, or
-    /// published by nobody the relays know of.
+    /// published by nobody the relays know of. The latter share a row by name, or a modder's own
+    /// builds would fill the list.
     fn unlisted_mods(&self) -> Vec<ModRow> {
         let listed: HashSet<Digest> = self
             .all_mod_rows()
             .iter()
             .flat_map(|r| self.with_versions(&r.label.digest))
             .collect();
-        self.installed_mods()
-            .into_iter()
-            .filter(|l| !listed.contains(&l.digest))
-            .map(|label| ModRow {
+        let known: HashSet<Digest> = self.known_versions().map(|v| v.digest).collect();
+        let mut rows: Vec<ModRow> = Vec::new();
+        // where the row of a name is, for the copies nobody is known to publish
+        let mut unknown: HashMap<String, usize> = HashMap::new();
+        let mut taken = HashSet::new();
+        for label in self.installed_mods() {
+            if listed.contains(&label.digest) || taken.contains(&label.digest) {
+                continue;
+            }
+            let copies = if known.contains(&label.digest) {
+                let mut all = self.with_versions(&label.digest);
+                all.retain(|d| self.installed_mod(d).is_some());
+                taken.extend(all.iter().copied());
+                all
+            } else {
+                let at = *unknown
+                    .entry(label.name.to_lowercase())
+                    .or_insert(rows.len());
+                if let Some(row) = rows.get_mut(at) {
+                    row.copies.push(label.digest);
+                    continue;
+                }
+                vec![label.digest]
+            };
+            rows.push(ModRow {
                 description: self
                     .installed_mod(&label.digest)
                     .map_or_else(String::new, |m| {
@@ -538,8 +562,47 @@ impl Lobby {
                 label,
                 topics: Vec::new(),
                 offer: Offer::Installed,
-            })
-            .collect()
+                copies,
+            });
+        }
+        rows
+    }
+
+    /// The installed mods to choose from for a game. Of copies with one name and version that
+    /// nobody is known to publish, such as builds of a mod being made, only the newest.
+    pub fn mods_to_add(&self) -> Vec<ModLabel> {
+        let mut seen = HashSet::new();
+        let mut mods = self.installed_mods();
+        mods.retain(|l| {
+            l.author.is_some() || seen.insert((l.name.to_lowercase(), l.version.clone()))
+        });
+        mods
+    }
+
+    /// What goes when this mod is uninstalled: its other versions by its author, or, when nobody
+    /// is known to publish it, the copies that share its row.
+    fn to_uninstall(&self, d: &Digest) -> Vec<Digest> {
+        let mut all = if self.known_versions().any(|v| v.digest == *d) {
+            self.with_versions(d)
+        } else {
+            let mut rows = self.unlisted_mods().into_iter();
+            rows.find(|r| r.copies.contains(d))
+                .map_or_else(|| vec![*d], |r| r.copies)
+        };
+        all.retain(|d| self.installed_mod(d).is_some());
+        all
+    }
+
+    /// The versions of these mods, each once, the newest copy's first.
+    pub fn versions_among(&self, copies: &[Digest]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for m in copies.iter().filter_map(|d| self.installed_mod(d)) {
+            let v = clean_text(&m.manifest.version, 32);
+            if !out.contains(&v) {
+                out.push(v);
+            }
+        }
+        out
     }
 
     /// Every mod version the lobby has heard of: from the list, the open profile and the relays'
@@ -581,7 +644,7 @@ impl Lobby {
         self.mods.uninstalling = d;
         let online = matches!(self.connection, super::Connection::Online(_));
         match self.uninstalling() {
-            Some((d, None)) if online => self.find([d]).into_iter().collect(),
+            Some((d, None)) if online => self.find(self.to_uninstall(&d)).into_iter().collect(),
             _ => Vec::new(),
         }
     }
@@ -594,8 +657,7 @@ impl Lobby {
         if self.is_downloading_mods() || self.is_publishing_mod() {
             return self.fail("Wait until the lobby has finished with the other mod.");
         }
-        let mut all = self.with_versions(&d);
-        all.retain(|d| self.installed_mod(d).is_some());
+        let all = self.to_uninstall(&d);
         if all.is_empty() {
             return self.fail("That mod isn't installed any more.");
         }
@@ -863,6 +925,7 @@ impl Lobby {
                 } else {
                     Offer::Install
                 },
+                copies: Vec::new(),
             })
             .collect();
         rows.sort_by_key(|r| (!r.label.followed, r.label.name.to_lowercase()));

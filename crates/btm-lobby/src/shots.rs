@@ -474,20 +474,32 @@ fn shots_of_people_mods_and_settings() {
     l.update(Msg::Mods(ModMsg::Page(2)));
     shot("mods-page-3", "Ember", WIDE, &l);
     let json = br#"{"format": 1, "name": "Manual control", "version": "1.0", "parts": []}"#;
-    let mine = InstalledMod {
+    let installed = |json: &[u8]| InstalledMod {
         digest: sha256(json),
         manifest: Arc::new(read_checked(json).unwrap()),
     };
+    let mine = installed(json);
     let digest = mine.digest;
+    let mut store = vec![mine];
+    for i in 0..40 {
+        let json = format!(
+            r#"{{"format": 1, "name": "Test build", "version": "0.{}", "description": "{i}", "parts": []}}"#,
+            9 - i / 5
+        );
+        store.push(installed(json.as_bytes()));
+    }
+    let build = store[1].digest;
     l.update(Msg::Mods(ModMsg::Scanned(Ok(ModScan {
         store: "/store".into(),
-        mods: vec![mine],
+        mods: store,
         commanders: HashMap::new(),
     }))));
     l.update(Msg::Mods(ModMsg::Show(ModFilter::Installed)));
     shot("mods-installed", "Eclipse", WIDE, &l);
     l.update(Msg::Mods(ModMsg::AskUninstall(Some(digest))));
     shot("mods-uninstall", "Rust", WIDE, &l);
+    l.update(Msg::Mods(ModMsg::AskUninstall(Some(build))));
+    shot("mods-uninstall-all", "Rust", WIDE, &l);
     l.update(Msg::Mods(ModMsg::Show(ModFilter::Topic(Topic::Graphics))));
     shot("mods-topic", "Frost", WIDE, &l);
     l.update(Msg::Mods(ModMsg::OpenPublish));

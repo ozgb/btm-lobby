@@ -1,5 +1,6 @@
 //! The mod store btm reads (docs/DESIGN.md 7.1): files named by their SHA-256.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -211,15 +212,15 @@ impl Store {
         }
     }
 
-    /// Every whole mod in the store, by name.
+    /// Every whole mod in the store, by name, the newest copy first.
     pub fn scan(&self) -> Vec<InstalledMod> {
         let mut out: Vec<InstalledMod> = self
             .json_files()
             .filter_map(|d| self.installed(&d))
             .collect();
-        out.sort_by(|a, b| {
-            let key = |m: &InstalledMod| (m.manifest.name.to_lowercase(), m.digest);
-            key(a).cmp(&key(b))
+        out.sort_by_cached_key(|m| {
+            let kept = Reverse(self.kept_at(&m.digest));
+            (m.manifest.name.to_lowercase(), kept, m.digest)
         });
         out
     }
