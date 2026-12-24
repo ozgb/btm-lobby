@@ -122,6 +122,9 @@ pub enum ModMsg {
     ClosePrompt,
 
     /// Adds a mod of the store to the host form or the hosted room.
+    /// Puts a mod in the player's game, installing it first when it isn't: by the key it was
+    /// picked from.
+    Choose(Digest, Option<PublicKey>),
     Add(Digest),
     Remove(usize),
     MoveUp(usize),
@@ -243,6 +246,8 @@ pub struct ModPrompt {
     token: u64,
     /// The profile it was opened on.
     over: Option<u64>,
+    /// The mod goes into the player's game once it is there.
+    add: Option<Digest>,
     pub stage: PromptStage,
     pub mods: Vec<PromptMod>,
 }
@@ -430,6 +435,9 @@ pub enum Offer {
     Update,
 }
 
+/// How many copies of one version of a mod nobody publishes a game can choose from.
+const COPIES_OFFERED: usize = 3;
+
 /// Which mods the list shows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ModFilter {
@@ -569,13 +577,17 @@ impl Lobby {
     }
 
     /// The installed mods to choose from for a game. Of copies with one name and version that
-    /// nobody publishes, such as builds of a mod being made, only the newest.
+    /// nobody publishes, such as builds of a mod being made, only the newest few.
     pub fn mods_to_add(&self) -> Vec<ModLabel> {
-        let mut seen = HashSet::new();
+        let mut seen: HashMap<(String, String), usize> = HashMap::new();
         let mut mods = self.installed_mods();
         mods.retain(|l| {
-            !self.is_unpublished(&l.digest)
-                || seen.insert((l.name.to_lowercase(), l.version.clone()))
+            !self.is_unpublished(&l.digest) || {
+                let version = (l.name.to_lowercase(), l.version.clone());
+                let n = seen.entry(version).or_default();
+                *n += 1;
+                *n <= COPIES_OFFERED
+            }
         });
         mods
     }
@@ -644,6 +656,12 @@ impl Lobby {
     pub fn is_unpublished(&self, d: &Digest) -> bool {
         self.mods.found.get(d).is_some_and(Vec::is_empty)
             && !self.known_versions().any(|v| v.digest == *d)
+    }
+
+    /// Whether a mod is the player's own copy of what nobody publishes, such as a build of a mod
+    /// being made, and so not from a stranger.
+    pub fn is_local(&self, d: &Digest) -> bool {
+        self.installed_mod(d).is_some() && self.is_unpublished(d)
     }
 
     /// Asks who published the installed mods that nothing is known of yet.
@@ -876,6 +894,11 @@ impl Lobby {
     pub fn mod_rows(&self) -> Vec<ModRow> {
         let mut rows = self.all_mod_rows();
         match self.mods.filter {
+            // the player's own builds can go in a game too, and what is here already comes first
+            ModFilter::All if self.can_edit_mods() => {
+                rows.extend(self.unlisted_mods());
+                rows.sort_by_key(|r| r.offer != Offer::Installed);
+            }
             ModFilter::All => {}
             ModFilter::Installed => {
                 rows.retain(|r| r.offer != Offer::Install);
@@ -997,6 +1020,40 @@ impl Lobby {
             Session::Guest(_) => false,
             Session::None => self.host_form.is_some(),
         }
+    }
+
+    /// Puts a mod in the player's game, after the download prompt when it isn't installed.
+    fn choose(&mut self, d: Digest, author: Option<PublicKey>) -> Vec<Effect> {
+        if !self.can_edit_mods() {
+            return Vec::new();
+        }
+        if self.installed_mod(&d).is_some() {
+            return self.add_mod(d);
+        }
+        let fx = self.open_prompt(vec![d], author);
+        if !fx.is_empty()
+            && let Some(p) = &mut self.mods.prompt
+        {
+            p.add = Some(d);
+        }
+        fx
+    }
+
+    fn add_mod(&mut self, d: Digest) -> Vec<Effect> {
+        if self.installed_mod(&d).is_none() {
+            return Vec::new();
+        }
+        self.edit_mods(|mods| {
+            if !mods.iter().any(|m| m.digest == d) {
+                mods.push(RoomMod::new(d));
+            }
+        })
+    }
+
+    /// Where a mod of the list is among those of the room or the host form.
+    pub fn place_in_game(&self, r: &ModRow) -> Option<usize> {
+        let mut mods = self.room_mods()?.iter();
+        mods.position(|m| m.digest == r.label.digest || r.copies.contains(&m.digest))
     }
 
     /// The mods of the room, or of the host form, as the screen shows them; the banned units
@@ -1479,6 +1536,7 @@ impl Lobby {
         self.mods.prompt = Some(ModPrompt {
             token,
             over: self.profile().map(|p| p.token),
+            add: None,
             stage: PromptStage::LookingUp,
             mods: Vec::new(),
         });
@@ -1555,6 +1613,7 @@ impl Lobby {
             Err(e) => ModState::Failed(e),
         };
         let mut fx = Vec::new();
+        let mut add = None;
         if let Some(p) = self.mods.prompt.as_mut().filter(|p| p.token == token) {
             if let Some(m) = p.mods.iter_mut().find(|m| m.fetch.digest == digest) {
                 m.state = state;
@@ -1570,6 +1629,7 @@ impl Lobby {
                     .any(|m| matches!(m.state, ModState::Failed(_) | ModState::NoSource));
                 p.stage = PromptStage::Failed;
                 if !failed {
+                    add = p.add;
                     self.mods.prompt = None;
                 }
             }
@@ -1577,6 +1637,9 @@ impl Lobby {
         if ok {
             fx.push(self.scan_mods());
             fx.extend(self.tell_mods_ready());
+        }
+        if let Some(d) = add {
+            fx.extend(self.add_mod(d));
         }
         fx
     }
@@ -1771,15 +1834,9 @@ impl Lobby {
             ModMsg::ClosePrompt => self.mods.prompt = None,
 
             ModMsg::Add(d) => {
-                if self.installed_mod(&d).is_none() {
-                    return Vec::new();
-                }
-                return self.edit_mods(|mods| {
-                    if !mods.iter().any(|m| m.digest == d) {
-                        mods.push(RoomMod::new(d));
-                    }
-                });
+                return self.add_mod(d);
             }
+            ModMsg::Choose(d, author) => return self.choose(d, author),
             ModMsg::Remove(i) => {
                 return self.edit_mods(|mods| {
                     if i < mods.len() {
@@ -1878,7 +1935,7 @@ impl Lobby {
                 }
                 self.mods.fresh = true;
                 let mut fx = self.tell_mods_ready();
-                if self.host_form.is_some()
+                if self.can_edit_mods()
                     || (self.page == Page::Mods && self.mods.filter == ModFilter::Installed)
                 {
                     fx.extend(self.find_installed());

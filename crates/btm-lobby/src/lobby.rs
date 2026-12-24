@@ -1894,7 +1894,9 @@ impl Lobby {
     /// The pages the player can switch between now.
     pub fn tabs(&self) -> &'static [Tab] {
         match (self.page, self.is_in_session()) {
-            (Page::Room | Page::Settings | Page::Profile, true) => &[Tab::Room, Tab::Settings],
+            (Page::Room | Page::Mods | Page::Settings | Page::Profile, true) => {
+                &[Tab::Room, Tab::Mods, Tab::Settings]
+            }
             (Page::Games | Page::Mods | Page::Friends | Page::Settings | Page::Profile, false) => {
                 &[Tab::Games, Tab::Mods, Tab::Friends, Tab::Settings]
             }

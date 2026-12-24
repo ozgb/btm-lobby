@@ -3256,11 +3256,12 @@ fn copies_nobody_publishes_share_a_row() {
     let add: Vec<_> = l.mods_to_add().iter().map(|m| m.digest).collect();
     let once = [
         builds[0].digest,
+        builds[1].digest,
         builds[2].digest,
         theirs.digest,
         other.digest,
     ];
-    assert_eq!(add, once, "the newest copy of each version");
+    assert_eq!(add, once, "a few copies of a version");
 
     assert!(l.can_uninstall());
     assert_eq!(l.uninstall_count(), 3);
@@ -3278,6 +3279,91 @@ fn copies_nobody_publishes_share_a_row() {
         matches!(&fx[..], [Effect::Mods(ModEffect::Uninstall(d))] if d[..] == all[..1]),
         "{fx:?}"
     );
+}
+
+#[test]
+fn only_the_newest_few_copies_of_a_version_are_offered() {
+    let (mut l, _) = ready("Me");
+    let builds = ["Keys", "KEYS", "keys", "kEYS", "keYS"].map(|n| a_mod(n, "1"));
+    l.update(scanned(&builds.each_ref()));
+    let digests = builds.each_ref().map(|m| m.digest).to_vec();
+    l.update(Msg::Mods(ModMsg::Found {
+        digests: digests.clone(),
+        versions: Vec::new(),
+    }));
+    let add: Vec<_> = l.mods_to_add().iter().map(|m| m.digest).collect();
+    assert_eq!(add, digests[..3]);
+}
+
+#[test]
+fn mods_are_added_to_the_room_from_the_mods_page() {
+    let (mut w, hk, gk) = seated();
+    let keys = a_mod("Keys", "1");
+    w.send(hk, scanned(&[&keys]));
+    w.send(gk, Msg::Tab(Tab::Mods));
+    assert_eq!(w.get(&gk).page(), Page::Mods);
+    assert!(!w.get(&gk).can_edit_mods(), "a guest only looks");
+    w.send(gk, Msg::Mods(ModMsg::Choose(keys.digest, None)));
+    let nobody = || {
+        Msg::Mods(ModMsg::Found {
+            digests: vec![keys.digest],
+            versions: Vec::new(),
+        })
+    };
+    for pk in [hk, gk] {
+        assert!(!w.get(&pk).is_local(&keys.digest), "not known yet");
+        w.send(pk, nobody());
+    }
+    assert!(w.get(&hk).is_local(&keys.digest));
+    assert!(
+        !w.get(&gk).is_local(&keys.digest),
+        "the guest hasn't got it"
+    );
+    assert!(w.get(&gk).mod_prompt().is_none());
+
+    w.send(hk, Msg::Tab(Tab::Mods));
+    let shown = |pk| w.get(&pk).mod_rows().len();
+    assert_eq!(shown(hk), 1, "an unpublished mod can be chosen");
+    assert_eq!(shown(gk), 0);
+    w.send(hk, Msg::Mods(ModMsg::Choose(keys.digest, None)));
+    for pk in [hk, gk] {
+        let mods = w.get(&pk).room_mods().unwrap();
+        assert_eq!(mods.len(), 1);
+        assert_eq!(mods[0].digest, keys.digest);
+        assert_eq!(w.get(&pk).page(), Page::Mods, "to add another");
+    }
+    // one that has to be downloaded goes in once it is there
+    let more = a_mod("More", "1");
+    w.take(&hk);
+    w.send(hk, Msg::Mods(ModMsg::Choose(more.digest, None)));
+    let token = w.take(&hk).iter().find_map(|e| match e {
+        Effect::Mods(ModEffect::LookUp { token, .. }) => Some(*token),
+        _ => None,
+    });
+    let token = token.expect("a look-up");
+    let (_, version) = published(&Identity::generate(), &more, NOW);
+    let fetch = fetch_of(more.digest, vec![version]);
+    w.send(
+        hk,
+        Msg::Mods(ModMsg::LookedUp {
+            token,
+            result: Ok(vec![fetch]),
+        }),
+    );
+    w.send(hk, Msg::Mods(ModMsg::Confirm));
+    assert_eq!(w.get(&hk).room_mods().unwrap().len(), 1, "not yet");
+    w.send(
+        hk,
+        Msg::Mods(ModMsg::Fetched {
+            token,
+            digest: more.digest,
+            result: Ok(more.clone()),
+        }),
+    );
+    let mods = w.get(&hk).room_mods().unwrap();
+    assert_eq!(mods[1].digest, more.digest);
+    w.send(hk, Msg::Tab(Tab::Room));
+    assert_eq!(w.get(&hk).page(), Page::Room);
 }
 
 #[test]
@@ -4040,7 +4126,7 @@ fn a_release_the_lobby_picks_is_asked_about_the_mods_too() {
 fn btms_settings_can_be_changed_from_a_room() {
     let (mut w, hk, gk) = seated();
     for pk in [hk, gk] {
-        assert_eq!(w.get(&pk).tabs(), [Tab::Room, Tab::Settings]);
+        assert_eq!(w.get(&pk).tabs(), [Tab::Room, Tab::Mods, Tab::Settings]);
         w.send(pk, Msg::Tab(Tab::Games));
         assert_eq!(w.get(&pk).page(), Page::Room, "the room can't be left so");
         w.send(pk, Msg::Tab(Tab::Settings));
@@ -4229,7 +4315,7 @@ fn a_profile_opened_in_a_room_leaves_the_room_as_it_is() {
     w.send(gk, open_profile(hk));
     let g = w.get(&gk);
     assert_eq!((g.page(), g.page_below()), (Page::Profile, Page::Room));
-    assert_eq!(g.tabs(), [Tab::Room, Tab::Settings]);
+    assert_eq!(g.tabs(), [Tab::Room, Tab::Mods, Tab::Settings]);
     assert_eq!(g.seats().len(), 3);
     assert!(!kinds(&w.take(&gk)).contains(&"close"));
     w.send(hk, Msg::ChatInput("hello".into()));

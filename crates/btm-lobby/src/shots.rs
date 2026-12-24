@@ -457,6 +457,54 @@ fn shots_of_a_room_and_its_match() {
     pass(&mut pair, 0, Msg::RoomRules(true));
     shot("room-rules", "Lagoon", WIDE, &pair[0].0);
     pass(&mut pair, 0, Msg::RoomRules(false));
+    mods(&mut pair[0].0);
+    let store: Vec<InstalledMod> = ["Test build", "Manual control", "Test  build"]
+        .iter()
+        .map(|name| {
+            let json =
+                format!(r#"{{"format": 1, "name": "{name}", "version": "1.0", "parts": []}}"#);
+            InstalledMod {
+                digest: sha256(json.as_bytes()),
+                manifest: Arc::new(read_checked(json.as_bytes()).unwrap()),
+            }
+        })
+        .collect();
+    let digests: Vec<_> = store.iter().map(|m| m.digest).collect();
+    pass(
+        &mut pair,
+        0,
+        Msg::Mods(ModMsg::Found {
+            digests: digests.clone(),
+            versions: Vec::new(),
+        }),
+    );
+    pass(
+        &mut pair,
+        0,
+        Msg::Mods(ModMsg::Scanned(Ok(ModScan {
+            store: "/store".into(),
+            mods: store,
+            commanders: HashMap::new(),
+        }))),
+    );
+    pass(&mut pair, 0, Msg::Mods(ModMsg::Choose(digests[1], None)));
+    shot("room-mods", "Rust", WIDE, &pair[0].0);
+    shot(
+        "room-mods-narrow",
+        "Frost",
+        Size::new(360.0, 640.0),
+        &pair[0].0,
+    );
+    pass(&mut pair, 0, Msg::Mods(ModMsg::Show(ModFilter::Installed)));
+    shot("room-mods-installed", "Lagoon", WIDE, &pair[0].0);
+    pass(&mut pair, 0, Msg::Tab(Tab::Room));
+    pass(&mut pair, 0, Msg::RoomRules(true));
+    pass(&mut pair, 0, Msg::Mods(ModMsg::Add(digests[0])));
+    shot("room-rules-mods", "Rust", WIDE, &pair[0].0);
+    pass(&mut pair, 0, Msg::RoomRules(false));
+    pass(&mut pair, 0, Msg::Mods(ModMsg::Remove(1)));
+    pass(&mut pair, 0, Msg::Mods(ModMsg::Remove(0)));
+    pass(&mut pair, 0, Msg::Tab(Tab::Room));
     pass(&mut pair, 0, Msg::Tab(Tab::Settings));
     shot("room-settings", "Rust", WIDE, &pair[0].0);
     pass(&mut pair, 0, Msg::Tab(Tab::Room));
@@ -496,7 +544,17 @@ fn shots_of_people_mods_and_settings() {
     let (mut l, _) = lobby("Vesper");
     people(&mut l);
     l.update(Msg::Tab(Tab::Friends));
-    shot("friends", "Lagoon", WIDE, &l);
+    shot("friends-few", "Lagoon", WIDE, &l);
+    shot("friends-narrow", "Frost", Size::new(360.0, 640.0), &l);
+    let (follows, followers) = (l.follows().to_vec(), l.followers().to_vec());
+    l.update(Msg::Follows(Ok(Vec::new())));
+    l.update(Msg::Followers(Ok(Vec::new())));
+    shot("friends-none", "Ember", WIDE, &l);
+    // and two who have set no name
+    let more = |keys: &[PublicKey]| [keys, &[key()]].concat();
+    l.update(Msg::Follows(Ok(more(&follows))));
+    l.update(Msg::Followers(Ok(more(&followers))));
+    shot("friends", "Rust", WIDE, &l);
     mods(&mut l);
     shot("mods", "Rust", WIDE, &l);
     shot("mods-large", "Lagoon", Size::new(1916.0, 1159.0), &l);

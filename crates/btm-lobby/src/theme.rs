@@ -43,7 +43,7 @@ pub const DISPLAY: Font = Font {
 pub const TEXT: f32 = 15.0;
 pub const TITLE: f32 = 36.0;
 pub const NAME: f32 = 30.0;
-const SECTION: f32 = 24.0;
+pub const SECTION: f32 = 24.0;
 const SMALL: f32 = 13.0;
 
 const CAUTION: Color = color!(0xf2b84b);
@@ -427,6 +427,37 @@ pub fn field<'a, M: 'a>(
         .into()
 }
 
+/// A named row whose body is a list, with the name level with the list's start.
+pub fn list_field<'a, M: 'a>(
+    label: &'a str,
+    body: impl Into<Element<'a, M>>,
+    narrow: bool,
+) -> Element<'a, M> {
+    if narrow {
+        return field(label, "", body, narrow);
+    }
+    row![
+        container(section(label)).width(LABELS),
+        container(body).width(Fill)
+    ]
+    .spacing(20)
+    .into()
+}
+
+/// Parts of a page with a line between each two.
+pub fn parts<'a, M: 'a>(
+    parts: impl IntoIterator<Item = Element<'a, M>>,
+) -> iced::widget::Column<'a, M> {
+    let mut col = column![].spacing(PAD);
+    for (i, part) in parts.into_iter().enumerate() {
+        if i > 0 {
+            col = col.push(rule());
+        }
+        col = col.push(part);
+    }
+    col
+}
+
 /// The style of words that show under the pointer.
 pub fn note(theme: &Theme) -> container::Style {
     let p = theme.extended_palette().background;
@@ -440,12 +471,26 @@ pub fn note(theme: &Theme) -> container::Style {
 
 /// A line of news under or over a list, between two rules.
 pub fn news<'a, M: 'a>(content: impl Into<Element<'a, M>>, narrow: bool) -> Element<'a, M> {
-    let rule = || {
-        container(space().width(Fill).height(2)).style(|theme: &Theme| {
+    column![rule(), strip(content, narrow).padding([GAP, 0.0]), rule()].into()
+}
+
+/// A line between two parts of a page.
+pub fn rule<'a, M: 'a>() -> Element<'a, M> {
+    container(space().width(Fill).height(2))
+        .style(|theme: &Theme| {
             container::background(theme.extended_palette().background.strong.color)
         })
-    };
-    column![rule(), strip(content, narrow).padding([GAP, 0.0]), rule()].into()
+        .into()
+}
+
+/// A line between two items of one part.
+pub fn faint_rule<'a, M: 'a>() -> Element<'a, M> {
+    container(space().width(Fill).height(1))
+        .style(|theme: &Theme| {
+            let color = theme.extended_palette().background.strong.color;
+            container::background(color.scale_alpha(0.6))
+        })
+        .into()
 }
 
 /// A page's title.
