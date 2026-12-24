@@ -638,8 +638,8 @@ impl Lobby {
         label
     }
 
-    /// The mod list: each listing's latest version, then versions with no listing, those by
-    /// followed keys first.
+    /// The mod list: each listing's latest version, then the newest version of each mod with no
+    /// listing, those by followed keys first.
     pub fn mod_rows(&self) -> Vec<ModRow> {
         self.rows_of(&self.mods.listings, &self.mods.listed, |pk| {
             self.mods.everyone || self.follows_author(pk)
@@ -673,7 +673,19 @@ impl Lobby {
                 })
                 .map(|v| (v, l.readme.clone()))
         });
-        let unlisted = published.iter().filter(|v| !listed(v)).map(|v| (v, None));
+        // a listing can be lost, or cut off with a long answer (7.3), and its versions not
+        let replaced = |v: &ModVersion| {
+            v.mod_id.is_some()
+                && published.iter().any(|o| {
+                    o.author == v.author
+                        && o.mod_id == v.mod_id
+                        && (o.created_at, o.id) > (v.created_at, v.id)
+                })
+        };
+        let unlisted = published
+            .iter()
+            .filter(|v| !listed(v) && !replaced(v))
+            .map(|v| (v, None));
         let mut seen = HashSet::new();
         let mut rows: Vec<ModRow> = latest
             .chain(unlisted)

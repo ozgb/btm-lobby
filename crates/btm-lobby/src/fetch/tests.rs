@@ -885,6 +885,15 @@ fn a_readmes_address_follows_the_manifests() {
         let at = readme_url(&url(manifest), base.as_ref(), "docs/a b.md");
         at.unwrap().to_string()
     };
+    for (name, kept) in [
+        ("docs/READ-ME_1.md", true),
+        ("a b.md", false),
+        ("ä.md", false),
+        (".md", false),
+        ("a b/README.md", true),
+    ] {
+        assert_eq!(is_release_name(name), kept, "{name}");
+    }
     let release = "https://github.com/o/r/releases/download/m%2Fv1/mod.json";
     let asset = "https://github.com/o/r/releases/download/m%2Fv1/a%20b.md";
     assert_eq!(at(release, None), asset);

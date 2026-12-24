@@ -159,13 +159,23 @@ fn base_file(base: &Url, part: &Part) -> Option<Url> {
     (url.as_str().starts_with(base.as_str()) && url != *base).then_some(url)
 }
 
-/// Where the README at `path` of a mod's folder is: a release has files and no folders.
-fn readme_url(manifest: &Url, base: Option<&Url>, path: &str) -> Option<Url> {
-    let released = matches!(
+fn is_in_release(manifest: &Url) -> bool {
+    matches!(
         GithubLink::parse(manifest.as_str()),
         Some(GithubLink::Release { .. })
-    );
-    let (folder, path) = if released {
+    )
+}
+
+/// Whether a release has a file attached under the same name: GitHub changes others.
+fn is_release_name(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or_default();
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+    name.bytes().all(plain) && !name.starts_with('.') && !name.ends_with('.')
+}
+
+/// Where the README at `path` of a mod's folder is: a release has files and no folders.
+fn readme_url(manifest: &Url, base: Option<&Url>, path: &str) -> Option<Url> {
+    let (folder, path) = if is_in_release(manifest) {
         (manifest.join(".").ok()?, path.rsplit('/').next()?)
     } else {
         let folder = base.cloned().or_else(|| manifest.join(".").ok())?;
@@ -657,6 +667,13 @@ impl<'a> Fetcher<'a> {
             return Ok(None);
         };
         let bad = |why: String| Miss::Stop(format!("its README {path} can't be published: {why}."));
+        if is_in_release(manifest) && !is_release_name(path) {
+            return Err(bad(
+                "GitHub changes such a file name in a release. Use only A-Z, a-z, 0-9, - _ and . \
+                 inside the name, such as README.md"
+                    .into(),
+            ));
+        }
         let url = readme_url(manifest, base, path)
             .ok_or_else(|| bad("its address is too long".into()))?;
         let mut bytes = Vec::new();

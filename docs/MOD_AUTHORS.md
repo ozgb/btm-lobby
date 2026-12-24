@@ -77,7 +77,7 @@ Use this for modules and large files. Attach the parts to a release. The lobby f
 https://github.com/OWNER/REPO/releases/download/TAG/mod.json
 ```
 
-If `mod.json` is attached and names a README, attach that too, under the same file name. A release has no folders, so `docs/README.md` is attached as `README.md`.
+If `mod.json` is attached and names a README, attach that too, under the same file name. A release has no folders, so `docs/README.md` is attached as `README.md`. Use only `A-Z`, `a-z`, `0-9`, `-`, `_` and `.` in its name: GitHub changes other characters, such as spaces, and the lobby then can't find it.
 
 You can use both: the lobby looks for each part in the release first, then in the folder.
 

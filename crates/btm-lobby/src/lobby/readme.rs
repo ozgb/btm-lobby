@@ -1,12 +1,13 @@
 //! Reading a mod's README in the lobby (docs/DESIGN.md 7.5).
 
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 
 use iced::widget::markdown::Content;
 use lobby_core::mods::source_url;
 use lobby_core::text::{clean_lines, clean_text};
-use pulldown_cmark::{Event, Options, Parser};
+use pulldown_cmark::{Event, Options, Parser, Tag};
 use url::Url;
 
 use super::mods::{ModEffect, ModLabel};
@@ -16,6 +17,8 @@ use super::{Effect, Lobby, Page};
 const NESTING_MAX: usize = 24;
 /// iced lays every block and table cell out again at each change of the window.
 const BLOCKS_MAX: usize = 4000;
+/// Each time it draws, iced looks for the place of each struck out piece in its whole paragraph.
+const STRUCK_MAX: usize = 200;
 
 #[derive(Debug, Clone)]
 pub enum ReadmeMsg {
@@ -67,16 +70,44 @@ pub struct Readme {
 impl Readme {
     fn new(label: Option<ModLabel>, text: &str) -> Self {
         let text = clean_lines(text);
+        let markdown = without_metadata(&text);
         Self {
             label,
-            body: if is_laid_out_easily(&text) {
-                Body::Markdown(Content::parse(&text))
+            body: if is_laid_out_easily(&markdown) {
+                Body::Markdown(Content::parse(&markdown))
             } else {
                 Body::Plain(text)
             },
             link: None,
         }
     }
+}
+
+/// iced drops what is between two lines of `---` or `+++` as metadata, anywhere in the text. A
+/// blank line after the first makes it a rule, as elsewhere.
+fn without_metadata(text: &str) -> String {
+    let code: Vec<Range<usize>> = Parser::new(text)
+        .into_offset_iter()
+        .filter_map(|(e, at)| matches!(e, Event::Start(Tag::CodeBlock(_))).then_some(at))
+        .collect();
+    let mut out = String::with_capacity(text.len());
+    let (mut at, mut next_code) = (0, 0);
+    let mut lines = text.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
+        out.push_str(line);
+        while code.get(next_code).is_some_and(|c| c.end <= at) {
+            next_code += 1;
+        }
+        let in_code = code.get(next_code).is_some_and(|c| c.start <= at);
+        if !in_code
+            && matches!(line.trim_end(), "---" | "+++")
+            && lines.peek().is_some_and(|l| !l.trim().is_empty())
+        {
+            out.push('\n');
+        }
+        at += line.len();
+    }
+    out
 }
 
 fn is_laid_out_easily(text: &str) -> bool {
@@ -86,15 +117,17 @@ fn is_laid_out_easily(text: &str) -> bool {
         | Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS;
-    let (mut depth, mut blocks) = (0, 0);
+    let (mut depth, mut blocks, mut struck) = (0, 0, 0);
     Parser::new_ext(text, options).all(|e| {
         match e {
+            Event::Start(Tag::MetadataBlock(_)) => return false,
+            Event::Start(Tag::Strikethrough) => (depth, struck) = (depth + 1, struck + 1),
             Event::Start(_) => (depth, blocks) = (depth + 1, blocks + 1),
             Event::End(_) => depth -= 1,
             Event::Rule => blocks += 1,
             _ => {}
         }
-        depth <= NESTING_MAX && blocks <= BLOCKS_MAX
+        depth <= NESTING_MAX && blocks <= BLOCKS_MAX && struck <= STRUCK_MAX
     })
 }
 
@@ -186,6 +219,31 @@ mod tests {
     }
 
     #[test]
+    fn text_between_two_rules_is_kept() {
+        let shown = |text: &str| match Readme::new(None, text).body {
+            Body::Markdown(c) => format!("{:?}", c.items()),
+            Body::Plain(s) => s,
+        };
+        for text in [
+            "Intro\n\n---\n## Install\n\nCopy it.\n\n---\n## Use\n\n---\nEnd",
+            "---\ntitle: Install\n---\n\nCopy it, Use, End",
+            "+++\nInstall\nCopy it.\n+++\nUse\n+++\nEnd",
+            "> ---\n> Install\n> Copy it.\n> ---\n\nUse\n\nEnd",
+        ] {
+            let got = shown(text);
+            for word in ["Install", "Copy it", "Use", "End"] {
+                assert!(got.contains(word), "{word} in {text:?}: {got}");
+            }
+        }
+        let code = "```\n---\na: 1\n---\n```\n";
+        assert_eq!(without_metadata(code), code);
+        assert_eq!(
+            without_metadata("---\na\n\n---\n\nb"),
+            "---\n\na\n\n---\n\nb"
+        );
+    }
+
+    #[test]
     fn a_hostile_readme_is_shown_as_written_and_soon() {
         let most = lobby_core::mods::README_MAX;
         let fill = |s: &str| s.repeat(most / s.len());
@@ -201,6 +259,7 @@ mod tests {
             fill("-\n"),
             fill("1. "),
             fill("***\n"),
+            fill("~~a~~ "),
             table,
             lists,
         ] {
@@ -211,7 +270,7 @@ mod tests {
         }
         for s in [
             "[", "![", "[a](", "*a_", "`", "~~", "<", "&#x202E;", "[a]: b\n", "[a][b] ", "|", "\\",
-            "<!--", "***a",
+            "---\na\n", "`a` ", "<!--", "***a",
         ] {
             let started = Instant::now();
             Readme::new(None, &fill(s));

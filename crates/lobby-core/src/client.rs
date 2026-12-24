@@ -16,7 +16,6 @@ use nostr::prelude::{
 };
 use nostr_sdk::authenticator::SignerAuthenticator;
 use nostr_sdk::client::{Client, ClientNotification, ReqTarget};
-use nostr_sdk::relay::{ReqExitPolicy, SubscribeAutoCloseOptions};
 use url::Url;
 
 use crate::error::{Error, Result};
@@ -44,7 +43,7 @@ pub const PEOPLE_MAX: usize = 100;
 /// The longest profile name shown, in characters.
 const PROFILE_NAME_MAX: usize = 32;
 const MODS_FETCH_MAX: usize = 500;
-/// What one question about mods may bring, in bytes: 500 listings with a README each could be 32 MB.
+/// What a relay may answer to one question about mods, in bytes: 500 listings with a README each could be 32 MB.
 const MODS_BYTES_MAX: usize = 8 << 20;
 const BLOSSOM_SERVERS_MAX: usize = 8;
 
@@ -547,36 +546,28 @@ impl LobbyClient {
     }
 
     /// Asks every connected relay once, waiting for each one's EOSE up to [`FETCH_TIMEOUT`], or
-    /// until over `max` bytes have come. Relays send the newest events first.
+    /// until it has sent over `max` bytes. Relays send the newest events first.
     async fn query(&self, filter: Filter, max: usize) -> Answer {
         let id = SubscriptionId::generate();
         // Listen before subscribing so nothing sent in between is missed.
         let mut notifications = self.client.notifications();
-        let close = SubscribeAutoCloseOptions::default()
-            .exit_policy(ReqExitPolicy::ExitOnEOSE)
-            .timeout(Some(FETCH_TIMEOUT));
-        let mut waiting: HashSet<RelayUrl> = match self
-            .client
-            .subscribe(filter)
-            .with_id(id.clone())
-            .close_on(close)
-            .await
-        {
-            Ok(output) => output.success.into_keys().collect(),
-            Err(_) => HashSet::new(),
+        // not the sdk's auto-close: `unsubscribe` leaves such a subscription running
+        let _guard = Unsubscribe {
+            client: self.client.clone(),
+            id: id.clone(),
         };
+        let mut waiting: HashSet<RelayUrl> =
+            match self.client.subscribe(filter).with_id(id.clone()).await {
+                Ok(output) => output.success.into_keys().collect(),
+                Err(_) => HashSet::new(),
+            };
         let mut answer = Answer {
             events: Vec::new(),
             answered: false,
         };
-        let mut received = 0;
+        let mut received: HashMap<RelayUrl, usize> = HashMap::new();
         let _ = tokio::time::timeout(FETCH_TIMEOUT, async {
             while !waiting.is_empty() {
-                if received > max {
-                    answer.answered = true;
-                    let _ = self.client.unsubscribe(&id).await;
-                    break;
-                }
                 let Some(n) = notifications.next().await else {
                     break;
                 };
@@ -587,9 +578,17 @@ impl LobbyClient {
                     RelayMessage::Event {
                         subscription_id,
                         event,
-                    } if *subscription_id == id => {
-                        received += text_size(&event);
+                    } if *subscription_id == id && waiting.contains(&relay_url) => {
+                        let received = received.entry(relay_url.clone()).or_default();
+                        *received += text_size(&event);
                         answer.events.push(event.into_owned());
+                        if *received > max {
+                            answer.answered = true;
+                            waiting.remove(&relay_url);
+                            if let Ok(Some(relay)) = self.client.relay(&relay_url).await {
+                                let _ = relay.unsubscribe(&id).await;
+                            }
+                        }
                     }
                     RelayMessage::EndOfStoredEvents(subscription_id) if *subscription_id == id => {
                         answer.answered = true;

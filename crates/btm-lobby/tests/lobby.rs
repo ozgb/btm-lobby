@@ -2949,6 +2949,30 @@ fn the_mod_list_marks_who_is_followed_and_offers_updates() {
     assert_eq!(rows[0].label.version, "1", "the listed version is lost");
 }
 
+#[test]
+fn a_mod_whose_listing_was_cut_off_is_shown_once() {
+    let (mut l, _) = ready("Me");
+    let ann = Identity::generate();
+    l.update(Msg::Follows(Ok(vec![ann.public_key()])));
+    let token = catalog_of(&l.update(Msg::Tab(Tab::Mods)));
+    let (_, old) = published(&ann, &a_mod("Keys", "1"), NOW);
+    let (_, new) = published(&ann, &a_mod("Keys", "2"), NOW + 5);
+    let (_, mut other) = published(&ann, &a_mod("Cobs", "1"), NOW);
+    other.mod_id = Some("cobs".into());
+    assert_eq!(old.mod_id, new.mod_id);
+    assert_ne!(old.mod_id, other.mod_id);
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token,
+        result: Ok((Vec::new(), vec![old, new, other])),
+    }));
+    let rows = l.mod_rows();
+    let shown: Vec<_> = rows
+        .iter()
+        .map(|r| (r.label.name.as_str(), r.label.version.as_str()))
+        .collect();
+    assert_eq!(shown, [("Cobs", "1"), ("Keys", "2")]);
+}
+
 fn readme(m: ReadmeMsg) -> Msg {
     Msg::Mods(ModMsg::Readme(m))
 }

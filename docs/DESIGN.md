@@ -253,7 +253,7 @@ Any key may publish a 1063 for a digest it didn't write (a mirror). The lobby ta
 
 The author republishes it for each new version. As with kind 3 (2.3), the newest across all relays counts. Publishing the version it already names again replaces only the README and the description. A version finds its listing through its `a` tag; the listing's older versions are the author's 1063s with that `a` (an `#a` query). When the listing's `x` isn't a digest the player has, the lobby shows "Update to <version>" on the mod. It never updates anything by itself: rooms name digests, and to btm a new version is another mod.
 
-A list of mods asks for up to 500 listings and as many versions, from each relay. With a README of a few KB each that is a few MB, but strangers could make it 32 MB. So the lobby stops listening to an answer after 8 MiB, from all relays together, and keeps what came: relays send the newest first. The followed authors' mods are asked for apart, so a flood by others can't crowd them out, and when no relay finishes the answer about everyone's mods in time, what came is shown.
+A list of mods asks for up to 500 listings and as many versions, from each relay. With a README of a few KB each that is a few MB, but strangers could make it 32 MB. So the lobby closes a relay's answer after 8 MiB and keeps what came: relays send the newest first, and one relay's flood doesn't cut off another's answer. The followed authors' mods are asked for apart, so a flood by others can't crowd them out, and when no relay finishes the answer about everyone's mods in time, what came is shown.
 
 ### 7.4 Fetching
 
@@ -273,7 +273,7 @@ So a Lua-only mod needs no release, only a commit: `base` is `https://raw.github
 
 ### 7.5 Which mods are shown
 
-A mod's author is the key that signed its 1063 or 30778. The mod list shows only mods by authors the player follows (2.3), and the player's own, which count as followed everywhere below. It shows the latest version of each listing, and versions that have no listing. When the relays have a listing but not the version it names, the newest version they have is shown.
+A mod's author is the key that signed its 1063 or 30778. The mod list shows only mods by authors the player follows (2.3), and the player's own, which count as followed everywhere below. It shows the latest version of each listing, and the newest version of each mod whose listing the relays don't have, or whose listing was cut off (7.3), without a README. When the relays have a listing but not the version it names, the newest version they have is shown.
 
 Below the list, a checkbox "Show mods from authors you don't follow", off at every start and not saved. Next to it, always visible, a warning: "Anyone can publish a mod under any name, including the name of a mod you know. A mod changes the game and runs its code in it. Only install mods from people you trust."
 
@@ -283,7 +283,7 @@ Below the list, a checkbox "Show mods from authors you don't follow", off at eve
 - An image is never loaded, since that would show its host who reads the README. Its alternative text and a link are there instead. HTML isn't shown.
 - Pressing a link shows the host and the whole address, and only a second button opens it in the browser. Only `http` and `https` addresses without a user name open.
 - Characters that Markdown spells out, such as `&#x202E;`, are removed too.
-- A README nested over 24 deep or with over 4000 blocks and table cells is shown as it is written, since laying it out could stop or crash the lobby.
+- A README nested over 24 deep, with over 4000 blocks and table cells or with over 200 struck out pieces is shown as it is written, since laying it out could stop or crash the lobby.
 
 Every mod by an author the player doesn't follow carries a warning marker and "Not from someone you follow", wherever it is shown: the mod list, a README, a profile, a room, the download prompt. The marker is a widget of its own, never part of a string from an event. An author is shown as their profile name, else their short npub, never a name from the mod's events.
 
@@ -315,7 +315,7 @@ The guide for mod authors is [MOD_AUTHORS.md](MOD_AUTHORS.md).
 
 The mod id is the one the player last published a mod of that name under, else made from the name, with a number when another of the player's mods has it. Until a relay has answered which mods the player published, the form doesn't publish under an id it suggested. The form says what the id does (a new mod, or an update of which one), with a button to change it. The description is the manifest's `description`, which the form shows as text; a mod without one gets that of the player's last version of it, in an optional field. The player can change both, and a later look-up doesn't replace what the player typed. The look-up reads the manifest, its README and GitHub's API only, and downloads no parts.
 
-The manifest's optional key `readme` is the path of the mod's README in its folder, such as `README.md`, with the rules of a `data` part's path. It isn't a part: it has no digest, isn't downloaded with the mod and isn't in the store, so its text can change without making another mod. The look-up and the check read it from beside the manifest: at the same commit, in `base` (by hand, without a `base`, in the folder of the manifest's URL), or for a manifest in a release, the release's file of that name, without the folders of its path. The rules for URLs and redirects are those of 7.4. A README that isn't there, isn't UTF-8, is empty or is over the limits of 7.3 stops both, and the message says which. The form says that the whole README is published and can show it as players will see it. A btm that doesn't know the key refuses the mod (3.6), and 0.2.0 doesn't.
+The manifest's optional key `readme` is the path of the mod's README in its folder, such as `README.md`, with the rules of a `data` part's path. It isn't a part: it has no digest, isn't downloaded with the mod and isn't in the store, so its text can change without making another mod. The look-up and the check read it from beside the manifest: at the same commit, in `base` (by hand, without a `base`, in the folder of the manifest's URL), or for a manifest in a release, the release's file of that name, without the folders of its path. GitHub changes some characters of a file's name when it is attached, so in a release the name may have only `A-Z a-z 0-9 - _ .`, with no dot at either end. The rules for URLs and redirects are those of 7.4. A README that isn't there, isn't UTF-8, is empty or is over the limits of 7.3 stops both, and the message says which. The form says that the whole README is published and can show it as players will see it. A btm that doesn't know the key refuses the mod (3.6), and 0.2.0 doesn't.
 
 "Enter by hand" shows every field instead: the manifest's URL, a mod id, a description, and optionally `base` (offered as the manifest URL's folder) and a GitHub release (`owner/repo` and a tag). It is the way for mods that aren't on GitHub.
 

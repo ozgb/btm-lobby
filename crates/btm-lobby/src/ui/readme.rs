@@ -6,10 +6,10 @@ use std::sync::Arc;
 use btm_lobby::lobby::mods::ModMsg;
 use btm_lobby::lobby::readme::{Body, Link, Readme, ReadmeMsg};
 use btm_lobby::lobby::{Lobby, Msg};
-use iced::widget::markdown::{self, HeadingLevel, Highlight, Settings, Style, Text, Uri};
+use iced::widget::markdown::{self, HeadingLevel, Settings, Style, Text, Uri};
 use iced::widget::text::{Span, Wrapping};
 use iced::widget::{column, container, rich_text, row, span, text};
-use iced::{Color, Element, Fill, Font, Padding, Pixels};
+use iced::{Element, Fill, Font, Padding, Pixels};
 use lobby_core::mods::source_url;
 use lobby_core::text::{clean_lines, has_hidden_in_lines};
 
@@ -117,15 +117,6 @@ fn link(l: &Link) -> Element<'_, Msg> {
 }
 
 fn settings() -> Settings {
-    let plain = Style {
-        // a box around it would look like one of the lobby's badges
-        inline_code_highlight: Highlight {
-            background: Color::TRANSPARENT.into(),
-            border: iced::Border::default(),
-        },
-        inline_code_padding: Padding::ZERO,
-        ..Style::from(theme::theme())
-    };
     Settings {
         h1_size: Pixels(20.0),
         h2_size: Pixels(18.0),
@@ -134,7 +125,7 @@ fn settings() -> Settings {
         h5_size: Pixels(TEXT),
         h6_size: Pixels(TEXT),
         code_size: Pixels(13.0),
-        ..Settings::with_text_size(TEXT, plain)
+        ..Settings::with_text_size(TEXT, Style::from(theme::theme()))
     }
 }
 
@@ -211,12 +202,19 @@ fn words<'a>(spans: Arc<[Span<'static, Uri>]>, size: Pixels) -> Element<'a, Msg>
 }
 
 /// Markdown can spell a hidden character, as `&#x202E;`, which only its parser turns into one.
+/// The box around inline code goes too: it would look like one of the lobby's badges, and iced
+/// looks for its place in the whole paragraph each time it draws.
 fn visible(spans: Arc<[Span<'static, Uri>]>) -> Arc<[Span<'static, Uri>]> {
-    if !spans.iter().any(|s| has_hidden_in_lines(&s.text)) {
+    if !spans
+        .iter()
+        .any(|s| s.highlight.is_some() || has_hidden_in_lines(&s.text))
+    {
         return spans;
     }
     let clean = |s: &Span<'static, Uri>| Span {
         text: clean_lines(&s.text).into(),
+        highlight: None,
+        padding: Padding::ZERO,
         ..s.clone()
     };
     spans.iter().map(clean).collect()
@@ -238,5 +236,16 @@ mod tests {
         assert!(raw.iter().any(|s| s.text.contains('\u{202E}')));
         let shown: String = visible(raw).iter().map(|s| s.text.to_string()).collect();
         assert_eq!(shown, "abc & d");
+    }
+
+    #[test]
+    fn inline_code_has_no_box() {
+        let content = Content::parse("press `Ctrl+B`");
+        let [Item::Paragraph(text)] = content.items() else {
+            panic!("{:?}", content.items());
+        };
+        let raw = text.spans(settings().style);
+        assert!(raw.iter().any(|s| s.highlight.is_some()));
+        assert!(visible(raw).iter().all(|s| s.highlight.is_none()));
     }
 }
