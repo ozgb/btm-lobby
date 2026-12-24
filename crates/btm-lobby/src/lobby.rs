@@ -28,10 +28,12 @@ use crate::builds::{Installed, Release};
 use crate::colors::{self, PlayerColors};
 use crate::maps::{self, MapInfo};
 
+pub mod bans;
 pub mod install;
 pub mod mods;
 pub mod profile;
 
+use bans::{BanMsg, Bans};
 use install::{InstallEffect, InstallMsg, Own};
 use mods::{ModEffect, ModMsg, Mods};
 use profile::{ProfileEffect, ProfileMsg, Trail};
@@ -213,6 +215,8 @@ pub enum Effect {
     Copy(String),
     /// Reads the maps and player colours of a game directory; answered by `Msg::MapsLoaded`.
     LoadMaps(PathBuf),
+    /// Reads the units of a game directory; answered by `BanMsg::Loaded`.
+    LoadUnits(PathBuf),
 }
 
 /// Everything that can happen to the lobby: the player's input and the results of effects.
@@ -231,6 +235,7 @@ pub enum Msg {
     SaveBtmSettings,
     Mods(ModMsg),
     Profile(ProfileMsg),
+    Bans(BanMsg),
     Install(InstallMsg),
     ShowPrereleases(bool),
     /// Asks GitHub for btm's releases again.
@@ -685,6 +690,7 @@ pub struct Lobby {
     join_prompt: Option<JoinPrompt>,
     mods: Mods,
     trail: Trail,
+    bans: Bans,
     btm_settings: BtmSettingsState,
     /// Values changed on the settings page and not saved.
     btm_changes: BTreeMap<String, Option<btm_config::Value>>,
@@ -740,6 +746,7 @@ impl Lobby {
             join_prompt: None,
             mods: Mods::default(),
             trail: Trail::default(),
+            bans: Bans::default(),
             btm_settings: BtmSettingsState::NoBtm,
             btm_changes: BTreeMap::new(),
             btm_saving: Vec::new(),
@@ -1363,6 +1370,7 @@ impl Lobby {
             Msg::SaveBtmSettings => return self.save_btm_settings(),
             Msg::Mods(m) => return self.update_mods(m),
             Msg::Profile(m) => return self.update_profile(m),
+            Msg::Bans(m) => return self.update_bans(m),
             Msg::Install(m) => return self.update_install(m),
             Msg::ShowPrereleases(on) => {
                 self.settings.show_prereleases = on;
@@ -1429,13 +1437,14 @@ impl Lobby {
                     self.choose_default_btm();
                     let mut fx = self.fill_local_path();
                     fx.extend(self.fetch_releases());
-                    fx.push(Effect::Mods(ModEffect::Scan));
+                    fx.push(self.scan_mods());
                     return fx;
                 }
             }
             Msg::CloseHostForm => {
                 self.host_form = None;
                 self.map_picker = None;
+                self.bans.picker = None;
                 if self
                     .download
                     .as_ref()
@@ -1830,6 +1839,9 @@ impl Lobby {
         }
         if old.game_dir != settings.game_dir || matches!(self.maps, MapList::Failed(..)) {
             fx.extend(self.load_maps());
+        }
+        if old.game_dir != settings.game_dir {
+            fx.extend(self.units_moved());
         }
         self.notice = Some("Settings saved.".into());
         fx
@@ -2248,6 +2260,7 @@ impl Lobby {
         }));
         self.host_form = None;
         self.map_picker = None;
+        self.bans.picker = None;
         self.close_mod_prompt();
         self.forget_mod_support();
         self.chat_input.clear();
@@ -2314,6 +2327,7 @@ impl Lobby {
             Some(Build::Local(label)) => {
                 self.host_form = None;
                 self.map_picker = None;
+                self.bans.picker = None;
                 self.join_prompt = Some(JoinPrompt {
                     game: game.to_string(),
                     host,
@@ -2374,6 +2388,7 @@ impl Lobby {
         self.join_prompt = None;
         self.host_form = None;
         self.map_picker = None;
+        self.bans.picker = None;
         self.close_mod_prompt();
         self.forget_mod_support();
         self.chat_input.clear();
@@ -2467,6 +2482,7 @@ impl Lobby {
         };
         self.session = Session::None;
         self.map_picker = None;
+        self.bans.picker = None;
         if !self.is_prompt_over_profile() {
             self.close_mod_prompt();
         }

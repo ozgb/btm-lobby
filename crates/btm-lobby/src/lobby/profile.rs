@@ -5,7 +5,7 @@ use lobby_core::client::{FollowList, KeyList, PEOPLE_MAX};
 use lobby_core::identity::npub;
 use lobby_core::mods::{ModListing, ModVersion};
 
-use super::mods::{ModEffect, ModRow};
+use super::mods::ModRow;
 use super::{Effect, Lobby, Page, Trust, short_npub};
 
 /// The most mods a profile shows.
@@ -264,7 +264,7 @@ impl Lobby {
                     from: self.page,
                     profiles: Vec::new(),
                 };
-                fx.push(Effect::Mods(ModEffect::Scan));
+                fx.push(self.scan_mods());
             }
             Page::Profile if self.profile().is_some_and(|p| p.pubkey == pubkey) => {
                 return Vec::new();
