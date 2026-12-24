@@ -439,6 +439,7 @@ impl Services {
                 let scan = async {
                     let store = s.store()?;
                     blocking(move || {
+                        let _turn = store.turn();
                         crate::units::keep_ban_mod(&store, &bans)?;
                         let mut mods = store.scan();
                         crate::units::drop_old_ban_mods(&store, &mut mods, &bans);
@@ -500,7 +501,11 @@ impl Services {
             ModEffect::Uninstall(digests) => Box::pin(async move {
                 let result = async {
                     let store = s.store()?;
-                    blocking(move || store.uninstall(&digests)).await
+                    blocking(move || {
+                        let _turn = store.turn();
+                        store.uninstall(&digests)
+                    })
+                    .await
                 };
                 mods(ModMsg::Uninstalled(result.await))
             }),

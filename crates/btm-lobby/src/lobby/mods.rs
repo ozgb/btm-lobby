@@ -249,6 +249,8 @@ pub struct ModPrompt {
     token: u64,
     /// The profile it was opened on.
     over: Option<u64>,
+    /// It gets the room's mods, and ends with the room.
+    pub for_room: bool,
     pub stage: PromptStage,
     pub mods: Vec<PromptMod>,
 }
@@ -491,6 +493,8 @@ pub(super) struct Mods {
     page: usize,
     /// The mod the player is asked about before it is uninstalled.
     uninstalling: Option<Digest>,
+    /// Being deleted from the store, where a scan may still find them.
+    removing: Vec<Digest>,
     listings: Vec<ModListing>,
     listed: Vec<ModVersion>,
     /// The relays have been asked for the player's own mods, and answered.
@@ -602,7 +606,8 @@ impl Lobby {
             return Vec::new();
         };
         // a download counts files as there that this could delete
-        if self.is_downloading_mods() || self.is_publishing_mod() {
+        if self.is_downloading_mods() || self.is_publishing_mod() || !self.mods.removing.is_empty()
+        {
             return self.fail("Wait until the lobby has finished with the other mod.");
         }
         let mut all = self.with_versions(&d);
@@ -614,6 +619,9 @@ impl Lobby {
         if self.room_mods().is_some_and(|mods| mods.iter().any(used)) {
             return self.fail("Your game plays with this mod. Remove it there first.");
         }
+        // gone from now on, or a guest could say it has a mod that is about to go
+        self.mods.installed.retain(|m| !all.contains(&m.digest));
+        self.mods.removing.clone_from(&all);
         vec![Effect::Mods(ModEffect::Uninstall(all))]
     }
 
@@ -645,14 +653,9 @@ impl Lobby {
     pub fn mod_prompt(&self) -> Option<&ModPrompt> {
         let shown = |p: &&ModPrompt| match p.over.filter(|t| self.has_profile(*t)) {
             Some(token) => self.profile().is_some_and(|p| p.token == token),
-            None => matches!(self.page, Page::Mods | Page::Room),
+            None => self.page == Page::Mods || (p.for_room && self.page == Page::Room),
         };
         self.mods.prompt.as_ref().filter(shown)
-    }
-
-    pub(super) fn is_prompt_over_profile(&self) -> bool {
-        let over = self.mods.prompt.as_ref().and_then(|p| p.over);
-        over.is_some_and(|token| self.has_profile(token))
     }
 
     pub fn publish_form(&self) -> Option<&PublishForm> {
@@ -960,7 +963,8 @@ impl Lobby {
 
     /// Whether Download mods has something to do.
     pub fn can_download_mods(&self) -> bool {
-        self.mods.fresh && self.mods.prompt.is_none() && !self.missing_mods().is_empty()
+        let asked = self.mods.prompt.as_ref().is_some_and(|p| p.for_room);
+        self.mods.fresh && !asked && !self.missing_mods().is_empty()
     }
 
     /// Why this player's btm can't play the room's mods yet, if it can't; in the host form, why
@@ -1233,6 +1237,12 @@ impl Lobby {
         self.mods.drafts.clear();
     }
 
+    /// Forgets what belonged to the room that ended; another install goes on.
+    pub(super) fn leave_room_mods(&mut self) {
+        self.mods.drafts.clear();
+        self.mods.prompt.take_if(|p| p.for_room);
+    }
+
     pub(super) fn scan_mods(&self) -> Effect {
         Effect::Mods(ModEffect::Scan(self.banned_units().to_vec()))
     }
@@ -1413,7 +1423,12 @@ impl Lobby {
         })
     }
 
-    fn open_prompt(&mut self, digests: Vec<Digest>, first: Option<PublicKey>) -> Vec<Effect> {
+    fn open_prompt(
+        &mut self,
+        digests: Vec<Digest>,
+        first: Option<PublicKey>,
+        for_room: bool,
+    ) -> Vec<Effect> {
         if self.mod_prompt().is_some() || digests.is_empty() {
             return Vec::new();
         }
@@ -1427,6 +1442,7 @@ impl Lobby {
         self.mods.prompt = Some(ModPrompt {
             token,
             over: self.profile().map(|p| p.token),
+            for_room,
             stage: PromptStage::LookingUp,
             mods: Vec::new(),
         });
@@ -1690,16 +1706,20 @@ impl Lobby {
                 }
             }
             ModMsg::Refresh => return self.refresh_mods(),
-            ModMsg::Install(d, author) => return self.open_prompt(vec![d], author),
+            ModMsg::Install(d, author) => return self.open_prompt(vec![d], author, false),
             ModMsg::Download => {
                 let missing = self.missing_mods();
                 // the prompt says which of the room's mods are there already
                 let mods = self.room_mods().unwrap_or_default();
                 let published = mods.iter().filter(|m| m.bans.is_empty());
                 let all = published.map(|m| m.digest).collect();
-                return self.open_prompt(if missing.is_empty() { missing } else { all }, None);
+                let digests = if missing.is_empty() { missing } else { all };
+                return self.open_prompt(digests, None, true);
             }
             ModMsg::Confirm => {
+                if !self.mods.removing.is_empty() {
+                    return self.fail("Wait until the other mod is uninstalled.");
+                }
                 let Some(p) = &mut self.mods.prompt else {
                     return Vec::new();
                 };
@@ -1804,6 +1824,7 @@ impl Lobby {
             ModMsg::AskUninstall(d) => return self.ask_uninstall(d),
             ModMsg::Uninstall => return self.uninstall(),
             ModMsg::Uninstalled(result) => {
+                self.mods.removing.clear();
                 if let Err(e) = result {
                     self.notice = Some(format!("Could not uninstall the mod: {e}"));
                 }
@@ -1813,6 +1834,10 @@ impl Lobby {
             ModMsg::Scanned(Ok(scan)) => {
                 self.mods.store = Some(scan.store);
                 self.mods.installed = scan.mods;
+                let removing = &self.mods.removing;
+                self.mods
+                    .installed
+                    .retain(|m| !removing.contains(&m.digest));
                 self.mods.commanders = scan.commanders;
                 self.mods.problem = None;
                 // an answer to a scan from before the banned units last changed

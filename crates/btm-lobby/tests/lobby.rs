@@ -4238,12 +4238,41 @@ fn a_room_that_ends_doesnt_stop_an_install_from_the_mods_page() {
 }
 
 #[test]
-fn a_match_that_starts_closes_the_mods_page() {
+fn an_install_from_the_mods_page_goes_on_through_the_room_and_a_match() {
     let (mut w, hk, gk) = seated();
+    w.take(&gk);
+    let token = install_from_mods_page(&mut w, gk, &a_mod("Keys", "1"));
+    w.send(gk, Msg::Tab(Tab::Room));
+    assert!(w.get(&gk).mod_prompt().is_none(), "the room is in view");
     w.send(gk, Msg::Tab(Tab::Mods));
+    assert!(w.get(&gk).mod_prompt().is_some());
     w.send(hk, Msg::Start);
     w.send(hk, Msg::BtmStarted(Ok(())));
     assert_eq!(w.get(&gk).page(), Page::Match);
+    w.send(gk, Msg::BtmStarted(Err("no display".into())));
+    assert!(matches!(w.get(&gk).session(), Session::None));
+    assert!(w.get(&gk).subscriptions().contains(&Sub::Mods(token)));
+}
+
+#[test]
+fn a_guest_isnt_ready_with_a_mod_it_is_uninstalling() {
+    let (mut w, hk, gk) = seated();
+    let keys = a_mod("Keys", "1");
+    w.send(hk, scanned(&[&keys]));
+    w.send(gk, scanned(&[&keys]));
+    w.send(gk, Msg::Tab(Tab::Mods));
+    w.send(gk, Msg::Mods(ModMsg::AskUninstall(Some(keys.digest))));
+    w.take(&gk);
+    w.send(gk, Msg::Mods(ModMsg::Uninstall));
+    assert_eq!(kinds(&w.take(&gk)), ["mod-uninstall"]);
+    w.send(hk, Msg::Mods(ModMsg::Add(keys.digest)));
+    // a scan from before the files went
+    w.send(gk, scanned(&[&keys]));
+    assert!(w.get(&gk).installed_mod(&keys.digest).is_none());
+    assert!(w.get(&gk).can_download_mods());
+    w.send(gk, Msg::Mods(ModMsg::Uninstalled(Err("in use".into()))));
+    w.send(gk, scanned(&[&keys]));
+    assert!(w.get(&gk).installed_mod(&keys.digest).is_some());
 }
 
 fn single_launch(fx: &[Effect]) -> &lobby_net::SingleLaunch {

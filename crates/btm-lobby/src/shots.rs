@@ -451,6 +451,15 @@ fn shots_of_a_room_and_its_match() {
         Size::new(360.0, 640.0),
         &pair[0].0,
     );
+    pass(&mut pair, 0, Msg::Mods(ModMsg::OpenPublish));
+    pass(&mut pair, 0, Msg::Mods(ModMsg::PublishByHand(true)));
+    shot(
+        "room-publish-narrow",
+        "Frost",
+        Size::new(360.0, 640.0),
+        &pair[0].0,
+    );
+    pass(&mut pair, 0, Msg::Mods(ModMsg::ClosePublish));
     pass(&mut pair, 0, Msg::Tab(Tab::Settings));
     shot("room-settings", "Rust", WIDE, &pair[0].0);
     pass(&mut pair, 0, Msg::Tab(Tab::Room));

@@ -2651,10 +2651,7 @@ impl Lobby {
         self.rules_open = false;
         self.map_picker = None;
         self.bans.picker = None;
-        // a mod being installed from the mods page isn't the room's business
-        if !self.is_prompt_over_profile() && self.page_below() != Page::Mods {
-            self.close_mod_prompt();
-        }
+        self.leave_room_mods();
         self.chat_input.clear();
         if matches!(self.page, Page::Room | Page::Match) {
             self.page = Page::Games;

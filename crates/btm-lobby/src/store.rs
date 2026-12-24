@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use lobby_core::mods::Digest;
@@ -30,6 +30,7 @@ pub struct Store {
     /// Files whose digest was right when they had this length and time, so that a store of
     /// gigabytes isn't hashed again on every change of a room.
     checked: Arc<Mutex<HashMap<Digest, (u64, SystemTime)>>>,
+    turn: Arc<Mutex<()>>,
 }
 
 pub(crate) struct Hasher(ring::digest::Context);
@@ -84,7 +85,14 @@ impl Store {
         Self {
             root: root.into(),
             checked: Arc::default(),
+            turn: Arc::default(),
         }
+    }
+
+    /// Held through a scan or an uninstall, so that a scan sees a mod whole or not at all and
+    /// answers before the uninstall that waited for it.
+    pub(crate) fn turn(&self) -> MutexGuard<'_, ()> {
+        self.turn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn root(&self) -> &Path {

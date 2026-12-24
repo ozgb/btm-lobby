@@ -155,7 +155,7 @@ The values are in btm's `btm-config.toml` (1), one top-level key each. btm reads
 
 A room has a Settings tab too, until the match starts. There the page has only btm's settings, which btm reads when it starts; the lobby's own (name, game directory, relays) can't be changed in a room, since the room depends on them.
 
-A room has the whole mods screen (7.5) too, until the match starts, for host and guest: a mod can be installed, uninstalled or published without leaving. Installing one doesn't add it to the game; the host adds it in "Rules and mods", where "Find mods" leads to the mods screen. A room that ends leaves the mods screen open, and a download started there goes on.
+A room has the whole mods screen (7.5) too, until the match starts, for host and guest: a mod can be installed, uninstalled or published without leaving. Installing one doesn't add it to the game; the host adds it in "Rules and mods", where "Find mods" leads to the mods screen. An install or a publish started there goes on while the player is back in the room, in the match, or out of the room.
 
 ### 3.6 Mods support
 
@@ -212,7 +212,7 @@ Single player is a form like the host form with only the build, as in 6, and the
 - It lies over the page it was opened on, which stays as it was: a room goes on, and what was typed and the scroll position are kept. Back goes to the profile before, through at most 16, then to that page, or to the games when its room has ended. A match that starts closes it.
 - Each opening has a token, which its answers carry, so an answer for one profile never shows on another.
 - A name is plain coloured text with no box, so it can't pass for a friend or following marker.
-- The download prompt opened from a profile shows on that profile; once the player has left the profile, on the mods page or in the room.
+- The download prompt opened from a profile shows on that profile; once the player has left the profile, on the mods page. Only the prompt for the room's own mods covers the room, and it ends with the room.
 
 - `btm_lobby::lobby`: the state machine. `Lobby::update(Msg) -> Vec<Effect>`, `Lobby::subscriptions() -> Vec<Sub>`; no I/O, no clock (time comes in `Msg::Tick`).
 - `btm_lobby::services`: runs each `Effect` as a future whose result is a `Msg`, and builds each `Sub`'s stream. Blocking lobby-net calls run on blocking threads. Relay writes (messages and the listing) go out in the order the state machine made them.

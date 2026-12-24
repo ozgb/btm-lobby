@@ -243,7 +243,13 @@ fn over_landscape<'a>(body: scrollable::Scrollable<'a, Msg>) -> Element<'a, Msg>
     column![body.width(Fill), landscape()].into()
 }
 
-fn mod_prompt_header(p: &ModPrompt, narrow: bool) -> Element<'_, Msg> {
+/// The way back to the room from a page that goes on without the player.
+fn to_room<'a>(lobby: &Lobby) -> Option<Element<'a, Msg>> {
+    let back = || quiet("Back to room").on_press(Msg::Tab(Tab::Room)).into();
+    lobby.is_in_session().then(back)
+}
+
+fn mod_prompt_header<'a>(lobby: &Lobby, p: &ModPrompt, narrow: bool) -> Element<'a, Msg> {
     let title = match p.stage {
         PromptStage::LookingUp => "Looking for the mods…",
         PromptStage::Asking => "Get these mods?",
@@ -255,7 +261,9 @@ fn mod_prompt_header(p: &ModPrompt, narrow: bool) -> Element<'_, Msg> {
     } else {
         "Cancel"
     };
-    let mut actions = vec![quiet(close).on_press(act(ModMsg::ClosePrompt)).into()];
+    let mut actions: Vec<Element<'a, Msg>> = Vec::new();
+    actions.extend(to_room(lobby).filter(|_| !p.for_room));
+    actions.push(quiet(close).on_press(act(ModMsg::ClosePrompt)).into());
     if p.stage == PromptStage::Asking {
         let some = p.to_fetch().next().is_some();
         let on = some.then(|| act(ModMsg::Confirm));
@@ -543,17 +551,23 @@ fn missing_relays(lobby: &Lobby) -> Option<Element<'_, Msg>> {
 fn header(lobby: &Lobby, narrow: bool, short: bool) -> Element<'_, Msg> {
     let back = |label: &'static str, on: Msg| Element::from(quiet(label).on_press(on));
     if let Some(p) = lobby.mod_prompt() {
-        return mod_prompt_header(p, narrow);
+        return mod_prompt_header(lobby, p, narrow);
     }
     if lobby.profile().is_none() {
         match lobby.page_below() {
             Page::Mods if let Some(f) = lobby.publish_form() => {
                 let close =
                     (f.stage != PublishStage::Publishing).then(|| act(ModMsg::ClosePublish));
-                let mut actions = vec![quiet("Cancel").on_press_maybe(close).into()];
+                let mut actions: Vec<Element<'_, Msg>> = to_room(lobby).into_iter().collect();
+                actions.push(quiet("Cancel").on_press_maybe(close).into());
                 if f.by_hand || f.linked.is_some() {
                     let on = f.can_check().then(|| act(ModMsg::Publish));
-                    actions.push(button("Check and publish").on_press_maybe(on).into());
+                    let label = if narrow {
+                        "Publish"
+                    } else {
+                        "Check and publish"
+                    };
+                    actions.push(button(label).on_press_maybe(on).into());
                 }
                 return top("Publish a mod".into(), actions, narrow);
             }
