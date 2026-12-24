@@ -87,10 +87,11 @@ You can use both: the lobby looks for each part in the release first, then in th
 
 ## 5. Publish
 
-In btm-lobby, open **Mods** and press **Publish mod**. Paste the link from step 4 and press **Look up**. The lobby reads the manifest, finds the files and fills in the rest:
+In btm-lobby, open **Mods** and press **Publish a mod**. Paste the link from step 4 and press **Look up**. The lobby reads the manifest, finds the files and fills in the rest:
 
 - **Mod id**: made from the mod's name, or the one you published it under before. It stays the same for every version.
 - **Description**: the `description` in `mod.json`. Without one there, the last version's; you can also type one, or leave it empty.
+- **Tags**: tick up to three of Units, Gameplay, Maps, Interface, Graphics, Sound and Conversion. Players can show only the mods with one of them. The last version's are ticked already.
 
 Change them if you like, then press **Check and publish**. If a file isn't in the release you linked, the form names it.
 

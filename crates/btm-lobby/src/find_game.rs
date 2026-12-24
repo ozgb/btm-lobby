@@ -1,10 +1,12 @@
 //! Finds installed copies of Total Annihilation in the places installers put them.
 //!
-//! Only a fixed list of places is looked at, never a whole disk or home directory. A place
-//! that can't be read is passed over.
+//! [`find`] looks at a fixed list of places. [`search`] goes through whole directories, for a player
+//! whose game is in none of them. A place that can't be read is passed over.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -206,6 +208,67 @@ pub fn find(places: &Places) -> Vec<PathBuf> {
         let real = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
         if !seen.contains(&real) {
             seen.push(real);
+            found.push(dir);
+        }
+    }
+    found
+}
+
+/// How many directories deep [`search`] looks.
+const DEEPEST: usize = 9;
+/// [`search`] ends when it has this many copies.
+const COPIES_MAX: usize = 8;
+/// Directories with many files and never the game.
+const PASSED_OVER: &[&str] = &[
+    "$recycle.bin",
+    ".cache",
+    ".cargo",
+    ".git",
+    ".rustup",
+    ".trash",
+    "caches",
+    "node_modules",
+    "system volume information",
+    "windows",
+];
+
+/// The directories [`search`] starts in: the home directory and the other disks.
+pub fn disks() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = dirs::home_dir().into_iter().collect();
+    if cfg!(windows) {
+        roots.extend(('C'..='Z').map(|d| PathBuf::from(format!("{d}:\\"))));
+    } else if cfg!(target_os = "macos") {
+        roots.push("/Volumes".into());
+    } else {
+        roots.extend(["/media", "/run/media", "/mnt"].map(PathBuf::from));
+    }
+    roots
+}
+
+/// The game directories below `roots`, nearest first, as far as `time` allows. Links aren't
+/// followed.
+pub fn search(roots: &[PathBuf], time: Duration) -> Vec<PathBuf> {
+    let end = Instant::now() + time;
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut next: VecDeque<(PathBuf, usize)> = roots.iter().map(|r| (r.clone(), 0)).collect();
+    while let Some((dir, depth)) = next.pop_front() {
+        if Instant::now() > end || found.len() == COPIES_MAX {
+            break;
+        }
+        let (mut archive, mut patch) = (false, false);
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            archive |= name == "totala1.hpi";
+            patch |= name == "rev31.gp3";
+            if depth < DEEPEST
+                && entry.file_type().is_ok_and(|t| t.is_dir())
+                && !PASSED_OVER.contains(&name.as_str())
+            {
+                next.push_back((entry.path(), depth + 1));
+            }
+        }
+        // the settings keep the directory as text
+        if archive && patch && dir.to_str().is_some() && !found.contains(&dir) {
             found.push(dir);
         }
     }
@@ -554,5 +617,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(find(&linux(home.path())), [home.path().join(".ta")]);
+    }
+
+    #[test]
+    fn a_search_finds_the_game_wherever_it_is_but_passes_over_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let put = |at: &str| {
+            let d = dir.path().join(at);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("TOTALA1.HPI"), b"").unwrap();
+            fs::write(d.join("rev31.gp3"), b"").unwrap();
+            d
+        };
+        let deep = put("old disk/games/strategy/ta");
+        let near = put("ta");
+        put(".cache/ta");
+        fs::create_dir_all(dir.path().join("half")).unwrap();
+        fs::write(dir.path().join("half/totala1.hpi"), b"").unwrap();
+        let roots = [dir.path().to_path_buf()];
+        assert_eq!(search(&roots, Duration::from_secs(20)), [near, deep]);
+        assert!(search(&[dir.path().join("none")], Duration::from_secs(1)).is_empty());
     }
 }

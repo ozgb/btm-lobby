@@ -1,11 +1,15 @@
 //! btm-lobby: internet play, friends and room chat for btm, over Nostr.
 
+#[cfg(test)]
+mod shots;
 mod theme;
 mod ui;
+mod worlds;
 
 use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 
+use btm_lobby::lobby::Page;
 use btm_lobby::services::BtmFiles;
 use btm_lobby::{Effect, Lobby, Msg, Services, Sub};
 use iced::widget::{operation, scrollable::RelativeOffset};
@@ -22,6 +26,7 @@ fn boot() -> Result<(App, Vec<Effect>), String> {
     let settings = Settings::load(&dir).map_err(|e| e.to_string())?;
     let data = settings::data_dir().map_err(|e| e.to_string())?;
     let identity = Identity::load_or_create(&dir).map_err(|e| e.to_string())?;
+    worlds::choose(&settings.world);
     let services = Services::new(
         identity.clone(),
         dir.clone(),
@@ -52,6 +57,9 @@ fn view(app: &App) -> iced::Element<'_, Msg> {
 fn update(app: &mut App, msg: Msg) -> Task<Msg> {
     let page = app.lobby.page_below();
     let sent = matches!(msg, Msg::SendChat);
+    if let Msg::World(name) = &msg {
+        worlds::choose(name);
+    }
     let effects = app.lobby.update(msg);
     let mut task = run(&app.services, effects);
     if sent {
@@ -119,15 +127,22 @@ fn main() -> iced::Result {
     iced::application(
         move || {
             let (app, effects) = started.lock().unwrap().take().expect("the app boots once");
-            let task = run(&app.services, effects);
+            let mut task = run(&app.services, effects);
+            if app.lobby.page() == Page::Setup {
+                task = Task::batch([task, operation::focus(ui::SETUP_NAME)]);
+            }
             (app, task)
         },
         update,
         view,
     )
     .title("btm-lobby")
-    .theme(|_: &App| theme::theme())
-    .font(theme::DISPLAY_FONT)
+    .theme(|_: &App| worlds::theme())
+    .settings(iced::Settings {
+        default_text_size: theme::TEXT.into(),
+        fonts: vec![theme::DISPLAY_FONT.into()],
+        ..iced::Settings::default()
+    })
     .subscription(subscription)
     .window(window::Settings {
         size: Size::new(860.0, 640.0),
