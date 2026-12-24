@@ -1,7 +1,7 @@
 use crate::error::{Error, io};
 use crate::launch::ModSet;
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -82,14 +82,19 @@ impl BtmVersion {
 
 /// Runs `btm --version` and reads it. Blocks up to 10 s.
 pub fn btm_version(btm: &Path) -> Result<BtmVersion, Error> {
-    let (out, status) = ask(btm, &["--version".into()], Stream::Stdout, TIMEOUT)?;
+    BtmVersion::parse(&version_text(btm)?)
+}
+
+/// What `program --version` prints. Blocks up to 10 s.
+pub fn version_text(program: &Path) -> Result<String, Error> {
+    let (out, status) = ask(program, &["--version".into()], Stream::Stdout, TIMEOUT)?;
     if !status.success() {
         return Err(Error::Version(format!(
             "{} --version exited with {status}",
-            btm.display()
+            program.display()
         )));
     }
-    BtmVersion::parse(&out)
+    Ok(out)
 }
 
 /// What `btm --config-schema` prints. Blocks up to 10 s.
@@ -168,13 +173,23 @@ fn ask_until(
             Stdio::null()
         }
     };
-    let mut child = Command::new(btm)
+    let mut command = Command::new(btm);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(pipe(Stream::Stdout))
-        .stderr(pipe(Stream::Stderr))
-        .spawn()
-        .map_err(|e| io(format_args!("cannot start {}", btm.display()), e))?;
+        .stderr(pipe(Stream::Stderr));
+    let mut tries = 0;
+    let mut child = loop {
+        match command.spawn() {
+            // a program just written stays busy while a child another thread forked has yet to exec
+            Err(e) if e.kind() == ErrorKind::ExecutableFileBusy && tries < 10 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            r => break r.map_err(|e| io(format_args!("cannot start {}", btm.display()), e))?,
+        }
+    };
     let mut text = Vec::new();
     // read while it runs: a full pipe would keep btm from ending
     let (tx, rx) = std::sync::mpsc::channel();

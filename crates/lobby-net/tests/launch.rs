@@ -1,8 +1,8 @@
 //! The launch handles end to end, against a fake btm: this test binary, started with btm's arguments, records its argv and the
 //! first line of its stdin in the `--net-out` directory and exits with the code in `<net-out>/fake-exit`.
 use lobby_net::{
-    EXTRA_ARGS_ENV, Error, GuestLaunch, HostLaunch, LOCKSTEP_FILE, ModArg, ModSet, Outcome, Seat,
-    Secret, Side, btm_check_mods, btm_config_schema, btm_mods, btm_version,
+    EXTRA_ARGS_ENV, Error, GuestLaunch, HostLaunch, LOCKSTEP_FILE, LOGS_KEPT, ModArg, ModSet,
+    Outcome, Seat, Secret, Side, btm_check_mods, btm_config_schema, btm_mods, btm_version,
 };
 use std::io::{BufRead, Read};
 use std::net::Ipv4Addr;
@@ -44,7 +44,7 @@ fn main() {
     // the argv checks below compare against the contract alone
     // SAFETY: no other thread runs yet.
     unsafe { std::env::remove_var(EXTRA_ARGS_ENV) };
-    let tests: [(&str, fn()); 6] = [
+    let tests: [(&str, fn()); 9] = [
         (
             "a_host_gets_its_arguments_and_the_secret",
             a_host_gets_its_arguments_and_the_secret,
@@ -60,6 +60,18 @@ fn main() {
         (
             "an_old_lockstep_file_is_not_shown",
             an_old_lockstep_file_is_not_shown,
+        ),
+        (
+            "the_log_has_all_a_crashed_btm_printed",
+            the_log_has_all_a_crashed_btm_printed,
+        ),
+        (
+            "the_log_of_a_stopped_btm_grows_while_it_runs",
+            the_log_of_a_stopped_btm_grows_while_it_runs,
+        ),
+        (
+            "old_logs_are_removed_and_a_match_starts_without_one",
+            old_logs_are_removed_and_a_match_starts_without_one,
         ),
         ("the_version_is_read_from_btm", the_version_is_read_from_btm),
         (
@@ -89,6 +101,13 @@ fn fake_btm(args: &[String], out: &Path) -> ! {
     let mut first = String::new();
     lock.read_line(&mut first).unwrap();
     std::fs::write(out.join("stdin.txt"), &first).unwrap();
+    if let Ok(t) = std::fs::read_to_string(out.join("fake-print")) {
+        println!("on stdout");
+        eprint!("{}", t.replace("{first}", first.trim_end()));
+    }
+    if out.join("fake-crash").exists() {
+        std::process::abort();
+    }
     if out.join("fake-wait-stdin").exists() {
         let mut rest = String::new();
         let _ = lock.read_to_string(&mut rest);
@@ -109,6 +128,10 @@ fn me() -> PathBuf {
 
 fn root() -> PathBuf {
     std::env::temp_dir().join(format!("lobby-net-launch-{}", std::process::id()))
+}
+
+fn logs() -> PathBuf {
+    root().join("logs")
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -178,7 +201,7 @@ fn a_host_gets_its_arguments_and_the_secret() {
         "the connection to the host was lost at tick 812\n",
     )
     .unwrap();
-    let mut r = h.spawn().unwrap();
+    let mut r = h.spawn(&logs()).unwrap();
     let e = r.wait().unwrap();
     assert_eq!(e.outcome, Outcome::ConnectionLost);
     assert_eq!(e.code, Some(3));
@@ -205,7 +228,7 @@ fn a_host_gets_its_arguments_and_the_secret() {
 fn the_host_keeps_btms_stdin_open_until_it_is_killed() {
     let out = scratch("host-open");
     std::fs::write(out.join("fake-wait-stdin"), "").unwrap();
-    let mut r = host(out.clone()).spawn().unwrap();
+    let mut r = host(out.clone()).spawn(&logs()).unwrap();
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(r.try_wait().unwrap(), None);
     assert_eq!(
@@ -222,7 +245,7 @@ fn a_guest_gets_the_code_and_then_the_end_of_stdin() {
     std::fs::write(out.join("fake-wait-stdin"), "").unwrap();
     std::fs::write(out.join("fake-exit"), "2").unwrap();
     let g = guest(out.clone());
-    let mut r = g.spawn().unwrap();
+    let mut r = g.spawn(&logs()).unwrap();
     let e = r.wait().unwrap();
     assert_eq!((e.outcome, e.code), (Outcome::NeverStarted, Some(2)));
     assert_eq!(
@@ -243,15 +266,111 @@ fn a_guest_gets_the_code_and_then_the_end_of_stdin() {
         (7, Outcome::Other(7)),
     ] {
         std::fs::write(out.join("fake-exit"), code.to_string()).unwrap();
-        assert_eq!(g.spawn().unwrap().wait().unwrap().outcome, o);
+        assert_eq!(g.spawn(&logs()).unwrap().wait().unwrap().outcome, o);
     }
 }
 
 fn an_old_lockstep_file_is_not_shown() {
     let out = scratch("stale");
     std::fs::write(out.join(LOCKSTEP_FILE), "an earlier match\n").unwrap();
-    let e = guest(out).spawn().unwrap().wait().unwrap();
+    let e = guest(out).spawn(&logs()).unwrap().wait().unwrap();
     assert_eq!((e.outcome, e.lockstep), (Outcome::Finished, None));
+}
+
+fn the_log_has_all_a_crashed_btm_printed() {
+    let out = scratch("log-crash");
+    std::fs::write(out.join("fake-crash"), "").unwrap();
+    // more than a pipe holds
+    let filler = "netplay: a line\n".repeat(100_000);
+    std::fs::write(
+        out.join("fake-print"),
+        format!(
+            "    BTM-25ZG-0001-XT3P-MHTP-ZXSX\n{{first}}\n{filler}\
+             netplay: warning: slot 1 runs another build\nmods: a: dropped: no\nthe last"
+        ),
+    )
+    .unwrap();
+    for (secret, e) in [
+        (
+            "deadbeef01",
+            host(out.clone()).spawn(&logs()).unwrap().wait(),
+        ),
+        (
+            "BTM-AAAA",
+            guest(out.clone()).spawn(&logs()).unwrap().wait(),
+        ),
+    ] {
+        let e = e.unwrap();
+        assert!(matches!(e.outcome, Outcome::Stopped | Outcome::Other(_)));
+        let log = e.log.unwrap();
+        assert_eq!((log.errors, log.warnings), (1, 1));
+        let text = std::fs::read_to_string(&log.path).unwrap();
+        assert!(text.starts_with("on stdout\n    BTM-[hidden]\n[hidden]\nnetplay: a line\n"));
+        assert!(text.contains(&filler) && text.ends_with("\nthe last"));
+        assert!(!text.contains(secret) && !text.contains("25ZG"));
+    }
+    let names: Vec<_> = std::fs::read_dir(logs())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(names.iter().all(|n| n.ends_with(".log")), "{names:?}");
+}
+
+fn the_log_of_a_stopped_btm_grows_while_it_runs() {
+    let out = scratch("log-stopped");
+    std::fs::write(out.join("fake-wait-stdin"), "").unwrap();
+    std::fs::write(out.join("fake-print"), "12 sounds\nBTM-25ZG-0001-").unwrap();
+    let dir = scratch("log-stopped-logs");
+    let mut r = host(out).spawn(&dir).unwrap();
+    let path = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "log"))
+        .unwrap();
+    let began = std::time::Instant::now();
+    let text = loop {
+        assert_eq!(r.try_wait().unwrap(), None);
+        let t = std::fs::read_to_string(&path).unwrap();
+        if t.contains("sounds") {
+            break t;
+        }
+        assert!(began.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // a line isn't written before its end is known, since half a code can't be told
+    assert_eq!(text, "on stdout\n12 sounds\n");
+    let e = r.kill().unwrap();
+    assert_eq!(e.outcome, Outcome::Stopped);
+    assert_eq!(e.log.unwrap().path, path);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "on stdout\n12 sounds\nBTM-25ZG-0001-"
+    );
+}
+
+fn old_logs_are_removed_and_a_match_starts_without_one() {
+    let dir = scratch("log-many");
+    for i in 10..50 {
+        std::fs::write(dir.join(format!("btm-200001{i}-000000Z.log")), "").unwrap();
+    }
+    std::fs::write(dir.join("notes.txt"), "").unwrap();
+    let g = guest(scratch("log-many-out"));
+    let log = g.spawn(&dir).unwrap().wait().unwrap().log.unwrap();
+    assert!(log.path.exists());
+    assert!(dir.join("notes.txt").exists());
+    assert!(!dir.join("btm-20000130-000000Z.log").exists());
+    assert!(dir.join("btm-20000131-000000Z.log").exists());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), LOGS_KEPT + 1);
+
+    // a btm that can't start leaves no log
+    let mut h = host(scratch("log-none"));
+    h.btm = "/nonexistent/btm-playtest".into();
+    let none = scratch("log-none-logs");
+    assert!(h.spawn(&none).is_err());
+    assert_eq!(std::fs::read_dir(&none).unwrap().count(), 0);
+
+    let e = g.spawn(&dir.join("notes.txt")).unwrap().wait().unwrap();
+    assert_eq!((e.outcome, e.log), (Outcome::Finished, None));
 }
 
 fn the_development_knob_appends_arguments() {
@@ -259,7 +378,7 @@ fn the_development_knob_appends_arguments() {
     let g = guest(out.clone());
     // SAFETY: the tests run one after another on this thread.
     unsafe { std::env::set_var(EXTRA_ARGS_ENV, " --headless --frames 9 ") };
-    let e = g.spawn().map(|mut r| r.wait());
+    let e = g.spawn(&logs()).map(|mut r| r.wait());
     unsafe { std::env::remove_var(EXTRA_ARGS_ENV) };
     assert_eq!(e.unwrap().unwrap().outcome, Outcome::Finished);
     let mut want: Vec<String> = g
@@ -311,5 +430,5 @@ fn the_version_is_read_from_btm() {
     ));
     let mut h = host(scratch("missing"));
     h.btm = "/nonexistent/btm-playtest".into();
-    assert!(matches!(h.spawn(), Err(Error::Io(_))));
+    assert!(matches!(h.spawn(&logs()), Err(Error::Io(_))));
 }

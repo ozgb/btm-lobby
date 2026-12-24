@@ -10,7 +10,7 @@ use crate::text::clean_text;
 
 /// Replaces the config directory, so two lobbies can run on one machine.
 pub const CONFIG_DIR_ENV: &str = "BTM_LOBBY_CONFIG_DIR";
-/// Replaces the data directory, where downloaded btm releases are kept.
+/// Replaces the data directory, where downloaded btm releases and btm's logs are kept.
 pub const DATA_DIR_ENV: &str = "BTM_LOBBY_DATA_DIR";
 /// Comma-separated relay URLs that replace `Settings::relays`.
 pub const RELAYS_ENV: &str = "BTM_LOBBY_RELAYS";
@@ -18,6 +18,8 @@ pub const SETTINGS_FILE: &str = "settings.toml";
 pub const RUNS_DIR: &str = "runs";
 /// Under the data directory: one folder per downloaded btm release.
 pub const VERSIONS_DIR: &str = "versions";
+/// Under the data directory: what btm printed in the last matches.
+pub const LOGS_DIR: &str = "logs";
 /// btm's own settings, under `<platform config dir>/btm`.
 pub const BTM_CONFIG_FILE: &str = "btm-config.toml";
 /// The longest name btm shows, in characters.
@@ -76,6 +78,8 @@ pub struct Settings {
     pub show_prereleases: bool,
     /// Blossom servers to look for mods' files on, after their authors' own (DESIGN 7.4).
     pub blossom_servers: Vec<String>,
+    /// An installed lobby asks GitHub for a newer one when it starts (DESIGN 8).
+    pub check_updates: bool,
 }
 
 impl Default for Settings {
@@ -88,6 +92,7 @@ impl Default for Settings {
             release: None,
             show_prereleases: false,
             blossom_servers: Vec::new(),
+            check_updates: true,
         }
     }
 }
@@ -210,6 +215,7 @@ mod tests {
         s.local_btm = Some("/opt/btm/btm-playtest".into());
         s.release = Some("v0.1.4".into());
         s.show_prereleases = true;
+        s.check_updates = false;
         s.blossom_servers = vec!["https://cdn.example.com".into()];
         s.game_dir = Some("/games/ta".into());
         s.relays = vec!["ws://127.0.0.1:7777".into()];
@@ -227,6 +233,7 @@ mod tests {
         let s = Settings::load(dir.path()).unwrap();
         assert_eq!(s.name, "x");
         assert_eq!(s.relays, Settings::default().relays);
+        assert!(s.check_updates);
     }
 
     #[test]

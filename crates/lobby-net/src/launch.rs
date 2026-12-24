@@ -1,5 +1,6 @@
+use crate::btm_log::{BtmLog, Recorder};
 use crate::error::{Error, io};
-use crate::invite::Secret;
+use crate::invite::{Secret, invite_secret};
 use std::ffi::OsString;
 use std::io::Write;
 use std::net::Ipv4Addr;
@@ -130,7 +131,7 @@ pub struct GuestLaunch {
     pub invite: String,
 }
 
-/// A btm that opens its own menus, for playing alone (docs/DESIGN.md 3.8).
+/// A btm that opens its own menus, for playing alone (docs/DESIGN.md 3.9).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SingleLaunch {
     /// `btm-playtest`.
@@ -234,12 +235,14 @@ impl HostLaunch {
         Ok(a)
     }
 
-    /// Starts btm. Returns once it is started and has the secret.
-    pub fn spawn(&self) -> Result<Running, Error> {
+    /// Starts btm, with its log in `logs`. Returns once it is started and has the secret.
+    pub fn spawn(&self, logs: &Path) -> Result<Running, Error> {
         start(
             &self.btm,
             self.args()?,
             &self.net_out,
+            logs,
+            vec![self.secret.hex()],
             Some(&self.secret.hex()),
             true,
         )
@@ -271,13 +274,18 @@ impl GuestLaunch {
         Ok(a)
     }
 
-    /// Starts btm. Returns once it is started and has the invite code.
-    pub fn spawn(&self) -> Result<Running, Error> {
+    /// Starts btm, with its log in `logs`. Returns once it is started and has the invite code.
+    pub fn spawn(&self, logs: &Path) -> Result<Running, Error> {
         check_line("invite code", self.invite.trim())?;
+        let secrets = std::iter::once(self.invite.trim().to_string())
+            .chain(invite_secret(&self.invite).map(|s| s.hex()))
+            .collect();
         start(
             &self.btm,
             self.args()?,
             &self.net_out,
+            logs,
+            secrets,
             Some(self.invite.trim()),
             false,
         )
@@ -297,9 +305,18 @@ impl SingleLaunch {
         Ok(a)
     }
 
-    /// Starts btm. Returns once it is started.
-    pub fn spawn(&self) -> Result<Running, Error> {
-        start(&self.btm, self.args()?, &self.net_out, None, false)
+    /// Starts btm, with its log in `logs`. Returns once it is started.
+    pub fn spawn(&self, logs: &Path) -> Result<Running, Error> {
+        let secrets = Vec::new();
+        start(
+            &self.btm,
+            self.args()?,
+            &self.net_out,
+            logs,
+            secrets,
+            None,
+            false,
+        )
     }
 }
 
@@ -307,6 +324,8 @@ fn start(
     btm: &Path,
     args: Vec<OsString>,
     net_out: &Path,
+    logs: &Path,
+    secrets: Vec<String>,
     first_line: Option<&str>,
     keep_stdin: bool,
 ) -> Result<Running, Error> {
@@ -322,16 +341,35 @@ fn start(
         }
         _ => {}
     }
-    let mut child = Command::new(btm)
+    let mut command = Command::new(btm);
+    command
         .args(&args)
         .args(extra_args(std::env::var(EXTRA_ARGS_ENV).ok().as_deref()))
         .stdin(if first_line.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
-        })
-        .spawn()
-        .map_err(|e| io(format_args!("cannot start {}", btm.display()), e))?;
+        });
+    let recorder = match Recorder::new(logs, secrets) {
+        Ok((recorder, stdout, stderr)) => {
+            command.stdout(stdout).stderr(stderr);
+            Some(recorder)
+        }
+        // a match is worth more than its log
+        Err(e) => {
+            log::warn!("cannot keep btm's log in {}: {e}", logs.display());
+            None
+        }
+    };
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            if let Some(r) = recorder {
+                r.discard();
+            }
+            return Err(io(format_args!("cannot start {}", btm.display()), e));
+        }
+    };
     let mut stdin = child.stdin.take();
     if let (Some(s), Some(first_line)) = (stdin.as_mut(), first_line) {
         // a btm that already exited shows why through its exit code
@@ -346,6 +384,7 @@ fn start(
         child,
         stdin: if keep_stdin { stdin } else { None },
         net_out: net_out.to_path_buf(),
+        recorder,
         killed: false,
         ended: None,
     })
@@ -404,6 +443,8 @@ pub struct Ended {
     pub code: Option<i32>,
     /// The text of `<net-out>/lockstep.txt`, to show as it is; None when btm wrote none.
     pub lockstep: Option<String>,
+    /// None when it could not be saved.
+    pub log: Option<BtmLog>,
 }
 
 /// A running btm. Dropping it leaves btm running.
@@ -412,6 +453,7 @@ pub struct Running {
     child: Child,
     stdin: Option<ChildStdin>,
     net_out: PathBuf,
+    recorder: Option<Recorder>,
     killed: bool,
     ended: Option<Ended>,
 }
@@ -425,7 +467,7 @@ impl Running {
         &self.net_out
     }
 
-    /// How btm ended, or None while it runs. Does not block.
+    /// How btm ended, or None while it runs. Does not block. Brings btm's log up to date.
     pub fn try_wait(&mut self) -> Result<Option<Ended>, Error> {
         if let Some(e) = &self.ended {
             return Ok(Some(e.clone()));
@@ -436,7 +478,15 @@ impl Running {
             .map_err(|e| io("cannot ask whether btm ended", e))?
         {
             Some(status) => Ok(Some(self.finish(status))),
-            None => Ok(None),
+            None => {
+                if let Some(r) = &mut self.recorder
+                    && let Err(e) = r.step()
+                {
+                    log::warn!("cannot go on with btm's log: {e}");
+                    self.recorder = None;
+                }
+                Ok(None)
+            }
         }
     }
 
@@ -471,10 +521,16 @@ impl Running {
             Outcome::from_code(code)
         };
         let lockstep = std::fs::read_to_string(self.net_out.join(LOCKSTEP_FILE)).ok();
+        let log = self.recorder.take().and_then(|r| {
+            r.finish()
+                .inspect_err(|e| log::warn!("cannot finish btm's log: {e}"))
+                .ok()
+        });
         let e = Ended {
             outcome,
             code,
             lockstep,
+            log,
         };
         self.ended = Some(e.clone());
         e

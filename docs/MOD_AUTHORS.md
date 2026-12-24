@@ -117,7 +117,7 @@ The mod is published under your lobby identity. Players see mods by people they 
 1. Make the change and raise `version`.
 2. Run `mod_store.py --fix` and test again.
 3. Push a new commit, or make a new release with a new tag.
-4. Look up the new link and publish. The form says "This updates your mod"; if it doesn't, for example because you changed the mod's name, enter **the same mod id** as before.
+4. Look up the new link and publish. The form says "This updates your mod"; if it doesn't, for example because you changed the mod's name, enter **the same mod id** as before. If it warns that the version is already published, you forgot to raise `version`.
 
 Players who have the mod then see "Update to" the new version. Nothing updates by itself, and a room keeps the exact version its host chose. So leave old versions where they are: don't delete the repository, rewrite its history or replace a release's files.
 

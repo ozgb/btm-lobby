@@ -15,21 +15,28 @@ use lobby_core::client::HostedListing;
 use lobby_core::mods::{Digest, source_url};
 use lobby_core::protocol::ListingContent;
 use lobby_core::room::Outgoing;
-use lobby_core::settings::{BtmConfig, VERSIONS_DIR};
+use lobby_core::settings::{BtmConfig, LOGS_DIR, VERSIONS_DIR};
 use lobby_core::{Identity, LobbyClient, PublicKey};
 use lobby_net::{Endpoint, ModSet, Mode, PortMapping, Running, SingleLaunch};
 
 use crate::btm_config;
 use crate::builds::{self, Release};
 use crate::fetch::{Fetcher, ModFetch};
+use crate::find_game::{self, Places};
+use crate::install::{self, Layout};
 use crate::interfaces::{self, Interfaces};
+use crate::lobby::bans::BanMsg;
+use crate::lobby::install::{InstallEffect, InstallMsg};
 use crate::lobby::mods::{ModEffect, ModJob, ModMsg, ModScan};
+use crate::lobby::profile::{ProfileEffect, ProfileMsg};
 use crate::lobby::{Effect, Msg, NetInfo, Sub};
 use crate::store::Store;
 
 /// How long the host punches towards its guests before starting btm.
 pub const PUNCH_TIME: Duration = Duration::from_millis(1000);
 const WAIT_POLL: Duration = Duration::from_millis(100);
+/// How long a restart waits for the relays to take what was still to be sent.
+const LAST_WRITES: Duration = Duration::from_secs(5);
 
 /// The result of an effect, when it has one.
 pub type Pending = Pin<Box<dyn Future<Output = Option<Msg>> + Send>>;
@@ -67,10 +74,15 @@ struct Inner {
     identity: Identity,
     config_dir: PathBuf,
     versions: PathBuf,
+    logs: PathBuf,
     /// Downloads started by `Effect::Download`, until `Sub::Download` takes them.
     downloads: Mutex<HashMap<u64, Release>>,
     /// Work on mods started by `ModEffect::Run`, until `Sub::Mods` takes it.
     mod_jobs: Mutex<HashMap<u64, ModJob>>,
+    /// Where the lobby itself is installed, on systems where it can be.
+    layout: Option<Layout>,
+    /// Updates of the lobby started by `InstallEffect::Update`, until `Sub::Update` takes them.
+    updates: Mutex<HashMap<u64, Release>>,
     btm_files: BtmFiles,
     mode: Mode,
     client: Mutex<Newest<LobbyClient>>,
@@ -198,7 +210,7 @@ async fn blocking<T: Send + 'static>(
 
 impl Services {
     /// `mode` is how endpoints learn their outside address (`Mode::from_env` in the app);
-    /// releases are kept under `data_dir`.
+    /// releases and btm's logs are kept under `data_dir`.
     pub fn new(
         identity: Identity,
         config_dir: PathBuf,
@@ -211,8 +223,11 @@ impl Services {
                 identity,
                 config_dir,
                 versions: data_dir.join(VERSIONS_DIR),
+                logs: data_dir.join(LOGS_DIR),
                 downloads: Mutex::new(HashMap::new()),
                 mod_jobs: Mutex::new(HashMap::new()),
+                layout: Layout::locate(),
+                updates: Mutex::new(HashMap::new()),
                 btm_files,
                 mode,
                 client: Mutex::new(Newest::default()),
@@ -253,6 +268,7 @@ impl Services {
             .boxed(),
             Sub::Download(token) => self.download(token),
             Sub::Mods(token) => self.work_on_mods(token),
+            Sub::Update(token) => self.update_lobby(token),
         }
     }
 
@@ -276,6 +292,69 @@ impl Services {
             let _ = tx.send(Msg::Downloaded { token, result });
         });
         stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|m| (m, rx)) }).boxed()
+    }
+
+    /// Runs the update `InstallEffect::Update` registered under `token`; dropping the stream stops it,
+    /// as in `download`.
+    fn update_lobby(&self, token: u64) -> BoxStream<'static, Msg> {
+        let release = self.inner.updates.lock().unwrap().remove(&token);
+        let (Some(release), Some(layout)) = (release, self.inner.layout.clone()) else {
+            return stream::empty().boxed();
+        };
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::task::spawn_blocking(move || {
+            let result = install::update(&layout, &release, |received, total| {
+                tx.send(Msg::Install(InstallMsg::Progress {
+                    token,
+                    received,
+                    total,
+                }))
+                .is_ok()
+            });
+            let _ = tx.send(Msg::Install(InstallMsg::Updated { token, result }));
+        });
+        stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|m| (m, rx)) }).boxed()
+    }
+
+    fn run_install(&self, effect: InstallEffect) -> Pending {
+        let layout = self.inner.layout.clone();
+        let msg = |m| Some(Msg::Install(m));
+        match effect {
+            InstallEffect::Look => Box::pin(async move {
+                let copy = blocking(move || {
+                    let running = std::env::current_exe().map_err(|e| e.to_string())?;
+                    Ok(layout.map(|l| install::look(&l, &running, install::VERSION)))
+                });
+                msg(InstallMsg::Looked(copy.await.ok().flatten()))
+            }),
+            InstallEffect::Install => Box::pin(async move {
+                let result = blocking(move || {
+                    let layout = layout.ok_or("the lobby can't install itself on this system")?;
+                    // the running program itself, even when its file was replaced or deleted since
+                    let source = Path::new("/proc/self/exe");
+                    let path = std::env::var_os("PATH");
+                    install::install(&layout, source, install::VERSION, path.as_deref())
+                });
+                msg(InstallMsg::Installed(result.await))
+            }),
+            InstallEffect::Check => Box::pin(async move {
+                let found = blocking(|| install::find_update(install::VERSION));
+                msg(InstallMsg::Checked(found.await))
+            }),
+            InstallEffect::Update { token, release } => {
+                self.inner.updates.lock().unwrap().insert(token, *release);
+                nothing()
+            }
+            InstallEffect::Restart(program) => {
+                let s = self.clone();
+                Box::pin(async move {
+                    // a room just left still has to be closed for the others
+                    let _ = tokio::time::timeout(LAST_WRITES, s.write(Vec::new())).await;
+                    let e = become_program(&program);
+                    Some(Msg::Failed(format!("Could not restart the lobby: {e}")))
+                })
+            }
+        }
     }
 
     fn store(&self) -> Result<Store, String> {
@@ -352,12 +431,21 @@ impl Services {
         let s = self.clone();
         let mods = |m| Some(Msg::Mods(m));
         match effect {
-            ModEffect::Scan => Box::pin(async move {
+            ModEffect::Scan(bans) => Box::pin(async move {
                 let scan = async {
                     let store = s.store()?;
                     blocking(move || {
+                        crate::units::keep_ban_mod(&store, &bans)?;
+                        let mut mods = store.scan();
+                        crate::units::drop_old_ban_mods(&store, &mut mods, &bans);
+                        let commanders = mods
+                            .iter()
+                            .map(|m| (m.digest, crate::units::mod_commanders(&store, m)))
+                            .filter(|(_, c)| !c.is_empty())
+                            .collect();
                         Ok(ModScan {
-                            mods: store.scan(),
+                            mods,
+                            commanders,
                             store: store.root().to_path_buf(),
                         })
                     })
@@ -436,6 +524,36 @@ impl Services {
         }
     }
 
+    async fn read_profile(&self, effect: ProfileEffect) -> Msg {
+        let client = self.client().ok_or("not connected to a relay".to_string());
+        Msg::Profile(match effect {
+            ProfileEffect::Follows { token, pubkey } => {
+                let result = match client {
+                    Ok(c) => c.follows_of(pubkey).await.map_err(|e| e.to_string()),
+                    Err(e) => Err(e),
+                };
+                ProfileMsg::Follows { token, result }
+            }
+            ProfileEffect::Followers { token, pubkey } => {
+                let result = match client {
+                    Ok(c) => c.followers_of(pubkey).await.map_err(|e| e.to_string()),
+                    Err(e) => Err(e),
+                };
+                ProfileMsg::Followers { token, result }
+            }
+            ProfileEffect::Mods { token, pubkey } => {
+                let result = match client {
+                    Ok(c) => c
+                        .mod_catalog(Some(&[pubkey]))
+                        .await
+                        .map_err(|e| e.to_string()),
+                    Err(e) => Err(e),
+                };
+                ProfileMsg::Mods { token, result }
+            }
+        })
+    }
+
     /// Every source of these mods the relays and the player's settings know.
     async fn look_up(
         &self,
@@ -504,6 +622,10 @@ impl Services {
                     .unwrap_or_default();
                 Some(Msg::BtmDefaults(config))
             }),
+            Effect::FindGameDir => Box::pin(async move {
+                let found = blocking(|| Ok(find_game::find(&Places::of_this_computer()))).await;
+                Some(Msg::GameDirsFound(found.unwrap_or_default()))
+            }),
             Effect::ReadBtmSettings(program) => Box::pin(async move {
                 let path = s.inner.btm_files.config.clone();
                 let result = blocking(move || {
@@ -524,6 +646,7 @@ impl Services {
                 Some(Msg::BtmSettingsSaved(result))
             }),
             Effect::Mods(e) => self.run_mods(e),
+            Effect::Install(e) => self.run_install(e),
             Effect::FetchReleases => Box::pin(async move {
                 let result = blocking(builds::fetch_releases).await.map(Arc::new);
                 Some(Msg::Releases(result))
@@ -581,6 +704,7 @@ impl Services {
                     .err()
                     .map(|e| Msg::Failed(format!("Could not publish your profile: {e}")))
             }),
+            Effect::Profile(effect) => Box::pin(async move { Some(s.read_profile(effect).await) }),
             Effect::FetchFollows => Box::pin(async move {
                 let c = s.client()?;
                 Some(Msg::Follows(c.follows().await.map_err(|e| e.to_string())))
@@ -684,7 +808,7 @@ impl Services {
                     ep.punch(&punch, PUNCH_TIME);
                     let released = ep.release();
                     *s2.inner.mapping.lock().unwrap() = released.mapping;
-                    let running = launch.spawn().map_err(|e| e.to_string())?;
+                    let running = launch.spawn(&s2.inner.logs).map_err(|e| e.to_string())?;
                     *s2.inner.btm.lock().unwrap() = Some(Arc::new(Mutex::new(running)));
                     Ok(())
                 })
@@ -701,7 +825,7 @@ impl Services {
                     let ep = ep.ok_or("the network port is gone")?;
                     let released = ep.release();
                     *s2.inner.mapping.lock().unwrap() = released.mapping;
-                    let running = launch.spawn().map_err(|e| e.to_string())?;
+                    let running = launch.spawn(&s2.inner.logs).map_err(|e| e.to_string())?;
                     *s2.inner.btm.lock().unwrap() = Some(Arc::new(Mutex::new(running)));
                     Ok(())
                 })
@@ -711,7 +835,7 @@ impl Services {
             Effect::RestartGuest(launch) => Box::pin(async move {
                 let s2 = s.clone();
                 let result = blocking(move || {
-                    let running = launch.spawn().map_err(|e| e.to_string())?;
+                    let running = launch.spawn(&s2.inner.logs).map_err(|e| e.to_string())?;
                     *s2.inner.btm.lock().unwrap() = Some(Arc::new(Mutex::new(running)));
                     Ok(())
                 })
@@ -727,7 +851,7 @@ impl Services {
                     let s2 = s.clone();
                     let result = blocking(move || {
                         check_single(&launch, &cancel)?;
-                        let running = launch.spawn().map_err(|e| e.to_string())?;
+                        let running = launch.spawn(&s2.inner.logs).map_err(|e| e.to_string())?;
                         *s2.inner.btm.lock().unwrap() = Some(Arc::new(Mutex::new(running)));
                         Ok(())
                     })
@@ -778,8 +902,19 @@ impl Services {
             Effect::Copy(_) => nothing(),
             Effect::LoadMaps(dir) => Box::pin(async move {
                 let d = dir.clone();
-                let result = blocking(move || crate::maps::scan(&d)).await.map(Arc::new);
-                Some(Msg::MapsLoaded { dir, result })
+                let data = blocking(move || crate::maps::scan(&d)).await;
+                let colors = data.as_ref().ok().and_then(|d| d.colors);
+                let result = data.map(|d| Arc::new(d.maps));
+                Some(Msg::MapsLoaded {
+                    dir,
+                    result,
+                    colors,
+                })
+            }),
+            Effect::LoadUnits(dir) => Box::pin(async move {
+                let d = dir.clone();
+                let result = blocking(move || crate::units::scan(&d)).await.map(Arc::new);
+                Some(Msg::Bans(BanMsg::Loaded { dir, result }))
             }),
         }
     }
@@ -856,6 +991,19 @@ impl Services {
     }
 }
 
+/// Replaces this process with `program`; returns only if that fails. Leaving by the window instead
+/// would wait for every blocking thread, a stalled download's too.
+#[cfg(unix)]
+fn become_program(program: &Path) -> std::io::Error {
+    use std::os::unix::process::CommandExt;
+    std::process::Command::new(program).exec()
+}
+
+#[cfg(not(unix))]
+fn become_program(_: &Path) -> std::io::Error {
+    std::io::ErrorKind::Unsupported.into()
+}
+
 /// Which mods a btm plays, as it says itself; `None` from one built without them.
 fn mod_support(program: &Path) -> Result<Option<Interfaces>, String> {
     lobby_net::btm_mods(program)
@@ -875,7 +1023,7 @@ fn check_set(
 }
 
 /// Why btm would refuse the mods of a single-player game: started with them, it would only say so
-/// on its terminal.
+/// in its log.
 fn check_single(launch: &SingleLaunch, cancel: &AtomicBool) -> Result<(), String> {
     if launch.mods.mods.is_empty() {
         return Ok(());

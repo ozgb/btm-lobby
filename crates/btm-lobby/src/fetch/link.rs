@@ -81,6 +81,7 @@ fn decode(s: &str) -> Option<String> {
 pub struct LinkedMod {
     pub name: String,
     pub version: String,
+    pub digest: Digest,
     /// The manifest's URL, which names a commit or a release.
     pub url: Url,
     pub sources: PartSources,
@@ -227,7 +228,7 @@ impl Fetcher<'_> {
     fn linked(&mut self, link: &GithubLink) -> Result<LinkedMod, Miss> {
         let mut missing = Vec::new();
         let mut unsearched = None;
-        let (repo, url, m, sources) = match link {
+        let (repo, url, bytes, m, sources) = match link {
             GithubLink::File { repo, ref_and_path } => {
                 let (url, bytes) = self.pinned(repo, ref_and_path)?;
                 let m = checked(&bytes)?;
@@ -245,7 +246,7 @@ impl Fetcher<'_> {
                     github,
                     ..PartSources::default()
                 };
-                (repo.clone(), url, m, sources)
+                (repo.clone(), url, bytes, m, sources)
             }
             GithubLink::Release { release, file } => {
                 let assets = self.release(release).map_err(Miss::Stop)?;
@@ -257,7 +258,8 @@ impl Fetcher<'_> {
                         file.as_deref().unwrap_or(MANIFEST_NAME)
                     ))
                 })?;
-                let m = checked(&self.manifest_at(&url)?)?;
+                let bytes = self.manifest_at(&url)?;
+                let m = checked(&bytes)?;
                 let lost = |p: &&Part| !assets.by_digest.contains_key(&p.digest);
                 missing.extend(
                     m.parts
@@ -269,12 +271,13 @@ impl Fetcher<'_> {
                     github: Some(release.clone()),
                     ..PartSources::default()
                 };
-                (release.repo(), url, m, sources)
+                (release.repo(), url, bytes, m, sources)
             }
         };
         Ok(LinkedMod {
             name: m.name,
             version: m.version,
+            digest: crate::store::sha256(&bytes),
             url,
             sources,
             missing,

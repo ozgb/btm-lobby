@@ -128,8 +128,17 @@ impl Store {
         right
     }
 
-    /// The bytes of a manifest in the store.
-    pub fn manifest_bytes(&self, d: &Digest) -> Option<Vec<u8>> {
+    /// When the file was put in the store.
+    pub(crate) fn kept_at(&self, d: &Digest) -> Option<SystemTime> {
+        fs::metadata(self.path_of(d)).ok()?.modified().ok()
+    }
+
+    pub(crate) fn remove(&self, d: &Digest) {
+        let _ = fs::remove_file(self.path_of(d));
+    }
+
+    /// The bytes of a file of the store, when it is no larger than a manifest may be.
+    pub fn small_file(&self, d: &Digest) -> Option<Vec<u8>> {
         let mut out = Vec::new();
         File::open(self.path_of(d))
             .ok()?
@@ -141,7 +150,7 @@ impl Store {
 
     /// The mod of that manifest digest, when all of it is here.
     pub fn installed(&self, d: &Digest) -> Option<InstalledMod> {
-        let manifest = manifest::read_checked(&self.manifest_bytes(d)?).ok()?;
+        let manifest = manifest::read_checked(&self.small_file(d)?).ok()?;
         manifest
             .parts
             .iter()

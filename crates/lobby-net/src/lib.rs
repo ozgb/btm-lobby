@@ -4,6 +4,7 @@
 //! [`invite_code`], punches, releases the port and starts btm with a [`HostLaunch`] or a [`GuestLaunch`]. Calls that wait
 //! (STUN, the router, the punch, btm) block the calling thread and say so; an app runs them on a blocking thread (an iced
 //! `Task`, for example) and gets the value back. Every type is owned, `Send` and `'static`.
+mod btm_log;
 mod endpoint;
 mod error;
 mod invite;
@@ -12,6 +13,7 @@ mod portmap;
 mod stun;
 mod version;
 
+pub use btm_log::{BtmLog, LOGS_KEPT};
 pub use endpoint::{
     Config, DEFAULT_STUN, Endpoint, Mode, Outside, Released, Role, is_public, lan_address,
 };
@@ -22,4 +24,6 @@ pub use launch::{
     Running, Seat, Side, SingleLaunch,
 };
 pub use portmap::{PortMapping, Router};
-pub use version::{BtmVersion, btm_check_mods, btm_config_schema, btm_mods, btm_version};
+pub use version::{
+    BtmVersion, btm_check_mods, btm_config_schema, btm_mods, btm_version, version_text,
+};

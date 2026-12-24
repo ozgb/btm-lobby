@@ -593,7 +593,7 @@ impl<'a> Fetcher<'a> {
     pub fn fetch(&mut self, want: &ModFetch) -> Result<InstalledMod, String> {
         let d = &want.digest;
         let run = |f: &mut Self| {
-            let bytes = match f.store.manifest_bytes(d) {
+            let bytes = match f.store.small_file(d) {
                 Some(b) => b,
                 None => {
                     let mut urls: Vec<Url> = Vec::new();

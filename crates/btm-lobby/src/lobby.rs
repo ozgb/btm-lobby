@@ -19,17 +19,24 @@ use lobby_core::room::{
 };
 use lobby_core::settings::{BtmConfig, Settings, check_relay_url, clean_name, run_dir};
 use lobby_net::{
-    BtmVersion, Ended, GuestLaunch, HostLaunch, ModSet, Outcome, Outside, Role, Secret,
+    BtmLog, BtmVersion, Ended, GuestLaunch, HostLaunch, ModSet, Outcome, Outside, Role, Secret,
     SingleLaunch, invite_addr, invite_code, lan_invite,
 };
 
 use crate::btm_config::{self, BtmSettings};
 use crate::builds::{Installed, Release};
+use crate::colors::{self, PlayerColors};
 use crate::maps::{self, MapInfo};
 
+pub mod bans;
+pub mod install;
 pub mod mods;
+pub mod profile;
 
+use bans::{BanMsg, Bans};
+use install::{InstallEffect, InstallMsg, Own};
 use mods::{ModEffect, ModMsg, Mods};
+use profile::{ProfileEffect, ProfileMsg, Trail};
 
 /// Seconds between `join`s while the host hasn't answered.
 pub const JOIN_RESEND: u64 = 5;
@@ -50,6 +57,7 @@ pub enum Page {
     Mods,
     Friends,
     Settings,
+    Profile,
     Room,
     Match,
     Outcome,
@@ -118,6 +126,8 @@ pub enum Sub {
     Download(u64),
     /// The progress and end of the work on mods `ModEffect::Run` with this token started.
     Mods(u64),
+    /// The progress and end of the update `InstallEffect::Update` with this token started.
+    Update(u64),
 }
 
 /// Work for the outside world; its result, if any, comes back as a `Msg`.
@@ -126,11 +136,16 @@ pub enum Effect {
     SaveSettings(Settings),
     /// Reads btm's own settings for first-run defaults; answered by `Msg::BtmDefaults`.
     ReadBtmConfig,
+    /// Looks for the game where installers put it; answered by `Msg::GameDirsFound`.
+    FindGameDir,
     /// Asks a btm for its settings and reads their values; answered by `Msg::BtmSettings`.
     ReadBtmSettings(PathBuf),
     /// Changes values in btm's settings file; answered by `Msg::BtmSettingsSaved`.
-    SaveBtmSettings(Vec<(String, btm_config::Value)>),
+    SaveBtmSettings(Vec<btm_config::Change>),
     Mods(ModEffect),
+    Profile(ProfileEffect),
+    /// Installing and updating the lobby itself.
+    Install(InstallEffect),
     /// Runs a local build's `--version`; answered by `Msg::VersionChecked`.
     CheckBtm(PathBuf),
     /// Asks GitHub for btm's releases; answered by `Msg::Releases`.
@@ -201,8 +216,10 @@ pub enum Effect {
     KillBtm,
     /// Puts text on the clipboard.
     Copy(String),
-    /// Reads the maps of a game directory; answered by `Msg::MapsLoaded`.
+    /// Reads the maps and player colours of a game directory; answered by `Msg::MapsLoaded`.
     LoadMaps(PathBuf),
+    /// Reads the units of a game directory; answered by `BanMsg::Loaded`.
+    LoadUnits(PathBuf),
 }
 
 /// Everything that can happen to the lobby: the player's input and the results of effects.
@@ -210,16 +227,24 @@ pub enum Effect {
 pub enum Msg {
     FormName(String),
     FormGameDir(String),
+    FindGameDir,
     FormRelays(String),
     FinishSetup,
     SaveSettings,
     /// A new value for one of btm's settings, not saved yet.
     BtmSetting(String, btm_config::Value),
+    /// Puts one of btm's settings back to its default, not saved yet.
+    ResetBtmSetting(String),
     SaveBtmSettings,
     Mods(ModMsg),
+    Profile(ProfileMsg),
+    Bans(BanMsg),
+    Install(InstallMsg),
     ShowPrereleases(bool),
     /// Asks GitHub for btm's releases again.
     RefreshReleases,
+    /// Asks GitHub for btm's newest release and keeps it.
+    DownloadNewest,
     RemoveBuild(String),
     /// The path of a local build, in the host form or the join prompt.
     LocalPath(String),
@@ -228,6 +253,7 @@ pub enum Msg {
     CancelDownload,
     Tab(Tab),
     CopyNpub,
+    CopyLogPath,
     DismissNotice,
 
     OpenHostForm,
@@ -289,6 +315,7 @@ pub enum Msg {
         result: Result<BtmVersion, String>,
     },
     BtmDefaults(BtmConfig),
+    GameDirsFound(Vec<PathBuf>),
     BtmSettings(Result<BtmSettings, String>),
     BtmSettingsSaved(Result<(), String>),
     Releases(Result<Arc<Vec<Release>>, String>),
@@ -326,6 +353,8 @@ pub enum Msg {
     MapsLoaded {
         dir: PathBuf,
         result: Result<Arc<Vec<MapInfo>>, String>,
+        /// `None` when they couldn't be read.
+        colors: Option<PlayerColors>,
     },
     Failed(String),
 }
@@ -384,6 +413,14 @@ impl SettingsForm {
         s.relays = relays;
         Ok(s)
     }
+}
+
+/// The search for the game directory, for the page that asks for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GameSearch {
+    NotRun,
+    Running,
+    Done(Vec<PathBuf>),
 }
 
 /// The state of the local build's `--version` check.
@@ -465,6 +502,8 @@ pub enum AfterDownload {
         game: String,
         host: PublicKey,
     },
+    /// Only keep it.
+    Keep,
 }
 
 /// A release being downloaded, or waiting for GitHub's list to say where it is.
@@ -588,6 +627,7 @@ pub struct Finished {
     pub code: Option<i32>,
     /// `lockstep.txt`, as btm wrote it.
     pub lockstep: Option<String>,
+    pub log: Option<BtmLog>,
 }
 
 /// A seat as the room screen shows it, with what this player may do to it.
@@ -648,18 +688,25 @@ pub struct Lobby {
     chat_input: String,
     notice: Option<String>,
     maps: MapList,
+    game_search: GameSearch,
+    colors: Option<PlayerColors>,
     map_picker: Option<MapPicker>,
     releases: ReleaseList,
     installed: Vec<Installed>,
     download: Option<Download>,
+    /// The newest release is downloaded once GitHub has listed them.
+    finding_newest: bool,
     local_path: String,
     join_prompt: Option<JoinPrompt>,
     mods: Mods,
+    trail: Trail,
+    bans: Bans,
     btm_settings: BtmSettingsState,
     /// Values changed on the settings page and not saved.
-    btm_changes: BTreeMap<String, btm_config::Value>,
+    btm_changes: BTreeMap<String, Option<btm_config::Value>>,
     /// Those being saved now.
-    btm_saving: Vec<(String, btm_config::Value)>,
+    btm_saving: Vec<btm_config::Change>,
+    own: Own,
 }
 
 impl Lobby {
@@ -699,16 +746,22 @@ impl Lobby {
             chat_input: String::new(),
             notice: None,
             maps: MapList::None,
+            game_search: GameSearch::NotRun,
+            colors: None,
             map_picker: None,
             releases: ReleaseList::NotFetched,
             installed: Vec::new(),
             download: None,
+            finding_newest: false,
             local_path: String::new(),
             join_prompt: None,
             mods: Mods::default(),
+            trail: Trail::default(),
+            bans: Bans::default(),
             btm_settings: BtmSettingsState::NoBtm,
             btm_changes: BTreeMap::new(),
             btm_saving: Vec::new(),
+            own: Own::default(),
         };
         let mut fx = vec![Effect::ScanBuilds];
         if complete {
@@ -717,6 +770,7 @@ impl Lobby {
             fx.push(Effect::ReadBtmConfig);
         }
         fx.extend(lobby.load_maps());
+        fx.push(Effect::Install(InstallEffect::Look));
         (lobby, fx)
     }
 
@@ -742,6 +796,10 @@ impl Lobby {
 
     pub fn form(&self) -> &SettingsForm {
         &self.form
+    }
+
+    pub fn game_search(&self) -> &GameSearch {
+        &self.game_search
     }
 
     pub fn version(&self) -> &VersionCheck {
@@ -838,6 +896,11 @@ impl Lobby {
         &self.maps
     }
 
+    /// The player colours: the game's own once they are read.
+    pub fn player_colors(&self) -> &PlayerColors {
+        self.colors.as_ref().unwrap_or(&colors::FALLBACK)
+    }
+
     /// The maps read from the game directory; empty until they are.
     pub fn map_list(&self) -> &[MapInfo] {
         match &self.maps {
@@ -874,6 +937,11 @@ impl Lobby {
         self.download.as_ref()
     }
 
+    /// Whether GitHub is being asked which release is the newest, to download it.
+    pub fn is_finding_newest(&self) -> bool {
+        self.finding_newest
+    }
+
     pub fn local_path(&self) -> &str {
         &self.local_path
     }
@@ -889,11 +957,24 @@ impl Lobby {
             BtmSettingsState::Ready(b) => b.values.get(&s.key),
             _ => None,
         };
-        self.btm_changes
-            .get(&s.key)
-            .or(of_file)
-            .cloned()
-            .unwrap_or_else(|| s.kind.default_value())
+        match self.btm_changes.get(&s.key) {
+            Some(change) => change.as_ref(),
+            None => of_file,
+        }
+        .cloned()
+        .unwrap_or_else(|| s.kind.default_value())
+    }
+
+    /// Whether one of btm's settings has a value of its own, saved or not, that a reset would drop.
+    pub fn can_reset_btm(&self, key: &str) -> bool {
+        match self.btm_changes.get(key) {
+            Some(change) => change.is_some(),
+            None => self.is_in_btm_file(key),
+        }
+    }
+
+    fn is_in_btm_file(&self, key: &str) -> bool {
+        matches!(&self.btm_settings, BtmSettingsState::Ready(b) if b.in_file.contains(key))
     }
 
     pub fn has_btm_changes(&self) -> bool {
@@ -984,7 +1065,7 @@ impl Lobby {
             && listing.open_seats() > 0
             && listing.content.state == lobby_core::protocol::ListingState::Open
             && matches!(self.session, Session::None)
-            && self.download.is_none()
+            && !self.is_downloading_for_a_game()
             && Build::parse(&listing.content.btm).is_some()
             && listing.content.mods.is_some()
             && matches!(self.connection, Connection::Online(_))
@@ -993,19 +1074,25 @@ impl Lobby {
     /// Whether this player can host now.
     pub fn can_host(&self) -> bool {
         matches!(self.session, Session::None)
-            && self.download.is_none()
+            && !self.is_downloading_for_a_game()
             && matches!(self.connection, Connection::Online(_))
     }
 
     /// Whether this player can start btm to play alone now; that needs no relay.
     pub fn can_play_single(&self) -> bool {
         matches!(self.session, Session::None)
-            && self.download.is_none()
+            && !self.is_downloading_for_a_game()
             && self.btm == BtmState::Idle
     }
 
     pub fn is_playing_alone(&self) -> bool {
         self.playing_alone
+    }
+
+    fn is_downloading_for_a_game(&self) -> bool {
+        self.download
+            .as_ref()
+            .is_some_and(|d| d.then != AfterDownload::Keep)
     }
 
     /// A name for a key: its seat in the room, its profile, or a short npub.
@@ -1258,6 +1345,14 @@ impl Lobby {
             .collect()
     }
 
+    /// Who keeps the seat `slot` from taking `color`: another taken seat that has it.
+    pub fn color_holder(&self, slot: u8, color: u8) -> Option<String> {
+        self.seat_rows()
+            .into_iter()
+            .find(|r| r.seat.slot != slot && r.seat.kind != SeatKind::Open && r.seat.color == color)
+            .map(|r| r.label)
+    }
+
     /// The streams to listen to now.
     pub fn subscriptions(&self) -> Vec<Sub> {
         let mut subs = vec![Sub::Tick];
@@ -1269,6 +1364,7 @@ impl Lobby {
             subs.push(Sub::Download(token));
         }
         subs.extend(self.mod_subscriptions());
+        subs.extend(self.update_subscription());
         subs
     }
 
@@ -1277,14 +1373,27 @@ impl Lobby {
         match msg {
             Msg::FormName(v) => self.form.name = v,
             Msg::FormGameDir(v) => self.form.game_dir = v,
+            Msg::FindGameDir => return self.find_game_dir(),
             Msg::FormRelays(v) => self.form.relays = v,
             Msg::FinishSetup => return self.finish_setup(),
             Msg::SaveSettings => return self.save_settings(),
             Msg::BtmSetting(key, value) => {
-                self.btm_changes.insert(key, value);
+                self.btm_changes.insert(key, Some(value));
+            }
+            Msg::ResetBtmSetting(key) => {
+                // a save under way may be putting the key in the file
+                let saving = self.btm_saving.iter().any(|(k, _)| *k == key);
+                if saving || self.is_in_btm_file(&key) {
+                    self.btm_changes.insert(key, None);
+                } else {
+                    self.btm_changes.remove(&key);
+                }
             }
             Msg::SaveBtmSettings => return self.save_btm_settings(),
             Msg::Mods(m) => return self.update_mods(m),
+            Msg::Profile(m) => return self.update_profile(m),
+            Msg::Bans(m) => return self.update_bans(m),
+            Msg::Install(m) => return self.update_install(m),
             Msg::ShowPrereleases(on) => {
                 self.settings.show_prereleases = on;
                 let hidden = match self.host_form.as_ref().and_then(|f| f.btm.as_ref()) {
@@ -1304,6 +1413,13 @@ impl Lobby {
             }
             Msg::RemoveBuild(id) => return self.remove_build(id),
             Msg::RefreshReleases => return self.fetch_releases(),
+            Msg::DownloadNewest => {
+                if self.download.is_some() {
+                    return self.fail("Another btm is downloading.");
+                }
+                self.finding_newest = true;
+                return self.fetch_releases();
+            }
             Msg::LocalPath(v) => self.local_path = v,
             Msg::CheckBtm => {
                 return match local_path(&self.local_path) {
@@ -1314,6 +1430,13 @@ impl Lobby {
             Msg::CancelDownload => self.download = None,
             Msg::Tab(tab) => return self.open_tab(tab),
             Msg::CopyNpub => return vec![Effect::Copy(self.npub.clone())],
+            Msg::CopyLogPath => {
+                let log = self.outcome.as_ref().and_then(|f| f.log.as_ref());
+                return log
+                    .map(|l| Effect::Copy(l.path.display().to_string()))
+                    .into_iter()
+                    .collect();
+            }
             Msg::DismissNotice => self.notice = None,
 
             Msg::OpenHostForm => return self.open_host_form(false),
@@ -1321,6 +1444,7 @@ impl Lobby {
             Msg::CloseHostForm => {
                 self.host_form = None;
                 self.map_picker = None;
+                self.bans.picker = None;
                 if self
                     .download
                     .as_ref()
@@ -1480,11 +1604,21 @@ impl Lobby {
                 }
             }
             Msg::BtmDefaults(c) => {
-                if self.page == Page::Setup
-                    && self.form.game_dir.trim().is_empty()
-                    && let Some(d) = c.game_dir
-                {
-                    self.form.game_dir = d.display().to_string();
+                if self.page == Page::Setup && self.form.game_dir.trim().is_empty() {
+                    match c.game_dir {
+                        Some(d) => self.form.game_dir = d.display().to_string(),
+                        None => return self.find_game_dir(),
+                    }
+                }
+            }
+            Msg::GameDirsFound(found) => {
+                if self.game_search == GameSearch::Running {
+                    if let [dir] = found.as_slice()
+                        && self.form.game_dir.trim().is_empty()
+                    {
+                        self.form.game_dir = dir.display().to_string();
+                    }
+                    self.game_search = GameSearch::Done(found);
                 }
             }
             Msg::BtmSettings(result) => {
@@ -1497,6 +1631,9 @@ impl Lobby {
                 for (key, saved) in std::mem::take(&mut self.btm_saving) {
                     if self.btm_changes.get(&key) == Some(&saved) {
                         self.btm_changes.remove(&key);
+                    }
+                    if let BtmSettingsState::Ready(b) = &mut self.btm_settings {
+                        b.saved(key, saved);
                     }
                 }
                 self.notice = Some("btm's settings saved.".into());
@@ -1557,11 +1694,12 @@ impl Lobby {
             Msg::BtmEnded(result) => return self.btm_ended(result),
             Msg::Follows(Ok(keys)) => {
                 self.follows = keys;
+                self.refresh_own_profile();
                 let mut fx = self.refresh_admit();
                 if !self.follows.is_empty() {
                     fx.push(Effect::FetchProfiles(self.follows.clone()));
                 }
-                if self.page == Page::Mods {
+                if self.page_below() == Page::Mods {
                     fx.extend(self.fetch_catalog());
                 }
                 return fx;
@@ -1590,8 +1728,13 @@ impl Lobby {
             Msg::Followed(Err(e)) => {
                 return self.fail(&format!("Could not save your follows: {e}"));
             }
-            Msg::MapsLoaded { dir, result } => {
+            Msg::MapsLoaded {
+                dir,
+                result,
+                colors,
+            } => {
                 if self.settings.game_dir.as_ref() == Some(&dir) {
+                    self.colors = colors;
                     self.maps = match result {
                         Ok(list) => MapList::Ready(dir, list),
                         Err(e) => MapList::Failed(dir, e),
@@ -1606,6 +1749,14 @@ impl Lobby {
     fn fail(&mut self, why: &str) -> Vec<Effect> {
         self.notice = Some(why.to_string());
         Vec::new()
+    }
+
+    fn find_game_dir(&mut self) -> Vec<Effect> {
+        if self.game_search == GameSearch::Running {
+            return Vec::new();
+        }
+        self.game_search = GameSearch::Running;
+        vec![Effect::FindGameDir]
     }
 
     fn check_btm(&mut self, path: PathBuf) -> Effect {
@@ -1630,6 +1781,7 @@ impl Lobby {
     fn load_maps(&mut self) -> Option<Effect> {
         let Some(dir) = self.settings.game_dir.clone() else {
             self.maps = MapList::None;
+            self.colors = None;
             return None;
         };
         if matches!(&self.maps, MapList::Loading(d) if *d == dir) {
@@ -1662,6 +1814,7 @@ impl Lobby {
         self.settings = settings.clone();
         self.form = SettingsForm::from_settings(&settings);
         self.page = Page::Games;
+        self.game_search = GameSearch::NotRun;
         let mut fx = vec![Effect::SaveSettings(settings)];
         fx.extend(self.connect());
         fx.extend(self.load_maps());
@@ -1688,6 +1841,9 @@ impl Lobby {
         if old.game_dir != settings.game_dir || matches!(self.maps, MapList::Failed(..)) {
             fx.extend(self.load_maps());
         }
+        if old.game_dir != settings.game_dir {
+            fx.extend(self.units_moved());
+        }
         self.notice = Some("Settings saved.".into());
         fx
     }
@@ -1695,8 +1851,8 @@ impl Lobby {
     /// The pages the player can switch between now.
     pub fn tabs(&self) -> &'static [Tab] {
         match (self.page, self.is_in_session()) {
-            (Page::Room | Page::Settings, true) => &[Tab::Room, Tab::Settings],
-            (Page::Games | Page::Mods | Page::Friends | Page::Settings, false) => {
+            (Page::Room | Page::Settings | Page::Profile, true) => &[Tab::Room, Tab::Settings],
+            (Page::Games | Page::Mods | Page::Friends | Page::Settings | Page::Profile, false) => {
                 &[Tab::Games, Tab::Mods, Tab::Friends, Tab::Settings]
             }
             _ => &[],
@@ -1713,6 +1869,7 @@ impl Lobby {
         }
         if tab == Tab::Settings && self.page != Page::Settings {
             self.form = SettingsForm::from_settings(&self.settings);
+            self.game_search = GameSearch::NotRun;
         }
         let from = self.page;
         self.page = match tab {
@@ -1785,7 +1942,9 @@ impl Lobby {
             let Some(v) = self.btm_changes.get(&s.key) else {
                 continue;
             };
-            if let Err(why) = s.kind.check(v) {
+            if let Some(v) = v
+                && let Err(why) = s.kind.check(v)
+            {
                 let label = s.label.clone();
                 return self.fail(&format!("{label} takes {why}."));
             }
@@ -1821,7 +1980,7 @@ impl Lobby {
         self.choose_default_btm();
         let mut fx = self.fill_local_path();
         fx.extend(self.fetch_releases());
-        fx.push(Effect::Mods(ModEffect::Scan));
+        fx.push(self.scan_mods());
         fx
     }
 
@@ -1891,7 +2050,25 @@ impl Lobby {
         self.retry_release_mods();
         let mut fx: Vec<Effect> = self.ask_release_mods().into_iter().collect();
         fx.extend(self.resume_download());
+        if std::mem::take(&mut self.finding_newest) {
+            fx.extend(self.download_newest());
+        }
         fx
+    }
+
+    /// Gets the newest release offered, now that GitHub has answered.
+    fn download_newest(&mut self) -> Vec<Effect> {
+        if let ReleaseList::Failed(e) = &self.releases {
+            let why = format!("Could not list btm's releases: {e}");
+            return self.fail(&why);
+        }
+        match self.release_options().into_iter().next() {
+            None => self.fail("btm has no release for this computer."),
+            Some(o) if o.installed => {
+                self.fail(&format!("You have the newest btm already, {}.", o.id))
+            }
+            Some(o) => self.begin_download(o.id, AfterDownload::Keep),
+        }
     }
 
     /// Starts the download that waits for GitHub's list or for what its release says of the mods.
@@ -1911,8 +2088,15 @@ impl Lobby {
 
     /// Gets release `id`, then carries on with `then`.
     fn begin_download(&mut self, id: String, then: AfterDownload) -> Vec<Effect> {
-        if self.download.is_some() {
-            return self.fail("Another btm is downloading.");
+        self.finding_newest = false;
+        if let Some(d) = &mut self.download {
+            if d.then != AfterDownload::Keep {
+                return self.fail("Another btm is downloading.");
+            }
+            if d.id == id {
+                d.then = then;
+                return Vec::new();
+            }
         }
         let cached = matches!(self.releases, ReleaseList::Ready(_));
         self.download = Some(Download {
@@ -2014,6 +2198,8 @@ impl Lobby {
             }
             AfterDownload::Host => self.create_room(),
             AfterDownload::Join { game, host } => self.join(&game, host),
+            AfterDownload::Keep if self.page == Page::Settings => self.read_btm_settings(),
+            AfterDownload::Keep => Vec::new(),
         });
         fx
     }
@@ -2083,6 +2269,7 @@ impl Lobby {
         };
         let mut fx = self.remember_build(&build);
         let token = self.next_token();
+        self.finding_newest = false;
         self.session = Session::Host(Box::new(HostSession {
             phase: HostPhase::Preparing,
             map_draft: form.map.trim().to_string(),
@@ -2096,6 +2283,7 @@ impl Lobby {
         }));
         self.host_form = None;
         self.map_picker = None;
+        self.bans.picker = None;
         self.close_mod_prompt();
         self.forget_mod_support();
         self.chat_input.clear();
@@ -2184,12 +2372,14 @@ impl Lobby {
                 },
                 code: e.code,
                 lockstep: e.lockstep,
+                log: e.log,
             },
             Err(e) => Finished {
                 outcome: None,
                 text: format!("Lost track of btm: {e}"),
                 code: None,
                 lockstep: None,
+                log: None,
             },
         };
         self.outcome = Some(failed);
@@ -2252,6 +2442,7 @@ impl Lobby {
             Some(Build::Local(label)) => {
                 self.host_form = None;
                 self.map_picker = None;
+                self.bans.picker = None;
                 self.join_prompt = Some(JoinPrompt {
                     game: game.to_string(),
                     host,
@@ -2298,6 +2489,7 @@ impl Lobby {
         }
         let token = self.next_token();
         let view = GuestView::from_listing(&listing, self.me);
+        self.finding_newest = false;
         self.session = Session::Guest(Box::new(GuestSession {
             phase: GuestPhase::Discovering,
             listing,
@@ -2311,6 +2503,7 @@ impl Lobby {
         self.join_prompt = None;
         self.host_form = None;
         self.map_picker = None;
+        self.bans.picker = None;
         self.close_mod_prompt();
         self.forget_mod_support();
         self.chat_input.clear();
@@ -2404,10 +2597,16 @@ impl Lobby {
         };
         self.session = Session::None;
         self.map_picker = None;
-        self.close_mod_prompt();
+        self.bans.picker = None;
+        if !self.is_prompt_over_profile() {
+            self.close_mod_prompt();
+        }
         self.chat_input.clear();
         if matches!(self.page, Page::Room | Page::Match) {
             self.page = Page::Games;
+        }
+        if self.trail.from == Page::Room {
+            self.trail.from = Page::Games;
         }
         token
             .map(|token| vec![Effect::CloseEndpoint { token }])
@@ -2849,6 +3048,7 @@ impl Lobby {
                     text: format!("btm could not start: {e}"),
                     code: None,
                     lockstep: None,
+                    log: None,
                 })
             }
         }
@@ -2879,6 +3079,7 @@ impl Lobby {
                     text: format!("The match never started: {name}'s btm didn't join."),
                     code: e.code,
                     lockstep: e.lockstep.or(why),
+                    log: e.log,
                 }
             }
             Ok(e) => Finished {
@@ -2886,12 +3087,14 @@ impl Lobby {
                 text: e.outcome.text(),
                 code: e.code,
                 lockstep: e.lockstep,
+                log: e.log,
             },
             Err(e) => Finished {
                 outcome: None,
                 text: format!("Lost track of btm: {e}"),
                 code: None,
                 lockstep: None,
+                log: None,
             },
         };
         self.finish(finished)

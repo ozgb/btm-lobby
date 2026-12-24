@@ -12,6 +12,8 @@ use iced::widget::image::Handle;
 use lobby_core::protocol::MAP_MAX;
 use lobby_core::text::clean_text;
 
+use crate::colors::{self, PlayerColors};
+
 /// The longest minimap side read; retail minimaps are 252 by 252.
 const MINIMAP_MAX: u32 = 1024;
 const TNT_HEADER: usize = 0x40;
@@ -74,21 +76,28 @@ pub fn find<'a>(maps: &'a [MapInfo], name: &str) -> Option<&'a MapInfo> {
     maps.iter().find(|m| m.name.eq_ignore_ascii_case(name))
 }
 
-/// Every multiplayer map of the game in \`game_dir\`, sorted by name ignoring case.
-pub fn scan(game_dir: &Path) -> Result<Vec<MapInfo>, String> {
-    if !game_dir.is_dir() {
-        return Err(format!("{} is not a directory", game_dir.display()));
-    }
-    let mut files = GameFiles::new(game_dir);
-    // Mounting can reveal more archives; btm repeats it until nothing new appears.
-    let mut n = 0;
-    while files.mount().mounted.len() > n {
-        n = files.archive_count();
-    }
+/// What the lobby shows of the game directory.
+#[derive(Debug, Clone)]
+pub struct GameData {
+    /// Every multiplayer map, sorted by name ignoring case.
+    pub maps: Vec<MapInfo>,
+    /// `None` when the game's files don't have them.
+    pub colors: Option<PlayerColors>,
+}
+
+/// Reads the maps and player colours of the game in `game_dir`.
+pub fn scan(game_dir: &Path) -> Result<GameData, String> {
+    let files = mounted(game_dir)?;
     let palette = match files.load(b"palettes\\palette.pal") {
         LoadOutcome::Data(d) => Palette::parse(&d).ok(),
         _ => None,
     };
+    let colors = palette
+        .as_ref()
+        .and_then(|p| match files.load(b"anims\\fx.gaf") {
+            LoadOutcome::Data(d) => colors::from_game(d.to_vec(), p),
+            _ => None,
+        });
     let mut seen: Vec<String> = Vec::new();
     let mut maps = Vec::new();
     for file in files.list(b"maps\\*.ota", false) {
@@ -115,7 +124,21 @@ pub fn scan(game_dir: &Path) -> Result<Vec<MapInfo>, String> {
         }
     }
     maps.sort_by_key(|m| m.name.to_lowercase());
-    Ok(maps)
+    Ok(GameData { maps, colors })
+}
+
+/// The game's files, archives included.
+pub(crate) fn mounted(game_dir: &Path) -> Result<GameFiles, String> {
+    if !game_dir.is_dir() {
+        return Err(format!("{} is not a directory", game_dir.display()));
+    }
+    let mut files = GameFiles::new(game_dir);
+    // Mounting can reveal more archives; btm repeats it until nothing new appears.
+    let mut n = 0;
+    while files.mount().mounted.len() > n {
+        n = files.archive_count();
+    }
+    Ok(files)
 }
 
 fn path(base: &[u8], ext: &[u8]) -> Vec<u8> {
@@ -262,7 +285,7 @@ pub fn picture_pixels(tnt: &TntPart, palette: &Palette) -> Option<(u32, u32, Vec
 }
 
 /// Windows-1252 text, as the retail files are written; control characters dropped.
-fn decode(bytes: &[u8]) -> String {
+pub(crate) fn decode(bytes: &[u8]) -> String {
     const HIGH: [char; 32] = [
         '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž',
         '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}',
@@ -433,7 +456,9 @@ mod tests {
         std::fs::write(maps.join("Lava Run.tnt"), &tnt).unwrap();
         std::fs::write(maps.join(format!("{}.ota", "L".repeat(MAP_MAX + 1))), OTA).unwrap();
 
-        let found = scan(dir.path()).unwrap();
+        let data = scan(dir.path()).unwrap();
+        assert!(data.colors.is_none(), "no fx.gaf");
+        let found = data.maps;
         assert_eq!(
             found.len(),
             2,
@@ -446,6 +471,24 @@ mod tests {
         // 224 by 128 pixels across 4: 4 by 2
         let p = m.picture.as_ref().unwrap();
         assert_eq!((p.width, p.height), (4, 2));
+    }
+
+    #[test]
+    fn reads_the_player_colours_from_the_game_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, data) in [
+            ("palettes/palette.pal", palette().raw),
+            ("anims/fx.gaf", colors::tests::fx_gaf(10)),
+        ] {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, data).unwrap();
+        }
+        let c = palette().colors[103];
+        assert_eq!(
+            scan(dir.path()).unwrap().colors.unwrap()[3],
+            [c.r, c.g, c.b]
+        );
     }
 
     #[test]
