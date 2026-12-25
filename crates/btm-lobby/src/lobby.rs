@@ -31,6 +31,7 @@ use crate::maps::{self, MapInfo};
 use crate::store::InstalledMod;
 
 pub mod bans;
+mod block;
 pub mod comments;
 pub mod dms;
 pub mod install;
@@ -364,6 +365,9 @@ pub enum Msg {
     Follow,
     FollowBack(PublicKey),
     Unfollow(PublicKey),
+    /// Unfollows a player too, and takes them out of this player's room.
+    Block(PublicKey),
+    Unblock(PublicKey),
 
     VersionChecked {
         path: PathBuf,
@@ -1294,13 +1298,16 @@ impl Lobby {
         Some((build, have))
     }
 
-    /// Live games: friends' first, then those of keys this player follows, then the rest.
+    /// Live games: friends' first, then those of keys this player follows, then the rest,
+    /// without those of blocked players.
     pub fn games(&self) -> Vec<Listing> {
-        self.board.games(self.now, |pk| match self.trust(pk) {
+        let mut games = self.board.games(self.now, |pk| match self.trust(pk) {
             Some(Trust::Friend) => 0,
             Some(Trust::Following) => 1,
             None => 2,
-        })
+        });
+        games.retain(|l| !self.is_blocked(&l.host));
+        games
     }
 
     /// Whether this player can join `listing` now.
@@ -1418,9 +1425,9 @@ impl Lobby {
         matches!(self.session, Session::Host(_))
     }
 
-    /// The room's chat log, oldest first.
+    /// The room's chat log, oldest first, without what blocked players said.
     pub fn chat(&self) -> Vec<ChatLine> {
-        match &self.session {
+        let mut lines: Vec<ChatLine> = match &self.session {
             Session::Host(h) => h
                 .room
                 .as_ref()
@@ -1428,7 +1435,9 @@ impl Lobby {
                 .unwrap_or_default(),
             Session::Guest(g) => g.view.chat().cloned().collect(),
             Session::None => Vec::new(),
-        }
+        };
+        lines.retain(|l| !self.is_blocked(&l.from));
+        lines
     }
 
     /// What the room screen says about the room's state, when anything.
@@ -2092,12 +2101,14 @@ impl Lobby {
                 Ok(pk) if pk == self.me => return self.fail("That is your own key."),
                 Ok(pk) => {
                     self.friend_input.clear();
-                    return vec![Effect::Follow(pk)];
+                    return self.follow(pk);
                 }
                 Err(e) => return self.fail(&e.to_string()),
             },
-            Msg::FollowBack(pk) => return vec![Effect::Follow(pk)],
+            Msg::FollowBack(pk) => return self.follow(pk),
             Msg::Unfollow(pk) => return vec![Effect::Unfollow(pk)],
+            Msg::Block(pk) => return self.block(pk),
+            Msg::Unblock(pk) => return self.unblock(pk),
 
             Msg::VersionChecked { path, result } => {
                 if matches!(&self.version, VersionCheck::Checking(p) if *p == path) {
@@ -2180,13 +2191,15 @@ impl Lobby {
             Msg::Downloaded { token, result } => return self.downloaded(token, result),
             Msg::Connected(Ok(generation)) => {
                 self.connection = Connection::Online(generation);
-                return vec![
+                let mut fx = vec![
                     Effect::SetProfile(self.settings.name.clone()),
                     Effect::FetchFollows,
                     Effect::FetchFollowers,
                     Effect::RelayStatus,
                     self.connect_dms(generation),
                 ];
+                fx.extend(self.fetch_unknown_profiles(self.blocked().to_vec()));
+                return fx;
             }
             Msg::Connected(Err(e)) => self.connection = Connection::Failed(e),
             Msg::Relays(r) => return self.relays_changed(r),
@@ -2240,6 +2253,8 @@ impl Lobby {
                 keys.retain(|pk| *pk != self.me);
                 let before = self.friends();
                 self.followers = keys;
+                self.dms.followers_known = true;
+                self.drop_talks();
                 let mut fx = self.refresh_admit();
                 if self.friends() != before {
                     // the circle has changed
@@ -3360,11 +3375,15 @@ impl Lobby {
     fn incoming(&mut self, m: Incoming) -> Vec<Effect> {
         let btm_busy = self.btm != BtmState::Idle;
         let now = self.now;
+        let is_blocked = self.is_blocked(&m.sender);
         match &mut self.session {
             Session::Host(h) => {
                 let Some(room) = h.room.as_mut() else {
                     return Vec::new();
                 };
+                if is_blocked && room.guest(&m.sender).is_none() {
+                    room.bar(&m.sender);
+                }
                 // btm has no timeout of its own while waiting for players
                 let left = match (&m.message.body, room.guest(&m.sender)) {
                     (lobby_core::protocol::Body::Leave { why }, Some(g))

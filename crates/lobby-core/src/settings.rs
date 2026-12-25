@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::PublicKey;
 use crate::error::{Error, Result};
+use crate::identity::parse_public_key;
 use crate::protocol::{Rgb, is_game_id};
 use crate::text::clean_text;
 
@@ -92,6 +94,18 @@ pub struct Settings {
     /// The player's own colours last used, the newest first; at most [`RECENT_COLORS_MAX`].
     #[serde(deserialize_with = "readable_colors")]
     pub recent_colors: Vec<Rgb>,
+    /// Players this one wants nothing from (DESIGN 2.7).
+    #[serde(deserialize_with = "readable_keys")]
+    pub blocked: Vec<PublicKey>,
+}
+
+/// Leaves out what isn't a key, as [`readable_colors`] does with colours.
+fn readable_keys<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<PublicKey>, D::Error> {
+    let list = toml::Value::deserialize(d)?;
+    let keys = list.as_array().into_iter().flatten();
+    Ok(keys
+        .filter_map(|k| parse_public_key(k.as_str()?).ok())
+        .collect())
 }
 
 /// Leaves out what isn't a colour, so that a slip in the file doesn't cost the other settings.
@@ -117,6 +131,7 @@ impl Default for Settings {
             world: String::new(),
             count_downloads: true,
             recent_colors: Vec::new(),
+            blocked: Vec::new(),
         }
     }
 }
@@ -284,6 +299,22 @@ mod tests {
         assert_eq!(s.recent_colors, [Rgb([212, 255, 30]), Rgb([0, 0, 255])]);
         let s: Settings = toml::from_str("name = \"x\"\nrecent_colors = \"D4FF1E\"\n").unwrap();
         assert_eq!((s.name.as_str(), s.recent_colors), ("x", Vec::new()));
+    }
+
+    #[test]
+    fn blocked_players_are_kept_and_a_bad_key_is_left_out() {
+        let pk = crate::Identity::generate().public_key();
+        let dir = tempfile::tempdir().unwrap();
+        let s = Settings {
+            blocked: vec![pk],
+            ..Settings::default()
+        };
+        s.save(dir.path()).unwrap();
+        assert_eq!(Settings::load(dir.path()).unwrap().blocked, [pk]);
+        let npub = crate::identity::npub(&pk);
+        let file = format!("name = \"x\"\nblocked = [\"nobody\", 7, \"{npub}\"]\n");
+        let s: Settings = toml::from_str(&file).unwrap();
+        assert_eq!((s.name.as_str(), s.blocked), ("x", vec![pk]));
     }
 
     #[test]

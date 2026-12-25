@@ -8,7 +8,7 @@ use lobby_core::PublicKey;
 
 use super::profile::{name_link, person_link};
 use super::trust_badge;
-use crate::theme::{self, GAP, PAD, button, empty, heading, quiet, small, strip, text_input};
+use crate::theme::{self, GAP, PAD, button, empty, quiet, small, strip, text_input};
 
 pub const INPUT: &str = "dm-input";
 /// The messages of the open conversation.
@@ -38,8 +38,8 @@ fn ago(now: u64, at: u64) -> String {
 }
 
 pub(super) fn messages(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
-    let (contacts, strangers) = lobby.dm_talks();
-    let none = contacts.is_empty() && strangers.is_empty();
+    let (contacts, requests) = lobby.dm_talks();
+    let none = contacts.is_empty() && requests.is_empty();
     let failed = lobby.dm_history_failed().map(|why| {
         let says = row![
             text(format!("Older messages may be missing: {why}")).style(text::danger),
@@ -59,10 +59,14 @@ pub(super) fn messages(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
         // The same shape with an empty list, so that the input keeps the focus when a first message
         // comes in.
         open => {
-            let list = scrollable(
-                container(list(lobby, contacts, strangers)).padding(iced::Padding::ZERO.right(BAR)),
-            )
-            .height(Fill);
+            let tabs = list_tabs(lobby, &requests);
+            let shown = if lobby.shows_dm_requests() {
+                list(lobby, requests, "No requests")
+            } else {
+                list(lobby, contacts, "No messages yet")
+            };
+            let rows = scrollable(container(shown).padding(iced::Padding::ZERO.right(BAR)));
+            let list = column![tabs, rows.height(Fill)].spacing(GAP).height(Fill);
             if narrow {
                 strip(list, narrow).height(Fill).into()
             } else {
@@ -84,23 +88,29 @@ pub(super) fn messages(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
         .into()
 }
 
-fn list(lobby: &Lobby, contacts: Vec<TalkRow>, strangers: Vec<TalkRow>) -> Element<'static, Msg> {
+/// Chooses between the conversations and the requests, with how many of these have something new.
+fn list_tabs(lobby: &Lobby, requests: &[TalkRow]) -> Element<'static, Msg> {
+    let tab = |label: String, on: bool| {
+        quiet(label)
+            .style(button::tab(on == lobby.shows_dm_requests()))
+            .on_press(act(DmMsg::ShowRequests(on)))
+    };
+    let label = match requests.iter().filter(|r| r.unread > 0).count() {
+        0 => "Requests".into(),
+        n => format!("Requests ({n})"),
+    };
+    row![tab("Messages".into(), false), tab(label, true)]
+        .spacing(GAP * 2.0)
+        .into()
+}
+
+fn list(lobby: &Lobby, talks: Vec<TalkRow>, none: &'static str) -> Element<'static, Msg> {
     let mut col = column![].width(Fill);
-    if contacts.is_empty() && strangers.is_empty() {
-        col = col.push(container(small("No messages yet")).padding([PAD, 0.0]));
+    if talks.is_empty() {
+        col = col.push(container(small(none)).padding([PAD, 0.0]));
     }
-    for r in contacts {
+    for r in talks {
         col = col.push(talk_row(lobby, r));
-    }
-    if !strangers.is_empty() {
-        let about = column![
-            heading("Others", theme::SECTION),
-            small("You don't follow them."),
-        ];
-        col = col.push(container(about).padding([PAD, 0.0]));
-        for r in strangers {
-            col = col.push(talk_row(lobby, r));
-        }
     }
     col.into()
 }
@@ -162,6 +172,19 @@ fn talk(lobby: &Lobby, pk: PublicKey, narrow: bool) -> Element<'_, Msg> {
     for l in talk {
         lines = lines.push(line(lobby, l));
     }
+    // Always in the tree, so that the input keeps the focus when the request is answered.
+    let request: Element<'_, Msg> = if lobby.is_dm_request(&pk) {
+        let says = "This is a request: you aren't friends. Answer to move it to your messages.";
+        row![
+            small(says).width(Fill),
+            quiet("Block").on_press(Msg::Block(pk))
+        ]
+        .spacing(GAP * 2.0)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        space().into()
+    };
     let can = lobby.can_send_dm().then(|| act(DmMsg::Send));
     let input = row![
         text_input("Write a message", lobby.dm_input())
@@ -178,6 +201,7 @@ fn talk(lobby: &Lobby, pk: PublicKey, narrow: bool) -> Element<'_, Msg> {
             .anchor_bottom()
             .width(Fill)
             .height(Fill),
+        request,
         input
     ]
     .spacing(PAD)
