@@ -549,13 +549,27 @@ impl Services {
                 let msg = CommentMsg::Read(read.await);
                 mods(ModMsg::Comment(of, msg))
             }),
-            ModEffect::Comment { of, text } => Box::pin(async move {
+            ModEffect::Comment { of, parent, text } => Box::pin(async move {
                 let post = async {
                     let c = s.client().ok_or("not connected to a relay")?;
-                    let comment = c.comment_on_mod(&of, &text).await;
+                    let comment = c.comment_on_mod(&of, parent.as_ref(), &text).await;
                     comment.map_err(|e| e.to_string())
                 };
                 let msg = CommentMsg::Posted(post.await);
+                mods(ModMsg::Comment(of, msg))
+            }),
+            ModEffect::VoteComment {
+                of,
+                on,
+                vote,
+                known,
+            } => Box::pin(async move {
+                let save = async {
+                    let c = s.client().ok_or("not connected to a relay")?;
+                    let vote = c.vote_on_comment(on, vote, known).await;
+                    vote.map_err(|e| e.to_string())
+                };
+                let msg = CommentMsg::Voted(save.await);
                 mods(ModMsg::Comment(of, msg))
             }),
             ModEffect::RemoveComment { of, id } => Box::pin(async move {

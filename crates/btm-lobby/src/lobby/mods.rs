@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::builds::Release;
 use crate::interfaces::Interfaces;
+use lobby_core::comments::{CommentVote, ModComment};
 use lobby_core::marks::{MarkChange, ModKey, ModMark, Vote};
 use lobby_core::mods::{
     Digest, GithubRelease, MOD_WORD_MAX, ModDraft, ModListing, ModVersion, PartSources, RoomMod,
@@ -112,10 +113,19 @@ pub enum ModEffect {
         of: ModKey,
         first: Vec<PublicKey>,
     },
-    /// Publishes a comment; answered by `CommentMsg::Posted`.
+    /// Publishes a comment, or a reply to `parent`; answered by `CommentMsg::Posted`.
     Comment {
         of: ModKey,
+        parent: Option<ModComment>,
         text: String,
+    },
+    /// Votes on a comment; answered by `CommentMsg::Voted`.
+    VoteComment {
+        of: ModKey,
+        on: EventId,
+        vote: Option<Vote>,
+        /// The player's vote the lobby last heard of.
+        known: Option<CommentVote>,
     },
     /// Deletes one of the player's own; answered by `CommentMsg::Removed`.
     RemoveComment {

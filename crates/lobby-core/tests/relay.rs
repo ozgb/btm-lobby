@@ -743,15 +743,19 @@ async fn comments_are_read_and_taken_back() {
         author: author.identity.public_key(),
         id: "keys".into(),
     };
-    let first = ann.client.comment_on_mod(&of, "Good").await.unwrap();
-    let second = bob.client.comment_on_mod(&of, "Too\nloud").await.unwrap();
+    let first = ann.client.comment_on_mod(&of, None, "Good").await.unwrap();
+    let second = bob
+        .client
+        .comment_on_mod(&of, None, "Too\nloud")
+        .await
+        .unwrap();
     assert_eq!(second.text, "Too loud");
     let other = ModKey {
         id: "other".into(),
         ..of.clone()
     };
     bob.client
-        .comment_on_mod(&other, "Elsewhere")
+        .comment_on_mod(&other, None, "Elsewhere")
         .await
         .unwrap();
 
@@ -771,4 +775,43 @@ async fn comments_are_read_and_taken_back() {
     assert_eq!(read(&[]).await.len(), 2);
     ann.client.remove_comment(first.id).await.unwrap();
     assert_eq!(read(&[]).await, [second]);
+}
+
+#[tokio::test]
+async fn replies_and_votes_on_comments_are_read() {
+    let Some(relay) = relay() else { return };
+    let author = player(&relay).await;
+    let ann = player(&relay).await;
+    let of = ModKey {
+        author: author.identity.public_key(),
+        id: "keys".into(),
+    };
+    let top = ann
+        .client
+        .comment_on_mod(&of, None, "Why P?")
+        .await
+        .unwrap();
+    let reply = author.client.comment_on_mod(&of, Some(&top), "Patrol");
+    let reply = reply.await.unwrap();
+    assert_eq!(reply.parent, Some(top.id));
+    let read = async || {
+        let list = ann.client.mod_comments(&of, &[of.author]).await.unwrap();
+        let votes: Vec<_> = list.votes.iter().map(|v| (v.on, v.by, v.vote)).collect();
+        (list.comments, votes)
+    };
+    assert_eq!(read().await, (vec![reply.clone(), top.clone()], vec![]));
+
+    // at once, so within one second
+    let me = ann.identity.public_key();
+    let mut known = None;
+    for vote in [Some(Vote::Up), Some(Vote::Down), None, Some(Vote::Down)] {
+        let v = ann.client.vote_on_comment(reply.id, vote, known).await;
+        known = Some(v.unwrap());
+        assert_eq!(read().await.1, [(reply.id, me, vote)]);
+    }
+
+    ann.client.remove_comment(top.id).await.unwrap();
+    let (comments, votes) = read().await;
+    assert_eq!(comments, [reply], "stays without what it replies to");
+    assert_eq!(votes.len(), 1);
 }

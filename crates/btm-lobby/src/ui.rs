@@ -49,6 +49,7 @@ use crate::worlds::{WORLDS, landscape, landscape_height, light_theme};
 
 const CHAT_SHOWN: usize = 60;
 pub const CHAT_INPUT: &str = "chat-input";
+pub const REPLY_INPUT: &str = "reply-input";
 pub const PAGE: &str = "page";
 /// The first run's name field, which has the focus from the start.
 pub const SETUP_NAME: &str = "setup-name";

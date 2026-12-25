@@ -145,7 +145,7 @@ The lobby can't withdraw a published mod.
 
 ### Votes and comments
 
-Players can give your mod a thumbs up or a thumbs down, and comment on it at the end of its page. You can answer there too; your comments are marked "author". Both are public, belong to the mod through all its versions, and can only be taken back by whoever made them.
+Players can give your mod a thumbs up or a thumbs down, and comment on it at the end of its page. Players can also reply to a comment and vote on it. You can answer there too: "MA", for mod author, stands next to your name. All of it is public, belongs to the mod through all its versions, and can only be taken back by whoever made it.
 
 ### Correct the README
 

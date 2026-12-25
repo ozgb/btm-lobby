@@ -1,21 +1,27 @@
 //! The comments at the end of a mod's page. They are strangers' text: each is one plain paragraph
 //! under the name of who wrote it, and its links can't be pressed.
 
-use btm_lobby::lobby::comments::CommentMsg;
+use btm_lobby::lobby::comments::{CommentMsg, Reply, Talk, Thread};
+use btm_lobby::lobby::marks::Count;
 use btm_lobby::lobby::mods::ModMsg;
 use btm_lobby::lobby::profile::Loaded;
 use btm_lobby::lobby::{Lobby, Msg, short_npub};
 use iced::widget::text::Wrapping;
-use iced::widget::{column, row, text};
-use iced::{Alignment, Element, Fill};
+use iced::widget::{column, container, row, text};
+use iced::{Alignment, Element, Fill, Padding};
+use lobby_core::PublicKey;
 use lobby_core::client::COMMENTS_MAX;
 use lobby_core::comments::{COMMENT_MAX, ModComment};
-use lobby_core::marks::ModKey;
+use lobby_core::marks::{ModKey, Vote};
 
 use super::profile::person_link;
 use super::readme::days_ago;
-use super::trust_badge;
+use super::{REPLY_INPUT, trust_badge};
 use crate::theme::{self, GAP, PAD, TEXT, Tone, badge, button, quiet, small, text_input};
+
+/// How many replies to a comment are shown at first, so that a flood of them doesn't push the
+/// other comments away.
+const REPLIES_SHOWN: usize = 3;
 
 pub(super) fn section(lobby: &Lobby, of: ModKey, narrow: bool) -> Element<'static, Msg> {
     let Some(thread) = lobby.thread(&of) else {
@@ -29,9 +35,9 @@ pub(super) fn section(lobby: &Lobby, of: ModKey, narrow: bool) -> Element<'stati
         .on_submit_maybe(can_post.then(|| act(CommentMsg::Post)));
     let post = button("Post").on_press_maybe(can_post.then(|| act(CommentMsg::Post)));
     let hint = if thread.draft.chars().count() >= COMMENT_MAX {
-        format!("A comment can have at most {COMMENT_MAX} characters.")
+        too_long()
     } else {
-        "Comments are public. The author's and those of your circle come first.".into()
+        "Comments and votes are public. MA marks the mod's author, whose comments come first with those of your circle. In brackets: votes by your circle.".into()
     };
     let form = column![
         theme::section("Comments"),
@@ -53,16 +59,14 @@ pub(super) fn section(lobby: &Lobby, of: ModKey, narrow: bool) -> Element<'stati
         }
         Loaded::Ready(_) => {}
     }
-    let all = lobby.comments(&of);
-    if all.is_empty() && matches!(thread.list, Loaded::Ready(_)) {
+    let talks = lobby.talks(&of);
+    if talks.is_empty() && matches!(thread.list, Loaded::Ready(_)) {
         list = list.push(small("The relays asked know of none."));
     }
-    for (i, c) in all.into_iter().enumerate() {
-        list = list.push((i > 0).then(theme::faint_rule)).push(comment(
-            lobby,
-            c,
-            thread.asked == Some(c.id),
-        ));
+    for (i, t) in talks.into_iter().enumerate() {
+        list = list
+            .push((i > 0).then(theme::faint_rule))
+            .push(talk(lobby, thread, &of, t, narrow));
     }
     if matches!(&thread.list, Loaded::Ready(l) if l.more) {
         list = list.push(small(format!(
@@ -73,36 +77,139 @@ pub(super) fn section(lobby: &Lobby, of: ModKey, narrow: bool) -> Element<'stati
     column![theme::rule(), form, list].spacing(gap).into()
 }
 
-fn comment(lobby: &Lobby, c: &ModComment, asked: bool) -> Element<'static, Msg> {
+/// A comment and, further in, its replies.
+fn talk(
+    lobby: &Lobby,
+    thread: &Thread,
+    of: &ModKey,
+    t: Talk<'_>,
+    narrow: bool,
+) -> Element<'static, Msg> {
+    let mut col = column![match t.top {
+        Some(c) => comment(lobby, thread, c, None),
+        None => small("This comment was deleted, or the relays asked don't have it.").into(),
+    }]
+    .spacing(GAP * 2.0);
+    let all = t.replies.len();
+    let shown = if thread.shows_all_replies(&t.id) {
+        all
+    } else {
+        all.min(REPLIES_SHOWN)
+    };
+    let mut replies = column![].spacing(GAP * 2.0);
+    for c in &t.replies[..shown] {
+        let to = c.parent.filter(|p| *p != t.id);
+        let to = to.and_then(|p| t.replies.iter().find(|r| r.id == p));
+        replies = replies.push(comment(lobby, thread, c, to.map(|r| r.by)));
+    }
+    if shown < all {
+        let open = Msg::Mods(ModMsg::Comment(of.clone(), CommentMsg::ShowReplies(t.id)));
+        replies = replies.push(quiet(format!("Show all {all} replies")).on_press(open));
+    }
+    if all > 0 {
+        let inset = if narrow { PAD } else { PAD * 2.0 };
+        col = col.push(container(replies).padding(Padding::ZERO.left(inset)));
+    }
+    col.into()
+}
+
+/// One comment. `to` wrote the reply it answers, when it isn't to the comment above them all.
+fn comment(
+    lobby: &Lobby,
+    thread: &Thread,
+    c: &ModComment,
+    to: Option<PublicKey>,
+) -> Element<'static, Msg> {
     let act = |m| Msg::Mods(ModMsg::Comment(c.of.clone(), m));
     let mine = c.by == lobby.me();
     let mut who = row![person_link(lobby.person_label(&c.by), TEXT, c.by)]
         .spacing(GAP)
         .align_y(Alignment::Center);
+    if c.by == c.of.author {
+        who = who.push(theme::tag("MA"));
+    }
     if lobby.profile_name(&c.by).is_some() && !mine {
         who = who.push(small(short_npub(&c.by)));
-    }
-    if c.by == c.of.author {
-        who = who.push(theme::tag("author"));
     }
     if mine {
         who = who.push(badge("you", Tone::Good));
     } else if let Some(t) = lobby.trust(&c.by) {
         who = who.push(trust_badge(t));
     }
-    who = who.push(small(days_ago(lobby.days_ago(c.created_at))));
-    if asked {
+    if let Some(to) = to {
         who = who
+            .push(small("to"))
+            .push(person_link(lobby.person_label(&to), TEXT, to));
+    }
+    who = who.push(small(days_ago(lobby.days_ago(c.created_at))));
+
+    let tally = lobby.comment_tally(c);
+    let vote = |label: &str, n: Count, vote: Vote| -> Element<'static, Msg> {
+        let mut says = format!("{label} {}", n.all);
+        if n.circle > 0 {
+            says += &format!(" ({})", n.circle);
+        }
+        if mine {
+            return small(says).into();
+        }
+        let own = tally.vote == Some(vote);
+        let change = if own { None } else { Some(vote) };
+        let button = quiet(says).on_press(act(CommentMsg::Vote(c.id, change)));
+        if own {
+            button.style(button::tab(true)).into()
+        } else {
+            button.into()
+        }
+    };
+    let mut actions = row![
+        vote("Thumbs up", tally.up, Vote::Up),
+        vote("Thumbs down", tally.down, Vote::Down),
+        quiet("Reply").on_press(act(CommentMsg::Reply(Some(c.id)))),
+    ]
+    .spacing(GAP * 2.0)
+    .align_y(Alignment::Center);
+    if thread.asked == Some(c.id) {
+        actions = actions
             .push(text("Delete this comment?"))
             .push(quiet("Delete").on_press(act(CommentMsg::Remove)))
             .push(quiet("Keep").on_press(act(CommentMsg::AskRemove(None))));
     } else if mine {
-        who = who.push(quiet("Delete").on_press(act(CommentMsg::AskRemove(Some(c.id)))));
+        actions = actions.push(quiet("Delete").on_press(act(CommentMsg::AskRemove(Some(c.id)))));
     }
+    let reply = thread.reply.as_ref().filter(|r| r.to == c.id);
     column![
         who.wrap(),
         text(c.text.clone()).wrapping(Wrapping::WordOrGlyph),
+        actions.wrap(),
     ]
+    .push(reply.map(|r| reply_form(lobby, &c.of, r)))
     .spacing(4.0)
     .into()
+}
+
+fn reply_form(lobby: &Lobby, of: &ModKey, r: &Reply) -> Element<'static, Msg> {
+    let act = |m| Msg::Mods(ModMsg::Comment(of.clone(), m));
+    let can_post = lobby.can_reply(of);
+    let to = of.clone();
+    let input = text_input("Write a reply", &r.draft)
+        .id(REPLY_INPUT)
+        .on_input(move |s| Msg::Mods(ModMsg::Comment(to.clone(), CommentMsg::ReplyDraft(s))))
+        .on_submit_maybe(can_post.then(|| act(CommentMsg::PostReply)));
+    let limit = (r.draft.chars().count() >= COMMENT_MAX).then(|| small(too_long()));
+    column![
+        row![
+            input.width(Fill),
+            button("Reply").on_press_maybe(can_post.then(|| act(CommentMsg::PostReply))),
+            quiet("Cancel").on_press(act(CommentMsg::Reply(None))),
+        ]
+        .spacing(GAP * 2.0)
+        .align_y(Alignment::Center)
+    ]
+    .push(limit)
+    .spacing(4.0)
+    .into()
+}
+
+fn too_long() -> String {
+    format!("A comment can have at most {COMMENT_MAX} characters.")
 }

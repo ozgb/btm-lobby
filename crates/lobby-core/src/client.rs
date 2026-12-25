@@ -18,10 +18,10 @@ use nostr_sdk::authenticator::SignerAuthenticator;
 use nostr_sdk::client::{Client, ClientNotification, ReqTarget};
 use url::Url;
 
-use crate::comments::{CommentList, ModComment, removal, removes};
+use crate::comments::{CommentList, CommentVote, ModComment, removal, removes};
 use crate::error::{Error, Result};
 use crate::identity::Identity;
-use crate::marks::{MarkChange, ModKey, ModMark, mod_mark_kind};
+use crate::marks::{MarkChange, ModKey, ModMark, Vote, mod_mark_kind};
 use crate::mods::{
     Digest, MOD_TAG, ModDraft, ModListing, ModVersion, mod_listing_kind, mod_version_kind,
     source_url,
@@ -58,9 +58,9 @@ const MARK_PAGES: usize = 10;
 const MARKERS_ASKED: usize = 1000;
 const MARK_QUESTIONS: usize = 3;
 /// The most comments of one mod that are read.
-pub const COMMENTS_MAX: usize = 200;
-/// The most comments whose deletion is asked about at once.
-const REMOVALS_ASKED: usize = 100;
+pub const COMMENTS_MAX: usize = 300;
+/// The most comments whose votes or deletion are asked about at once.
+const COMMENTS_ASKED: usize = 100;
 /// The most keys of one player's follow list that count as people a friend knows.
 const CIRCLE_FOLLOWS_MAX: usize = 1000;
 
@@ -104,6 +104,8 @@ pub struct LobbyClient {
     /// The player's own marks as last published. Held through a change, so that a vote and a
     /// download at once don't undo each other.
     marks: Arc<tokio::sync::Mutex<HashMap<ModKey, ModMark>>>,
+    /// When the player last voted on each comment, held through a vote.
+    comment_votes: Arc<tokio::sync::Mutex<HashMap<EventId, u64>>>,
 }
 
 impl std::fmt::Debug for LobbyClient {
@@ -136,6 +138,7 @@ impl LobbyClient {
             keys: identity.keys().clone(),
             contacts: Arc::new(Mutex::new(None)),
             marks: Arc::default(),
+            comment_votes: Arc::default(),
         })
     }
 
@@ -609,11 +612,7 @@ impl LobbyClient {
                 filters.push(of.clone().authors(authors.iter().copied()));
             }
         }
-        let answers: Vec<Option<Vec<Event>>> = futures::stream::iter(filters)
-            .map(|f| self.pages(f))
-            .buffer_unordered(MARK_QUESTIONS)
-            .collect()
-            .await;
+        let answers = self.all_pages(filters).await;
         // some of the counts are better than none
         if !answers.is_empty() && answers.iter().all(Option::is_none) {
             return Err(Error::NoAnswer);
@@ -621,6 +620,14 @@ impl LobbyClient {
         let events = answers.into_iter().flatten().flatten();
         let marks = events.filter_map(|e| ModMark::from_event(&e));
         Ok(ModMark::newest(marks.filter(|m| mods.contains(&m.of))))
+    }
+
+    async fn all_pages(&self, filters: Vec<Filter>) -> Vec<Option<Vec<Event>>> {
+        futures::stream::iter(filters)
+            .map(|f| self.pages(f))
+            .buffer_unordered(MARK_QUESTIONS)
+            .collect()
+            .await
     }
 
     /// The events of `filter`, asking each relay for older ones until it has no more: how many it
@@ -702,14 +709,15 @@ impl LobbyClient {
         Ok(new)
     }
 
-    /// The comments on a mod, at most [`COMMENTS_MAX`]: those by `first`, then the rest, the newest
+    /// The comments on a mod with their replies and votes, at most [`COMMENTS_MAX`] and what those
+    /// reply to: those by `first`, then the rest, the newest
     /// first in each. Those by `first` are asked for on their own, so that a flood by strangers
     /// can't crowd them out. An error when no relay answered.
     pub async fn mod_comments(&self, of: &ModKey, first: &[PublicKey]) -> Result<CommentList> {
         let first = &first[..first.len().min(MARKERS_ASKED)];
         let any = Filter::new()
             .kind(Kind::Comment)
-            .custom_tag(SingleLetterTag::LOWERCASE_A, of.address())
+            .custom_tag(SingleLetterTag::UPPERCASE_A, of.address())
             .limit(COMMENTS_MAX);
         let theirs = first
             .chunks(MARKS_PAGE)
@@ -731,15 +739,35 @@ impl LobbyClient {
             .filter_map(ModComment::from_event)
             .filter(|c| c.of == *of && c.created_at <= latest)
             .collect();
-        let first: HashSet<&PublicKey> = first.iter().collect();
+        let known: HashSet<&PublicKey> = first.iter().collect();
         comments.sort_by_key(|c| {
             let newest = std::cmp::Reverse(c.created_at);
-            (!first.contains(&c.by), newest, c.id)
+            (!known.contains(&c.by), newest, c.id)
         });
         more |= comments.len() > COMMENTS_MAX;
         comments.truncate(COMMENTS_MAX);
+        // someone in the circle may have replied to a stranger who was left out
+        let have: HashSet<EventId> = comments.iter().map(|c| c.id).collect();
+        let missing: HashSet<EventId> = comments.iter().filter_map(|c| c.parent).collect();
+        let missing: Vec<EventId> = missing
+            .difference(&have)
+            .copied()
+            .take(COMMENTS_ASKED)
+            .collect();
+        if !missing.is_empty() {
+            let asked = Filter::new()
+                .kind(Kind::Comment)
+                .ids(missing.iter().copied());
+            let answer = self.query(asked, MODS_BYTES_MAX).await;
+            let found = answer
+                .events
+                .iter()
+                .filter(|e| missing.contains(&e.id) && seen.insert(e.id) && e.verify().is_ok());
+            let found = found.filter_map(ModComment::from_event);
+            comments.extend(found.filter(|c| c.of == *of && c.created_at <= latest));
+        }
         // a relay that missed the deletion still has the comment
-        let removals = comments.chunks(REMOVALS_ASKED).map(|some| {
+        let removals = comments.chunks(COMMENTS_ASKED).map(|some| {
             let f = Filter::new()
                 .kind(Kind::EventDeletion)
                 .authors(some.iter().map(|c| c.by))
@@ -753,12 +781,67 @@ impl LobbyClient {
             .filter(|e| e.verify().is_ok())
             .collect();
         comments.retain(|c| !removals.iter().any(|e| removes(e, c)));
-        Ok(CommentList { comments, more })
+        let votes = self.comment_votes(&comments, first).await;
+        Ok(CommentList {
+            comments,
+            votes,
+            more,
+        })
     }
 
-    /// Publishes a comment on a mod.
-    pub async fn comment_on_mod(&self, of: &ModKey, text: &str) -> Result<ModComment> {
-        let event = ModComment::to_event(of, text, &self.keys, Timestamp::now())?;
+    /// The votes on these comments that the relays answer with.
+    async fn comment_votes(
+        &self,
+        comments: &[ModComment],
+        first: &[PublicKey],
+    ) -> Vec<CommentVote> {
+        let mut filters = Vec::new();
+        for some in comments.chunks(COMMENTS_ASKED) {
+            let on = Filter::new()
+                .kind(mod_mark_kind())
+                .identifiers(some.iter().map(|c| c.id.to_hex()));
+            filters.push(on.clone());
+            for authors in first.chunks(MARKS_PAGE) {
+                filters.push(on.clone().authors(authors.iter().copied()));
+            }
+        }
+        let ids: HashSet<EventId> = comments.iter().map(|c| c.id).collect();
+        let answers = self.all_pages(filters).await;
+        let events = answers.into_iter().flatten().flatten();
+        let votes = events.filter_map(|e| CommentVote::from_event(&e));
+        CommentVote::newest(votes.filter(|v| ids.contains(&v.on)))
+    }
+
+    /// Votes on a comment, or takes the vote back. `known` is the vote the caller last heard of.
+    pub async fn vote_on_comment(
+        &self,
+        on: EventId,
+        vote: Option<Vote>,
+        known: Option<CommentVote>,
+    ) -> Result<CommentVote> {
+        let mut own = self.comment_votes.lock().await;
+        let last = own.get(&on).copied().max(known.map(|v| v.created_at));
+        // relays keep the one with the later created_at, as with the follow list
+        let now = Timestamp::now().as_secs();
+        let vote = CommentVote {
+            by: self.public_key(),
+            on,
+            created_at: last.map_or(now, |t| now.max(t + 1)),
+            vote,
+        };
+        self.publish(&vote.to_event(&self.keys)?).await?;
+        own.insert(on, vote.created_at);
+        Ok(vote)
+    }
+
+    /// Publishes a comment on a mod, or a reply to `parent`.
+    pub async fn comment_on_mod(
+        &self,
+        of: &ModKey,
+        parent: Option<&ModComment>,
+        text: &str,
+    ) -> Result<ModComment> {
+        let event = ModComment::to_event(of, parent, text, &self.keys, Timestamp::now())?;
         self.publish(&event).await?;
         ModComment::from_event(&event).ok_or_else(|| Error::Protocol("not a comment".into()))
     }

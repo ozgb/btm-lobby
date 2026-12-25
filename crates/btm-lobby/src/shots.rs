@@ -29,7 +29,7 @@ use iced::widget::image::Handle;
 use iced::{Point, Size};
 use iced_test::Simulator;
 use lobby_core::client::Profile;
-use lobby_core::comments::{CommentList, ModComment};
+use lobby_core::comments::{CommentList, CommentVote, ModComment};
 use lobby_core::marks::{ModKey, ModMark, Vote};
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, RoomMod, Topic};
 use lobby_core::protocol::{
@@ -341,12 +341,12 @@ fn mods(l: &mut Lobby) -> Vec<ModVersion> {
     versions
 }
 
-/// Has the relays answer with comments on `of`, one of them the player's own.
+/// Has the relays answer with comments on `of`, some of them the player's own.
 fn comments(l: &mut Lobby, of: &ModKey) {
-    let says = |by: PublicKey, days: u64, text: &str| {
+    let says = |by: PublicKey, to: Option<&ModComment>, days: u64, text: &str| {
         let keys = Identity::generate();
         let at = NOW - days * 24 * 60 * 60;
-        let event = ModComment::to_event(of, text, keys.keys(), at.into()).unwrap();
+        let event = ModComment::to_event(of, to, text, keys.keys(), at.into()).unwrap();
         ModComment {
             by,
             ..ModComment::from_event(&event).unwrap()
@@ -354,18 +354,46 @@ fn comments(l: &mut Lobby, of: &ModKey) {
     };
     let friend = l.follows()[0];
     let long = "The groups are what I came for. They stay when a unit is rebuilt, which the game never did, and the keys for patrol and guard are where I expect them. I would like one for the nearest idle builder too.";
-    let comments = vec![
-        says(of.author, 1, "Patrol is on P from the next version on."),
-        says(l.me(), 0, "Works well with the snow mod."),
-        says(friend, 3, long),
-        says(key(), 2, "Can the keys be changed in a match?"),
+    let top = says(friend, None, 3, long);
+    let builder = says(
+        of.author,
+        Some(&top),
+        2,
+        "That comes with the next version, on B.",
+    );
+    let thanks = says(
+        l.me(),
+        Some(&builder),
+        0,
+        "Then I can drop my own mod for it.",
+    );
+    let question = says(key(), None, 1, "Can the keys be changed in a match?");
+    let vote = |c: &ModComment, by, vote| CommentVote {
+        by,
+        on: c.id,
+        created_at: NOW,
+        vote: Some(vote),
+    };
+    let votes = vec![
+        vote(&top, l.me(), Vote::Up),
+        vote(&top, key(), Vote::Up),
+        vote(&builder, friend, Vote::Up),
+        vote(&builder, key(), Vote::Up),
+        vote(&question, key(), Vote::Down),
     ];
+    let reply = question.id;
     let list = CommentList {
-        comments,
+        comments: vec![top, builder, thanks, question],
+        votes,
         more: false,
     };
-    let msg = CommentMsg::Read(Ok(list));
-    l.update(Msg::Mods(ModMsg::Comment(of.clone(), msg)));
+    for msg in [
+        CommentMsg::Read(Ok(list)),
+        CommentMsg::Reply(Some(reply)),
+        CommentMsg::ReplyDraft("Yes, with F9".into()),
+    ] {
+        l.update(Msg::Mods(ModMsg::Comment(of.clone(), msg)));
+    }
 }
 
 /// Gives `to` a message and carries what the two lobbies send each other.
@@ -779,8 +807,8 @@ fn shots_of_people_mods_and_settings() {
     l.update(readme(ReadmeMsg::Open(Box::new(row))));
     comments(&mut l, &of);
     shot("readme", "Rust", WIDE, &l);
-    shot("readme-comments", "Rust", Size::new(860.0, 1760.0), &l);
-    let tall = Size::new(360.0, 2100.0);
+    shot("readme-comments", "Rust", Size::new(860.0, 1900.0), &l);
+    let tall = Size::new(360.0, 2400.0);
     shot("readme-comments-narrow", "Frost", tall, &l);
     shot("readme-large", "Eclipse", Size::new(1916.0, 1159.0), &l);
     shot("readme-narrow", "Frost", Size::new(360.0, 640.0), &l);

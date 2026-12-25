@@ -416,13 +416,14 @@ Under the mods of the host form and of a room, the lobby says which get in each 
 
 ### 7.13 Comments: kind 1111 (NIP-22), signed by the player
 
-Players comment on a mod, through all its versions, at the end of its page (7.5).
+Players comment on a mod, through all its versions, at the end of its page (7.5), reply to comments and vote on them.
 
-- Tags: `["A", <the listing's address, as in 7.10>]`, `["K", "30778"]`, `["P", <author>]`, and the same as `a`, `k` and `p`. The content is plain text. The lobby leaves out NIP-22's `e` tag with the id of the listing's event, which changes with each version.
-- Only comments on the mod itself are read (`A` and `a` both its address), not the replies to a comment that other Nostr clients can write.
-- A comment is shown as one paragraph: line ends and runs of spaces become one space, hidden characters go (2), and it is cut to 1000 characters. Links are plain text. Who wrote it stands above it as elsewhere, by profile name, else short npub, with the friend or following marker as a widget of its own. One dated over 300 s ahead is dropped.
-- At most 200 are read. Those by the player, the mod's author and the player's circle (7.10; at most 1000 keys, those the player follows first) are asked for by name and shown first, so that a flood by strangers can't crowd them out; the newest come first in each group.
-- A player can delete their own, after a question: a deletion request (NIP-09, kind 5). The lobby also asks for the requests about the comments it read, and leaves out those their own author took back, since a relay can have missed the request. Nobody else can delete a comment, the mod's author included.
+- Tags: `["A", <the listing's address, as in 7.10>]`, `["K", "30778"]`, `["P", <the mod's author>]`, then what it is to. A comment on the mod has the same as `a`, `k` and `p`; a reply has `["e", <the comment's id>]`, `["k", "1111"]`, `["p", <who wrote that>]`. The content is plain text. The lobby leaves out NIP-22's `e` tag with the id of the listing's event, which changes with each version.
+- A comment is shown as one paragraph: line ends and runs of spaces become one space, hidden characters go (2), and it is cut to 1000 characters. Links are plain text. Who wrote it stands above it as elsewhere, by profile name, else short npub, with the friend or following marker as a widget of its own, and "MA" when it is the mod's author. One dated over 300 s ahead is dropped.
+- Replies are one step further in than the comment on the mod that they come from, the oldest first; one to another reply names who that was by. The first 3 are shown until the player asks for all. When what they are below was deleted or isn't found, they stay, below a line that says so.
+- At most 300 are read, replies included, and up to 100 more that those reply to. Those by the player, the mod's author and the player's circle (7.10; at most 1000 keys, those the player follows first) are asked for by name, and a comment they wrote or replied to is shown first, so that a flood by strangers can't crowd them out; the newest come first in each group.
+- **A vote** on a comment is a kind 30779 event like the one of 7.10, one for each player and comment: `["d", <the comment's id>]`, `["e", <the same>]`, and `["mark", "liked"]` or `["mark", "disliked"]`, or neither once it is taken back. The author's own doesn't count. The number is of everyone, with that of the player's circle in brackets. Votes don't change the order.
+- A player can delete their own comments, after a question: a deletion request (NIP-09, kind 5). The lobby also asks for the requests about the comments it read, and leaves out those their own author took back, since a relay can have missed the request. Nobody else can delete a comment, the mod's author included.
 - They are asked for each time the page opens; there is no subscription.
 
 Code: `lobby_core::comments` and `btm_lobby::lobby::comments`.

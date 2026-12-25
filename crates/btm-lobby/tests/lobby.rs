@@ -30,7 +30,7 @@ use btm_lobby::packs::Pack;
 use btm_lobby::store::{InstalledMod, Store, sha256};
 use btm_lobby::units::{UnitInfo, keep_ban_mod};
 use lobby_core::client::{FollowList, KeyList, Profile};
-use lobby_core::comments::{COMMENT_MAX, CommentList, ModComment};
+use lobby_core::comments::{COMMENT_MAX, CommentList, CommentVote, ModComment};
 use lobby_core::marks::{MarkChange, ModKey, ModMark, Vote};
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, RoomMod, Topic};
 use lobby_core::protocol::{
@@ -144,6 +144,7 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
                 ModEffect::Mark { .. } => "mod-mark",
                 ModEffect::Comments { .. } => "mod-comments",
                 ModEffect::Comment { .. } => "mod-comment",
+                ModEffect::VoteComment { .. } => "mod-comment-vote",
                 ModEffect::RemoveComment { .. } => "mod-comment-remove",
                 ModEffect::Publish(_) => "mod-publish",
                 ModEffect::Support(_) => "mod-support",
@@ -5354,8 +5355,32 @@ fn comment(of: &ModKey, m: CommentMsg) -> Msg {
 
 /// A comment on `of` by `by`, as the relays have it.
 fn commented(of: &ModKey, by: &Identity, text: &str, at: u64) -> ModComment {
-    let event = ModComment::to_event(of, text, by.keys(), at.into()).unwrap();
+    replied(of, None, by, text, at)
+}
+
+fn replied(of: &ModKey, to: Option<&ModComment>, by: &Identity, text: &str, at: u64) -> ModComment {
+    let event = ModComment::to_event(of, to, text, by.keys(), at.into()).unwrap();
     ModComment::from_event(&event).unwrap()
+}
+
+/// The relays' answer with these comments and votes.
+fn read_comments(of: &ModKey, comments: Vec<ModComment>, votes: Vec<CommentVote>) -> Msg {
+    let list = CommentList {
+        comments,
+        votes,
+        more: false,
+    };
+    comment(of, CommentMsg::Read(Ok(list)))
+}
+
+/// What is said below each comment on a mod, as shown.
+fn talks(l: &Lobby, of: &ModKey) -> Vec<(Option<String>, Vec<String>)> {
+    let all = l.talks(of).into_iter();
+    all.map(|t| {
+        let replies = t.replies.iter().map(|c| c.text.clone()).collect();
+        (t.top.map(|c| c.text.clone()), replies)
+    })
+    .collect()
 }
 
 /// A lobby with the page of a mod by `author` open, and what opening it asked for.
@@ -5380,21 +5405,18 @@ fn a_mods_page_shows_the_comments_of_people_the_player_knows_first() {
     let (mut l, me, of, fx) = on_a_mods_page(&author);
     assert_eq!(kinds(&fx), ["mod-comments"]);
     let texts = |l: &Lobby| -> Vec<String> {
-        let all = l.comments(&of).into_iter();
-        all.map(|c| c.text.clone()).collect()
+        let all = l.talks(&of).into_iter();
+        all.map(|t| t.top.unwrap().text.clone()).collect()
     };
     let (friend, stranger) = (Identity::generate(), Identity::generate());
     l.update(Msg::Follows(Ok(vec![friend.public_key()])));
-    let list = CommentList {
-        comments: vec![
-            commented(&of, &stranger, "newest", NOW),
-            commented(&of, &friend, "friend", NOW - 9),
-            commented(&of, &author, "author", NOW - 5),
-            commented(&of, &stranger, "old", NOW - 7),
-        ],
-        more: false,
-    };
-    let fx = l.update(comment(&of, CommentMsg::Read(Ok(list))));
+    let comments = vec![
+        commented(&of, &stranger, "newest", NOW),
+        commented(&of, &friend, "friend", NOW - 9),
+        commented(&of, &author, "author", NOW - 5),
+        commented(&of, &stranger, "old", NOW - 7),
+    ];
+    let fx = l.update(read_comments(&of, comments, Vec::new()));
     assert_eq!(kinds(&fx), ["profiles"], "their names");
     assert_eq!(texts(&l), ["author", "friend", "newest", "old"]);
 
@@ -5425,13 +5447,7 @@ fn a_comment_is_posted_once_and_deleted_after_a_question() {
     let author = Identity::generate();
     let (mut l, _, of, _) = on_a_mods_page(&author);
     let draft = |l: &Lobby| l.thread(&of).unwrap().draft.clone();
-    let read = |comments| {
-        let list = CommentList {
-            comments,
-            more: false,
-        };
-        comment(&of, CommentMsg::Read(Ok(list)))
-    };
+    let read = |comments| read_comments(&of, comments, Vec::new());
     l.update(read(Vec::new()));
     l.update(comment(&of, CommentMsg::Draft("  ".into())));
     assert!(!l.can_comment(&of));
@@ -5464,6 +5480,96 @@ fn a_comment_is_posted_once_and_deleted_after_a_question() {
     l.update(comment(&of, CommentMsg::Removed(c.id, Ok(()))));
     l.update(read(vec![c]));
     assert!(l.comments(&of).is_empty(), "a relay may still have it");
+}
+
+#[test]
+fn replies_are_shown_below_the_comment_they_come_from() {
+    let author = Identity::generate();
+    let (mut l, _, of, _) = on_a_mods_page(&author);
+    let (ann, bob) = (Identity::generate(), Identity::generate());
+    let top = commented(&of, &ann, "top", NOW - 9);
+    let reply = replied(&of, Some(&top), &bob, "reply", NOW - 8);
+    let deeper = replied(&of, Some(&reply), &author, "deeper", NOW - 7);
+    let other = commented(&of, &bob, "other", NOW);
+    let all = vec![deeper, other, reply.clone(), top.clone()];
+    l.update(read_comments(&of, all, Vec::new()));
+    let below = |top: Option<&str>, replies: &[&str]| {
+        let replies = replies.iter().map(|s| s.to_string()).collect();
+        (top.map(str::to_string), replies)
+    };
+    let others = below(Some("other"), &[]);
+    let whole = below(Some("top"), &["reply", "deeper"]);
+    assert_eq!(
+        talks(&l, &of),
+        [whole, others.clone()],
+        "the author's first"
+    );
+
+    l.update(comment(&of, CommentMsg::Reply(Some(reply.id))));
+    assert!(!l.can_reply(&of));
+    l.update(comment(&of, CommentMsg::ReplyDraft("mine".into())));
+    let fx = l.update(comment(&of, CommentMsg::PostReply));
+    let [Effect::Mods(ModEffect::Comment { parent, text, .. })] = &fx[..] else {
+        panic!("{fx:?}")
+    };
+    assert_eq!((parent.as_ref(), text.as_str()), (Some(&reply), "mine"));
+    let mine = replied(&of, Some(&reply), &Identity::generate(), "mine", NOW);
+    assert!(!l.thread(&of).unwrap().shows_all_replies(&top.id));
+    l.update(comment(&of, CommentMsg::Posted(Ok(mine))));
+    assert_eq!(l.thread(&of).unwrap().reply, None);
+    assert!(l.thread(&of).unwrap().shows_all_replies(&top.id));
+
+    // the rest stays when what it is below is gone
+    l.update(comment(&of, CommentMsg::Removed(top.id, Ok(()))));
+    let headless = below(None, &["reply", "deeper", "mine"]);
+    assert_eq!(talks(&l, &of), [headless, others]);
+
+    l.update(comment(&of, CommentMsg::Reply(Some(top.id))));
+    l.update(comment(&of, CommentMsg::ReplyDraft("late".into())));
+    assert!(l.update(comment(&of, CommentMsg::PostReply)).is_empty());
+    assert!(l.notice().is_some());
+}
+
+#[test]
+fn votes_on_a_comment_leave_out_its_author() {
+    let (mut l, me, of, _) = on_a_mods_page(&Identity::generate());
+    let (ann, friend, stranger) = (
+        Identity::generate(),
+        Identity::generate().public_key(),
+        Identity::generate().public_key(),
+    );
+    l.update(Msg::Follows(Ok(vec![friend])));
+    let c = commented(&of, &ann, "Good", NOW);
+    let (up, down) = (Some(Vote::Up), Some(Vote::Down));
+    let vote = |by, vote, created_at| CommentVote {
+        by,
+        on: c.id,
+        created_at,
+        vote,
+    };
+    let votes = vec![
+        vote(ann.public_key(), up, NOW),
+        vote(friend, up, NOW),
+        vote(stranger, down, NOW),
+        vote(Identity::generate().public_key(), None, NOW),
+        vote(me, up, NOW),
+    ];
+    l.update(read_comments(&of, vec![c.clone()], votes));
+    let t = l.comment_tally(&c);
+    assert_eq!((t.up.all, t.up.circle, t.vote), (2, 1, up));
+    assert_eq!((t.down.all, t.down.circle), (1, 0));
+
+    let fx = l.update(comment(&of, CommentMsg::Vote(c.id, None)));
+    let [Effect::Mods(ModEffect::VoteComment { known, .. })] = &fx[..] else {
+        panic!("{fx:?}")
+    };
+    assert_eq!(*known, Some(vote(me, up, NOW)));
+    l.update(comment(&of, CommentMsg::Voted(Ok(vote(me, None, NOW + 1)))));
+    // a relay that hasn't got it yet doesn't bring the vote back
+    let stale = vec![vote(me, up, NOW)];
+    l.update(read_comments(&of, vec![c.clone()], stale));
+    let t = l.comment_tally(&c);
+    assert_eq!((t.up.all, t.vote), (0, None));
 }
 
 #[test]

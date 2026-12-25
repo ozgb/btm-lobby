@@ -59,6 +59,30 @@ pub enum Vote {
     Down,
 }
 
+impl Vote {
+    /// How an event says it, in a `mark` tag.
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Vote::Up => LIKED,
+            Vote::Down => DISLIKED,
+        }
+    }
+
+    /// The vote an event says; both at once are none.
+    pub(crate) fn said_in(event: &Event) -> Option<Self> {
+        match (says(event, LIKED), says(event, DISLIKED)) {
+            (true, false) => Some(Vote::Up),
+            (false, true) => Some(Vote::Down),
+            _ => None,
+        }
+    }
+}
+
+fn says(event: &Event, what: &str) -> bool {
+    let mut tags = event.tags.iter().map(|t| t.as_slice());
+    tags.any(|t| t.len() > 1 && t[0] == "mark" && t[1] == what)
+}
+
 /// What a player says of a mod.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModMark {
@@ -83,20 +107,12 @@ impl ModMark {
         if event.kind != mod_mark_kind() || !event.tags.hashtags().any(|t| t == MOD_TAG) {
             return None;
         }
-        let says = |what: &str| {
-            let mut tags = event.tags.iter().map(|t| t.as_slice());
-            tags.any(|t| t.len() > 1 && t[0] == "mark" && t[1] == what)
-        };
         Some(Self {
             by: event.pubkey,
             of: ModKey::from_address(&event.tags.identifier()?)?,
             created_at: event.created_at.as_secs(),
-            downloaded: says(DOWNLOADED),
-            vote: match (says(LIKED), says(DISLIKED)) {
-                (true, false) => Some(Vote::Up),
-                (false, true) => Some(Vote::Down),
-                _ => None,
-            },
+            downloaded: says(event, DOWNLOADED),
+            vote: Vote::said_in(event),
         })
     }
 
@@ -126,14 +142,9 @@ impl ModMark {
             Tag::custom("a", [address.as_str()]),
             Tag::hashtag(MOD_TAG),
         ];
-        for (on, what) in [
-            (self.downloaded, DOWNLOADED),
-            (self.vote == Some(Vote::Up), LIKED),
-            (self.vote == Some(Vote::Down), DISLIKED),
-        ] {
-            if on {
-                tags.push(Tag::custom("mark", [what]));
-            }
+        let downloaded = self.downloaded.then_some(DOWNLOADED);
+        for what in downloaded.into_iter().chain(self.vote.map(Vote::word)) {
+            tags.push(Tag::custom("mark", [what]));
         }
         Ok(EventBuilder::new(mod_mark_kind(), "")
             .tags(tags)
