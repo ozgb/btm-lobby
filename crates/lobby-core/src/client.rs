@@ -25,6 +25,7 @@ use crate::mods::{
     Digest, MOD_TAG, ModDraft, ModListing, ModVersion, mod_listing_kind, mod_version_kind,
     source_url,
 };
+use crate::packs::{PACK_TAG, PackContent, PackKey, PublishedPack, pack_kind, withdrawal};
 use crate::protocol::{
     CLOCK_SKEW, Incoming, LISTING_REPUBLISH, LISTING_TAG, LISTING_TTL, Listing, ListingContent,
     ListingState, MESSAGE_TTL, Message, WRAP_BACKDATE_MAX, listing_kind,
@@ -573,6 +574,160 @@ impl LobbyClient {
         self.publish(&listing).await
     }
 
+    /// The version events with these ids.
+    pub async fn versions_by_id(&self, ids: &[EventId]) -> Result<Vec<ModVersion>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let filter = Filter::new()
+            .kind(mod_version_kind())
+            .ids(ids.iter().copied());
+        let (events, _) = self.ask_some(filter, MODS_BYTES_MAX).await?;
+        let versions = events.iter().filter_map(ModVersion::from_event);
+        Ok(versions.filter(|v| ids.contains(&v.id)).collect())
+    }
+
+    /// The listings of these mods, and every version their authors published of them.
+    pub async fn mod_history(&self, mods: &[ModKey]) -> Result<(Vec<ModListing>, Vec<ModVersion>)> {
+        if mods.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let of = |kind| {
+            let authors: HashSet<PublicKey> = mods.iter().map(|m| m.author).collect();
+            Filter::new()
+                .kind(kind)
+                .authors(authors)
+                .limit(MODS_FETCH_MAX)
+        };
+        let listings = of(mod_listing_kind()).identifiers(mods.iter().map(|m| m.id.clone()));
+        let versions = of(mod_version_kind()).custom_tags(
+            SingleLetterTag::LOWERCASE_A,
+            mods.iter().map(ModKey::address),
+        );
+        let ((listings, _), (versions, _)) = futures::try_join!(
+            self.ask_some(listings, MODS_BYTES_MAX),
+            self.ask_some(versions, MODS_BYTES_MAX)
+        )?;
+        let listings = listings.iter().filter_map(ModListing::from_event);
+        let versions = versions.iter().filter_map(ModVersion::from_event);
+        let asked = |author, id: &Option<String>| {
+            mods.iter()
+                .any(|m| m.author == author && Some(&m.id) == id.as_ref())
+        };
+        Ok((
+            ModListing::newest(listings.filter(|l| mods.contains(&ModKey::from(l)))),
+            versions.filter(|v| asked(v.author, &v.mod_id)).collect(),
+        ))
+    }
+
+    /// The newest event of each mod pack by `authors`, or by anyone when it is `None`, those
+    /// withdrawn included.
+    pub async fn packs(&self, authors: Option<&[PublicKey]>) -> Result<Vec<PublishedPack>> {
+        if authors.is_some_and(<[_]>::is_empty) {
+            return Ok(Vec::new());
+        }
+        let any = Filter::new()
+            .kind(pack_kind())
+            .hashtag(PACK_TAG)
+            .limit(MODS_FETCH_MAX);
+        let filter = match authors {
+            Some(a) => any.authors(a.iter().copied()),
+            None => any,
+        };
+        let (events, answered) = self.ask_some(filter, MODS_BYTES_MAX).await?;
+        if !answered && authors.is_some() {
+            return Err(Error::NoAnswer);
+        }
+        let packs = events.iter().filter_map(PublishedPack::from_event);
+        Ok(PublishedPack::newest(
+            packs.filter(|p| authors.is_none_or(|a| a.contains(&p.author))),
+        ))
+    }
+
+    /// The packs by `authors`, or by anyone when it is `None`, that say they are forks of `of`:
+    /// the newest event of each, which may say so no more.
+    pub async fn forks(
+        &self,
+        of: &PackKey,
+        authors: Option<&[PublicKey]>,
+    ) -> Result<Vec<PublishedPack>> {
+        let any = Filter::new()
+            .kind(pack_kind())
+            .custom_tag(SingleLetterTag::LOWERCASE_A, of.to_string())
+            .limit(MODS_FETCH_MAX);
+        let filter = match authors {
+            Some(a) => any.authors(a.iter().copied()),
+            None => any,
+        };
+        let (events, _) = self.ask_some(filter, MODS_BYTES_MAX).await?;
+        let mut keys: Vec<PackKey> = Vec::new();
+        for p in events.iter().filter_map(PublishedPack::from_event) {
+            if authors.is_none_or(|a| a.contains(&p.author)) && !keys.contains(&p.key()) {
+                keys.push(p.key());
+            }
+        }
+        // a withdrawal has no such tag, so a relay without it would bring the fork back
+        self.packs_by_key(&keys).await
+    }
+
+    /// The newest event of each of these packs.
+    pub async fn packs_by_key(&self, keys: &[PackKey]) -> Result<Vec<PublishedPack>> {
+        let mut found = Vec::new();
+        for some in keys.chunks(PACKS_ASKED_AT_ONCE) {
+            let authors: HashSet<PublicKey> = some.iter().map(|k| k.author).collect();
+            let filter = Filter::new()
+                .kind(pack_kind())
+                .authors(authors)
+                .identifiers(some.iter().map(|k| k.id.clone()));
+            let (events, _) = self.ask_some(filter, MODS_BYTES_MAX).await?;
+            let packs = events.iter().filter_map(PublishedPack::from_event);
+            found.extend(packs.filter(|p| some.contains(&p.key())));
+        }
+        Ok(PublishedPack::newest(found))
+    }
+
+    /// Publishes a pack over the one the player last published at `last`; as a new one, it fails
+    /// when the relays have another by its id. Gives its `created_at`.
+    pub async fn publish_pack(
+        &self,
+        id: &str,
+        content: &PackContent,
+        last: Option<u64>,
+    ) -> Result<u64> {
+        let there = self.own_pack(id).await?;
+        if last.is_none() && there.as_ref().is_some_and(|p| p.content().is_some()) {
+            return Err(Error::Protocol(format!(
+                "you published another mod pack with the id {id}"
+            )));
+        }
+        if there
+            .as_ref()
+            .is_some_and(|p| p.content().is_some() && Some(p.created_at) > last)
+        {
+            return Err(Error::Protocol(
+                "you published a newer version from another computer. Update your copy first"
+                    .into(),
+            ));
+        }
+        let at = after(there, last);
+        self.publish(&content.to_event(id, &self.keys, at)?).await?;
+        Ok(at.as_secs())
+    }
+
+    /// Takes a published pack of the player's back.
+    pub async fn withdraw_pack(&self, id: &str, last: Option<u64>) -> Result<()> {
+        let at = after(self.own_pack(id).await?, last);
+        self.publish(&withdrawal(id, &self.keys, at)?).await
+    }
+
+    async fn own_pack(&self, id: &str) -> Result<Option<PublishedPack>> {
+        let me = self.public_key();
+        let filter = Filter::new().kind(pack_kind()).author(me).identifier(id);
+        let (events, _) = self.ask_some(filter, MODS_BYTES_MAX).await?;
+        let packs = events.iter().filter_map(PublishedPack::from_event);
+        Ok(PublishedPack::newest(packs.filter(|p| p.author == me && p.id == id)).pop())
+    }
+
     /// Everyone these players follow.
     pub async fn followed_by(&self, players: &[PublicKey]) -> Result<HashSet<PublicKey>> {
         if players.is_empty() {
@@ -886,6 +1041,15 @@ struct Answer {
 }
 
 /// About how many bytes an event takes to send.
+const PACKS_ASKED_AT_ONCE: usize = 100;
+
+/// When to date the next event of a pack: relays keep the one with the later `created_at`.
+fn after(there: Option<PublishedPack>, last: Option<u64>) -> Timestamp {
+    let newest = there.map(|p| p.created_at).max(last);
+    let next = newest.map_or(0, |t| t + 1);
+    Timestamp::now().max(Timestamp::from(next))
+}
+
 fn text_size(event: &Event) -> usize {
     let tags = event.tags.iter().flat_map(|t| t.as_slice());
     event.content.len() + tags.map(String::len).sum::<usize>()

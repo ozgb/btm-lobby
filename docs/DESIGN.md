@@ -10,7 +10,7 @@ MVP: internet play, friends, room chat, mods (7). Not in the MVP: logging in wit
 - `identity.nsec`: the player's Nostr secret key, bech32 `nsec1…`, one line. Made on first run; mode 0600 on Unix. Never logged.
 - `settings.toml`: `name` (shown in btm, at most 12 characters), `game_dir`, `relays` (list of `ws://` or `wss://` URLs), `local_btm` (the local build last used, 6), `release` (the release last hosted with), `single_release` (the release last played alone on), `show_prereleases`, `blossom_servers` (list of URLs where mods are looked for too, 7.4; empty by default and only set in the file), `check_updates` (an installed lobby asks for a newer one at its start, 8; on by default), `world` (the landscape and colours of the window, by name; empty, the default, for one at random at each start), `count_downloads` (says in public which mods the player downloads, 7.10; on by default). `BTM_LOBBY_RELAYS` (comma-separated) replaces `relays`. An older file's `btm` (the path of `btm-playtest`) is read as `local_btm`. There is no default build: each room says which build it runs (6).
 - `runs/<game id>/`: the `--net-out` directory of each match.
-- `packs/<pubkey, hex>/`: the player's mod packs (7.11).
+- `packs/<pubkey, hex>/`: mod packs (7.11). `recent_mods.json`: the mods of the last matches (7.11).
 - Data directory: `dirs::data_dir()/btm-lobby` (`~/.local/share/btm-lobby` on Linux, `$XDG_DATA_HOME`). `BTM_LOBBY_DATA_DIR` replaces it. `versions/<release id>/` holds one downloaded release (6): `btm-playtest` (`btm-playtest.exe` on Windows) and the archive's `LICENSE*` files from the archive, and `published`, the release's publish date (RFC 3339), which the lobby writes to sort by. `logs/` holds what btm printed in the last matches (3.8).
 - An installed lobby (8): its program, menu entry, icon and command, in the player's own XDG folders. `BTM_LOBBY_DATA_DIR` doesn't move them.
 - btm's own settings, `dirs::config_dir()/btm/btm-config.toml` (3.5). The settings page shows and writes them. The first-run page offers the file's `game_dir` as the default when it has one, else it looks for the game (5). `BTM_LOBBY_CONFIG_DIR` doesn't move this file: btm reads it where it is (3.5), so two lobbies on one machine share it.
@@ -398,13 +398,82 @@ Code: `lobby_core::marks` and `btm_lobby::lobby::marks`.
 
 ### 7.11 Mod packs
 
-A pack is a saved list of mods: their digests, order and settings, and the banned units (7.9). It holds no files. The packs are the player's own, in `packs/<pubkey, hex>/<pack id>.json` in the config directory: `{"v":1, "name", "description", "topics", "mods", "events"}`, with `mods` as in a room (2.1). The lobby writes the other keys empty for now and keeps what they and unknown keys have when it saves over a pack. The id is made from the name, with a number when another pack has it.
+A pack is a saved list of mods: their digests, order and settings, and the banned units (7.9). It holds no files. Saved packs are in `packs/<author's pubkey, hex>/<pack id>.json` in the config directory: `{"v":1, "name", "description", "topics", "mods", "events"}`, with `mods` as in a room (2.1). Keys the lobby doesn't know stay when it saves over a pack. The id is made from the name, with a number when another pack of the player's has it.
 
-- "Save as pack", above the mods of the host form and of a room, saves them under the name typed. With the name of a pack that is there, whatever its case, the button says "Replace pack".
-- "Load a mod pack" replaces the mods and the banned units of the form or the hosted room, after a question when there are any; the question can also delete the pack. Mods that aren't in the store go through the download prompt (7.6) first, and until the last one is in nothing changes; closing the form drops the pack with its prompt. Playing alone has no banned units, so there the pack's are left out, and the lobby says so.
-- A setting the mod doesn't have, or with a value it doesn't take, stays at its default, and the lobby names it.
+**Private and public.** A pack is private until its author publishes it, and saving one never does. A private pack is only a file on the player's computer: no relay gets it, not even encrypted, so it isn't on the player's other computers either. Each of the player's own packs is marked "Private" or "Public", with one button for the other:
 
-Publishing packs, and choosing another version of a pack's mod, aren't built. Code: `btm_lobby::packs`.
+- **Make public** is publishing, below. Saving a public pack again changes only the player's copy: the pack then says "Changes not published", with a button to publish them.
+- **Make private** withdraws the pack, after a question, and keeps the player's copy. The lobby publishes a newer 30780 with the same `d`, `["t", "btm-modpack"]` and the content `{"v":1, "withdrawn":1}`, with no name, topics or mods. It replaces the pack on the relays like any update, so it needs no relay to honour deletions, and a reader that finds it newest doesn't list the pack. The question says that this can't take back what others have: installed copies stay, and a relay may keep the old event. When no relay takes the new event the pack stays public. Once one has, `created_at` and `published` (below) are removed from the player's copy, which makes it private; so they are when the newest event the relays have for one of the player's own packs is a withdrawal made on another computer. Publishing it again later is an update like any other, with a `created_at` above the withdrawal's.
+
+Private is about the pack, not about playing it: the mods of an open room are in its listing (2.1), whatever pack they came from. The pack's name and description never are.
+
+**Saved packs.** Copies of other authors' packs are kept too, each under its author's key. The file gets two more keys, which only a copy of a published pack has: `created_at`, that of its event, and `published`, the SHA-256 of the copy's name, description, topics and mods when it was published or installed, with the client settings the copy keeps. One of the player's own packs without `created_at` is private, and one whose contents no longer have the hash in `published` has changes that aren't published.
+
+- "Bookmark mods" makes a private pack in one press, of the mods in the host form, the single-player form, a room (guests too), the outcome of a match, a recent match (below) or a game in the games list, whose listing has them (2.1). It asks nothing, needs no relay and downloads nothing. The name is the room's title, else "Mods of" and the date; it can be changed later, as can the description and the tags, and the id stays. When one of the player's packs has the same list, the button says "Bookmarked" and names it instead.
+- "Save as pack", above the mods of a form or a room, saves them under the name typed. With the name of a pack of the player's that is there, whatever its case, the button says "Replace pack", and asks first.
+- `events` is filled in on every save: the id of the 1063 (7.2) each mod was taken from, by mod digest. A mod that came from a loaded pack keeps that pack's event, or the chosen version's; any other has the 1063 of the key the player installed it from, while the lobby runs, else the one the lobby knows by the player or by the only key they follow that published it, and else none until the pack is published.
+- A name with no letter or digit an id can have gives the id `pack`, with a number when it is taken. When the player installs their own published pack from another computer, and a pack here that isn't a copy of it has its id, the one here gets a new number first: nobody else knows a private pack's id.
+- A pack from the single-player form keeps the mods' client settings, which only that form uses. The 16 KiB of a room's mods (2.1) don't hold for saved packs and recent matches, as they don't for single player (3.9): they are checked when a pack is loaded into the host form or a room, and when it is published. The other limits of 2.1 always hold.
+- "Fork", on the page of a saved pack, copies it as a new private pack of the player's own, with its name (and a number when another of theirs has it), description, tags, mods and `events`. An update of the original doesn't reach it. The file's `forked_from` names the original by its address (`30780:<pubkey, hex>:<pack id>`). A fork of a private pack doesn't name it, since publishing the fork would give it away; it takes over the private pack's own `forked_from`, if any.
+- Changing another author's pack and saving it makes a pack of the player's own. Any saved pack can be deleted from the mods screen, after a question; a public one is withdrawn first, and stays when that fails.
+
+**Playing the same mods again.** The lobby keeps the mods of the last matches by itself, so nobody has to save a pack before playing. When btm exits after a match with mods or banned units, hosted, joined or single player, the lobby puts them in `recent_mods.json` in the config directory: `{"v":1, "recent": [{"played_at", "title", "map", "host"?, "mods", "events"}]}`, newest first, with `mods` and `events` as in a saved pack, client settings included. `host` is the host's key, left out for the player's own matches; `title` and `map` are empty for single player, where the map is picked in btm (3.9). A match that never played (2.4), or whose btm the lobby stopped, isn't kept.
+
+- The 20 newest are kept, each list of mods once: playing one again moves it to the top. Lists are the same when their digests, order, settings and banned units are.
+- "Play again with these mods", on the outcome of a room's match, opens the host form with them. After a single-player match the form is still there with its mods (5). A guest has it too, and so can host the mods of somebody else's room.
+- "Play the same mods as…", next to the mods of the host form, the single-player form and, for the host, an open room, lists them without going through "Load pack". Each row shows the room's title, its host, the map, the date and the names of the mods, and the pack's name when a saved pack has the same list. One press loads the row at the versions that were played, without the choice of versions; the rest of "Loading" below holds, so it asks before it replaces mods, and missing ones go through the download prompt. The button is there only when there is a recent match.
+- "Load pack" lists them too, under "Recent", for a player who wants other versions. When every mod is still in the store this needs no relay.
+- A recent match drops off the list in time; a bookmark stays. Each can be removed, and so can all at once. They are never published as they are.
+
+They come from the lobby's own copy of the room, not from its listing: a listing expires two minutes after it was last published (2.1), so relays needn't have it afterwards, and a single-player match never had one.
+
+Only the mods come back. The map, seats and btm build are the form's own, and btm checks the mods against that build as always (7.8).
+
+**Published: kind 30780 (addressable), signed by the pack's author.**
+
+- Tags: `["d", <pack id, as a mod id in 7.3>]`, `["t", "btm-modpack"]`, `["name", <at most 64 characters>]`, at most three topics as in 7.2 (`["t", "btm-mod:<topic>"]`, from the same fixed list), which the lobby shows as the pack's tags, and one `["e", <the id of a 1063>]` for each mod but the banned units. A fork also has `["a", <the address of the pack it was copied from>]`.
+- Content: `{"v":1, "description", "mods"}`. The description is cleaned and cut as in 7.2. The mods' client settings are left out. Which event is the newest is settled first, by `created_at` alone; then a withdrawn pack isn't listed, and neither is one whose content is over 32 KiB or whose `mods` can't be read. An older event never takes the place of either.
+- An `e` belongs to the mod whose digest is that event's `x`; one that matches no mod of the pack is ignored. It names the publisher the pack's author took the mod from, so events by others for the same digest can't crowd it out. When no relay has it, the mod is looked for by its digest, as in a room.
+- The newest across all relays counts, and an older version of a pack is lost once relays replace it. Nothing breaks: a room names mods, never a pack, and a player who installed the older one has a copy.
+
+**Tags.** The pack's author ticks up to three, when saving or publishing it. They are the author's own choice, never worked out from the mods: a pack with one sound mod in it isn't a sound pack. An update starts with the last version's ticked.
+
+**Publishing.** Every mod but the banned units must have a 1063 on the relays; the form names those that don't. The one in the pack's `events` is used when a relay has it, so that a mirror doesn't take the place of the mod's author. Otherwise, when several keys have published the digest, the player's own is taken, then that of the only key the player follows among them; else the form asks which. Then btm must take the set (`--check-mods`), so every mod must be in the store. Publishing under a pack id the author already has is an update and replaces the published pack, so the rules for mod ids (7.7) hold: the form says whether it is a new pack or an update of which one, a suggested id that another published pack has gets a number, and until a relay has answered which packs the player published, the form doesn't publish under an id it suggested. When a mod of the player's own pack has a newer version, the pack says so; it changes only when the player saves it again.
+
+**Browsing and installing.** The mods screen lists packs apart from mods, by the rule of 7.5, with the same checkbox and warning. The player's own packs are always listed, private ones included. Each row shows the pack's tags, and the filters are those of the mods (7.1), with one more for the player's own: all, installed, mine, and the topics of the packs listed; and a search in names and descriptions. Following a pack's author says nothing about its mods: each keeps its own marker, and the pack's row says how many have it. Mod names come from the mods' own events or manifests, never from the pack. Install saves a copy, then opens the download prompt (7.6) once for all the mods that are missing. A newer version of an installed pack shows as "Update", never applied by itself. For one of the player's own, published from another computer, the pack here isn't published over it until it is updated; changes here that weren't published are then kept as a private pack. The lobby looks up the names of at most 1000 mods of the packs listed, those of the player's packs and of followed authors' first, and of the others when a pack is opened. Uninstalling a mod deletes its other versions too (7.1), so the question names every saved pack that has any of the digests it would delete, and says how many recent matches do.
+
+**Forks.** A pack's page says what it was forked from, and lists its forks: the packs whose newest event has its address in an `a` tag, asked of the relays when the page opens. They are listed by the rule of the mods screen, so those of strangers only with its checkbox. After finding them by that tag the lobby asks for each fork by its own address, as a withdrawal has no `a` and a relay that missed it would bring the fork back. The tag is the fork's author's word, and the page says so; the original's author has no part in it. The page of a private pack has no such list.
+
+**Loading.** "Load pack", in the host form, the single-player form and for the host of an open room, shows the pack's mods and which version of each to play:
+
+- **Pack's version**, the default: the digest in the pack.
+- **Latest**: the one the mod's listing (7.3) points at.
+- **Any other version** that key published for the same listing, newest first, older than the pack's included.
+
+"Use pack's versions" and "Use latest versions" set them all at once, and each can then be changed alone. A version other than the pack's is marked, since the pack's author may never have tried it with the rest.
+
+- Versions come only from the key whose 1063 the pack names, through that event's `a`. Another key's listing never counts, whatever its name. A mod with no listing, or whose 1063 no relay has, offers only the pack's version. When no relay answers, the screen says that newer versions can't be looked up, and the pack's can still be loaded.
+- When the form or room has mods or banned units already, the player picks "Add", the default, or "Replace", which drops them all. Chosen versions that aren't in the store go through the download prompt first; cancelling it changes nothing. In a room it is one change of `mods_rev`.
+- The pack's settings go to the chosen version. One that version's manifest doesn't have, or whose value it doesn't allow, is left at its default, and the lobby names it. This is known only once the manifest is in the store, so it is said after the download.
+- Until the last missing mod is in, nothing changes; closing the form drops the list with its prompt. The single-player form has no banned units, so there the pack's are left out, and the lobby says so.
+- The mods' client settings are used in the single-player form and dropped, without a word, in the host form and a room, which can't carry them.
+- Two entries of one pack that come to the same digest can't be loaded; the screen names them.
+- btm checks the result as it does any room's mods (7.8). When it refuses, the room shows why and the host can load again with other versions.
+- "Latest" is looked up once, when the pack is loaded. The room then has fixed digests, so an author who publishes during it changes nothing, and every player has the same mods. The pack isn't changed either; a bookmark, or "Save as pack", keeps the chosen versions.
+
+**Several packs.** The player can tick several packs in "Load pack", which are loaded in the order they were ticked (the screen numbers them), or add one after another. Both give the same list:
+
+- The mods already there come first, in their order, then each pack's new ones in its order. The player can change the order afterwards, as with any mods (7.8), and the lobby shows which of them are in each other's way (7.12).
+- A mod is there once. When a pack brings one that is there already, at the same digest or as another version of the same listing (the `a` of the 1063 its `events` name), it keeps its place, version and settings. The screen names each whose version or settings differ, with both, and the player can take the pack's instead. Two mods without a common listing count as different mods, even under one name.
+- The banned units are those of all the packs together, as one list, last in the load order (7.9).
+- The result must keep the limits of a room's mods (2.1, 7.9), but for the 16 KiB in the single-player form. When it doesn't, nothing is loaded and the screen says which limit it breaks.
+- The missing mods of all the packs go through one download prompt, and in a room it is all one change of `mods_rev`. btm checks the whole set: packs that work alone may not work together, for example when two mods replace the same btm module, and the room then says why (7.8).
+
+The result is a plain list, which doesn't remember its packs: a pack can't be taken out again as one, only its mods. A bookmark of it is one new pack. "Play the same mods as…" always replaces, since adding wouldn't give the same mods.
+
+Rooms (7.8) don't know about packs: guests see and download the room's mods as before, so an older lobby can join.
+
+Code: `lobby_core::packs` (the events), `btm_lobby::packs` (the files) and `btm_lobby::lobby::packs` (the state).
 
 ### 7.12 Conflicts
 
@@ -416,7 +485,7 @@ Under the mods of the host form and of a room, the lobby says which get in each 
 
 ### 7.13 Later
 
-Publishing mod packs (ozgb/btm#237); client mods (`--client-mod`, spec 4.16) and the host's `client_mod_policy`; sending a missing file between seated players over the room's connection; dependencies between mods; uploading to Blossom from the lobby; removing files no mod the player keeps uses.
+Counting the games played with a mod ([#43](https://github.com/ozgb/btm-lobby/issues/43)); a pack's name in the room; taking a loaded pack out again as one; a guest suggesting a pack or recent mods to the host; a README for packs; the player's private packs on all their computers (encrypted to their own key); sharing a pack by link without listing it; choosing another version of a mod already in a room; client mods (`--client-mod`, spec 4.16) and the host's `client_mod_policy`; sending a missing file between seated players over the room's connection; dependencies between mods; uploading to Blossom from the lobby; removing files no mod the player keeps uses.
 
 ## 8. Installing and updating the lobby
 

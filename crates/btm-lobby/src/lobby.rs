@@ -32,12 +32,14 @@ pub mod bans;
 pub mod install;
 pub mod marks;
 pub mod mods;
+pub mod packs;
 pub mod profile;
 pub mod readme;
 
 use bans::{BanMsg, Bans};
 use install::{InstallEffect, InstallMsg, Own};
-use mods::{ModEffect, ModMsg, Mods, PackChange};
+use mods::{ModEffect, ModMsg, Mods};
+use packs::{PackEffect, PackMsg, Packs};
 use profile::{ProfileEffect, ProfileMsg, Trail};
 
 /// Seconds between `join`s while the host hasn't answered.
@@ -151,6 +153,7 @@ pub enum Effect {
     /// Changes values in btm's settings file; answered by `Msg::BtmSettingsSaved`.
     SaveBtmSettings(Vec<btm_config::Change>),
     Mods(ModEffect),
+    Packs(PackEffect),
     Profile(ProfileEffect),
     /// Installing and updating the lobby itself.
     Install(InstallEffect),
@@ -245,6 +248,7 @@ pub enum Msg {
     ResetBtmSetting(String),
     SaveBtmSettings,
     Mods(ModMsg),
+    Packs(PackMsg),
     Profile(ProfileMsg),
     Bans(BanMsg),
     Install(InstallMsg),
@@ -725,6 +729,7 @@ pub struct Lobby {
     local_path: String,
     join_prompt: Option<JoinPrompt>,
     mods: Mods,
+    packs: Packs,
     marks: marks::Marks,
     trail: Trail,
     bans: Bans,
@@ -785,6 +790,7 @@ impl Lobby {
             local_path: String::new(),
             join_prompt: None,
             mods: Mods::default(),
+            packs: Packs::default(),
             marks: marks::Marks::default(),
             trail: Trail::default(),
             bans: Bans::default(),
@@ -795,7 +801,8 @@ impl Lobby {
         };
         let mut fx = vec![
             Effect::ScanBuilds,
-            Effect::Mods(ModEffect::Packs(PackChange::Nothing)),
+            Effect::Packs(PackEffect::Files(Vec::new())),
+            Effect::Packs(PackEffect::ReadRecent),
         ];
         if complete {
             fx.extend(lobby.connect());
@@ -1519,6 +1526,7 @@ impl Lobby {
             }
             Msg::SaveBtmSettings => return self.save_btm_settings(),
             Msg::Mods(m) => return self.update_mods(m),
+            Msg::Packs(m) => return self.update_packs(m),
             Msg::Profile(m) => return self.update_profile(m),
             Msg::Bans(m) => return self.update_bans(m),
             Msg::Install(m) => return self.update_install(m),
@@ -1581,6 +1589,7 @@ impl Lobby {
             Msg::OpenSinglePlayer => return self.open_host_form(true),
             Msg::CloseHostForm => {
                 self.host_form = None;
+                self.close_loader();
                 self.forget_form_mods();
                 self.map_picker = None;
                 self.bans.picker = None;
@@ -1851,6 +1860,7 @@ impl Lobby {
                 }
                 if self.page_below() == Page::Mods {
                     fx.extend(self.fetch_catalog());
+                    fx.extend(self.fetch_packs());
                 }
                 return fx;
             }
@@ -2443,6 +2453,7 @@ impl Lobby {
             build,
         }));
         self.host_form = None;
+        self.close_loader();
         self.map_picker = None;
         self.bans.picker = None;
         self.close_mod_prompt();
@@ -2510,6 +2521,7 @@ impl Lobby {
             mods: self.single_mod_set(&form.mods),
             net_out,
         }));
+        self.note_single_start(&form.mods);
         self.btm = BtmState::Starting;
         self.kill_requested = false;
         self.playing_alone = true;
@@ -2604,6 +2616,7 @@ impl Lobby {
             },
             Some(Build::Local(label)) => {
                 self.host_form = None;
+                self.close_loader();
                 self.map_picker = None;
                 self.bans.picker = None;
                 self.join_prompt = Some(JoinPrompt {
@@ -2666,6 +2679,7 @@ impl Lobby {
         }));
         self.join_prompt = None;
         self.host_form = None;
+        self.close_loader();
         self.map_picker = None;
         self.bans.picker = None;
         self.close_mod_prompt();
@@ -2763,6 +2777,7 @@ impl Lobby {
         self.rules_open = false;
         self.map_picker = None;
         self.bans.picker = None;
+        self.close_loader();
         if !self.is_prompt_over_profile() {
             self.close_mod_prompt();
         }
@@ -3226,6 +3241,7 @@ impl Lobby {
             }
             Err(e) => {
                 self.btm = BtmState::Idle;
+                self.note_match(&Err(e.clone()));
                 self.left = None;
                 self.finish(Finished {
                     outcome: None,
@@ -3250,8 +3266,11 @@ impl Lobby {
             return vec![Effect::RestartGuest(launch)];
         }
         self.btm = BtmState::Idle;
+        let recent = self.note_match(&result);
         if self.playing_alone {
-            return self.single_ended(result);
+            let mut fx = self.single_ended(result);
+            fx.extend(recent);
+            return fx;
         }
         self.kill_requested = false;
         let left = self.left.take();
@@ -3281,7 +3300,9 @@ impl Lobby {
                 log: None,
             },
         };
-        self.finish(finished)
+        let mut fx = self.finish(finished);
+        fx.extend(recent);
+        fx
     }
 
     /// Shows the outcome and tells the others what they need to know.
