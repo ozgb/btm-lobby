@@ -21,7 +21,7 @@ use lobby_net::{Endpoint, ModSet, Mode, PortMapping, Running, SingleLaunch};
 
 use crate::btm_config;
 use crate::builds::{self, Release};
-use crate::fetch::{Fetcher, ModFetch};
+use crate::fetch::{Fetcher, MODS_AT_ONCE, ModFetch, each_at_once};
 use crate::find_game::{self, Places};
 use crate::install::{self, Layout};
 use crate::interfaces::{self, Interfaces};
@@ -393,25 +393,21 @@ impl Services {
                 }
             };
             match job {
-                ModJob::Fetch(list) => {
-                    for want in list {
-                        let digest = want.digest;
-                        let result = store.clone().and_then(|s| {
-                            Fetcher::new(&s, loopback, &mut report(Some(digest))).fetch(&want)
-                        });
-                        if result.is_ok() {
-                            crate::downloaded::add(&config, digest);
-                        }
-                        let fetched = ModMsg::Fetched {
-                            token,
-                            digest,
-                            result,
-                        };
-                        if tx.send(Msg::Mods(fetched)).is_err() {
-                            return;
-                        }
+                ModJob::Fetch(list) => each_at_once(MODS_AT_ONCE, &list, |want| {
+                    let digest = want.digest;
+                    let result = store.clone().and_then(|s| {
+                        Fetcher::new(&s, loopback, &mut report(Some(digest))).fetch(want)
+                    });
+                    if result.is_ok() {
+                        crate::downloaded::add(&config, digest);
                     }
-                }
+                    let fetched = ModMsg::Fetched {
+                        token,
+                        digest,
+                        result,
+                    };
+                    tx.send(Msg::Mods(fetched)).is_ok()
+                }),
                 ModJob::ReadLink(link) => {
                     let result = store.and_then(|s| {
                         Fetcher::new(&s, loopback, &mut report(None)).read_link(&link)

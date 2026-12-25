@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+use std::sync::Mutex;
 
 use lobby_core::mods::Digest;
 
@@ -17,6 +18,9 @@ pub fn read(config: &Path) -> HashSet<Digest> {
 }
 
 pub fn add(config: &Path, d: Digest) {
+    // mods are downloaded at the same time, and a line is written in pieces
+    static ADDING: Mutex<()> = Mutex::new(());
+    let _one = ADDING.lock().unwrap();
     if read(config).contains(&d) {
         return;
     }

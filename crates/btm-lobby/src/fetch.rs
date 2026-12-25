@@ -6,8 +6,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Read, Write};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use lobby_core::PublicKey;
@@ -29,6 +30,9 @@ const RELEASE_MAX: u64 = 8 << 20;
 /// Enough of a README to say how much too long it is.
 const README_READ_MAX: u64 = 1 << 20;
 const REDIRECTS_MAX: usize = 5;
+/// How many mods are fetched at the same time, and how many files of each.
+pub(crate) const MODS_AT_ONCE: usize = 3;
+const PARTS_AT_ONCE: usize = 6;
 const PROGRESS_STEP: u64 = 256 << 10;
 /// A body has to bring `SLOW_BYTES` in this time, or the next source is tried.
 const SLOW_AFTER: Duration = Duration::from_secs(30);
@@ -341,25 +345,52 @@ struct Assets {
     by_digest: HashMap<Digest, Url>,
 }
 
+/// Runs `f` on `items`, started in their order, on up to `n` threads. Once it returns false, no more are started.
+pub(crate) fn each_at_once<T: Sync>(n: usize, items: &[T], f: impl Fn(&T) -> bool + Sync) {
+    let next = AtomicUsize::new(0);
+    let work = || {
+        while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+            if !f(item) {
+                next.store(items.len(), Ordering::Relaxed);
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 0..n.min(items.len()) {
+            s.spawn(work);
+        }
+    });
+}
+
+type Report<'a> = &'a mut (dyn FnMut(Progress) -> bool + Send);
+
+/// What the threads that fetch a mod's files share.
+struct Shared<'a> {
+    progress: Progress,
+    /// The bytes of the files that were the right ones.
+    kept: u64,
+    report: Report<'a>,
+}
+
+type Answer = Arc<OnceLock<Result<Assets, String>>>;
+
 /// Downloads the files of one mod.
 pub struct Fetcher<'a> {
     store: &'a Store,
     loopback: bool,
     github: Github,
     agent: ureq::Agent,
-    releases: HashMap<GithubRelease, Result<Assets, String>>,
-    progress: Progress,
+    releases: Mutex<HashMap<GithubRelease, Answer>>,
+    shared: Mutex<Shared<'a>>,
+    /// A part failed, so the others being fetched are given up.
+    failed: AtomicBool,
+    parts_at_once: usize,
     slow_after: Duration,
-    report: &'a mut dyn FnMut(Progress) -> bool,
 }
 
 impl<'a> Fetcher<'a> {
     /// `report` is called as bytes arrive; returning false stops the fetch.
-    pub fn new(
-        store: &'a Store,
-        loopback: bool,
-        report: &'a mut dyn FnMut(Progress) -> bool,
-    ) -> Self {
+    pub fn new(store: &'a Store, loopback: bool, report: Report<'a>) -> Self {
         Self {
             store,
             loopback,
@@ -368,16 +399,30 @@ impl<'a> Fetcher<'a> {
                 c.max_redirects(0)
                     .max_redirects_will_error(false)
                     .http_status_as_error(false)
+                    .max_idle_connections_per_host(PARTS_AT_ONCE)
             }),
-            releases: HashMap::new(),
-            progress: Progress::default(),
+            releases: Mutex::default(),
+            shared: Mutex::new(Shared {
+                progress: Progress::default(),
+                kept: 0,
+                report,
+            }),
+            failed: AtomicBool::new(false),
+            parts_at_once: PARTS_AT_ONCE,
             slow_after: SLOW_AFTER,
-            report,
         }
     }
 
-    fn reported(&mut self) -> Result<(), Miss> {
-        if (self.report)(self.progress) {
+    fn reported(&self) -> Result<(), Miss> {
+        self.advance(|_| ())
+    }
+
+    /// Changes the progress and reports it, in one step so that reports never go back in time.
+    fn advance(&self, change: impl FnOnce(&mut Progress)) -> Result<(), Miss> {
+        let mut shared = self.shared.lock().unwrap();
+        change(&mut shared.progress);
+        let progress = shared.progress;
+        if (shared.report)(progress) && !self.failed.load(Ordering::Relaxed) {
             Ok(())
         } else {
             Err(Miss::Stop("cancelled".into()))
@@ -387,28 +432,48 @@ impl<'a> Fetcher<'a> {
     /// `get`, which counts what arrives towards the mod's size only when `want` says the file is
     /// the right one, so a source's junk can't use up the limit.
     fn get_as(
-        &mut self,
+        &self,
         want: impl FnOnce(&Digest) -> bool,
         url: &Url,
         hosts: &[String],
         limit: u64,
         out: &mut dyn Write,
     ) -> Result<Digest, Miss> {
-        let before = self.progress.received;
-        let got = self.get(url, hosts, limit, out);
-        if !got.as_ref().is_ok_and(want) {
-            self.progress.received = before;
+        let mut size = 0;
+        let got = self.stream(url, hosts, limit, out, &mut size);
+        let mut shared = self.shared.lock().unwrap();
+        if got.as_ref().is_ok_and(want) {
+            shared.kept += size;
+            // the files that came at the same time each fitted without the others
+            if shared.kept > MOD_MAX {
+                return Err(mod_too_large());
+            }
+        } else {
+            shared.progress.received -= size;
         }
         got
     }
 
-    /// Streams `url` into `out`, following redirects only to `hosts`; returns the digest of the body.
+    /// `get_as`, for a file whose digest isn't known.
     fn get(
-        &mut self,
+        &self,
         url: &Url,
         hosts: &[String],
         limit: u64,
         out: &mut dyn Write,
+    ) -> Result<Digest, Miss> {
+        self.get_as(|_| true, url, hosts, limit, out)
+    }
+
+    /// Streams `url` into `out`, following redirects only to `hosts`; returns the digest of the body.
+    /// `size` is what arrived, also when it fails.
+    fn stream(
+        &self,
+        url: &Url,
+        hosts: &[String],
+        limit: u64,
+        out: &mut dyn Write,
+        size: &mut u64,
     ) -> Result<Digest, Miss> {
         let first = host_of(url);
         let miss = |why: String| Miss::Source(format!("{first}: {why}"));
@@ -449,7 +514,7 @@ impl<'a> Fetcher<'a> {
         let body = resp.into_body().into_with_config().limit(limit + 1);
         let chunks = read_apart(body.reader());
         let mut hash = Hasher::new();
-        let (mut size, mut unreported) = (0, 0);
+        let mut unreported = 0;
         let (mut since, mut brought) = (Instant::now(), 0);
         loop {
             if since.elapsed() >= self.slow_after {
@@ -468,17 +533,18 @@ impl<'a> Fetcher<'a> {
             };
             let n = chunk.len();
             brought += n as u64;
-            size += n as u64;
+            *size += n as u64;
             unreported += n as u64;
-            self.progress.received += n as u64;
-            if size > limit {
+            let kept = {
+                let mut shared = self.shared.lock().unwrap();
+                shared.progress.received += n as u64;
+                shared.kept
+            };
+            if *size > limit {
                 return Err(miss(format!("larger than {} MB", limit >> 20)));
             }
-            if self.progress.received > MOD_MAX {
-                return Err(Miss::Stop(format!(
-                    "the mod is larger than {} MB",
-                    MOD_MAX >> 20
-                )));
+            if kept + *size > MOD_MAX {
+                return Err(mod_too_large());
             }
             hash.update(&chunk);
             out.write_all(&chunk)
@@ -492,7 +558,7 @@ impl<'a> Fetcher<'a> {
     }
 
     /// Fetches the file `d` from `url` into the store.
-    fn keep(&mut self, d: &Digest, url: &Url, hosts: &[String]) -> Result<(), Miss> {
+    fn keep(&self, d: &Digest, url: &Url, hosts: &[String]) -> Result<(), Miss> {
         let mut file = self.store.begin(d).map_err(Miss::Stop)?;
         let got = self.get_as(|got| got == d, url, hosts, PART_MAX, &mut file)?;
         if file.keep(got).map_err(Miss::Stop)? {
@@ -506,21 +572,25 @@ impl<'a> Fetcher<'a> {
     }
 
     /// The assets of a release, asked for once.
-    fn release(&mut self, g: &GithubRelease) -> Result<Assets, String> {
-        if let Some(known) = self.releases.get(g) {
-            return known.clone();
-        }
-        let path = format!("repos/{}/releases/tags/{}", g.repo(), encode_path(&g.tag));
+    fn release(&self, g: &GithubRelease) -> Result<Assets, String> {
         let answer = self
-            .api::<GhRelease>(&path)
-            .map(|r| r.assets())
-            .map_err(|m| m.to_string());
-        self.releases.insert(g.clone(), answer.clone());
-        answer
+            .releases
+            .lock()
+            .unwrap()
+            .entry(g.clone())
+            .or_default()
+            .clone();
+        let ask = || {
+            let path = format!("repos/{}/releases/tags/{}", g.repo(), encode_path(&g.tag));
+            self.api::<GhRelease>(&path)
+                .map(|r| r.assets())
+                .map_err(|m| m.to_string())
+        };
+        answer.get_or_init(ask).clone()
     }
 
     /// Fetches the manifest's bytes from the first source that has it.
-    fn manifest(&mut self, d: &Digest, urls: &[Url]) -> Result<Vec<u8>, Miss> {
+    fn manifest(&self, d: &Digest, urls: &[Url]) -> Result<Vec<u8>, Miss> {
         let mut why = Vec::new();
         for url in urls {
             let mut bytes = Vec::new();
@@ -544,10 +614,10 @@ impl<'a> Fetcher<'a> {
     }
 
     /// Fetches one part from the first source that has it, in the order of 7.4.
-    fn part(&mut self, part: &Part, sources: &[&PartSources], blossom: &[Url]) -> Result<(), Miss> {
+    fn part(&self, part: &Part, sources: &[&PartSources], blossom: &[Url]) -> Result<(), Miss> {
         let d = &part.digest;
         let mut why = Vec::new();
-        let mut attempt = |f: &mut Self, url: &Url, hosts: &[String]| match f.keep(d, url, hosts) {
+        let mut attempt = |url: &Url, hosts: &[String]| match self.keep(d, url, hosts) {
             Ok(()) => Ok(true),
             Err(Miss::Source(e)) => {
                 why.push(e);
@@ -560,7 +630,7 @@ impl<'a> Fetcher<'a> {
             .flat_map(|s| &s.parts)
             .filter(|(p, _)| p == d)
         {
-            if attempt(self, url, &hosts_for(url))? {
+            if attempt(url, &hosts_for(url))? {
                 return Ok(());
             }
         }
@@ -571,7 +641,7 @@ impl<'a> Fetcher<'a> {
             match assets.map(|a| a.by_digest.get(d).cloned()) {
                 Ok(Some(url)) => {
                     let hosts = self.github.hosts.clone();
-                    if attempt(self, &url, &hosts)? {
+                    if attempt(&url, &hosts)? {
                         return Ok(());
                     }
                 }
@@ -584,7 +654,7 @@ impl<'a> Fetcher<'a> {
             .filter_map(|b| base_file(b, part))
             .chain(blossom.iter().filter_map(|s| blossom_url(s, d)))
         {
-            if attempt(self, &url, &hosts_for(&url))? {
+            if attempt(&url, &hosts_for(&url))? {
                 return Ok(());
             }
         }
@@ -598,7 +668,7 @@ impl<'a> Fetcher<'a> {
 
     /// Fetches every part, those already in the store too when `again`.
     fn parts(
-        &mut self,
+        &self,
         m: &Manifest,
         sources: &[&PartSources],
         blossom: &[Url],
@@ -606,22 +676,32 @@ impl<'a> Fetcher<'a> {
     ) -> Result<(), Miss> {
         let mut seen = BTreeSet::new();
         let parts: Vec<&Part> = m.parts.iter().filter(|p| seen.insert(p.digest)).collect();
-        self.progress.files_total = parts.len() + 1;
-        for p in parts {
-            if again || !self.store.has(&p.digest) {
-                self.part(p, sources, blossom)?;
-            }
-            self.progress.files += 1;
-            self.reported()?;
-        }
-        Ok(())
+        self.shared.lock().unwrap().progress.files_total = parts.len() + 1;
+        let failure = Mutex::new(None);
+        each_at_once(self.parts_at_once, &parts, |p| {
+            let get = || {
+                if again || !self.store.has(&p.digest) {
+                    self.part(p, sources, blossom)?;
+                }
+                self.advance(|now| now.files += 1)
+            };
+            let Err(e) = get() else {
+                return true;
+            };
+            // only the first says what went wrong: the others stop because of it
+            failure.lock().unwrap().get_or_insert(e);
+            self.failed.store(true, Ordering::Relaxed);
+            false
+        });
+        self.failed.store(false, Ordering::Relaxed);
+        failure.into_inner().unwrap().map_or(Ok(()), Err)
     }
 
     /// Fetches what the store doesn't have of a mod. The manifest is kept last, so a mod whose
     /// manifest is there is whole.
-    pub fn fetch(&mut self, want: &ModFetch) -> Result<InstalledMod, String> {
+    pub fn fetch(&self, want: &ModFetch) -> Result<InstalledMod, String> {
         let d = &want.digest;
-        let run = |f: &mut Self| {
+        let run = |f: &Self| {
             let bytes = match f.store.small_file(d) {
                 Some(b) => b,
                 None => {
@@ -658,7 +738,7 @@ impl<'a> Fetcher<'a> {
 
     /// The README that a manifest names, as text that can be published.
     fn readme(
-        &mut self,
+        &self,
         m: &Manifest,
         manifest: &Url,
         base: Option<&Url>,
@@ -696,17 +776,17 @@ impl<'a> Fetcher<'a> {
     }
 
     /// Does all a player's lobby would to get the mod, without Blossom, and makes what to publish.
-    pub fn check(&mut self, r: &PublishRequest) -> Result<ModDraft, String> {
+    pub fn check(&self, r: &PublishRequest) -> Result<ModDraft, String> {
         let mut bytes = Vec::new();
-        let mut run = |f: &mut Self| {
-            let digest = f.get(&r.url, &hosts_for(&r.url), MANIFEST_MAX, &mut bytes)?;
-            let m = checked(&bytes)?;
+        let run = |f: &Self, bytes: &mut Vec<u8>| {
+            let digest = f.get(&r.url, &hosts_for(&r.url), MANIFEST_MAX, bytes)?;
+            let m = checked(bytes)?;
             let readme = f.readme(&m, &r.url, r.sources.base.as_ref())?;
             f.parts(&m, &[&r.sources], &[], true)?;
-            f.store.put(&bytes).map_err(Miss::Stop)?;
+            f.store.put(bytes).map_err(Miss::Stop)?;
             Ok((digest, m, readme))
         };
-        let (digest, m, readme) = run(self).map_err(|e: Miss| e.to_string())?;
+        let (digest, m, readme) = run(self, &mut bytes).map_err(|e: Miss| e.to_string())?;
         Ok(ModDraft {
             mod_id: r.mod_id.clone(),
             digest,
@@ -724,6 +804,10 @@ impl<'a> Fetcher<'a> {
             topics: r.topics.clone(),
         })
     }
+}
+
+fn mod_too_large() -> Miss {
+    Miss::Stop(format!("the mod is larger than {} MB", MOD_MAX >> 20))
 }
 
 /// Reads `body` on a thread of its own, so that waiting for it can be given up: a read can't.

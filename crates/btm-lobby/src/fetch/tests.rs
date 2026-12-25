@@ -1,6 +1,6 @@
 use std::io::{BufRead, BufReader};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Mutex;
+use std::sync::{Barrier, Mutex};
 
 use lobby_core::Identity;
 use lobby_core::mods::{base_url, source_url};
@@ -13,6 +13,8 @@ struct Server {
     addr: String,
     files: Arc<Mutex<HashMap<String, (u16, String)>>>,
     asked: Arc<Mutex<Vec<String>>>,
+    /// Lets requests under `/pair/` through two at a time.
+    pair: Arc<Barrier>,
 }
 
 impl Server {
@@ -22,12 +24,13 @@ impl Server {
             addr: listener.local_addr().unwrap().to_string(),
             files: Arc::default(),
             asked: Arc::default(),
+            pair: Arc::new(Barrier::new(2)),
         };
-        let (files, asked) = (s.files.clone(), s.asked.clone());
+        let (files, asked, pair) = (s.files.clone(), s.asked.clone(), s.pair.clone());
         std::thread::spawn(move || {
             for conn in listener.incoming().flatten() {
-                let (files, asked) = (files.clone(), asked.clone());
-                std::thread::spawn(move || answer(conn, &files, &asked));
+                let (files, asked, pair) = (files.clone(), asked.clone(), pair.clone());
+                std::thread::spawn(move || answer(conn, &files, &asked, &pair));
             }
         });
         s
@@ -58,6 +61,7 @@ fn answer(
     mut conn: TcpStream,
     files: &Mutex<HashMap<String, (u16, String)>>,
     asked: &Mutex<Vec<String>>,
+    pair: &Barrier,
 ) {
     let mut lines = BufReader::new(conn.try_clone().unwrap()).lines();
     let Some(Ok(first)) = lines.next() else {
@@ -70,6 +74,9 @@ fn answer(
         return;
     }
     let path = first.split(' ').nth(1).unwrap_or_default().to_string();
+    if path.starts_with("/pair/") {
+        pair.wait();
+    }
     let found = files.lock().unwrap().get(&path).cloned();
     asked.lock().unwrap().push(path);
     let (status, header, body) = match found {
@@ -151,6 +158,8 @@ impl Case {
         let store = self.store();
         let mut report = |_| true;
         let mut fetcher = Fetcher::new(&store, true, &mut report);
+        // so that a test can tell what is asked for in which order
+        fetcher.parts_at_once = 1;
         fetcher.github = Github {
             api: format!("http://{}", self.server.addr),
             raw: format!("http://{}/raw", self.server.addr),
@@ -254,7 +263,7 @@ fn a_redirect_goes_only_to_a_host_of_that_source() {
     c.server.redirect("/loop", "/loop".into());
     let store = c.store();
     let mut report = |_| true;
-    let mut f = Fetcher::new(&store, true, &mut report);
+    let f = Fetcher::new(&store, true, &mut report);
     let url = c.server.url("/loop");
     let e = f.get(&url, &[host_of(&url)], 10, &mut Vec::new());
     assert!(matches!(e, Err(Miss::Source(w)) if w.contains("too many redirects")));
@@ -342,7 +351,7 @@ fn a_file_over_its_limit_or_a_cancelled_fetch_stops() {
     assert!(matches!(e, Err(Miss::Source(w)) if w.contains("larger than")));
     let store = c.store();
     let mut report = |_| false;
-    let mut f = Fetcher::new(&store, true, &mut report);
+    let f = Fetcher::new(&store, true, &mut report);
     c.server.asked();
     let v = version(url, c.base());
     assert_eq!(f.fetch(&want(vec![v], &[])).unwrap_err(), "cancelled");
@@ -366,7 +375,7 @@ fn plain_http_is_only_for_loopback() {
     assert!(w.sources().is_empty(), "{:?}", w.sources());
     let store = c.store();
     let mut report = |_| true;
-    let mut f = Fetcher::new(&store, false, &mut report);
+    let f = Fetcher::new(&store, false, &mut report);
     let url = c.server.url("/x");
     assert!(f.get(&url, &[host_of(&url)], 9, &mut Vec::new()).is_err());
     assert!(c.server.asked().is_empty());
@@ -503,7 +512,7 @@ fn a_stalled_fetch_can_be_cancelled() {
         calls += 1;
         calls < 2
     };
-    let mut f = Fetcher::new(&store, true, &mut report);
+    let f = Fetcher::new(&store, true, &mut report);
     let e = f.get(&url, &hosts_for(&url), 10, &mut Vec::new());
     assert!(matches!(e, Err(Miss::Stop(w)) if w == "cancelled"));
 }
@@ -537,7 +546,7 @@ fn junk_does_not_count_towards_the_mods_size() {
     );
     let received = c.run(|f| {
         f.fetch(&want).unwrap();
-        f.progress.received
+        f.shared.lock().unwrap().progress.received
     });
     assert_eq!(
         received as usize,
@@ -958,4 +967,87 @@ fn a_readme_that_is_not_utf_8_is_refused() {
     let m = manifest::read_checked(with_readme("README.md").as_bytes()).unwrap();
     let e = Case::new().run(|f| f.readme(&m, &source_url(&url).unwrap(), None));
     assert!(matches!(e, Err(Miss::Stop(w)) if w.contains("UTF-8")));
+}
+
+#[test]
+fn parts_are_fetched_at_the_same_time_and_their_release_is_asked_for_once() {
+    let c = Case::new();
+    let asset = |name: &str, text: &str| {
+        format!(
+            r#"{{"browser_download_url": "{}", "digest": "sha256:{}"}}"#,
+            c.server.url(&format!("/pair/{name}")),
+            sha256(text.as_bytes())
+        )
+    };
+    let list = format!(
+        r#"{{"assets": [{}, {}]}}"#,
+        asset("a", SCRIPT),
+        asset("b", DATA)
+    );
+    c.server
+        .put("/mod.json", manifest())
+        .put("/repos/me/mods/releases/tags/v1", list)
+        .put("/pair/a", SCRIPT)
+        .put("/pair/b", DATA);
+    let sources = PartSources {
+        github: GithubRelease::new("me/mods", "v1"),
+        ..PartSources::default()
+    };
+    let want = want(vec![version(c.server.url("/mod.json"), sources)], &[]);
+    let progress = c.run(|f| {
+        f.parts_at_once = PARTS_AT_ONCE;
+        f.fetch(&want).unwrap();
+        f.shared.lock().unwrap().progress
+    });
+    assert_eq!((progress.files, progress.files_total), (2, 3));
+    let mut asked = c.server.asked();
+    asked.sort();
+    assert_eq!(
+        asked,
+        [
+            "/mod.json",
+            "/pair/a",
+            "/pair/b",
+            "/repos/me/mods/releases/tags/v1"
+        ]
+    );
+}
+
+#[test]
+fn a_part_that_fails_stops_the_others_and_is_the_one_named() {
+    let c = Case::new();
+    c.server.put("/m/mod.json", manifest());
+    let sources = PartSources {
+        parts: vec![(sha256(SCRIPT.as_bytes()), c.server.url("/stall"))],
+        ..c.base()
+    };
+    let want = want(vec![version(c.server.url("/m/mod.json"), sources)], &[]);
+    let started = Instant::now();
+    let e = c
+        .run(|f| {
+            f.parts_at_once = PARTS_AT_ONCE;
+            f.fetch(&want)
+        })
+        .unwrap_err();
+    assert!(e.contains(&sha256(DATA.as_bytes()).short()), "{e}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(c.store().scan().is_empty());
+}
+
+#[test]
+fn work_is_shared_out_once_each_and_stops_when_told() {
+    let done = Mutex::new(Vec::new());
+    let items: Vec<usize> = (0..50).collect();
+    each_at_once(4, &items, |i| {
+        done.lock().unwrap().push(*i);
+        true
+    });
+    let mut all = std::mem::take(&mut *done.lock().unwrap());
+    all.sort();
+    assert_eq!(all, items);
+    each_at_once(1, &items, |i| {
+        done.lock().unwrap().push(*i);
+        *i < 2
+    });
+    assert_eq!(*done.lock().unwrap(), [0, 1, 2]);
 }

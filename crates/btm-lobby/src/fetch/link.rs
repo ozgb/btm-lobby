@@ -133,7 +133,7 @@ fn pick_manifest(assets: &[Url], name: Option<&str>) -> Option<Url> {
 
 impl Fetcher<'_> {
     /// Reads GitHub's answer for `path` of its API.
-    pub(super) fn api<T: DeserializeOwned>(&mut self, path: &str) -> Result<T, Miss> {
+    pub(super) fn api<T: DeserializeOwned>(&self, path: &str) -> Result<T, Miss> {
         let url = Url::parse(&format!("{}/{path}", self.github.api))
             .map_err(|e| Miss::Source(e.to_string()))?;
         let hosts = self.github.hosts.clone();
@@ -144,7 +144,7 @@ impl Fetcher<'_> {
     }
 
     /// The manifest of a link to a file: its URL at the commit the link names now, and its bytes.
-    fn pinned(&mut self, repo: &str, ref_and_path: &[String]) -> Result<(Url, Vec<u8>), Miss> {
+    fn pinned(&self, repo: &str, ref_and_path: &[String]) -> Result<(Url, Vec<u8>), Miss> {
         let first = match ref_and_path {
             [refs, kind, ..] if refs == "refs" && (kind == "heads" || kind == "tags") => 3,
             _ => 1,
@@ -172,7 +172,7 @@ impl Fetcher<'_> {
     }
 
     /// The commit a branch, tag or commit is at.
-    fn commit(&mut self, repo: &str, name: &[String]) -> Result<String, Miss> {
+    fn commit(&self, repo: &str, name: &[String]) -> Result<String, Miss> {
         if let [commit] = name
             && is_commit(commit)
         {
@@ -186,26 +186,21 @@ impl Fetcher<'_> {
         sha.ok_or_else(none)
     }
 
-    fn file_at(
-        &mut self,
-        repo: &str,
-        commit: &str,
-        path: &[String],
-    ) -> Result<(Url, Vec<u8>), Miss> {
+    fn file_at(&self, repo: &str, commit: &str, path: &[String]) -> Result<(Url, Vec<u8>), Miss> {
         let url = format!("{}/{repo}/{commit}/{}", self.github.raw, path.join("/"));
         let url = source_url(&url).ok_or_else(|| Miss::Stop("the link is too long".into()))?;
         let bytes = self.manifest_at(&url)?;
         Ok((url, bytes))
     }
 
-    fn manifest_at(&mut self, url: &Url) -> Result<Vec<u8>, Miss> {
+    fn manifest_at(&self, url: &Url) -> Result<Vec<u8>, Miss> {
         let mut bytes = Vec::new();
         self.get(url, &hosts_for(url), MANIFEST_MAX, &mut bytes)?;
         Ok(bytes)
     }
 
     /// The release of `repo` with the most of the mod's parts, the newest of those.
-    fn release_with(&mut self, repo: &str, m: &Manifest) -> Result<Option<GithubRelease>, Miss> {
+    fn release_with(&self, repo: &str, m: &Manifest) -> Result<Option<GithubRelease>, Miss> {
         let all: Vec<GhTagged> =
             self.api(&format!("repos/{repo}/releases?per_page={RELEASES_ASKED}"))?;
         // GitHub lists the newest first, and max_by_key takes the last of equals
@@ -223,11 +218,11 @@ impl Fetcher<'_> {
     }
 
     /// Reads the manifest a link names and finds where its parts are, without downloading them.
-    pub fn read_link(&mut self, link: &GithubLink) -> Result<LinkedMod, String> {
+    pub fn read_link(&self, link: &GithubLink) -> Result<LinkedMod, String> {
         self.linked(link).map_err(|e| e.to_string())
     }
 
-    fn linked(&mut self, link: &GithubLink) -> Result<LinkedMod, Miss> {
+    fn linked(&self, link: &GithubLink) -> Result<LinkedMod, Miss> {
         let mut missing = Vec::new();
         let mut unsearched = None;
         let (repo, url, bytes, m, sources) = match link {
