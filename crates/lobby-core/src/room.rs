@@ -1354,11 +1354,13 @@ impl GuestView {
 
     /// What `set_ready` last sent, again, while this guest is ready or the host's last `room`
     /// says something else. A relay may have lost it, or the `room` in which the host asked anew,
-    /// and the host answers with one.
+    /// and the host answers with one. A seated guest without any `room` yet can't know that it is
+    /// asked, so it sends one that doesn't count, for the answer.
     pub fn ready_again(&self) -> Option<Outgoing> {
+        let no_room = self.status == GuestStatus::Seated && self.seq == 0;
         let again = self.is_ready_asked()
             && (self.ready.on || self.my_seat().is_some_and(|s| s.ready != Some(self.ready)));
-        again.then(|| self.ready_message())
+        (no_room || again).then(|| self.ready_message())
     }
 
     fn ready_message(&self) -> Outgoing {

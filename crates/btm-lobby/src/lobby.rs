@@ -3005,6 +3005,7 @@ impl Lobby {
             }
             GuestEvent::Accepted { .. } => {
                 g.phase = GuestPhase::Seated;
+                g.ready_sent_at = now;
                 let addr = g.net.and_then(|net| my_addr(&g.view, &net));
                 send(addr.into_iter().collect())
             }

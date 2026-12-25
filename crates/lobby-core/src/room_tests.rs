@@ -2045,6 +2045,35 @@ fn a_ready_guest_that_missed_a_change_finds_out() {
     assert_eq!(r.guests_not_ready(), [me]);
 }
 
+#[test]
+fn a_guest_that_missed_its_first_room_asks_for_it() {
+    let (mut r, host) = room(3);
+    let mut a = GuestView::from_listing(
+        &crate::protocol::Listing {
+            game: GAME.into(),
+            host,
+            created_at: 0,
+            expires_at: None,
+            content: r.listing(),
+        },
+        key(),
+    );
+    let me = a.me;
+    let join = a.join("alice", BTM);
+    assert_eq!(a.ready_again(), None, "not seated");
+    let out = r.handle(me, &join.message, 0);
+    assert!(matches!(out[0].message.body, Body::Accept { .. }));
+    a.handle(host, &out[0].message);
+    assert!(!a.is_ready_asked());
+    let ask = a.ready_again().unwrap();
+    deliver(&mut r, me, &mut [&mut a], vec![ask]);
+    assert_eq!(r.guests_not_ready(), [me], "that was no answer");
+    assert!(a.is_ready_asked());
+    assert_eq!(a.ready_again(), None);
+    says(&mut r, &mut a, true);
+    assert!(r.guests_not_ready().is_empty());
+}
+
 /// Relays lose, repeat and reorder messages, and a guest may leave and join again meanwhile. The
 /// host never has a guest as ready that didn't say so about this match in this stay, and once
 /// messages arrive again both sides agree.
@@ -2090,7 +2119,12 @@ fn host_and_guest_agree_on_ready_after_any_loss() {
                     view = GuestView::new(GAME, host, me);
                     let join = view.join("alice", BTM);
                     for o in r.handle(me, &join.message, now) {
-                        view.handle(host, &o.message);
+                        // without an `accept` the lobby sends its `join` again
+                        if matches!(o.message.body, Body::Accept { .. }) {
+                            view.handle(host, &o.message);
+                        } else {
+                            to_guest.push(o.message);
+                        }
                     }
                 }
                 5..=8 if !to_host.is_empty() => {
@@ -2129,6 +2163,7 @@ fn host_and_guest_agree_on_ready_after_any_loss() {
         }
         let theirs = r.seats()[1].is_ready();
         assert_eq!(theirs, Some(view.is_ready()), "seed {seed}");
+        assert!(view.is_ready_asked(), "seed {seed}: no way to say it");
     }
     assert!(was_ready > 10_000, "the test reaches it: {was_ready}");
 }
