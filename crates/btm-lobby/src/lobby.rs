@@ -30,6 +30,7 @@ use crate::maps::{self, MapInfo};
 
 pub mod bans;
 pub mod install;
+pub mod marks;
 pub mod mods;
 pub mod profile;
 pub mod readme;
@@ -245,6 +246,8 @@ pub enum Msg {
     Install(InstallMsg),
     ShowPrereleases(bool),
     /// The world the window shows, by name; empty for another one each start.
+    /// Whether to say in public which mods the player downloads.
+    CountDownloads(bool),
     World(String),
     /// The pointer is over this game in the list.
     PointGame(String),
@@ -714,6 +717,7 @@ pub struct Lobby {
     local_path: String,
     join_prompt: Option<JoinPrompt>,
     mods: Mods,
+    marks: marks::Marks,
     trail: Trail,
     bans: Bans,
     btm_settings: BtmSettingsState,
@@ -773,6 +777,7 @@ impl Lobby {
             local_path: String::new(),
             join_prompt: None,
             mods: Mods::default(),
+            marks: marks::Marks::default(),
             trail: Trail::default(),
             bans: Bans::default(),
             btm_settings: BtmSettingsState::NoBtm,
@@ -1423,6 +1428,10 @@ impl Lobby {
             Msg::Profile(m) => return self.update_profile(m),
             Msg::Bans(m) => return self.update_bans(m),
             Msg::Install(m) => return self.update_install(m),
+            Msg::CountDownloads(on) => {
+                self.settings.count_downloads = on;
+                return vec![Effect::SaveSettings(self.settings.clone())];
+            }
             Msg::World(name) => {
                 self.settings.world = name;
                 return vec![Effect::SaveSettings(self.settings.clone())];
@@ -1752,8 +1761,13 @@ impl Lobby {
             Msg::Follows(Err(e)) => return self.fail(&format!("Could not read your follows: {e}")),
             Msg::Followers(Ok(mut keys)) => {
                 keys.retain(|pk| *pk != self.me);
+                let before = self.friends();
                 self.followers = keys;
                 let mut fx = self.refresh_admit();
+                if self.friends() != before {
+                    // the circle has changed
+                    fx.extend(self.ask_all_marks());
+                }
                 let unknown: Vec<PublicKey> = self
                     .followers
                     .iter()
@@ -1896,7 +1910,9 @@ impl Lobby {
     /// The pages the player can switch between now.
     pub fn tabs(&self) -> &'static [Tab] {
         match (self.page, self.is_in_session()) {
-            (Page::Room | Page::Settings | Page::Profile, true) => &[Tab::Room, Tab::Settings],
+            (Page::Room | Page::Mods | Page::Settings | Page::Profile, true) => {
+                &[Tab::Room, Tab::Mods, Tab::Settings]
+            }
             (Page::Games | Page::Mods | Page::Friends | Page::Settings | Page::Profile, false) => {
                 &[Tab::Games, Tab::Mods, Tab::Friends, Tab::Settings]
             }

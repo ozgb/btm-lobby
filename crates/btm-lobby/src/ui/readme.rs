@@ -1,9 +1,11 @@
-//! A mod's README, over the page it was opened on. It is Markdown by a stranger: it stays in its
-//! frame, below what the lobby says of the mod, and loads and opens nothing by itself.
+//! A mod's page, over the page it was opened on, with its README. That is Markdown by a stranger:
+//! it stays in its frame, below what the lobby says of the mod, and loads and opens nothing by
+//! itself.
 
 use std::sync::Arc;
 
-use btm_lobby::lobby::mods::ModMsg;
+use btm_lobby::lobby::marks::Count;
+use btm_lobby::lobby::mods::{ModMsg, ModRow};
 use btm_lobby::lobby::readme::{Body, Link, Readme, ReadmeMsg};
 use btm_lobby::lobby::{Lobby, Msg};
 use iced::widget::markdown::{self, HeadingLevel, Settings, Style, Text, Uri};
@@ -11,11 +13,16 @@ use iced::widget::text::{Span, Wrapping};
 use iced::widget::{column, container, rich_text, row, scrollable, span, text};
 use iced::{Alignment, Element, Fill, Font, Padding, Pixels, Theme};
 use lobby_core::mods::source_url;
-use lobby_core::text::{clean_lines, has_hidden_in_lines};
+use lobby_core::text::{clean_lines, clean_text, has_hidden_in_lines};
 
-use super::{covering, mod_author, mod_title, over_landscape};
+use super::{
+    asked_to_uninstall, covering, is_local, mod_actions, mod_author, over_landscape, row_title,
+};
 use crate::theme::{self, GAP, PAD, TEXT, button, quiet, small, strip, title};
 use crate::worlds;
+
+/// The most settings and versions a page names.
+const NAMED_MAX: usize = 24;
 
 fn act(m: ReadmeMsg) -> Msg {
     Msg::Mods(ModMsg::Readme(m))
@@ -34,37 +41,141 @@ pub(super) fn layer<'a>(
     if covered {
         return covering(column![column![], over_landscape(scrollable(column![]))]);
     }
-    let framed = strip(body(&r.body), narrow).padding([PAD, 0.0]);
-    let mut page = column![
-        theme::light(head(lobby, r), narrow),
-        over_landscape(scrollable(framed)),
-    ];
+    let shown = lobby.page_mod(r);
+    let mut about = match &shown {
+        Some(m) => facts(lobby, m, narrow),
+        None => Vec::new(),
+    };
+    match &r.body {
+        Some(b) => about.push(framed(b)),
+        None if shown.as_ref().is_some_and(|m| is_local(lobby, m)) => {}
+        None => about.push(small("The lobby has no README for this mod.").into()),
+    }
+    let question = shown.as_ref().and_then(|m| asked_to_uninstall(lobby, m));
+    let mut page = column![theme::light(head(lobby, shown.as_ref(), narrow), narrow)]
+        .push(question.map(|q| theme::news(q, narrow)))
+        .push(over_landscape(scrollable(
+            strip(theme::parts(about), narrow).padding([PAD, 0.0]),
+        )));
     if let Some(l) = &r.link {
         page = page.push(theme::news(link(l), narrow));
     }
     covering(page)
 }
 
-fn head(lobby: &Lobby, r: &Readme) -> Element<'static, Msg> {
-    let (name, whose) = match lobby.readme_label(r) {
-        Some(l) => (mod_title(&l), mod_author(lobby, &l)),
-        None => (
-            "Preview".to_string(),
-            text("Players see your README like this.").into(),
-        ),
+/// What stays in place while the rest scrolls: which mod this is, and whose.
+fn head(lobby: &Lobby, m: Option<&ModRow>, narrow: bool) -> Element<'static, Msg> {
+    let back = button("Back").on_press(act(ReadmeMsg::Close));
+    let Some(m) = m else {
+        let words = column![title("Preview"), text("Players see your README like this.")];
+        return row![words.spacing(4.0).width(Fill), back]
+            .align_y(Alignment::Center)
+            .into();
     };
-    row![
-        column![
-            title(name).wrapping(Wrapping::WordOrGlyph),
-            whose,
-            small("The README in the frame is the author's own text. btm-lobby hasn't checked it."),
-        ]
-        .spacing(4.0)
-        .width(Fill),
-        button("Back").on_press(act(ReadmeMsg::Close)),
+    let words = column![
+        title(row_title(lobby, m)).wrapping(Wrapping::WordOrGlyph),
+        mod_author(lobby, &m.label),
     ]
-    .spacing(GAP * 3.0)
-    .align_y(Alignment::Center)
+    .spacing(4.0)
+    .width(Fill);
+    let actions = row![mod_actions(lobby, m), back]
+        .spacing(GAP * 3.0)
+        .align_y(Alignment::Center);
+    if narrow {
+        return column![words, actions].spacing(GAP).into();
+    }
+    row![words, actions]
+        .spacing(GAP * 3.0)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// What the lobby knows of a mod, a named row each.
+fn facts(lobby: &Lobby, m: &ModRow, narrow: bool) -> Vec<Element<'static, Msg>> {
+    let mut out = Vec::new();
+    let words = |s: String| text(s).wrapping(Wrapping::WordOrGlyph);
+    if !m.description.is_empty() {
+        let says = words(m.description.clone());
+        out.push(theme::field("About", "", says, narrow));
+    }
+    if !m.topics.is_empty() {
+        let tags = m.topics.iter().map(|t| theme::tag(t.name()));
+        out.push(theme::field("Tags", "", row(tags).spacing(GAP), narrow));
+    }
+    let mut version = if m.copies.len() > 1 {
+        some(lobby.versions_among(&m.copies))
+    } else {
+        m.label.version.clone()
+    };
+    if let Some(days) = lobby.published_days_ago(&m.label) {
+        version += &match days {
+            0 => ", published today".to_string(),
+            1 => ", published yesterday".to_string(),
+            n => format!(", published {n} days ago"),
+        };
+    }
+    let mut lines = column![words(version)].spacing(2.0);
+    let others = lobby.other_versions(&m.label);
+    if !others.is_empty() {
+        lines = lines.push(small(format!("Before that: {}", some(others))));
+    }
+    out.push(theme::field("Version", "", lines, narrow));
+    if let Some(key) = &m.key
+        && let Some(t) = lobby.tally(key)
+    {
+        let says = |c: Count| {
+            row![
+                text(format!("{} in all", c.all)),
+                small(format!("{} in your circle", c.circle)),
+            ]
+            .spacing(GAP * 2.0)
+        };
+        out.push(theme::field("Downloads", "", says(t.downloads), narrow));
+        let like = (key.author != lobby.me()).then(|| {
+            let label = if t.liked {
+                "Take back your like"
+            } else {
+                "Like it"
+            };
+            quiet(label).on_press(Msg::Mods(ModMsg::Like(key.clone(), !t.liked)))
+        });
+        let likes = column![
+            row![says(t.likes)]
+                .push(like)
+                .spacing(GAP * 3.0)
+                .align_y(Alignment::Center),
+            small("Your circle is whom you follow and whom your friends follow. Likes are public."),
+        ]
+        .spacing(4.0);
+        out.push(theme::field("Likes", "", likes, narrow));
+    }
+    let installed = lobby.installed_mod(&m.label.digest);
+    if let Some(manifest) = installed.map(|i| &i.manifest) {
+        let all = manifest.settings.iter().chain(&manifest.client_settings);
+        let names: Vec<String> = all
+            .map(|s| clean_text(&s.name.replace('_', " "), 64))
+            .collect();
+        if !names.is_empty() {
+            out.push(theme::field("Settings", "", words(some(names)), narrow));
+        }
+    }
+    out
+}
+
+fn some(mut names: Vec<String>) -> String {
+    let more = names.len() > NAMED_MAX;
+    names.truncate(NAMED_MAX);
+    names.join(", ") + if more { "…" } else { "" }
+}
+
+/// A README, in a frame that says whose words it holds.
+fn framed(b: &Body) -> Element<'_, Msg> {
+    column![
+        theme::section("README"),
+        small("The author's own text. btm-lobby hasn't checked it."),
+        body(b),
+    ]
+    .spacing(GAP)
     .into()
 }
 

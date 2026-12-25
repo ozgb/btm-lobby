@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use lobby_core::client::{PEOPLE_MAX, Updates};
+use lobby_core::marks::{MarkChange, ModKey, ModMark};
 use lobby_core::mods::{ModDraft, PartSources, README_MAX};
 use lobby_core::protocol::{
     Body, Incoming, ListingBoard, ListingState, Message, RefuseReason, new_game_id,
@@ -537,11 +538,12 @@ async fn a_published_mod_is_listed_and_found_by_digest() {
     let (all, _) = other.client.mod_catalog(None).await.unwrap();
     assert!(all.iter().any(|l| l.author == me));
 
-    let found = other
+    let (found, complete) = other
         .client
         .mod_versions(&[one.digest], &[me])
         .await
         .unwrap();
+    assert!(complete);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].author, me);
     assert_eq!(found[0].urls, [one.url]);
@@ -636,4 +638,90 @@ async fn a_keys_blossom_servers_are_read() {
     let servers = other.client.blossom_servers(&[me]).await.unwrap();
     assert_eq!(servers[&me].len(), 1);
     assert_eq!(servers[&me][0].as_str(), "https://blossom.example/");
+}
+
+#[tokio::test]
+async fn downloads_and_likes_are_counted_and_taken_back() {
+    let Some(relay) = relay() else { return };
+    let author = player(&relay).await;
+    let (ann, bob) = (player(&relay).await, player(&relay).await);
+    let key = |id: &str| ModKey {
+        author: author.identity.public_key(),
+        id: id.into(),
+    };
+    let (keys, other) = (key("keys"), key("other"));
+    // at once, as a like pressed while a download ends
+    let (one, two) = tokio::join!(
+        ann.client.mark_mod(&keys, MarkChange::Downloaded, None),
+        ann.client.mark_mod(&keys, MarkChange::Like(true), None),
+    );
+    one.unwrap();
+    assert!(two.unwrap().liked);
+    bob.client
+        .mark_mod(&keys, MarkChange::Downloaded, None)
+        .await
+        .unwrap();
+    let marks = async |first: &[PublicKey]| {
+        let all = [keys.clone(), other.clone()];
+        author.client.mod_marks(&all, first).await.unwrap()
+    };
+    let got = marks(&[]).await;
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got.iter().all(|m| m.downloaded && m.of == keys));
+    assert_eq!(got.iter().filter(|m| m.liked).count(), 1);
+
+    let off = MarkChange::Like(false);
+    let m = ann.client.mark_mod(&keys, off, None).await.unwrap();
+    assert!(m.downloaded && !m.liked);
+    let got = marks(&[ann.identity.public_key()]).await;
+    assert_eq!(got.len(), 2);
+    assert!(got.iter().all(|m| !m.liked));
+}
+
+#[tokio::test]
+async fn the_people_a_friend_follows_are_found() {
+    let Some(relay) = relay() else { return };
+    let (me, ann, bob) = (
+        player(&relay).await,
+        player(&relay).await,
+        player(&relay).await,
+    );
+    let pk = |p: &Player| p.identity.public_key();
+    ann.client.follow(pk(&bob)).await.unwrap();
+    let got = me.client.followed_by(&[pk(&ann)]).await.unwrap();
+    assert_eq!(got, [pk(&bob)].into());
+    assert!(me.client.followed_by(&[]).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn marks_older_than_a_relay_sends_at_once_are_found() {
+    let Some(relay) = relay() else { return };
+    let author = player(&relay).await;
+    let of = ModKey {
+        author: author.identity.public_key(),
+        id: "popular".into(),
+    };
+    let ann = player(&relay).await;
+    let raw = nostr_sdk::client::Client::default();
+    raw.add_relay(relay.as_str()).await.unwrap();
+    raw.connect().and_wait(WAIT).await;
+    let now = Timestamp::now().as_secs();
+    let events: Vec<Event> = (0..620)
+        .map(|i| {
+            let keys = nostr::prelude::Keys::generate();
+            let mark = ModMark {
+                created_at: now - i / 3,
+                downloaded: true,
+                ..ModMark::none(keys.public_key(), of.clone())
+            };
+            mark.to_event(&keys).unwrap()
+        })
+        .collect();
+    futures::stream::iter(&events)
+        .for_each_concurrent(20, async |e| {
+            raw.send_event(e).await.unwrap();
+        })
+        .await;
+    let got = ann.client.mod_marks(std::slice::from_ref(&of), &[]).await;
+    assert_eq!(got.unwrap().len(), 620);
 }

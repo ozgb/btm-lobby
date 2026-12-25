@@ -84,6 +84,8 @@ pub struct Settings {
     pub check_updates: bool,
     /// The landscape and colours of the window, by name; one at random each start when empty.
     pub world: String,
+    /// Says in public which mods the player downloads, for their counts (DESIGN 7.10).
+    pub count_downloads: bool,
 }
 
 impl Default for Settings {
@@ -99,6 +101,7 @@ impl Default for Settings {
             blossom_servers: Vec::new(),
             check_updates: true,
             world: String::new(),
+            count_downloads: true,
         }
     }
 }
@@ -224,6 +227,7 @@ mod tests {
         s.show_prereleases = true;
         s.check_updates = false;
         s.world = "Frost".into();
+        s.count_downloads = false;
         s.blossom_servers = vec!["https://cdn.example.com".into()];
         s.game_dir = Some("/games/ta".into());
         s.relays = vec!["ws://127.0.0.1:7777".into()];

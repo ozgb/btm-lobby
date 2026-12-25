@@ -14,8 +14,8 @@ use btm_lobby::interfaces::Interfaces;
 use btm_lobby::lobby::bans::BanMsg;
 use btm_lobby::lobby::install::{InstallEffect, InstallMsg, InstallState, UpdateState};
 use btm_lobby::lobby::mods::{
-    ModEffect, ModFilter, ModJob, ModMsg, ModScan, ModState, Offer, PromptStage, PublishStage,
-    SetAnswer,
+    ModEffect, ModFilter, ModJob, ModMsg, ModRow, ModScan, ModState, Offer, PromptStage,
+    PublishStage, SetAnswer,
 };
 use btm_lobby::lobby::profile::{Loaded, PROFILE_MODS_MAX, ProfileEffect, ProfileMsg};
 use btm_lobby::lobby::readme::{Body as ReadmeBody, Link, Readme, ReadmeMsg};
@@ -28,6 +28,7 @@ use btm_lobby::maps::MapInfo;
 use btm_lobby::store::{InstalledMod, Store, sha256};
 use btm_lobby::units::{UnitInfo, keep_ban_mod};
 use lobby_core::client::{FollowList, KeyList, Profile};
+use lobby_core::marks::{MarkChange, ModKey, ModMark};
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, Topic};
 use lobby_core::protocol::{
     Body, Build, Incoming, Listing, ListingContent, ListingState, Message, SeatKind, Side,
@@ -132,6 +133,8 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
                 ModEffect::LookUp { .. } => "mod-look-up",
                 ModEffect::Run { .. } => "mod-run",
                 ModEffect::Uninstall(_) => "mod-uninstall",
+                ModEffect::Marks { .. } => "mod-marks",
+                ModEffect::Mark { .. } => "mod-mark",
                 ModEffect::Publish(_) => "mod-publish",
                 ModEffect::Support(_) => "mod-support",
                 ModEffect::CheckSet(..) => "mod-check",
@@ -2478,6 +2481,7 @@ fn scanned(mods: &[&InstalledMod]) -> Msg {
         store: "/store".into(),
         mods: mods.iter().map(|m| (*m).clone()).collect(),
         commanders: HashMap::new(),
+        downloaded: Default::default(),
     })))
 }
 
@@ -2835,6 +2839,7 @@ fn a_commander_of_one_of_the_mods_is_not_banned() {
     w.send(
         hk,
         Msg::Mods(ModMsg::Scanned(Ok(ModScan {
+            downloaded: Default::default(),
             store: "/store".into(),
             commanders: [(sides.digest, ["ARMFARK".to_string()].into())].into(),
             mods: vec![sides, ban],
@@ -3030,15 +3035,12 @@ fn a_readme_is_read_from_the_list_without_asking_anyone() {
     }));
     let rows = l.mod_rows();
     assert_eq!(rows[0].readme, None, "a version without a listing");
-    let open = readme(ReadmeMsg::Open(
-        rows[1].label.clone(),
-        rows[1].readme.clone().unwrap(),
-    ));
+    let open = readme(ReadmeMsg::Open(Box::new(rows[1].clone())));
     assert!(l.update(open.clone()).is_empty());
-    let shown = |l: &Lobby| l.readme_label(l.page_readme().unwrap()).unwrap();
+    let shown = |l: &Lobby| l.page_mod(l.page_readme().unwrap()).unwrap().label;
     assert!(matches!(
         l.page_readme().unwrap().body,
-        ReadmeBody::Markdown(_)
+        Some(ReadmeBody::Markdown(_))
     ));
     assert!(!shown(&l).followed);
     l.update(Msg::Follows(Ok(vec![ann.public_key()])));
@@ -3058,6 +3060,44 @@ fn a_readme_is_read_from_the_list_without_asking_anyone() {
 }
 
 #[test]
+fn a_mods_page_follows_what_happens_to_the_mod() {
+    let (mut l, _) = ready("Me");
+    let ann = Identity::generate();
+    let (old, new) = (a_mod("Keys", "1"), a_mod("Keys", "2"));
+    let build = a_mod("Mine", "1");
+    l.update(scanned(&[&old, &build]));
+    l.update(Msg::Tab(Tab::Mods));
+    let fx = l.update(Msg::Mods(ModMsg::Everyone(true)));
+    let day = 24 * 60 * 60;
+    let (listing, latest) = published(&ann, &new, NOW - 3 * day);
+    let (_, before) = published(&ann, &old, NOW - 9 * day);
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token: catalog_of(&fx),
+        result: Ok((vec![listing], vec![latest, before])),
+    }));
+    l.update(Msg::Mods(ModMsg::Show(ModFilter::Installed)));
+    let rows = l.mod_rows();
+    l.update(readme(ReadmeMsg::Open(Box::new(rows[0].clone()))));
+    let shown = |l: &Lobby| l.page_mod(l.page_readme().unwrap()).unwrap();
+    assert!(
+        l.page_readme().unwrap().body.is_none(),
+        "a page without one"
+    );
+    assert_eq!(shown(&l).offer, Offer::Update);
+    assert_eq!(l.published_days_ago(&rows[0].label), Some(3));
+    assert_eq!(l.other_versions(&rows[0].label), ["1"]);
+    l.update(scanned(&[&new, &build]));
+    assert_eq!(shown(&l).offer, Offer::Installed);
+    l.update(scanned(&[&build]));
+    assert_eq!(shown(&l).offer, Offer::Install, "it can be had again");
+
+    l.update(readme(ReadmeMsg::Open(Box::new(rows[1].clone()))));
+    assert_eq!(shown(&l).label.digest, build.digest);
+    l.update(scanned(&[]));
+    assert!(l.page_readme().is_none(), "nothing is left of it");
+}
+
+#[test]
 fn a_profiles_readme_stays_with_that_profile() {
     let (mut l, _) = ready("Me");
     let (ann, bob) = (Identity::generate(), Identity::generate());
@@ -3074,7 +3114,7 @@ fn a_profiles_readme_stays_with_that_profile() {
         panic!("{:?}", p.mods);
     };
     let row = l.profile_mods(p, m).0.remove(0);
-    l.update(readme(ReadmeMsg::Open(row.label, row.readme.unwrap())));
+    l.update(readme(ReadmeMsg::Open(Box::new(row))));
     assert!(l.profile().unwrap().readme.is_some() && l.page_readme().is_none());
     l.update(open_profile(bob.public_key()));
     assert!(l.profile().unwrap().readme.is_none());
@@ -3088,7 +3128,15 @@ fn a_link_of_a_readme_opens_only_after_its_address_is_shown() {
     let (mut l, _) = ready("Me");
     l.update(Msg::Tab(Tab::Mods));
     let label = l.mod_label(&sha256(b"x"));
-    l.update(readme(ReadmeMsg::Open(label, "text".into())));
+    l.update(readme(ReadmeMsg::Open(Box::new(ModRow {
+        key: None,
+        label,
+        description: String::new(),
+        topics: Vec::new(),
+        offer: Offer::Install,
+        copies: Vec::new(),
+        readme: Some("text".into()),
+    }))));
     let link = |l: &Lobby| l.page_readme().and_then(|r: &Readme| r.link.clone());
     let to = |s: &str| readme(ReadmeMsg::Link(s.into()));
 
@@ -3135,7 +3183,7 @@ fn the_publish_form_previews_the_readme() {
     };
     l.update(link_read(token, with));
     l.update(readme(ReadmeMsg::Preview));
-    assert!(l.readme_label(l.page_readme().unwrap()).is_none());
+    assert!(l.page_mod(l.page_readme().unwrap()).is_none());
     l.update(readme(ReadmeMsg::Close));
     assert!(
         l.publish_form().unwrap().can_check(),
@@ -3380,6 +3428,160 @@ fn a_mod_is_uninstalled_with_its_older_versions_after_a_question() {
     assert_eq!(*gone, both);
     let fx = l.update(Msg::Mods(ModMsg::Uninstalled(Ok(()))));
     assert_eq!(kinds(&fx), ["mods"], "reads the store again");
+}
+
+#[test]
+fn copies_nobody_publishes_share_a_row() {
+    let (mut l, _) = ready("Me");
+    let author = Identity::generate();
+    let builds = [a_mod("Keys", "3"), a_mod("keys", "3"), a_mod("Keys", "2")];
+    let (theirs, other) = (a_mod("Keys", "1"), a_mod("Mine", "1"));
+    l.update(scanned(&[
+        &builds[0], &builds[1], &builds[2], &theirs, &other,
+    ]));
+    l.update(Msg::Tab(Tab::Mods));
+    let fx = l.update(Msg::Mods(ModMsg::Everyone(true)));
+    let (listing, version) = published(&author, &theirs, NOW);
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token: catalog_of(&fx),
+        result: Ok((vec![listing], vec![version])),
+    }));
+    l.update(Msg::Mods(ModMsg::Show(ModFilter::Installed)));
+    let rows = l.mod_rows();
+    let shown: Vec<_> = rows.iter().map(|r| r.label.digest).collect();
+    assert_eq!(
+        shown,
+        [theirs.digest, builds[0].digest, other.digest],
+        "a published mod of the same name stays apart"
+    );
+    let all: Vec<_> = builds.iter().map(|m| m.digest).collect();
+    assert_eq!(rows[1].copies, all);
+    assert_eq!(l.versions_among(&rows[1].copies), ["3", "2"]);
+    assert_eq!(l.mods_to_add().len(), 5, "any may be someone's mod");
+    l.update(Msg::Mods(ModMsg::AskUninstall(Some(builds[0].digest))));
+    assert!(!l.can_uninstall(), "nor are they deleted yet");
+    assert!(l.update(Msg::Mods(ModMsg::Uninstall)).is_empty());
+    // knowing of one says nothing of the others
+    let found = |digests: &[Digest], versions| {
+        Msg::Mods(ModMsg::Found {
+            digests: digests.to_vec(),
+            versions,
+        })
+    };
+    l.update(found(&all[..1], vec![]));
+    assert!(!l.is_unpublished(&all[1]) && !l.can_uninstall());
+    l.update(found(&all, vec![]));
+    let add: Vec<_> = l.mods_to_add().iter().map(|m| m.digest).collect();
+    let once = [
+        builds[0].digest,
+        builds[1].digest,
+        builds[2].digest,
+        theirs.digest,
+        other.digest,
+    ];
+    assert_eq!(add, once, "a few copies of a version");
+
+    assert!(l.can_uninstall());
+    assert_eq!(l.uninstall_count(), 3);
+    // one of them turns out to be published after all
+    let (_, version) = published(&Identity::generate(), &builds[2], NOW);
+    l.update(found(&all, vec![version]));
+    // and one is in a game
+    l.update(Msg::OpenHostForm);
+    l.update(Msg::Mods(ModMsg::Add(builds[1].digest)));
+    l.update(Msg::Tab(Tab::Mods));
+    l.update(Msg::Mods(ModMsg::AskUninstall(Some(builds[0].digest))));
+    assert_eq!(l.uninstalling(), Some((builds[0].digest, Some(false))));
+    let fx = l.update(Msg::Mods(ModMsg::Uninstall));
+    assert!(
+        matches!(&fx[..], [Effect::Mods(ModEffect::Uninstall(d))] if d[..] == all[..1]),
+        "{fx:?}"
+    );
+}
+
+#[test]
+fn only_the_newest_few_copies_of_a_version_are_offered() {
+    let (mut l, _) = ready("Me");
+    let builds = ["Keys", "KEYS", "keys", "kEYS", "keYS"].map(|n| a_mod(n, "1"));
+    l.update(scanned(&builds.each_ref()));
+    let digests = builds.each_ref().map(|m| m.digest).to_vec();
+    l.update(Msg::Mods(ModMsg::Found {
+        digests: digests.clone(),
+        versions: Vec::new(),
+    }));
+    let add: Vec<_> = l.mods_to_add().iter().map(|m| m.digest).collect();
+    assert_eq!(add, digests[..3]);
+}
+
+#[test]
+fn mods_are_added_to_the_room_from_the_mods_page() {
+    let (mut w, hk, gk) = seated();
+    let keys = a_mod("Keys", "1");
+    w.send(hk, scanned(&[&keys]));
+    w.send(gk, Msg::Tab(Tab::Mods));
+    assert_eq!(w.get(&gk).page(), Page::Mods);
+    assert!(!w.get(&gk).can_edit_mods(), "a guest only looks");
+    w.send(gk, Msg::Mods(ModMsg::Choose(keys.digest, None)));
+    let nobody = || {
+        Msg::Mods(ModMsg::Found {
+            digests: vec![keys.digest],
+            versions: Vec::new(),
+        })
+    };
+    for pk in [hk, gk] {
+        assert!(!w.get(&pk).is_local(&keys.digest), "not known yet");
+        w.send(pk, nobody());
+    }
+    assert!(w.get(&hk).is_local(&keys.digest));
+    assert!(
+        !w.get(&gk).is_local(&keys.digest),
+        "the guest hasn't got it"
+    );
+    assert!(w.get(&gk).mod_prompt().is_none());
+
+    w.send(hk, Msg::Tab(Tab::Mods));
+    let shown = |pk| w.get(&pk).mod_rows().len();
+    assert_eq!(shown(hk), 1, "an unpublished mod can be chosen");
+    assert_eq!(shown(gk), 0);
+    w.send(hk, Msg::Mods(ModMsg::Choose(keys.digest, None)));
+    for pk in [hk, gk] {
+        let mods = w.get(&pk).room_mods().unwrap();
+        assert_eq!(mods.len(), 1);
+        assert_eq!(mods[0].digest, keys.digest);
+        assert_eq!(w.get(&pk).page(), Page::Mods, "to add another");
+    }
+    // one that has to be downloaded goes in once it is there
+    let more = a_mod("More", "1");
+    w.take(&hk);
+    w.send(hk, Msg::Mods(ModMsg::Choose(more.digest, None)));
+    let token = w.take(&hk).iter().find_map(|e| match e {
+        Effect::Mods(ModEffect::LookUp { token, .. }) => Some(*token),
+        _ => None,
+    });
+    let token = token.expect("a look-up");
+    let (_, version) = published(&Identity::generate(), &more, NOW);
+    let fetch = fetch_of(more.digest, vec![version]);
+    w.send(
+        hk,
+        Msg::Mods(ModMsg::LookedUp {
+            token,
+            result: Ok(vec![fetch]),
+        }),
+    );
+    w.send(hk, Msg::Mods(ModMsg::Confirm));
+    assert_eq!(w.get(&hk).room_mods().unwrap().len(), 1, "not yet");
+    w.send(
+        hk,
+        Msg::Mods(ModMsg::Fetched {
+            token,
+            digest: more.digest,
+            result: Ok(more.clone()),
+        }),
+    );
+    let mods = w.get(&hk).room_mods().unwrap();
+    assert_eq!(mods[1].digest, more.digest);
+    w.send(hk, Msg::Tab(Tab::Room));
+    assert_eq!(w.get(&hk).page(), Page::Room);
 }
 
 #[test]
@@ -4143,7 +4345,7 @@ fn a_release_the_lobby_picks_is_asked_about_the_mods_too() {
 fn btms_settings_can_be_changed_from_a_room() {
     let (mut w, hk, gk) = seated();
     for pk in [hk, gk] {
-        assert_eq!(w.get(&pk).tabs(), [Tab::Room, Tab::Settings]);
+        assert_eq!(w.get(&pk).tabs(), [Tab::Room, Tab::Mods, Tab::Settings]);
         w.send(pk, Msg::Tab(Tab::Games));
         assert_eq!(w.get(&pk).page(), Page::Room, "the room can't be left so");
         w.send(pk, Msg::Tab(Tab::Settings));
@@ -4528,7 +4730,7 @@ fn a_profile_opened_in_a_room_leaves_the_room_as_it_is() {
     w.send(gk, open_profile(hk));
     let g = w.get(&gk);
     assert_eq!((g.page(), g.page_below()), (Page::Profile, Page::Room));
-    assert_eq!(g.tabs(), [Tab::Room, Tab::Settings]);
+    assert_eq!(g.tabs(), [Tab::Room, Tab::Mods, Tab::Settings]);
     assert_eq!(g.seats().len(), 3);
     assert!(!kinds(&w.take(&gk)).contains(&"close"));
     w.send(hk, Msg::ChatInput("hello".into()));
@@ -4893,4 +5095,207 @@ fn the_banned_units_stay_in_the_store_under_a_profile() {
     assert_eq!(bans_kept(&w.take(&gk)), ["ARMLLT"]);
     w.send(gk, BACK);
     assert_eq!(w.get(&gk).page(), Page::Room);
+}
+
+#[test]
+fn downloads_and_likes_are_told_apart_by_circle() {
+    let (mut l, me) = ready("Me");
+    let keys: Vec<PublicKey> = (0..5).map(|_| Identity::generate().public_key()).collect();
+    let [friend, followed, known, stranger, _] = keys[..] else {
+        panic!()
+    };
+    l.update(Msg::Follows(Ok(vec![friend, followed])));
+    l.update(Msg::Followers(Ok(vec![friend])));
+    let ann = Identity::generate();
+    let author = ann.public_key();
+    let fx = l.update(Msg::Tab(Tab::Mods));
+    drop(fx);
+    let fx = l.update(Msg::Mods(ModMsg::Everyone(true)));
+    let (listing, version) = published(&ann, &a_mod("Keys", "1"), NOW);
+    let bob = Identity::generate();
+    let (popular, popular_version) = published(&bob, &a_mod("Zebra", "1"), NOW);
+    let of = ModKey::from(&listing);
+    let fx = l.update(Msg::Mods(ModMsg::Catalog {
+        token: catalog_of(&fx),
+        result: Ok((
+            vec![listing, popular.clone()],
+            vec![version, popular_version],
+        )),
+    }));
+    let asked = fx.iter().find_map(|e| match e {
+        Effect::Mods(ModEffect::Marks { mods, friends, .. }) => Some((mods.len(), friends.clone())),
+        _ => None,
+    });
+    assert_eq!(asked, Some((2, vec![friend])));
+    assert_eq!(l.tally(&of), None, "not known yet");
+
+    let mark = |by, downloaded, liked| ModMark {
+        created_at: NOW,
+        downloaded,
+        liked,
+        ..ModMark::none(by, of.clone())
+    };
+    let zebra = ModKey::from(&popular);
+    let mut marks = vec![
+        mark(friend, true, true),
+        mark(followed, true, false),
+        mark(known, true, true),
+        mark(stranger, true, true),
+        mark(me, true, false),
+        mark(author, true, true),
+    ];
+    let names =
+        |l: &Lobby| -> Vec<String> { l.mod_rows().into_iter().map(|r| r.label.name).collect() };
+    assert_eq!(names(&l), ["Keys", "Zebra"]);
+    marks.extend((0..9).map(|_| ModMark {
+        downloaded: true,
+        ..ModMark::none(Identity::generate().public_key(), zebra.clone())
+    }));
+    l.update(Msg::Mods(ModMsg::Marks {
+        mods: vec![of.clone(), zebra],
+        known_to_friends: Some([known, me, author].into()),
+        marks,
+    }));
+    let t = l.tally(&of).unwrap();
+    assert_eq!((t.downloads.all, t.downloads.circle), (5, 3), "{t:?}");
+    assert_eq!((t.likes.all, t.likes.circle), (3, 2), "{t:?}");
+    assert!(!t.liked);
+    assert_eq!(names(&l), ["Zebra", "Keys"], "the most downloaded first");
+
+    let fx = l.update(Msg::Mods(ModMsg::Like(of.clone(), true)));
+    let [Effect::Mods(ModEffect::Mark { change, .. })] = &fx[..] else {
+        panic!("{fx:?}")
+    };
+    l.update(Msg::Mods(ModMsg::Marked(
+        *change,
+        Ok(ModMark {
+            created_at: NOW + 1,
+            ..mark(me, true, true)
+        }),
+    )));
+    assert!(l.tally(&of).unwrap().liked);
+    // a relay that hasn't got it yet doesn't take it back
+    l.update(Msg::Mods(ModMsg::Marks {
+        mods: vec![of.clone()],
+        known_to_friends: None,
+        marks: vec![mark(me, true, false)],
+    }));
+    let t = l.tally(&of).unwrap();
+    assert!(t.liked);
+    assert_eq!(t.downloads.all, 1);
+    // nor does a like of a mod the relays weren't asked about make a count of one
+    let unasked = ModKey {
+        id: "unasked".into(),
+        ..of
+    };
+    let own = ModMark {
+        downloaded: true,
+        ..ModMark::none(me, unasked.clone())
+    };
+    l.update(Msg::Mods(ModMsg::Marked(MarkChange::Downloaded, Ok(own))));
+    assert_eq!(l.tally(&unasked), None);
+    // the friends of a new friend belong to the circle
+    let fx = l.update(Msg::Followers(Ok(vec![friend, followed])));
+    assert!(kinds(&fx).contains(&"mod-marks"), "{fx:?}");
+}
+
+#[test]
+fn a_downloaded_mod_the_relays_lost_stays_a_strangers() {
+    let (mut l, _) = ready("Me");
+    let (theirs, mine) = (a_mod("Keys", "1"), a_mod("Keys", "2"));
+    let Msg::Mods(ModMsg::Scanned(Ok(mut scan))) = scanned(&[&theirs, &mine]) else {
+        panic!()
+    };
+    scan.downloaded = [theirs.digest].into();
+    l.update(Msg::Mods(ModMsg::Scanned(Ok(scan))));
+    l.update(Msg::Mods(ModMsg::Found {
+        digests: vec![theirs.digest, mine.digest],
+        versions: Vec::new(),
+    }));
+    assert!(l.is_local(&mine.digest) && !l.is_local(&theirs.digest));
+    l.update(Msg::Tab(Tab::Mods));
+    l.update(Msg::Mods(ModMsg::Show(ModFilter::Installed)));
+    assert_eq!(l.mod_rows().len(), 2, "not one of the player's own builds");
+    l.update(Msg::Mods(ModMsg::AskUninstall(Some(mine.digest))));
+    let fx = l.update(Msg::Mods(ModMsg::Uninstall));
+    assert!(
+        matches!(&fx[..], [Effect::Mods(ModEffect::Uninstall(d))] if d[..] == [mine.digest]),
+        "{fx:?}"
+    );
+}
+
+#[test]
+fn a_newer_version_takes_the_place_of_the_one_in_the_game() {
+    let (mut l, _) = ready("Me");
+    let ann = Identity::generate();
+    let (old, new, other) = (a_mod("Keys", "1"), a_mod("Keys", "2"), a_mod("Cobs", "1"));
+    l.update(scanned(&[&old, &new, &other]));
+    l.update(Msg::Tab(Tab::Mods));
+    let fx = l.update(Msg::Mods(ModMsg::Everyone(true)));
+    let (listing, latest) = published(&ann, &new, NOW);
+    let (_, before) = published(&ann, &old, NOW - 1);
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token: catalog_of(&fx),
+        result: Ok((vec![listing], vec![latest, before])),
+    }));
+    l.update(Msg::Tab(Tab::Games));
+    l.update(Msg::OpenHostForm);
+    l.update(Msg::Mods(ModMsg::Add(old.digest)));
+    l.update(Msg::Mods(ModMsg::Add(other.digest)));
+    l.update(Msg::Tab(Tab::Mods));
+    let rows = l.mod_rows();
+    let row = rows.iter().find(|r| r.label.digest == new.digest).unwrap();
+    assert!(l.has_other_version_in_game(row) && l.place_in_game(row).is_none());
+    l.update(Msg::Mods(ModMsg::Choose(new.digest, None)));
+    let mods: Vec<_> = l.room_mods().unwrap().iter().map(|m| m.digest).collect();
+    assert_eq!(mods, [new.digest, other.digest]);
+    // one that is played with isn't uninstalled, nor are its other versions
+    l.update(Msg::Mods(ModMsg::AskUninstall(Some(new.digest))));
+    assert!(l.update(Msg::Mods(ModMsg::Uninstall)).is_empty());
+    assert!(l.notice().unwrap().contains("plays with this mod"));
+}
+
+#[test]
+fn a_download_is_counted_unless_the_player_turns_that_off() {
+    for on in [true, false] {
+        let (mut l, me) = ready("Me");
+        l.update(Msg::CountDownloads(on));
+        l.update(Msg::Tab(Tab::Mods));
+        let ann = Identity::generate();
+        let keys = a_mod("Keys", "1");
+        let (_, version) = published(&ann, &keys, NOW);
+        let mut get = |v: ModVersion| {
+            let fx = l.update(Msg::Mods(ModMsg::Install(keys.digest, Some(v.author))));
+            let [Effect::Mods(ModEffect::LookUp { token, .. })] = &fx[..] else {
+                panic!("{fx:?}")
+            };
+            let token = *token;
+            l.update(Msg::Mods(ModMsg::LookedUp {
+                token,
+                result: Ok(vec![fetch_of(keys.digest, vec![v])]),
+            }));
+            l.update(Msg::Mods(ModMsg::Confirm));
+            let fx = l.update(Msg::Mods(ModMsg::Fetched {
+                token,
+                digest: keys.digest,
+                result: Ok(keys.clone()),
+            }));
+            l.update(scanned(&[]));
+            fx.into_iter().find_map(|e| match e {
+                Effect::Mods(ModEffect::Mark { of, change, .. }) => Some((of, change)),
+                _ => None,
+            })
+        };
+        let of = ModKey {
+            author: ann.public_key(),
+            id: "keys".into(),
+        };
+        let said = get(version.clone());
+        assert_eq!(said, on.then_some((of, MarkChange::Downloaded)));
+        let own = ModVersion {
+            author: me,
+            ..version
+        };
+        assert_eq!(get(own), None, "one's own mod");
+    }
 }

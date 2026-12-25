@@ -8,7 +8,7 @@ MVP: internet play, friends, room chat, mods (7). Not in the MVP: logging in wit
 
 - Config directory: `dirs::config_dir()/btm-lobby` (`~/.config/btm-lobby` on Linux). `BTM_LOBBY_CONFIG_DIR` replaces it, so two lobbies can run on one machine for tests.
 - `identity.nsec`: the player's Nostr secret key, bech32 `nsec1…`, one line. Made on first run; mode 0600 on Unix. Never logged.
-- `settings.toml`: `name` (shown in btm, at most 12 characters), `game_dir`, `relays` (list of `ws://` or `wss://` URLs), `local_btm` (the local build last used, 6), `release` (the release last hosted with), `single_release` (the release last played alone on), `show_prereleases`, `blossom_servers` (list of URLs where mods are looked for too, 7.4; empty by default and only set in the file), `check_updates` (an installed lobby asks for a newer one at its start, 8; on by default), `world` (the landscape and colours of the window, by name; empty, the default, for one at random at each start). `BTM_LOBBY_RELAYS` (comma-separated) replaces `relays`. An older file's `btm` (the path of `btm-playtest`) is read as `local_btm`. There is no default build: each room says which build it runs (6).
+- `settings.toml`: `name` (shown in btm, at most 12 characters), `game_dir`, `relays` (list of `ws://` or `wss://` URLs), `local_btm` (the local build last used, 6), `release` (the release last hosted with), `single_release` (the release last played alone on), `show_prereleases`, `blossom_servers` (list of URLs where mods are looked for too, 7.4; empty by default and only set in the file), `check_updates` (an installed lobby asks for a newer one at its start, 8; on by default), `world` (the landscape and colours of the window, by name; empty, the default, for one at random at each start), `count_downloads` (says in public which mods the player downloads, 7.10; on by default). `BTM_LOBBY_RELAYS` (comma-separated) replaces `relays`. An older file's `btm` (the path of `btm-playtest`) is read as `local_btm`. There is no default build: each room says which build it runs (6).
 - `runs/<game id>/`: the `--net-out` directory of each match.
 - Data directory: `dirs::data_dir()/btm-lobby` (`~/.local/share/btm-lobby` on Linux, `$XDG_DATA_HOME`). `BTM_LOBBY_DATA_DIR` replaces it. `versions/<release id>/` holds one downloaded release (6): `btm-playtest` (`btm-playtest.exe` on Windows) and the archive's `LICENSE*` files from the archive, and `published`, the release's publish date (RFC 3339), which the lobby writes to sort by. `logs/` holds what btm printed in the last matches (3.8).
 - An installed lobby (8): its program, menu entry, icon and command, in the player's own XDG folders. `BTM_LOBBY_DATA_DIR` doesn't move them.
@@ -153,7 +153,7 @@ The *version label* is the line without `btm-playtest `: `0.1.3 (a7e3c43)`, at m
 
 The values are in btm's `btm-config.toml` (1), one top-level key each. btm reads the file itself, so the lobby passes none of them on the command line. Saving changes only the keys the player changed: comments, other keys and a symlink stay, and the new file replaces the old one in one step. "Reset to default" takes the key's line out of the file, so the setting follows btm's default from then on; like any change it waits for Save. A file that isn't TOML is an error and is left alone.
 
-A room has a Settings tab too, until the match starts. There the page has only btm's settings, which btm reads when it starts; the lobby's own (name, game directory, relays) can't be changed in a room, since the room depends on them.
+A room has a Settings page too, until the match starts. There the page has only btm's settings, which btm reads when it starts; the lobby's own (name, game directory, relays) can't be changed in a room, since the room depends on them.
 
 ### 3.6 Mods support
 
@@ -246,7 +246,7 @@ The lobby writes to the store btm reads by default (spec 4.2: `BTM_MOD_STORE`, e
 
 Uninstalling a mod, on the mods screen and after a question, deletes its manifest and those of its other versions the lobby knows, then the parts that no other manifest in the store names. Any small JSON file counts as one that may name them, so a manifest of a later btm keeps its files. The question says when nobody publishes the mod, as it can't be downloaded again. A mod of the host form isn't uninstalled.
 
-The mods screen shows as many mods as fit over the landscape, in pages; a narrow window scrolls instead. Filters: all, installed (whoever published them, or nobody), and the topics (7.2) of the mods listed; and a search in names and descriptions.
+The mods screen shows as many mods as fit over the landscape, in pages; a narrow window scrolls instead. Filters: all, installed (whoever published them, or nobody), and the topics (7.2) of the mods listed; and a search in names and descriptions. Installed mods of one name that nobody is known to publish (a modder's own builds) share a row, and are uninstalled together after a question that says how many they are, apart from one the player's game uses. As they share it by name alone, that waits until every connected relay has said that nobody publishes them; one that someone does publish leaves the row. The lobby asks the relays about installed mods it knows nothing of when that filter or the host form is open. When choosing mods for a game, only the three newest copies of each version nobody publishes are offered.
 
 ### 7.2 Mod version: kind 1063 (NIP-94), signed by the author
 
@@ -296,7 +296,7 @@ A mod's author is the key that signed its 1063 or 30778. The mod list shows only
 
 Below the list, a checkbox "Show mods from authors you don't follow", off at every start and not saved. Next to it, always visible, a warning: "Anyone can publish a mod under any name, including the name of a mod you know. A mod changes the game and runs its code in it. Only install mods from people you trust."
 
-"README", on a mod with one in the list or on a profile, opens it over the page (`btm_lobby::lobby::readme`), from the listing alone: nothing is fetched. It is a stranger's text, so:
+A mod in the list or on a profile opens its own page over that one when it is pressed (`btm_lobby::lobby::readme`): its name, author and what can be done with it, its description, topics, versions and, once installed, the names of its settings, then its README. All of it is from the listing and the store: nothing is fetched. The README is a stranger's text, so:
 
 - What the lobby says of the mod, its author and the marker below stays above it and doesn't scroll away. The README is in a frame unlike anything else in the lobby.
 - An image is never loaded, since that would show its host who reads the README. Its alternative text and a link are there instead. HTML isn't shown.
@@ -304,7 +304,7 @@ Below the list, a checkbox "Show mods from authors you don't follow", off at eve
 - Characters that Markdown spells out, such as `&#x202E;`, are removed too.
 - A README nested over 24 deep, with over 4000 blocks and table cells or with over 200 struck out pieces is shown as it is written, since laying it out could stop or crash the lobby.
 
-Every mod by an author the player doesn't follow carries a warning marker and "Not from someone you follow", wherever it is shown: the mod list, a README, a profile, a room, the download prompt. The marker is a widget of its own, never part of a string from an event. An author is shown as their profile name, else their short npub, never a name from the mod's events.
+Every mod by an author the player doesn't follow carries a warning marker and "Not from someone you follow", wherever it is shown: the mod list, a README, a profile, a room, the download prompt. The marker is a widget of its own, never part of a string from an event. An author is shown as their profile name, else their short npub, never a name from the mod's events. The one exception is a mod of the store that nobody publishes, by the word of every connected relay, and that never came through the download prompt: the player's own build. `downloaded-mods` in the config folder has the digests that did, since relays can lose a stranger's event.
 
 A room's mods (7.8) are shown whoever published them, since the host chose them. A digest is from someone the guest follows when any key the guest follows has a 1063 for it; otherwise it carries the marker. A mod in the store is named by its manifest. A digest with no 1063 the lobby can find, and not in the store, shows as "Unknown mod <short digest>": it can't be downloaded, so a guest can play it only if the store already has every file of the mod.
 
@@ -343,7 +343,7 @@ Before signing, the lobby does all a player's lobby would. It fetches the manife
 ### 7.8 Rooms
 
 - A room's mods are `mods` and `mods_rev` of 2.1.
-- The host chooses the mods in the host form and can change them in the room at any time before the start: add a mod (from those installed), remove one, change the order and the settings, from each manifest's `settings` (spec 4.7). Every change adds 1 to `mods_rev` and goes out in `room` (2.2) and in the listing. A setting left at the manifest's default isn't sent.
+- The host chooses the mods in the host form and can change them in the room at any time before the start: add a mod (from those installed, or on the mods screen, which a room opens too: there each mod has an Add in place of Uninstall, and one that isn't installed goes through the download prompt first), remove one, change the order and the settings, from each manifest's `settings` (spec 4.7). Every change adds 1 to `mods_rev` and goes out in `room` (2.2) and in the listing. A setting left at the manifest's default isn't sent.
 - A guest joins without having the mods. In the room it sees the mods in order, each marked "Downloaded" or "Missing"; when any is missing, Download mods opens the download prompt (7.6) for the missing ones. Before telling the host it is ready, a guest checks the settings against the manifests, as btm would, and when btm would refuse them it says what is wrong and doesn't send `mods_ready`. It says so too when its btm can't play mods or one of these (3.6), and when two of the mods replace the same btm module. Last, its btm checks the set itself (`--check-mods`), and the guest is ready only when btm takes it. The host's start button stays off for the same reasons on its own side.
 - A guest sends `mods_ready` (2.2) when it is seated and the last file is in, and again for each `room` with a new `mods_rev` whose files it already has.
 - The start check (2.4) needs every seated guest to have sent `mods_ready` for the current `mods_rev`. As with `addr`, the start button stays off, saying whose mods it is waiting for. The host can't check the claim, but btm compares the mod-set digest itself and refuses a mismatch (spec 4.11).
@@ -364,7 +364,22 @@ btm has no option for this, so the lobby makes a mod of the list, and every btm 
 
 Code: `btm_lobby::units` and `btm_lobby::lobby::bans`.
 
-### 7.10 Later
+### 7.10 Downloads and likes: kind 30779 (addressable), signed by the player
+
+There is no server to count, so each player says it in public. One event for each player and mod, so that nobody counts twice and what was said can be taken back:
+
+- Tags: `["d", <the listing's address: 30778:<author's hex key>:<mod id>>]`, `["a", <the same>]`, `["t", "btm-mod"]`, and `["mark", "downloaded"]`, `["mark", "liked"]` for what holds. The content is empty. An address in any other spelling is ignored.
+- The lobby changes its own by reading the newest first and keeping the other mark, and refuses when it knows of none and not every connected relay has answered, since the new event replaces the old one everywhere.
+- **Downloaded** is said once a mod is fetched through the download prompt, unless `count_downloads` is off in the settings (it is on by default). The prompt says that it will be. It stays when the mod is uninstalled. It shows anyone which mods a key downloaded.
+- **Liked** is said only when the player presses it on the mod's page.
+- The author's own marks don't count.
+- Keys cost nothing, so a total can be made up. Each count is therefore shown twice: of everyone, and of the player's circle, which is whom the player follows and whom the player's friends (2.3) follow, by their newest kind 3 (at most 1000 keys of each). The marks of the circle are asked for apart, so that a flood can't crowd them out.
+- The lobby asks each relay for older marks until it has no more, at most ten times per 100 mods. It asks by name for the marks of at most 1000 players of the circle, those the player follows first.
+- The mods list shows the total and, except under Installed, puts the most downloaded first. Whether a mod is listed at all, and its marker (7.5), don't depend on any count.
+
+Code: `lobby_core::marks` and `btm_lobby::lobby::marks`.
+
+### 7.11 Later
 
 Mod presets (ozgb/btm#237); client mods (`--client-mod`, spec 4.16) and the host's `client_mod_policy`; sending a missing file between seated players over the room's connection; dependencies between mods; uploading to Blossom from the lobby; removing files no mod the player keeps uses.
 

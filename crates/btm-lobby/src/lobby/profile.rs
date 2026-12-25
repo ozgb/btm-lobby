@@ -3,6 +3,7 @@
 use lobby_core::PublicKey;
 use lobby_core::client::{FollowList, KeyList, PEOPLE_MAX};
 use lobby_core::identity::npub;
+use lobby_core::marks::ModKey;
 use lobby_core::mods::{ModListing, ModVersion};
 
 use super::mods::ModRow;
@@ -76,7 +77,7 @@ pub struct Profile {
     pub follows: Loaded<FollowList>,
     pub followers: Loaded<KeyList>,
     pub mods: Loaded<Published>,
-    /// The README open over it.
+    /// The mod page open over it.
     pub readme: Option<Readme>,
 }
 
@@ -237,8 +238,16 @@ impl Lobby {
                 return self.fetch_unknown_profiles(keys).into_iter().collect();
             }
             ProfileMsg::Mods { token, result } => {
+                let keys: Vec<ModKey> = match &result {
+                    Ok((listings, versions)) => {
+                        let rows = self.rows_of(listings, versions, |_| true);
+                        rows.into_iter().filter_map(|r| r.key).collect()
+                    }
+                    Err(_) => Vec::new(),
+                };
                 if let Some(p) = self.waiting_profile(token) {
                     p.mods = result.into();
+                    return self.ask_marks(keys).into_iter().collect();
                 }
             }
         }

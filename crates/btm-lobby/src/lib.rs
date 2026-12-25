@@ -8,6 +8,7 @@ pub mod browser;
 pub mod btm_config;
 pub mod builds;
 pub mod colors;
+pub mod downloaded;
 pub mod driver;
 pub mod fetch;
 pub mod find_game;
