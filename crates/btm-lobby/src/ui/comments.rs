@@ -34,18 +34,14 @@ pub(super) fn section(lobby: &Lobby, of: ModKey, narrow: bool) -> Element<'stati
         .on_input(move |s| Msg::Mods(ModMsg::Comment(to.clone(), CommentMsg::Draft(s))))
         .on_submit_maybe(can_post.then(|| act(CommentMsg::Post)));
     let post = button("Post").on_press_maybe(can_post.then(|| act(CommentMsg::Post)));
-    let hint = if thread.draft.chars().count() >= COMMENT_MAX {
-        too_long()
-    } else {
-        "Comments and votes are public. MA marks the mod's author, whose comments come first with those of your circle: whom you follow and whom your friends follow. Thumbs in the colour of \"friend\" count your circle's votes.".into()
-    };
+    let is_long = thread.draft.chars().count() >= COMMENT_MAX;
     let form = column![
         theme::section("Comments"),
         row![input.width(Fill), post]
             .spacing(GAP * 2.0)
             .align_y(Alignment::Center),
-        small(hint),
     ]
+    .push(is_long.then(|| small(too_long())))
     .spacing(GAP);
 
     let mut list = column![].spacing(PAD);
