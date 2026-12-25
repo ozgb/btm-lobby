@@ -19,6 +19,7 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::manifest::{self, Manifest, Part, PartKind};
+use crate::originals;
 use crate::store::{Hasher, InstalledMod, MANIFEST_MAX, Store};
 
 mod link;
@@ -150,6 +151,12 @@ fn encode_path(path: &str) -> String {
         }
     }
     out
+}
+
+fn is_original(url: &Url) -> bool {
+    url.path_segments()
+        .and_then(|mut s| s.next_back())
+        .is_some_and(originals::is_original)
 }
 
 /// The path of a part's file in the mod's folder.
@@ -350,8 +357,12 @@ struct Assets {
 }
 
 impl Assets {
-    fn archive(&self) -> Option<&Url> {
-        self.all.iter().find(|u| link::is_named(u, ARCHIVE))
+    /// The files that can hold several parts: the mod's own archive, then the originals its maps
+    /// were first given out as.
+    fn archives(&self) -> impl Iterator<Item = &Url> {
+        let own = self.all.iter().filter(|u| link::is_named(u, ARCHIVE));
+        let originals = self.all.iter().filter(|u| is_original(u));
+        own.chain(originals)
     }
 }
 
@@ -683,7 +694,8 @@ impl<'a> Fetcher<'a> {
     fn archives(&self, sources: &[&PartSources], tried: &BTreeSet<Url>) -> Vec<Url> {
         let releases = sources.iter().filter_map(|s| s.github.as_ref());
         let mut urls: Vec<Url> = releases
-            .filter_map(|g| self.release(g).ok()?.archive().cloned())
+            .filter_map(|g| self.release(g).ok())
+            .flat_map(|a| a.archives().cloned().collect::<Vec<_>>())
             .filter(|u| !tried.contains(u))
             .collect();
         urls.dedup();
@@ -702,7 +714,12 @@ impl<'a> Fetcher<'a> {
             self.reported()?;
             tried.insert(url.clone());
             let mut size = 0;
-            let got = match self.unpack(&url, parts, &mut size) {
+            let unpacked = if is_original(&url) {
+                self.unpack_original(&url, parts, &mut size)
+            } else {
+                self.unpack(&url, parts, &mut size)
+            };
+            let got = match unpacked {
                 Ok(got) => got,
                 Err(Miss::Source(_)) => BTreeSet::new(),
                 Err(stop) => return Err(stop),
@@ -762,6 +779,48 @@ impl<'a> Fetcher<'a> {
             }
         }
         Ok(got)
+    }
+
+    /// As `unpack`, from a game archive or an installer that holds one.
+    fn unpack_original(
+        &self,
+        url: &Url,
+        parts: &[&Part],
+        size: &mut u64,
+    ) -> Result<BTreeSet<Digest>, Miss> {
+        let mut file = self.store.scratch().map_err(Miss::Stop)?;
+        let limit = MOD_MAX.saturating_sub(self.shared.lock().unwrap().kept);
+        let limit = limit.min(originals::FILE_MAX);
+        self.stream(url, &self.github.hosts, limit, &mut file, size)?;
+        let mut bytes = Vec::new();
+        file.reopen()
+            .and_then(|mut f| f.read_to_end(&mut bytes).map_err(|e| e.to_string()))
+            .map_err(Miss::Stop)?;
+        let mut wanted: HashMap<Vec<u8>, Vec<&Part>> = HashMap::new();
+        for p in parts {
+            if let PartKind::Data { path, .. } = &p.kind {
+                let at = manifest::fold(path.as_bytes());
+                wanted.entry(at).or_default().push(p);
+            }
+        }
+        let mut got = BTreeSet::new();
+        let mut budget = self.unpacked_max;
+        let mut stopped = None;
+        originals::read(
+            bytes,
+            |path| wanted.contains_key(path),
+            |path, mut file| {
+                let one = self
+                    .reported()
+                    .and_then(|()| self.unpack_one(&mut file, &wanted[path], &mut budget));
+                match one {
+                    Ok(d) => got.extend(d),
+                    Err(e) => stopped = Some(e),
+                }
+                stopped.is_none() && budget > 0
+            },
+        );
+        stopped.map_or(Ok(got), Err)
     }
 
     /// Keeps a file of an archive when it is one of `parts`, and says which. What it reads comes
@@ -824,11 +883,22 @@ impl<'a> Fetcher<'a> {
             .collect();
         let mut tried = BTreeSet::new();
         // for a few files of a large mod, such as an update's, the archive is the longer way
-        let unpacked = if lacking.len() > 1 && lacking.len() * 2 >= parts.len() {
-            self.archived(&lacking, sources, &mut tried)?
-        } else {
-            BTreeSet::new()
-        };
+        let mut unpacked = BTreeSet::new();
+        if lacking.len() > 1 && lacking.len() * 2 >= parts.len() {
+            // several originals can each have a few
+            loop {
+                let mut left = lacking.clone();
+                left.retain(|p| !unpacked.contains(&p.digest));
+                if left.is_empty() {
+                    break;
+                }
+                let got = self.archived(&left, sources, &mut tried)?;
+                if got.is_empty() {
+                    break;
+                }
+                unpacked.extend(got);
+            }
+        }
         let failure = Mutex::new(None);
         // parts no source has singly, and why, while there are archives to look in
         let unfound = Mutex::new(Vec::new());
