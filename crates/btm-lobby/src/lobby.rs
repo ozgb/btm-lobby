@@ -8,7 +8,7 @@ use std::sync::Arc;
 use lobby_core::PublicKey;
 use lobby_core::client::{Profile, RelayState};
 use lobby_core::identity::{npub, parse_public_key};
-use lobby_core::marks::ModKey;
+use lobby_core::marks::Subject;
 use lobby_core::mods::{Digest, RoomMod};
 use lobby_core::protocol::{
     Build, Incoming, Listing, ListingBoard, ListingContent, MAX_SEATS, MIN_SEATS, RefuseReason,
@@ -32,6 +32,7 @@ use crate::store::InstalledMod;
 
 pub mod bans;
 pub mod comments;
+pub mod dms;
 pub mod install;
 pub mod marks;
 pub mod mods;
@@ -40,6 +41,7 @@ pub mod profile;
 pub mod readme;
 
 use bans::{BanMsg, Bans};
+use dms::{DmEffect, DmMsg, Dms};
 use install::{InstallEffect, InstallMsg, Own};
 use mods::{ModEffect, ModMsg, Mods};
 use packs::{PackEffect, PackMsg, Packs};
@@ -65,6 +67,7 @@ pub enum Page {
     Games,
     Mods,
     Friends,
+    Messages,
     Settings,
     Profile,
     Room,
@@ -106,6 +109,7 @@ pub enum Tab {
     Games,
     Mods,
     Friends,
+    Messages,
     Settings,
     /// Back to the room from its settings page.
     Room,
@@ -129,6 +133,8 @@ pub enum Sub {
     Listings(u64),
     /// Private messages from the relay connection of this generation.
     Messages(u64),
+    /// Direct messages from the relay connection of this generation.
+    Dms(u64),
     /// `Msg::Tick` every second.
     Tick,
     /// The progress and end of the download `Effect::Download` with this token started.
@@ -158,6 +164,7 @@ pub enum Effect {
     Mods(ModEffect),
     Packs(PackEffect),
     Profile(ProfileEffect),
+    Dms(DmEffect),
     /// Installing and updating the lobby itself.
     Install(InstallEffect),
     /// Runs a local build's `--version`; answered by `Msg::VersionChecked`.
@@ -259,6 +266,7 @@ pub enum Msg {
     Mods(ModMsg),
     Packs(PackMsg),
     Profile(ProfileMsg),
+    Dms(DmMsg),
     Bans(BanMsg),
     Install(InstallMsg),
     ShowPrereleases(bool),
@@ -362,6 +370,8 @@ pub enum Msg {
     },
     Connected(Result<u64, String>),
     Relays(Vec<RelayState>),
+    /// Whether the window has the keyboard, so that the player sees what is on it.
+    Focused(bool),
     Listing(Listing),
     Incoming(Incoming),
     /// The time now, in Unix seconds.
@@ -757,8 +767,10 @@ pub struct Lobby {
     packs: Packs,
     marks: marks::Marks,
     /// The comments on the mods whose pages were opened.
-    threads: HashMap<ModKey, comments::Thread>,
+    threads: HashMap<Subject, comments::Thread>,
     trail: Trail,
+    dms: Dms,
+    focused: bool,
     bans: Bans,
     btm_settings: BtmSettingsState,
     /// Values changed on the settings page and not saved.
@@ -822,6 +834,8 @@ impl Lobby {
             marks: marks::Marks::default(),
             threads: HashMap::new(),
             trail: Trail::default(),
+            dms: Dms::default(),
+            focused: true,
             bans: Bans::default(),
             btm_settings: BtmSettingsState::NoBtm,
             btm_changes: BTreeMap::new(),
@@ -832,6 +846,7 @@ impl Lobby {
             Effect::ScanBuilds,
             Effect::Packs(PackEffect::Files(Vec::new())),
             Effect::Packs(PackEffect::ReadRecent),
+            Effect::Dms(DmEffect::LoadRead),
         ];
         if complete {
             fx.extend(lobby.connect());
@@ -963,6 +978,11 @@ impl Lobby {
 
     pub fn outcome(&self) -> Option<&Finished> {
         self.outcome.as_ref()
+    }
+
+    /// The time of the last tick, in Unix seconds.
+    pub fn now(&self) -> u64 {
+        self.now
     }
 
     pub fn chat_input(&self) -> &str {
@@ -1559,6 +1579,7 @@ impl Lobby {
         if let Connection::Online(generation) = self.connection {
             subs.push(Sub::Listings(generation));
             subs.push(Sub::Messages(generation));
+            subs.push(Sub::Dms(generation));
         }
         if let Some(token) = self.download.as_ref().and_then(|d| d.token) {
             subs.push(Sub::Download(token));
@@ -1621,6 +1642,7 @@ impl Lobby {
             Msg::Mods(m) => return self.update_mods(m),
             Msg::Packs(m) => return self.update_packs(m),
             Msg::Profile(m) => return self.update_profile(m),
+            Msg::Dms(m) => return self.update_dms(m),
             Msg::Bans(m) => return self.update_bans(m),
             Msg::Install(m) => return self.update_install(m),
             Msg::CountDownloads(on) => {
@@ -1926,10 +1948,15 @@ impl Lobby {
                     Effect::FetchFollows,
                     Effect::FetchFollowers,
                     Effect::RelayStatus,
+                    self.connect_dms(generation),
                 ];
             }
             Msg::Connected(Err(e)) => self.connection = Connection::Failed(e),
-            Msg::Relays(r) => self.relays = r,
+            Msg::Relays(r) => return self.relays_changed(r),
+            Msg::Focused(on) => {
+                self.focused = on;
+                return self.read_open_talk();
+            }
             Msg::Listing(l) => {
                 self.board.apply(l);
             }
@@ -1949,6 +1976,8 @@ impl Lobby {
             Msg::BtmEnded(result) => return self.btm_ended(result),
             Msg::Follows(Ok(keys)) => {
                 self.follows = keys;
+                self.dms.follows_known = true;
+                self.drop_talks();
                 self.refresh_own_profile();
                 let mut fx = self.refresh_admit();
                 if !self.follows.is_empty() {
@@ -2117,12 +2146,24 @@ impl Lobby {
     /// The pages the player can switch between now.
     pub fn tabs(&self) -> &'static [Tab] {
         match (self.page, self.is_in_session()) {
-            (Page::Room | Page::Mods | Page::Settings | Page::Profile, true) => {
-                &[Tab::Room, Tab::Mods, Tab::Settings]
+            (Page::Room | Page::Mods | Page::Messages | Page::Settings | Page::Profile, true) => {
+                &[Tab::Room, Tab::Mods, Tab::Messages, Tab::Settings]
             }
-            (Page::Games | Page::Mods | Page::Friends | Page::Settings | Page::Profile, false) => {
-                &[Tab::Games, Tab::Mods, Tab::Friends, Tab::Settings]
-            }
+            (
+                Page::Games
+                | Page::Mods
+                | Page::Friends
+                | Page::Messages
+                | Page::Settings
+                | Page::Profile,
+                false,
+            ) => &[
+                Tab::Games,
+                Tab::Mods,
+                Tab::Friends,
+                Tab::Messages,
+                Tab::Settings,
+            ],
             _ => &[],
         }
     }
@@ -2144,6 +2185,7 @@ impl Lobby {
             Tab::Games => Page::Games,
             Tab::Mods => Page::Mods,
             Tab::Friends => Page::Friends,
+            Tab::Messages => Page::Messages,
             Tab::Settings => Page::Settings,
             Tab::Room => Page::Room,
         };
@@ -2154,6 +2196,7 @@ impl Lobby {
                 vec![Effect::FetchFollowers]
             }
             Tab::Mods => self.refresh_mods(),
+            Tab::Messages => self.read_open_talk(),
             Tab::Settings => {
                 if from != Page::Settings {
                     self.btm_changes.clear();

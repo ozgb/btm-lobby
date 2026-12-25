@@ -9,6 +9,7 @@ pub mod btm_config;
 pub mod builds;
 pub mod colors;
 pub mod conflicts;
+pub mod dm_read;
 pub mod downloaded;
 pub mod driver;
 pub mod fetch;

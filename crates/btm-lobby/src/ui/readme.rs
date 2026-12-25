@@ -4,16 +4,14 @@
 
 use std::sync::Arc;
 
-use btm_lobby::lobby::marks::Count;
 use btm_lobby::lobby::mods::{ModMsg, ModRow};
-use btm_lobby::lobby::profile::Loaded;
 use btm_lobby::lobby::readme::{Body, Link, Readme, ReadmeMsg};
 use btm_lobby::lobby::{Lobby, Msg};
 use iced::widget::markdown::{self, HeadingLevel, Settings, Style, Text, Uri};
 use iced::widget::text::{Span, Wrapping};
 use iced::widget::{column, container, rich_text, row, scrollable, span, text};
 use iced::{Alignment, Element, Fill, Font, Padding, Pixels, Theme};
-use lobby_core::marks::Vote;
+use lobby_core::marks::Subject;
 use lobby_core::mods::source_url;
 use lobby_core::text::{clean_lines, clean_text, has_hidden_in_lines};
 
@@ -60,7 +58,7 @@ pub(super) fn layer<'a>(
             scrollable(
                 strip(
                     column![theme::parts(about)]
-                        .push(key.map(|k| comments::section(lobby, k, narrow)))
+                        .push(key.map(|k| comments::section(lobby, k.into(), narrow)))
                         .spacing(PAD),
                     narrow,
                 )
@@ -128,31 +126,16 @@ fn facts(lobby: &Lobby, m: &ModRow, narrow: bool) -> Vec<Element<'static, Msg>> 
         lines = lines.push(small(format!("Before that: {}", some(others))));
     }
     out.push(theme::field("Version", "", lines, narrow));
-    if let Some(key) = &m.key
-        && let Some(t) = lobby.tally(key)
+    if let Some(key) = m.key.clone().map(Subject::from)
+        && let Some(t) = lobby.tally(&key)
     {
         let ours = t.downloads.circle;
         let downloads = row![theme::downloads(t.downloads.all, false)]
             .push((ours > 0).then(|| theme::downloads(ours, true)))
             .spacing(GAP * 3.0);
         out.push(theme::field("Downloads", "", downloads, narrow));
-        let all = |count: Count, vote| {
-            let own = t.vote == Some(vote);
-            let change = if own { None } else { Some(vote) };
-            let press =
-                (key.author != lobby.me()).then(|| Msg::Mods(ModMsg::Vote(key.clone(), change)));
-            theme::vote(vote, count.all.to_string(), own, press)
-        };
-        let read = matches!(lobby.thread(key).map(|t| &t.list), Some(Loaded::Ready(_)));
-        let everyone = row![all(t.up, Vote::Up), all(t.down, Vote::Down)]
-            .spacing(GAP * 2.0)
-            .align_y(Alignment::Center);
-        let line = row![everyone]
-            .push(theme::circle_votes(t.up.circle, t.down.circle))
-            .push(read.then(|| theme::comment_count(lobby.comments(key).len())))
-            .spacing(GAP * 3.0)
-            .align_y(Alignment::Center);
-        out.push(theme::field("Feedback", "", line.wrap(), narrow));
+        let feedback = comments::feedback(lobby, &key);
+        out.extend(feedback.map(|f| theme::field("Feedback", "", f, narrow)));
     }
     let installed = lobby.installed_mod(&m.label.digest);
     if let Some(manifest) = installed.map(|i| &i.manifest) {
