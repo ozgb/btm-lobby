@@ -37,7 +37,7 @@ pub(super) fn section(lobby: &Lobby, of: ModKey, narrow: bool) -> Element<'stati
     let hint = if thread.draft.chars().count() >= COMMENT_MAX {
         too_long()
     } else {
-        "Comments and votes are public. MA marks the mod's author, whose comments come first with those of your circle: whom you follow and whom your friends follow. A second pair of thumbs counts your circle's votes.".into()
+        "Comments and votes are public. MA marks the mod's author, whose comments come first with those of your circle: whom you follow and whom your friends follow. Thumbs in the colour of \"friend\" count your circle's votes.".into()
     };
     let form = column![
         theme::section("Comments"),
@@ -150,16 +150,8 @@ fn comment(
         let press = (!mine).then(|| act(CommentMsg::Vote(c.id, change)));
         theme::vote(vote, n.all.to_string(), own, press)
     };
-    let (up, down) = (tally.up.circle, tally.down.circle);
-    let circle = (up + down > 0).then(|| {
-        row![
-            theme::circle_votes(Vote::Up, up),
-            theme::circle_votes(Vote::Down, down),
-        ]
-        .spacing(GAP * 2.0)
-    });
     let mut actions = row![vote(tally.up, Vote::Up), vote(tally.down, Vote::Down)]
-        .push(circle)
+        .push(theme::circle_votes(tally.up.circle, tally.down.circle))
         .push(quiet("Reply").on_press(act(CommentMsg::Reply(Some(c.id)))))
         .spacing(GAP * 2.0)
         .align_y(Alignment::Center);

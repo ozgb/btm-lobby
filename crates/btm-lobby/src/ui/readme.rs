@@ -131,11 +131,10 @@ fn facts(lobby: &Lobby, m: &ModRow, narrow: bool) -> Vec<Element<'static, Msg>> 
     if let Some(key) = &m.key
         && let Some(t) = lobby.tally(key)
     {
-        let downloads = row![
-            theme::downloads(t.downloads.all, false),
-            theme::downloads(t.downloads.circle, true),
-        ]
-        .spacing(GAP * 3.0);
+        let ours = t.downloads.circle;
+        let downloads = row![theme::downloads(t.downloads.all, false)]
+            .push((ours > 0).then(|| theme::downloads(ours, true)))
+            .spacing(GAP * 3.0);
         out.push(theme::field("Downloads", "", downloads, narrow));
         let all = |count: Count, vote| {
             let own = t.vote == Some(vote);
@@ -145,17 +144,14 @@ fn facts(lobby: &Lobby, m: &ModRow, narrow: bool) -> Vec<Element<'static, Msg>> 
             theme::vote(vote, count.all.to_string(), own, press)
         };
         let read = matches!(lobby.thread(key).map(|t| &t.list), Some(Loaded::Ready(_)));
-        let pair = |up, down| row![up, down].spacing(GAP * 2.0).align_y(Alignment::Center);
-        let line = row![
-            pair(all(t.up, Vote::Up), all(t.down, Vote::Down)),
-            pair(
-                theme::circle_votes(Vote::Up, t.up.circle),
-                theme::circle_votes(Vote::Down, t.down.circle),
-            ),
-        ]
-        .push(read.then(|| theme::comment_count(lobby.comments(key).len())))
-        .spacing(GAP * 3.0)
-        .align_y(Alignment::Center);
+        let everyone = row![all(t.up, Vote::Up), all(t.down, Vote::Down)]
+            .spacing(GAP * 2.0)
+            .align_y(Alignment::Center);
+        let line = row![everyone]
+            .push(theme::circle_votes(t.up.circle, t.down.circle))
+            .push(read.then(|| theme::comment_count(lobby.comments(key).len())))
+            .spacing(GAP * 3.0)
+            .align_y(Alignment::Center);
         out.push(theme::field("Feedback", "", line.wrap(), narrow));
     }
     let installed = lobby.installed_mod(&m.label.digest);

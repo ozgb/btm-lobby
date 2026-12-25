@@ -692,8 +692,17 @@ pub fn vote<'a, M: Clone + 'a>(
     hint(thumb, says)
 }
 
-/// A thumb and how many of the player's circle gave it.
-pub fn circle_votes<'a, M: 'a>(vote: Vote, n: usize) -> Element<'a, M> {
+/// The thumbs that the player's circle gave, with how many; none for a count of zero.
+pub fn circle_votes<'a, M: 'a>(up: usize, down: usize) -> Option<Element<'a, M>> {
+    let up = (up > 0).then(|| circle_vote(Vote::Up, up));
+    let down = (down > 0).then(|| circle_vote(Vote::Down, down));
+    (up.is_some() || down.is_some()).then(|| {
+        let thumbs = row![].push(up).push(down).spacing(GAP * 2.0);
+        thumbs.align_y(Alignment::Center).into()
+    })
+}
+
+fn circle_vote<'a, M: 'a>(vote: Vote, n: usize) -> Element<'a, M> {
     let says = match vote {
         Vote::Up => "Thumbs up in your circle",
         Vote::Down => "Thumbs down in your circle",
