@@ -330,6 +330,9 @@ impl Services {
         match effect {
             InstallEffect::Look => Box::pin(async move {
                 let copy = blocking(move || {
+                    if let Some(l) = &layout {
+                        install::clear_old(l);
+                    }
                     let running = std::env::current_exe().map_err(|e| e.to_string())?;
                     Ok(layout.map(|l| install::look(&l, &running, install::VERSION)))
                 });
@@ -338,10 +341,14 @@ impl Services {
             InstallEffect::Install => Box::pin(async move {
                 let result = blocking(move || {
                     let layout = layout.ok_or("the lobby can't install itself on this system")?;
-                    // the running program itself, even when its file was replaced or deleted since
-                    let source = Path::new("/proc/self/exe");
+                    let source = if cfg!(target_os = "linux") {
+                        // the running program itself, even when its file was replaced or deleted since
+                        PathBuf::from("/proc/self/exe")
+                    } else {
+                        std::env::current_exe().map_err(|e| e.to_string())?
+                    };
                     let path = std::env::var_os("PATH");
-                    install::install(&layout, source, install::VERSION, path.as_deref())
+                    install::install(&layout, &source, install::VERSION, path.as_deref())
                 });
                 msg(InstallMsg::Installed(result.await))
             }),
@@ -1088,7 +1095,49 @@ fn become_program(program: &Path) -> std::io::Error {
     std::process::Command::new(program).exec()
 }
 
-#[cfg(not(unix))]
+/// The variables that name the lobby's folders.
+#[cfg(windows)]
+const FOLDERS_ENV: [&str; 4] = [
+    lobby_core::settings::CONFIG_DIR_ENV,
+    lobby_core::settings::DATA_DIR_ENV,
+    install::INSTALL_DIR_ENV,
+    crate::store::STORE_ENV,
+];
+
+/// Windows can't replace a process: this starts `program` and ends this one.
+#[cfg(windows)]
+fn become_program(program: &Path) -> std::io::Error {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const CREATE_NEW_CONSOLE: u32 = 0x10;
+
+    let mut command = std::process::Command::new(program);
+    // This copy's console may close as it ends, with every program in it. The new one gets its own,
+    // and nothing of the old.
+    command
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // Windows keeps a folder that a program runs in from being deleted, such as the one this copy
+    // was unpacked to
+    if let Some(dir) = program.parent() {
+        command.current_dir(dir);
+        // what was given from this copy's folder has to stay the same place
+        for name in FOLDERS_ENV {
+            let given = std::env::var_os(name).filter(|d| !d.is_empty());
+            if let Some(Ok(dir)) = given.map(std::path::absolute) {
+                command.env(name, dir);
+            }
+        }
+    }
+    match command.spawn() {
+        Ok(_) => std::process::exit(0),
+        Err(e) => e,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn become_program(_: &Path) -> std::io::Error {
     std::io::ErrorKind::Unsupported.into()
 }

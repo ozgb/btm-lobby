@@ -9,14 +9,16 @@
 //! widgets go in both.
 
 use std::borrow::Borrow;
+use std::cell::RefCell;
 
 use iced::font::Family;
 use iced::gradient::Linear;
 use iced::theme::Palette;
 use iced::theme::palette::{Background, Danger, Extended, Pair, Primary, Secondary, Success};
 use iced::theme::palette::{Warning, mix};
+use iced::widget::image::Handle;
 use iced::widget::{Button, Checkbox, Container, PickList, Row, Text, TextInput};
-use iced::widget::{column, container, row, space, text, themer};
+use iced::widget::{column, container, image, row, space, text, themer};
 use iced::{Alignment, Border, Color, Element, Fill, Font, Gradient, Radians, Shadow, Theme};
 use iced::{Length, color};
 
@@ -232,14 +234,26 @@ pub mod button {
         }
     }
 
-    /// A row of a list that opens something: its words keep their colours, and a line under it
-    /// shows that it can be pressed.
+    /// A row of a list that opens something: its words keep their colours, and a soft light behind
+    /// them shows that it can be pressed.
     pub fn row(theme: &Theme, status: Status) -> Style {
         let p = theme.extended_palette();
-        let text = p.background.base.text;
-        match status {
-            Status::Hovered | Status::Pressed => underlined(text, worlds::world().mark),
-            _ => underlined(text, Color::TRANSPARENT),
+        let light = match status {
+            Status::Hovered => p.background.weaker.color,
+            Status::Pressed => p.background.weak.color,
+            _ => Color::TRANSPARENT,
+        };
+        // It fades at both ends, as the row's words start and end where the page's do.
+        let clear = Color { a: 0.0, ..light };
+        let face = Linear::new(Radians(std::f32::consts::FRAC_PI_2))
+            .add_stop(0.0, clear)
+            .add_stop(0.2, light)
+            .add_stop(0.45, light)
+            .add_stop(1.0, clear);
+        Style {
+            background: Some(Gradient::Linear(face).into()),
+            text_color: p.background.base.text,
+            ..Style::default()
         }
     }
 
@@ -623,6 +637,71 @@ pub fn tag<'a, M: 'a>(label: &'static str) -> Element<'a, M> {
         .into()
 }
 
+/// How many downloaded something: the number and an arrow into a tray.
+pub fn download_count<'a, M: 'a>(n: usize) -> Element<'a, M> {
+    row![
+        text(n).style(text::success).wrapping(text::Wrapping::None),
+        image(download_icon(worlds::world().good))
+            .width(ICON)
+            .height(ICON),
+    ]
+    .spacing(4.0)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+/// The size of an icon beside text.
+const ICON: f32 = 14.0;
+
+/// The icon in this colour. The last one made is kept, as a new handle is a new upload.
+fn download_icon(color: Color) -> Handle {
+    thread_local! {
+        static LAST: RefCell<Option<(Color, Handle)>> = const { RefCell::new(None) };
+    }
+    LAST.with_borrow_mut(|last| match last {
+        Some((c, handle)) if *c == color => handle.clone(),
+        _ => {
+            // two pixels to one of the window's, for screens that show more of them
+            let side = ICON as usize * 2;
+            let handle = Handle::from_rgba(side as u32, side as u32, draw_download(side, color));
+            *last = Some((color, handle.clone()));
+            handle
+        }
+    })
+}
+
+/// Red, green, blue and alpha of the icon, `side` pixels wide and high.
+fn draw_download(side: usize, color: Color) -> Vec<u8> {
+    /// Its strokes, from and to, on a square of [`ICON`].
+    const STROKES: [[f32; 4]; 6] = [
+        [7.0, 1.5, 7.0, 8.8],
+        [3.9, 5.7, 7.0, 8.8],
+        [10.1, 5.7, 7.0, 8.8],
+        [1.8, 10.0, 1.8, 12.4],
+        [1.8, 12.4, 12.2, 12.4],
+        [12.2, 12.4, 12.2, 10.0],
+    ];
+    const HALF_WIDTH: f32 = 0.75;
+    let [r, g, b, _] = color.into_rgba8();
+    let scale = side as f32 / ICON;
+    let away = |x: f32, y: f32| {
+        let from = |[ax, ay, bx, by]: [f32; 4]| {
+            let (dx, dy) = (bx - ax, by - ay);
+            let along = ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy);
+            let t = along.clamp(0.0, 1.0);
+            (x - ax - t * dx).hypot(y - ay - t * dy)
+        };
+        STROKES.into_iter().map(from).fold(f32::MAX, f32::min)
+    };
+    (0..side * side)
+        .flat_map(|i| {
+            let at = |v: usize| (v as f32 + 0.5) / scale;
+            let inside = (HALF_WIDTH - away(at(i % side), at(i / side))) * scale + 0.5;
+            [r, g, b, (inside.clamp(0.0, 1.0) * 255.0) as u8]
+        })
+        .collect()
+}
+
 /// Pushes what follows it to the far side of a row.
 pub fn gap<'a, M: 'a>() -> Element<'a, M> {
     space().width(Length::Fill).into()
@@ -656,6 +735,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_rows_words_are_readable_while_the_pointer_is_on_it() {
+        for w in &WORLDS {
+            for theme in themes(w) {
+                let p = theme.extended_palette();
+                let tag = p.secondary.base.color;
+                for light in [p.background.weaker.color, p.background.weak.color] {
+                    readable(&format!("text in {theme}"), p.background.base.text, light);
+                    let c = tag.relative_contrast(light);
+                    assert!(c >= 3.0, "a tag in {theme}: {c:.2}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_download_icon_is_drawn_in_its_colour_and_clear_around() {
+        let side = 28;
+        let px = draw_download(side, color!(0x8fb35a));
+        assert_eq!(px.len(), side * side * 4);
+        let alpha = |x: usize, y: usize| px[(y * side + x) * 4 + 3];
+        assert_eq!(alpha(0, 0), 0, "a corner");
+        assert_eq!(alpha(14, 10), 255, "the arrow");
+        assert_eq!(alpha(8, 24), 255, "the tray");
+        assert_eq!(px[..3], [0x8f, 0xb3, 0x5a]);
     }
 
     #[test]

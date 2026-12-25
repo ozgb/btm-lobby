@@ -10,9 +10,11 @@ use std::net::SocketAddrV4;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use btm_lobby::builds::Installed;
+use btm_lobby::builds::{Asset, Installed, Release};
 use btm_lobby::fetch::ModFetch;
+use btm_lobby::install::{Place, Report, ThisCopy};
 use btm_lobby::lobby::bans::BanMsg;
+use btm_lobby::lobby::install::InstallMsg;
 use btm_lobby::lobby::mods::{ModEffect, ModFilter, ModMsg, ModScan};
 use btm_lobby::lobby::readme::ReadmeMsg;
 use btm_lobby::lobby::{JoinRule, NetInfo, Session, Tab};
@@ -22,8 +24,8 @@ use btm_lobby::packs::Pack;
 use btm_lobby::store::{InstalledMod, sha256};
 use btm_lobby::units::UnitInfo;
 use btm_lobby::{Effect, Lobby, Msg};
-use iced::Size;
 use iced::widget::image::Handle;
+use iced::{Point, Size};
 use iced_test::Simulator;
 use lobby_core::client::Profile;
 use lobby_core::marks::{ModKey, ModMark};
@@ -58,6 +60,11 @@ fn ask_to_install(l: &mut Lobby, versions: &[ModVersion], n: usize) {
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 fn shot(name: &str, world: &str, size: Size, lobby: &Lobby) {
+    shot_with(name, world, size, lobby, None);
+}
+
+/// A picture with the pointer at a place in the window.
+fn shot_with(name: &str, world: &str, size: Size, lobby: &Lobby, pointer: Option<Point>) {
     let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     worlds::choose(world);
     let settings = iced::Settings {
@@ -66,6 +73,9 @@ fn shot(name: &str, world: &str, size: Size, lobby: &Lobby) {
         ..iced::Settings::default()
     };
     let mut ui = Simulator::with_size(settings, size, ui::view(lobby));
+    if let Some(at) = pointer {
+        ui.point_at(at);
+    }
     let dir = PathBuf::from(std::env::var_os("BTM_LOBBY_SHOTS").expect("BTM_LOBBY_SHOTS"));
     let shot = ui.snapshot(&worlds::theme()).unwrap();
     shot.matches_image(dir.join(name)).unwrap();
@@ -676,6 +686,8 @@ fn shots_of_people_mods_and_settings() {
     shot("friends", "Rust", WIDE, &l);
     let versions = mods(&mut l);
     shot("mods", "Rust", WIDE, &l);
+    let on_a_mod = Some(Point::new(300.0, 250.0));
+    shot_with("mods-pointed-at", "Eclipse", WIDE, &l, on_a_mod);
     ask_to_install(&mut l, &versions, 1);
     shot("mods-install", "Rust", WIDE, &l);
     l.update(Msg::Mods(ModMsg::ClosePrompt));
@@ -839,6 +851,46 @@ fn banning() -> Lobby {
     l.update(Msg::Bans(BanMsg::Loaded { dir, result }));
     l.update(Msg::Bans(BanMsg::Ban("MADEUP1".into(), true)));
     l
+}
+
+#[test]
+#[ignore = "draws pictures"]
+fn shots_of_installing_and_updating() {
+    let copy = |place: Place| {
+        Msg::Install(InstallMsg::Looked(Some(ThisCopy {
+            version: "0.4.0".into(),
+            updates: place == Place::Installed,
+            place,
+            program: "/apps/btm-lobby".into(),
+        })))
+    };
+    let (mut l, _) = lobby("Wren");
+    list(&mut l);
+    l.update(copy(Place::NotInstalled));
+    shot("install-offer", "Lagoon", WIDE, &l);
+    l.update(Msg::Install(InstallMsg::Install));
+    l.update(Msg::Install(InstallMsg::Installed(Ok(Report {
+        in_menu: true,
+        ..Report::default()
+    }))));
+    shot("install-done", "Lagoon", WIDE, &l);
+
+    let (mut l, _) = lobby("Wren");
+    list(&mut l);
+    l.update(copy(Place::Installed));
+    l.update(Msg::Install(InstallMsg::Checked(Ok(Some(Release {
+        id: "v0.5.0".into(),
+        prerelease: false,
+        published: "2026-12-25T12:00:00Z".into(),
+        asset: Some(Asset {
+            name: "btm-lobby".into(),
+            url: "https://example.invalid".into(),
+            size: 10_200_000,
+            sha256: [0; 32],
+        }),
+        mods: None,
+    })))));
+    shot("update-offer", "Lagoon", WIDE, &l);
 }
 
 #[test]

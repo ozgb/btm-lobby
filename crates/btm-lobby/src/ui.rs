@@ -68,6 +68,9 @@ const SWATCH_LEFT: f32 = 11.0;
 /// The height of a mod in the list, of what is around the list on its page but for
 /// the landscape, and of the warning about mods by strangers.
 const MOD_ROW: f32 = 68.0;
+/// How far the light behind a mod under the pointer reaches above and below its words: to the lines
+/// between the mods.
+const ROW_LIGHT: f32 = 6.0;
 /// The light strip with the mods of a game over the mods to choose from.
 const CHOSEN_HEIGHT: f32 = 52.0;
 const MODS_AROUND: f32 = 76.0 + 44.0 + 44.0;
@@ -249,7 +252,11 @@ fn window(lobby: &Lobby, size: Size) -> Element<'_, Msg> {
         page,
         layers.width(Fill).height(Fill),
         join_popup(lobby, narrow),
-        landscape(size)
+        if below == Page::Settings {
+            space().into()
+        } else {
+            landscape(size)
+        }
     ]
     .into()
 }
@@ -2227,17 +2234,23 @@ fn update_offer(lobby: &Lobby) -> Option<Element<'_, Msg>> {
     })
 }
 
+/// What the player's system calls the menu that installing adds the lobby to.
+const MENU: &str = if cfg!(windows) {
+    "Start menu"
+} else {
+    "applications menu"
+};
+
 fn install_offer(lobby: &Lobby) -> Option<Element<'_, Msg>> {
     let copy = lobby.this_copy()?;
     let small = |s: String| text(s).style(text::secondary);
     if let InstallState::Done(report) = lobby.install_state() {
         let on = lobby.can_restart().then_some(InstallMsg::Restart);
         let what = if report.in_menu {
-            "btm-lobby is installed: it is in your applications menu."
+            format!("btm-lobby is installed: it is in your {MENU}.")
         } else {
-            "btm-lobby is installed."
-        }
-        .to_string();
+            "btm-lobby is installed.".to_string()
+        };
         let mut col = column![own_row(what, "Start the installed one", on)].spacing(GAP);
         for path in &report.kept {
             col = col.push(
@@ -2288,10 +2301,10 @@ fn install_offer(lobby: &Lobby) -> Option<Element<'_, Msg>> {
     let ready = *lobby.install_state() != InstallState::Installing;
     let mut col = column![
         own_row(what, label, ready.then_some(InstallMsg::Install)),
-        small(
-            "Installing adds it to your applications menu and makes it a command, btm-lobby. An installed release asks GitHub for a newer one each time it starts, which shows GitHub your IP address. Settings turns that off."
-                .into()
-        ),
+        small(format!(
+            "Installing adds it to your {MENU}{}. An installed release asks GitHub for a newer one each time it starts, which shows GitHub your IP address. Settings turns that off.",
+            if cfg!(windows) { "" } else { " and makes it a command, btm-lobby" }
+        )),
     ]
     .spacing(4.0);
     if let InstallState::Failed(e) = lobby.install_state() {
@@ -2500,7 +2513,7 @@ fn mods(lobby: &Lobby, narrow: bool, height: f32) -> Element<'_, Msg> {
     for r in rows.into_iter().skip(page.saturating_mul(per)).take(per) {
         let row = container(mod_row(lobby, r, narrow));
         let row = if narrow {
-            row.padding([GAP, 0.0])
+            row.padding([GAP - ROW_LIGHT, 0.0])
         } else {
             row.center_y(MOD_ROW - 1.0)
         };
@@ -2621,7 +2634,7 @@ fn mod_row(lobby: &Lobby, r: ModRow, narrow: bool) -> Element<'static, Msg> {
         .width(Fill);
     let open = act(ModMsg::Readme(ReadmeMsg::Open(Box::new(r.clone()))));
     let info = button(info)
-        .padding(0)
+        .padding([ROW_LIGHT, 0.0])
         .width(Fill)
         .style(button::row)
         .on_press(open.clone());
@@ -2639,13 +2652,7 @@ fn mod_row(lobby: &Lobby, r: ModRow, narrow: bool) -> Element<'static, Msg> {
 /// How many downloaded a mod, when anyone did.
 fn downloads(lobby: &Lobby, r: &ModRow) -> Option<Element<'static, Msg>> {
     let n = lobby.tally(r.key.as_ref()?)?.downloads.all;
-    let says = match n {
-        0 => return None,
-        1 => "1 download".to_string(),
-        n => format!("{n} downloads"),
-    };
-    let says = text(says).style(text::success);
-    Some(says.wrapping(text::Wrapping::None).into())
+    (n > 0).then(|| theme::download_count(n))
 }
 
 /// A mod's name, with its version when the row stands for only one.

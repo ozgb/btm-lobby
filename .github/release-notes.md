@@ -16,7 +16,7 @@ cd @NAME@-linux-x86_64
 
 ### Windows
 
-64-bit x86, Windows 10 or later. Unpack `@NAME@-windows-x86_64.zip` and run `btm-lobby.exe` in the unpacked folder.
+64-bit x86, Windows 10 or later. Unpack `@NAME@-windows-x86_64.zip` and run `btm-lobby.exe` in the unpacked folder. "Install btm-lobby" on its first page then adds it to your Start menu; an installed btm-lobby can update itself.
 
 The program is not signed: if SmartScreen stops it, choose "More info", then "Run anyway".
 
