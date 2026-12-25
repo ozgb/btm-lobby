@@ -19,9 +19,10 @@ use nostr_sdk::client::{Client, ClientNotification, ReqTarget};
 use url::Url;
 
 use crate::comments::{CommentDetails, CommentList, CommentVote, ModComment, removal, removes};
+use crate::dm::Dm;
 use crate::error::{Error, Result};
 use crate::identity::Identity;
-use crate::marks::{MarkChange, ModKey, ModMark, Vote, mod_mark_kind};
+use crate::marks::{MarkChange, ModKey, ModMark, Subject, Vote, mod_mark_kind};
 use crate::mods::{
     Digest, MOD_TAG, ModDraft, ModListing, ModVersion, mod_listing_kind, mod_version_kind,
     source_url,
@@ -40,6 +41,12 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 const SEEN_MAX: usize = 10_000;
 const AUTH_RETRIES: u32 = 5;
 const AUTH_RETRY_DELAY: Duration = Duration::from_millis(500);
+/// How often the history of direct messages is asked for: a relay that wants NIP-42 AUTH can leave
+/// the first question unanswered.
+const HISTORY_TRIES: u32 = 3;
+const COPY_TRIES: u32 = 3;
+/// Relays limit how much is published at once.
+const COPY_DELAY: Duration = Duration::from_secs(1);
 const FOLLOWERS_MAX: usize = 500;
 /// The most keys a [`KeyList`] holds.
 pub const PEOPLE_MAX: usize = 100;
@@ -104,7 +111,7 @@ pub struct LobbyClient {
     contacts: Arc<Mutex<Option<Event>>>,
     /// The player's own marks as last published. Held through a change, so that a vote and a
     /// download at once don't undo each other.
-    marks: Arc<tokio::sync::Mutex<HashMap<ModKey, ModMark>>>,
+    marks: Arc<tokio::sync::Mutex<HashMap<Subject, ModMark>>>,
     /// When the player last voted on each comment, held through a vote.
     comment_votes: Arc<tokio::sync::Mutex<HashMap<EventId, u64>>>,
 }
@@ -248,6 +255,76 @@ impl LobbyClient {
             }
         }
         first_error.map_or(Ok(()), Err)
+    }
+
+    /// Direct messages to and from this player as they arrive, with those of the last days; the
+    /// rest are in [`Self::dm_history`].
+    pub fn dms(&self) -> Updates<Dm> {
+        let filter = self.wraps().since(Timestamp::now() - WRAP_BACKDATE_MAX);
+        let keys = self.keys.clone();
+        self.updates(filter, move |event| readable_dm(&keys, &event))
+    }
+
+    /// The direct messages the relays still have, and whether every relay gave all of its own. An
+    /// error when no relay answered.
+    pub async fn dm_history(&self) -> Result<(Vec<Dm>, bool)> {
+        let relays = self.client.relays().await;
+        let answers = futures::future::join_all(relays.into_iter().map(|(url, r)| async move {
+            for _ in 0..HISTORY_TRIES {
+                if !r.status().is_connected() {
+                    return None;
+                }
+                let wraps = self.pages_of(url.clone(), self.wraps()).await;
+                if wraps.is_some() {
+                    return wraps;
+                }
+                tokio::time::sleep(AUTH_RETRY_DELAY).await;
+            }
+            None
+        }))
+        .await;
+        if answers.iter().all(Option::is_none) {
+            return Err(Error::NoAnswer);
+        }
+        let complete = answers
+            .iter()
+            .all(|a| a.as_ref().is_some_and(|p| p.complete));
+        let mut seen = HashSet::new();
+        let wraps: Vec<Event> = answers
+            .into_iter()
+            .flatten()
+            .flat_map(|p| p.events)
+            .filter(|e| seen.insert(e.id))
+            .collect();
+        let keys = self.keys.clone();
+        // thousands of them take a while to decrypt
+        let dms = tokio::task::spawn_blocking(move || {
+            wraps.iter().filter_map(|e| readable_dm(&keys, e)).collect()
+        });
+        let dms = dms.await.map_err(|e| Error::Nostr(e.to_string()))?;
+        Ok((dms, complete))
+    }
+
+    /// Sends a message of this player, then a copy to itself so that the relays keep both sides.
+    /// `Ok(false)`: the message was sent, but no relay took the copy.
+    pub async fn send_dm(&self, dm: &Dm) -> Result<bool> {
+        let now = Timestamp::now();
+        // the copy comes back as proof that the message was sent, so it can't go first
+        self.publish(&dm.wrap(&self.keys, dm.to, now)?).await?;
+        let copy = dm.wrap(&self.keys, self.public_key(), now)?;
+        for n in 1..=COPY_TRIES {
+            if self.publish(&copy).await.is_ok() {
+                return Ok(true);
+            }
+            if n < COPY_TRIES {
+                tokio::time::sleep(COPY_DELAY * n).await;
+            }
+        }
+        Ok(false)
+    }
+
+    fn wraps(&self) -> Filter {
+        Filter::new().kind(Kind::GiftWrap).pubkey(self.public_key())
     }
 
     /// The newest kind 0 profile of each key that has one.
@@ -752,15 +829,15 @@ impl LobbyClient {
             .collect())
     }
 
-    /// What players say of these mods. The marks by `first` are asked for on their own, so that a
+    /// What players say of these mods and mod packs. The marks by `first` are asked for on their own, so that a
     /// flood by strangers can't crowd them out.
-    pub async fn mod_marks(&self, mods: &[ModKey], first: &[PublicKey]) -> Result<Vec<ModMark>> {
+    pub async fn mod_marks(&self, mods: &[Subject], first: &[PublicKey]) -> Result<Vec<ModMark>> {
         let first = &first[..first.len().min(MARKERS_ASKED)];
         let mut filters = Vec::new();
         for some in mods.chunks(MARKED_MODS) {
             let of = Filter::new().kind(mod_mark_kind()).custom_tags(
                 SingleLetterTag::LOWERCASE_A,
-                some.iter().map(ModKey::address),
+                some.iter().map(Subject::address),
             );
             filters.push(of.clone());
             for authors in first.chunks(MARKS_PAGE) {
@@ -795,10 +872,17 @@ impl LobbyClient {
         let each = connected.map(|(url, _)| self.pages_of(url, filter.clone()));
         let answers: Vec<_> = futures::future::join_all(each).await;
         let answered = answers.iter().any(Option::is_some);
-        answered.then(|| answers.into_iter().flatten().flatten().collect())
+        answered.then(|| {
+            answers
+                .into_iter()
+                .flatten()
+                .flat_map(|p| p.events)
+                .collect()
+        })
     }
 
-    async fn pages_of(&self, relay: RelayUrl, filter: Filter) -> Option<Vec<Event>> {
+    async fn pages_of(&self, relay: RelayUrl, filter: Filter) -> Option<Pages> {
+        let mut complete = false;
         let mut out: HashMap<EventId, Event> = HashMap::new();
         let mut until = None;
         for page in 0..MARK_PAGES {
@@ -816,18 +900,22 @@ impl LobbyClient {
             let good = answer.events.into_iter().filter(|e| e.verify().is_ok());
             out.extend(good.map(|e| (e.id, e)));
             if out.len() == before || !answer.answered {
+                complete = answer.answered;
                 break;
             }
         }
-        Some(out.into_values().collect())
+        Some(Pages {
+            events: out.into_values().collect(),
+            complete,
+        })
     }
 
-    /// Changes what the player says of a mod, and gives how it stands then. `known` is what the
+    /// Changes what the player says of a mod or a mod pack, and gives how it stands then. `known` is what the
     /// caller last heard. The new mark replaces the old one everywhere, so this fails when a relay
     /// that didn't answer could have one that nobody here knows of.
     pub async fn mark_mod(
         &self,
-        of: &ModKey,
+        of: &Subject,
         change: MarkChange,
         known: Option<ModMark>,
     ) -> Result<ModMark> {
@@ -868,7 +956,7 @@ impl LobbyClient {
     /// reply to: those by `first`, then the rest, the newest
     /// first in each. Those by `first` are asked for on their own, so that a flood by strangers
     /// can't crowd them out. An error when no relay answered.
-    pub async fn mod_comments(&self, of: &ModKey, first: &[PublicKey]) -> Result<CommentList> {
+    pub async fn mod_comments(&self, of: &Subject, first: &[PublicKey]) -> Result<CommentList> {
         let first = &first[..first.len().min(MARKERS_ASKED)];
         let any = Filter::new()
             .kind(Kind::Comment)
@@ -909,7 +997,7 @@ impl LobbyClient {
     /// those taken back, and the votes. Only what the relays answer with is there.
     pub async fn comment_details(
         &self,
-        of: &ModKey,
+        of: &Subject,
         comments: &[ModComment],
         first: &[PublicKey],
     ) -> CommentDetails {
@@ -1006,7 +1094,7 @@ impl LobbyClient {
     /// Publishes a comment on a mod, or a reply to `parent`.
     pub async fn comment_on_mod(
         &self,
-        of: &ModKey,
+        of: &Subject,
         parent: Option<&ModComment>,
         text: &str,
     ) -> Result<ModComment> {
@@ -1203,6 +1291,21 @@ impl LobbyClient {
     }
 }
 
+/// The direct message in a wrap. One from a clock ahead of ours counts as written now, since it
+/// would else stay the newest of its conversation.
+fn readable_dm(keys: &Keys, event: &Event) -> Option<Dm> {
+    let mut dm = Dm::unwrap(keys, event).ok()??;
+    dm.at = dm.at.min(Timestamp::now().as_secs());
+    Some(dm)
+}
+
+/// What [`LobbyClient::pages_of`] got from one relay.
+struct Pages {
+    events: Vec<Event>,
+    /// The relay had no more.
+    complete: bool,
+}
+
 /// What one [`LobbyClient::query`] got back.
 struct Answer {
     events: Vec<Event>,
@@ -1215,7 +1318,10 @@ struct Answer {
 }
 
 /// The comments on `of` among `events`, each once.
-fn comments_among<'a>(events: impl IntoIterator<Item = &'a Event>, of: &ModKey) -> Vec<ModComment> {
+fn comments_among<'a>(
+    events: impl IntoIterator<Item = &'a Event>,
+    of: &Subject,
+) -> Vec<ModComment> {
     let latest = Timestamp::now().as_secs() + CLOCK_SKEW;
     let mut seen = HashSet::new();
     events

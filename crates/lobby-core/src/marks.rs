@@ -1,5 +1,5 @@
-//! What a player says of a mod in public: that they downloaded it, and their thumbs up or down
-//! (DESIGN 7.10). One addressable event for each player and mod, so nobody counts twice and a
+//! What a player says of a mod or a mod pack in public: that they downloaded the mod, and their
+//! thumbs up or down (DESIGN 7.10). One addressable event for each player and subject, so nobody counts twice and a
 //! vote can be taken back.
 
 use std::collections::BTreeMap;
@@ -8,6 +8,7 @@ use nostr::prelude::{Event, EventBuilder, FinalizeEvent, Keys, Kind, PublicKey, 
 
 use crate::error::Result;
 use crate::mods::{MOD_LISTING_KIND, MOD_TAG, ModListing, is_mod_id};
+use crate::packs::{PACK_KIND, PACK_TAG, PackKey};
 
 pub const MOD_MARK_KIND: u16 = 30779;
 const DOWNLOADED: &str = "downloaded";
@@ -30,17 +31,6 @@ impl ModKey {
     pub fn address(&self) -> String {
         format!("{MOD_LISTING_KIND}:{}:{}", self.author, self.id)
     }
-
-    pub(crate) fn from_address(s: &str) -> Option<Self> {
-        let (kind, rest) = s.split_once(':')?;
-        let (author, id) = rest.split_once(':')?;
-        let key = Self {
-            author: PublicKey::from_hex(author).ok()?,
-            id: id.to_string(),
-        };
-        // only one spelling, or a player could mark a mod more than once
-        (kind.parse() == Ok(MOD_LISTING_KIND) && is_mod_id(id) && key.address() == s).then_some(key)
-    }
 }
 
 impl From<&ModListing> for ModKey {
@@ -48,6 +38,79 @@ impl From<&ModListing> for ModKey {
         Self {
             author: l.author,
             id: l.mod_id.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum What {
+    Mod,
+    Pack,
+}
+
+/// What players vote and comment on: a mod or a published mod pack, through all its versions.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Subject {
+    pub what: What,
+    pub author: PublicKey,
+    pub id: String,
+}
+
+impl Subject {
+    /// The kind of the event that it is an address of.
+    pub(crate) fn kind(&self) -> u16 {
+        match self.what {
+            What::Mod => MOD_LISTING_KIND,
+            What::Pack => PACK_KIND,
+        }
+    }
+
+    fn hashtag(&self) -> &'static str {
+        match self.what {
+            What::Mod => MOD_TAG,
+            What::Pack => PACK_TAG,
+        }
+    }
+
+    /// How events name it.
+    pub fn address(&self) -> String {
+        format!("{}:{}:{}", self.kind(), self.author, self.id)
+    }
+
+    pub(crate) fn from_address(s: &str) -> Option<Self> {
+        let (kind, rest) = s.split_once(':')?;
+        let (author, id) = rest.split_once(':')?;
+        let what = match kind.parse() {
+            Ok(MOD_LISTING_KIND) => What::Mod,
+            Ok(PACK_KIND) => What::Pack,
+            _ => return None,
+        };
+        let subject = Self {
+            what,
+            author: PublicKey::from_hex(author).ok()?,
+            id: id.to_string(),
+        };
+        // only one spelling, or a player could mark one more than once
+        (is_mod_id(id) && subject.address() == s).then_some(subject)
+    }
+}
+
+impl From<ModKey> for Subject {
+    fn from(k: ModKey) -> Self {
+        Self {
+            what: What::Mod,
+            author: k.author,
+            id: k.id,
+        }
+    }
+}
+
+impl From<PackKey> for Subject {
+    fn from(k: PackKey) -> Self {
+        Self {
+            what: What::Pack,
+            author: k.author,
+            id: k.id,
         }
     }
 }
@@ -83,11 +146,11 @@ fn says(event: &Event, what: &str) -> bool {
     tags.any(|t| t.len() > 1 && t[0] == "mark" && t[1] == what)
 }
 
-/// What a player says of a mod.
+/// What a player says of a mod or a mod pack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModMark {
     pub by: PublicKey,
-    pub of: ModKey,
+    pub of: Subject,
     pub created_at: u64,
     pub downloaded: bool,
     pub vote: Option<Vote>,
@@ -104,19 +167,23 @@ pub enum MarkChange {
 impl ModMark {
     /// `None` for an event that isn't a mark this lobby can use.
     pub fn from_event(event: &Event) -> Option<Self> {
-        if event.kind != mod_mark_kind() || !event.tags.hashtags().any(|t| t == MOD_TAG) {
+        if event.kind != mod_mark_kind() {
+            return None;
+        }
+        let of = Subject::from_address(&event.tags.identifier()?)?;
+        if !event.tags.hashtags().any(|t| t == of.hashtag()) {
             return None;
         }
         Some(Self {
             by: event.pubkey,
-            of: ModKey::from_address(&event.tags.identifier()?)?,
+            of,
             created_at: event.created_at.as_secs(),
             downloaded: says(event, DOWNLOADED),
             vote: Vote::said_in(event),
         })
     }
 
-    pub fn none(by: PublicKey, of: ModKey) -> Self {
+    pub fn none(by: PublicKey, of: Subject) -> Self {
         Self {
             by,
             of,
@@ -140,7 +207,7 @@ impl ModMark {
         let mut tags = vec![
             Tag::identifier(address.as_str()),
             Tag::custom("a", [address.as_str()]),
-            Tag::hashtag(MOD_TAG),
+            Tag::hashtag(self.of.hashtag()),
         ];
         let downloaded = self.downloaded.then_some(DOWNLOADED);
         for what in downloaded.into_iter().chain(self.vote.map(Vote::word)) {
@@ -152,9 +219,9 @@ impl ModMark {
             .finalize(keys)?)
     }
 
-    /// The newest mark of each player on each mod.
+    /// The newest mark of each player on each subject.
     pub fn newest(marks: impl IntoIterator<Item = ModMark>) -> Vec<ModMark> {
-        let mut newest: BTreeMap<(ModKey, PublicKey), ModMark> = BTreeMap::new();
+        let mut newest: BTreeMap<(Subject, PublicKey), ModMark> = BTreeMap::new();
         for m in marks {
             let key = (m.of.clone(), m.by);
             if newest
@@ -173,7 +240,8 @@ mod tests {
     use super::*;
 
     fn mark(by: &Keys, at: u64) -> ModMark {
-        let of = ModKey {
+        let of = Subject {
+            what: What::Mod,
             author: Keys::generate().public_key(),
             id: "keys".into(),
         };
@@ -226,7 +294,7 @@ mod tests {
     fn a_mod_has_one_address() {
         let author = Keys::generate().public_key();
         let good = format!("30778:{author}:keys");
-        assert!(ModKey::from_address(&good).is_some());
+        assert!(Subject::from_address(&good).is_some());
         for bad in [
             format!("030778:{author}:keys"),
             format!("30778:{}:keys", author.to_hex().to_uppercase()),
@@ -235,8 +303,25 @@ mod tests {
             format!("30778:{author}:"),
             "30778:keys".into(),
         ] {
-            assert_eq!(ModKey::from_address(&bad), None, "{bad}");
+            assert_eq!(Subject::from_address(&bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_mark_on_a_pack_is_not_one_on_a_mod_of_that_id() {
+        let me = Keys::generate();
+        let on_mod = mark(&me, 7).with(MarkChange::Vote(Some(Vote::Up)));
+        let mut on_pack = on_mod.clone();
+        on_pack.of.what = What::Pack;
+        let event = on_pack.to_event(&me).unwrap();
+        assert!(event.tags.hashtags().any(|t| t == PACK_TAG));
+        assert_eq!(ModMark::from_event(&event), Some(on_pack.clone()));
+        let key = PackKey {
+            author: on_pack.of.author,
+            id: on_pack.of.id.clone(),
+        };
+        assert_eq!(on_pack.of.address(), key.to_string());
+        assert_eq!(ModMark::newest([on_mod, on_pack]).len(), 2);
     }
 
     #[test]

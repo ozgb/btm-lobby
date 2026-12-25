@@ -1,4 +1,5 @@
-//! What players write under a mod in public (DESIGN 7.13): NIP-22 comments on its listing.
+//! What players write under a mod or a mod pack in public (DESIGN 7.13): NIP-22 comments on its
+//! listing.
 
 use std::collections::BTreeMap;
 
@@ -7,19 +8,18 @@ use nostr::prelude::{
 };
 
 use crate::error::{Error, Result};
-use crate::marks::{ModKey, Vote, mod_mark_kind};
-use crate::mods::MOD_LISTING_KIND;
+use crate::marks::{Subject, Vote, mod_mark_kind};
 use crate::text::clean_text;
 
 /// The longest comment, in characters.
 pub const COMMENT_MAX: usize = 1000;
 
-/// A comment on a mod, or a reply to one.
+/// A comment on a mod or a mod pack, or a reply to one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModComment {
     pub id: EventId,
     pub by: PublicKey,
-    pub of: ModKey,
+    pub of: Subject,
     /// The comment it replies to.
     pub parent: Option<EventId>,
     pub created_at: u64,
@@ -36,7 +36,7 @@ pub struct CommentVote {
     pub vote: Option<Vote>,
 }
 
-/// The comments on a mod.
+/// The comments on a mod or a mod pack.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommentList {
     pub comments: Vec<ModComment>,
@@ -46,7 +46,7 @@ pub struct CommentList {
     pub complete: bool,
 }
 
-/// What goes with the comments on a mod.
+/// What goes with these comments.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommentDetails {
     /// What some of them reply to.
@@ -67,7 +67,7 @@ pub fn clean_comment(s: &str) -> String {
 }
 
 impl ModComment {
-    /// `None` for an event that isn't a comment on a mod or a reply to one.
+    /// `None` for an event that isn't a comment on either or a reply to one.
     pub fn from_event(event: &Event) -> Option<Self> {
         if event.kind != Kind::Comment {
             return None;
@@ -90,7 +90,7 @@ impl ModComment {
         (!text.is_empty()).then_some(Self {
             id: event.id,
             by: event.pubkey,
-            of: ModKey::from_address(on)?,
+            of: Subject::from_address(on)?,
             parent,
             created_at: event.created_at.as_secs(),
             text,
@@ -99,7 +99,7 @@ impl ModComment {
 
     /// Signs a new comment, or a reply to `parent`.
     pub fn to_event(
-        of: &ModKey,
+        of: &Subject,
         parent: Option<&ModComment>,
         text: &str,
         keys: &Keys,
@@ -109,7 +109,7 @@ impl ModComment {
         if text.is_empty() {
             return Err(Error::Protocol("an empty comment".into()));
         }
-        let (address, kind) = (of.address(), MOD_LISTING_KIND.to_string());
+        let (address, kind) = (of.address(), of.kind().to_string());
         let author = of.author.to_hex();
         let to = match parent {
             None => [
@@ -193,9 +193,11 @@ pub(crate) fn removes(event: &Event, comment: &ModComment) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::marks::What;
 
-    fn key(author: &Keys) -> ModKey {
-        ModKey {
+    fn key(author: &Keys) -> Subject {
+        Subject {
+            what: What::Mod,
             author: author.public_key(),
             id: "keys".into(),
         }
@@ -224,6 +226,13 @@ mod tests {
             assert_eq!((c.by, c.created_at), (by.public_key(), 7));
             assert_eq!((c.text.as_str(), c.of), ("Good mod", of.clone()));
         }
+        let pack = Subject {
+            what: What::Pack,
+            ..of.clone()
+        };
+        let e = ModComment::to_event(&pack, None, "hi", &me, 7.into()).unwrap();
+        assert!(e.tags.iter().any(|t| t.as_slice() == ["K", "30780"]));
+        assert_eq!(ModComment::from_event(&e).unwrap().of, pack);
         assert!(ModComment::to_event(&of, None, " \u{202E}\n", &me, 7.into()).is_err());
     }
 

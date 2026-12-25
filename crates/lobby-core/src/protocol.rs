@@ -539,7 +539,7 @@ impl Message {
             .iter()
             .map(|receiver| {
                 let seal = GiftWrapSealBuilder::new(rumor.clone(), *receiver).finalize(keys)?;
-                gift_wrap(seal, *receiver, now)
+                gift_wrap(seal, *receiver, now, Some(MESSAGE_TTL))
             })
             .collect()
     }
@@ -573,8 +573,13 @@ impl Incoming {
 }
 
 // nostr's GiftWrapBuilder anchors the expiration to the backdated created_at, which
-// relays would see as already expired; the contract wants now + MESSAGE_TTL.
-fn gift_wrap(seal: Event, receiver: PublicKey, now: Timestamp) -> Result<Event> {
+// relays would see as already expired; the contract wants now + the lifetime.
+pub(crate) fn gift_wrap(
+    seal: Event,
+    receiver: PublicKey,
+    now: Timestamp,
+    lifetime: Option<Duration>,
+) -> Result<Event> {
     let keys = Keys::generate();
     let content = nip44::encrypt(
         keys.secret_key(),
@@ -585,7 +590,7 @@ fn gift_wrap(seal: Event, receiver: PublicKey, now: Timestamp) -> Result<Event> 
     .map_err(|e| Error::Nostr(e.to_string()))?;
     Ok(EventBuilder::new(Kind::GiftWrap, content)
         .tag(Tag::public_key(receiver))
-        .tag(Tag::expiration(now + MESSAGE_TTL))
+        .tags(lifetime.map(|l| Tag::expiration(now + l)))
         .custom_created_at(backdated(now))
         .finalize(&keys)?)
 }
@@ -1622,7 +1627,7 @@ mod tests {
         let seal = GiftWrapSealBuilder::new(rumor, bob.public_key())
             .finalize(&alice)
             .unwrap();
-        let wrap = gift_wrap(seal, bob.public_key(), now).unwrap();
+        let wrap = gift_wrap(seal, bob.public_key(), now, None).unwrap();
         assert_eq!(Incoming::unwrap(&bob, &wrap).unwrap(), None);
     }
 
