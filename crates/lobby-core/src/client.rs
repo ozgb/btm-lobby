@@ -18,9 +18,10 @@ use nostr_sdk::authenticator::SignerAuthenticator;
 use nostr_sdk::client::{Client, ClientNotification, ReqTarget};
 use url::Url;
 
+use crate::comments::{CommentDetails, CommentList, CommentVote, ModComment, removal, removes};
 use crate::error::{Error, Result};
 use crate::identity::Identity;
-use crate::marks::{MarkChange, ModKey, ModMark, mod_mark_kind};
+use crate::marks::{MarkChange, ModKey, ModMark, Vote, mod_mark_kind};
 use crate::mods::{
     Digest, MOD_TAG, ModDraft, ModListing, ModVersion, mod_listing_kind, mod_version_kind,
     source_url,
@@ -57,6 +58,10 @@ const MARK_PAGES: usize = 10;
 /// allow few.
 const MARKERS_ASKED: usize = 1000;
 const MARK_QUESTIONS: usize = 3;
+/// The most comments of one mod that are read.
+pub const COMMENTS_MAX: usize = 300;
+/// The most comments whose votes or deletion are asked about at once.
+const COMMENTS_ASKED: usize = 100;
 /// The most keys of one player's follow list that count as people a friend knows.
 const CIRCLE_FOLLOWS_MAX: usize = 1000;
 
@@ -97,9 +102,11 @@ pub struct LobbyClient {
     client: Client,
     keys: Keys,
     contacts: Arc<Mutex<Option<Event>>>,
-    /// The player's own marks as last published. Held through a change, so that a like and a
+    /// The player's own marks as last published. Held through a change, so that a vote and a
     /// download at once don't undo each other.
     marks: Arc<tokio::sync::Mutex<HashMap<ModKey, ModMark>>>,
+    /// When the player last voted on each comment, held through a vote.
+    comment_votes: Arc<tokio::sync::Mutex<HashMap<EventId, u64>>>,
 }
 
 impl std::fmt::Debug for LobbyClient {
@@ -132,6 +139,7 @@ impl LobbyClient {
             keys: identity.keys().clone(),
             contacts: Arc::new(Mutex::new(None)),
             marks: Arc::default(),
+            comment_votes: Arc::default(),
         })
     }
 
@@ -759,11 +767,7 @@ impl LobbyClient {
                 filters.push(of.clone().authors(authors.iter().copied()));
             }
         }
-        let answers: Vec<Option<Vec<Event>>> = futures::stream::iter(filters)
-            .map(|f| self.pages(f))
-            .buffer_unordered(MARK_QUESTIONS)
-            .collect()
-            .await;
+        let answers = self.all_pages(filters).await;
         // some of the counts are better than none
         if !answers.is_empty() && answers.iter().all(Option::is_none) {
             return Err(Error::NoAnswer);
@@ -771,6 +775,14 @@ impl LobbyClient {
         let events = answers.into_iter().flatten().flatten();
         let marks = events.filter_map(|e| ModMark::from_event(&e));
         Ok(ModMark::newest(marks.filter(|m| mods.contains(&m.of))))
+    }
+
+    async fn all_pages(&self, filters: Vec<Filter>) -> Vec<Option<Vec<Event>>> {
+        futures::stream::iter(filters)
+            .map(|f| self.pages(f))
+            .buffer_unordered(MARK_QUESTIONS)
+            .collect()
+            .await
     }
 
     /// The events of `filter`, asking each relay for older ones until it has no more: how many it
@@ -852,6 +864,162 @@ impl LobbyClient {
         Ok(new)
     }
 
+    /// The comments on a mod and the replies to them, at most [`COMMENTS_MAX`] and what those
+    /// reply to: those by `first`, then the rest, the newest
+    /// first in each. Those by `first` are asked for on their own, so that a flood by strangers
+    /// can't crowd them out. An error when no relay answered.
+    pub async fn mod_comments(&self, of: &ModKey, first: &[PublicKey]) -> Result<CommentList> {
+        let first = &first[..first.len().min(MARKERS_ASKED)];
+        let any = Filter::new()
+            .kind(Kind::Comment)
+            .custom_tag(SingleLetterTag::UPPERCASE_A, of.address())
+            .limit(COMMENTS_MAX);
+        let theirs = first
+            .chunks(MARKS_PAGE)
+            .map(|some| any.clone().authors(some.iter().copied()));
+        let asked = std::iter::once(any.clone())
+            .chain(theirs)
+            .map(|f| self.query(f, MODS_BYTES_MAX));
+        let answers = futures::future::join_all(asked).await;
+        if answers.iter().all(|a| !a.answered && a.events.is_empty()) {
+            return Err(Error::NoAnswer);
+        }
+        let complete = answers.iter().all(|a| a.complete);
+        let full = answers.iter().any(|a| a.most >= COMMENTS_MAX);
+        let events = answers.iter().flat_map(|a| &a.events);
+        let mut comments = comments_among(events, of);
+        let known: HashSet<&PublicKey> = first.iter().collect();
+        comments.sort_by_key(|c| {
+            let newest = std::cmp::Reverse(c.created_at);
+            (!known.contains(&c.by), newest, c.id)
+        });
+        let more = !complete || full || comments.len() > COMMENTS_MAX;
+        let cut = comments.split_off(comments.len().min(COMMENTS_MAX));
+        // someone in the circle may have replied to a stranger who was left out
+        let missing = missing_parents(&comments);
+        comments.extend(cut.into_iter().filter(|c| missing.contains(&c.id)));
+        Ok(CommentList {
+            comments,
+            more,
+            complete,
+        })
+    }
+
+    /// What goes with these comments on a mod: the ones they reply to that aren't among them,
+    /// those taken back, and the votes. Only what the relays answer with is there.
+    pub async fn comment_details(
+        &self,
+        of: &ModKey,
+        comments: &[ModComment],
+        first: &[PublicKey],
+    ) -> CommentDetails {
+        let first = &first[..first.len().min(MARKERS_ASKED)];
+        let mut missing = missing_parents(comments);
+        missing.truncate(COMMENTS_ASKED);
+        let parents = if missing.is_empty() {
+            Vec::new()
+        } else {
+            let asked = Filter::new()
+                .kind(Kind::Comment)
+                .ids(missing.iter().copied());
+            let answer = self.query(asked, MODS_BYTES_MAX).await;
+            let mut found = comments_among(&answer.events, of);
+            found.retain(|c| missing.contains(&c.id));
+            found
+        };
+        let all: Vec<&ModComment> = comments.iter().chain(&parents).collect();
+        let (removed, votes) =
+            futures::join!(self.removed_among(&all), self.comment_votes(&all, first));
+        CommentDetails {
+            parents,
+            removed,
+            votes,
+        }
+    }
+
+    /// Those of these comments that their own author took back: a relay that missed the deletion
+    /// still has the comment.
+    async fn removed_among(&self, comments: &[&ModComment]) -> Vec<EventId> {
+        let asked = comments.chunks(COMMENTS_ASKED).map(|some| {
+            let f = Filter::new()
+                .kind(Kind::EventDeletion)
+                .authors(some.iter().map(|c| c.by))
+                .events(some.iter().map(|c| c.id));
+            self.query(f, MODS_BYTES_MAX)
+        });
+        let answers = futures::future::join_all(asked).await;
+        let removals: Vec<&Event> = answers
+            .iter()
+            .flat_map(|a| &a.events)
+            .filter(|e| e.verify().is_ok())
+            .collect();
+        let gone = comments
+            .iter()
+            .filter(|c| removals.iter().any(|e| removes(e, c)));
+        gone.map(|c| c.id).collect()
+    }
+
+    async fn comment_votes(
+        &self,
+        comments: &[&ModComment],
+        first: &[PublicKey],
+    ) -> Vec<CommentVote> {
+        let mut filters = Vec::new();
+        for some in comments.chunks(COMMENTS_ASKED) {
+            let on = Filter::new()
+                .kind(mod_mark_kind())
+                .identifiers(some.iter().map(|c| c.id.to_hex()));
+            filters.push(on.clone());
+            for authors in first.chunks(MARKS_PAGE) {
+                filters.push(on.clone().authors(authors.iter().copied()));
+            }
+        }
+        let ids: HashSet<EventId> = comments.iter().map(|c| c.id).collect();
+        let answers = self.all_pages(filters).await;
+        let events = answers.into_iter().flatten().flatten();
+        let votes = events.filter_map(|e| CommentVote::from_event(&e));
+        CommentVote::newest(votes.filter(|v| ids.contains(&v.on)))
+    }
+
+    /// Votes on a comment, or takes the vote back. `known` is the vote the caller last heard of.
+    pub async fn vote_on_comment(
+        &self,
+        on: EventId,
+        vote: Option<Vote>,
+        known: Option<CommentVote>,
+    ) -> Result<CommentVote> {
+        let mut own = self.comment_votes.lock().await;
+        let last = own.get(&on).copied().max(known.map(|v| v.created_at));
+        // relays keep the one with the later created_at, as with the follow list
+        let now = Timestamp::now().as_secs();
+        let vote = CommentVote {
+            by: self.public_key(),
+            on,
+            created_at: last.map_or(now, |t| now.max(t + 1)),
+            vote,
+        };
+        self.publish(&vote.to_event(&self.keys)?).await?;
+        own.insert(on, vote.created_at);
+        Ok(vote)
+    }
+
+    /// Publishes a comment on a mod, or a reply to `parent`.
+    pub async fn comment_on_mod(
+        &self,
+        of: &ModKey,
+        parent: Option<&ModComment>,
+        text: &str,
+    ) -> Result<ModComment> {
+        let event = ModComment::to_event(of, parent, text, &self.keys, Timestamp::now())?;
+        self.publish(&event).await?;
+        ModComment::from_event(&event).ok_or_else(|| Error::Protocol("not a comment".into()))
+    }
+
+    /// Asks the relays to delete a comment of the player's.
+    pub async fn remove_comment(&self, id: EventId) -> Result<()> {
+        self.publish(&removal(id, &self.keys)?).await
+    }
+
     /// Asks every connected relay once, waiting for each one's EOSE up to [`FETCH_TIMEOUT`], or
     /// until it has sent over `max` bytes. Relays send the newest events first.
     async fn query(&self, filter: Filter, max: usize) -> Answer {
@@ -876,8 +1044,10 @@ impl LobbyClient {
             events: Vec::new(),
             answered: false,
             complete: !waiting.is_empty(),
+            most: 0,
         };
-        let mut received: HashMap<RelayUrl, usize> = HashMap::new();
+        // bytes and events
+        let mut received: HashMap<RelayUrl, (usize, usize)> = HashMap::new();
         let _ = tokio::time::timeout(FETCH_TIMEOUT, async {
             while !waiting.is_empty() {
                 let Some(n) = notifications.next().await else {
@@ -892,9 +1062,11 @@ impl LobbyClient {
                         event,
                     } if *subscription_id == id && waiting.contains(&relay_url) => {
                         let received = received.entry(relay_url.clone()).or_default();
-                        *received += text_size(&event);
+                        received.0 += text_size(&event);
+                        received.1 += 1;
+                        answer.most = answer.most.max(received.1);
                         answer.events.push(event.into_owned());
-                        if *received > max {
+                        if received.0 > max {
                             answer.answered = true;
                             answer.complete = false;
                             waiting.remove(&relay_url);
@@ -1038,6 +1210,27 @@ struct Answer {
     answered: bool,
     /// Every relay that was asked sent all it has.
     complete: bool,
+    /// The most events one relay sent.
+    most: usize,
+}
+
+/// The comments on `of` among `events`, each once.
+fn comments_among<'a>(events: impl IntoIterator<Item = &'a Event>, of: &ModKey) -> Vec<ModComment> {
+    let latest = Timestamp::now().as_secs() + CLOCK_SKEW;
+    let mut seen = HashSet::new();
+    events
+        .into_iter()
+        .filter(|e| seen.insert(e.id) && e.verify().is_ok())
+        .filter_map(ModComment::from_event)
+        .filter(|c| c.of == *of && c.created_at <= latest)
+        .collect()
+}
+
+/// What these comments reply to that isn't among them.
+fn missing_parents(comments: &[ModComment]) -> Vec<EventId> {
+    let mut seen: HashSet<EventId> = comments.iter().map(|c| c.id).collect();
+    let parents = comments.iter().filter_map(|c| c.parent);
+    parents.filter(|id| seen.insert(*id)).collect()
 }
 
 /// About how many bytes an event takes to send.

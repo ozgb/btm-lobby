@@ -8,6 +8,7 @@ use std::sync::Arc;
 use lobby_core::PublicKey;
 use lobby_core::client::{Profile, RelayState};
 use lobby_core::identity::{npub, parse_public_key};
+use lobby_core::marks::ModKey;
 use lobby_core::mods::RoomMod;
 use lobby_core::protocol::{
     Build, Incoming, Listing, ListingBoard, ListingContent, MAX_SEATS, MIN_SEATS, RefuseReason,
@@ -29,6 +30,7 @@ use crate::colors::{self, PlayerColors};
 use crate::maps::{self, MapInfo};
 
 pub mod bans;
+pub mod comments;
 pub mod install;
 pub mod marks;
 pub mod mods;
@@ -731,6 +733,8 @@ pub struct Lobby {
     mods: Mods,
     packs: Packs,
     marks: marks::Marks,
+    /// The comments on the mods whose pages were opened.
+    threads: HashMap<ModKey, comments::Thread>,
     trail: Trail,
     bans: Bans,
     btm_settings: BtmSettingsState,
@@ -792,6 +796,7 @@ impl Lobby {
             mods: Mods::default(),
             packs: Packs::default(),
             marks: marks::Marks::default(),
+            threads: HashMap::new(),
             trail: Trail::default(),
             bans: Bans::default(),
             btm_settings: BtmSettingsState::NoBtm,

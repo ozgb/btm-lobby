@@ -1,10 +1,10 @@
-//! How many players downloaded a mod and like it, in all and in the player's circle
+//! How many players downloaded a mod and voted on it, in all and in the player's circle
 //! (docs/DESIGN.md 7.10).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use lobby_core::PublicKey;
-use lobby_core::marks::{MarkChange, ModKey, ModMark};
+use lobby_core::marks::{MarkChange, ModKey, ModMark, Vote};
 use lobby_core::mods::Digest;
 
 use super::mods::ModEffect;
@@ -33,9 +33,10 @@ pub struct Count {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Tally {
     pub downloads: Count,
-    pub likes: Count,
-    /// The player is one of those who like it.
-    pub liked: bool,
+    pub up: Count,
+    pub down: Count,
+    /// The player's own vote.
+    pub vote: Option<Vote>,
 }
 
 impl Lobby {
@@ -47,18 +48,29 @@ impl Lobby {
         let own = self.marks.own.get(of).map(|m| (&self.me, m));
         let all = marks.iter().chain(own);
         for (by, m) in all.filter(|(by, _)| **by != of.author) {
-            let circle = *by != self.me
-                && (self.is_following(by) || self.marks.known_to_friends.contains(by));
+            let circle = *by != self.me && self.is_in_circle(by);
             for (says, count) in [
                 (m.downloaded, &mut tally.downloads),
-                (m.liked, &mut tally.likes),
+                (m.vote == Some(Vote::Up), &mut tally.up),
+                (m.vote == Some(Vote::Down), &mut tally.down),
             ] {
                 count.all += usize::from(says);
                 count.circle += usize::from(says && circle);
             }
-            tally.liked |= m.liked && *by == self.me;
+            if *by == self.me {
+                tally.vote = m.vote;
+            }
         }
         Some(tally)
+    }
+
+    /// Whether the player follows `pk`, or a friend of theirs does.
+    pub(super) fn is_in_circle(&self, pk: &PublicKey) -> bool {
+        self.is_following(pk) || self.marks.known_to_friends.contains(pk)
+    }
+
+    pub(super) fn known_to_friends(&self) -> impl Iterator<Item = PublicKey> {
+        self.marks.known_to_friends.iter().copied()
     }
 
     pub(super) fn downloads(&self, of: Option<&ModKey>) -> usize {
@@ -82,9 +94,11 @@ impl Lobby {
         mods: Vec<ModKey>,
         known_to_friends: Option<HashSet<PublicKey>>,
         marks: Vec<ModMark>,
-    ) {
+    ) -> Vec<Effect> {
         // unanswered, what was known still holds
+        let mut circle_changed = false;
         if let Some(known) = known_to_friends {
+            circle_changed = known != self.marks.known_to_friends;
             self.marks.known_to_friends = known;
         }
         for m in mods {
@@ -97,6 +111,9 @@ impl Lobby {
                 of.insert(m.by, m);
             }
         }
+        // those of the circle are asked for by name
+        let open = circle_changed.then(|| self.open_mod()).flatten();
+        open.map(|of| self.ask_comments(of)).into_iter().collect()
     }
 
     /// A relay may not have passed on yet what the player said a moment ago.
@@ -130,14 +147,14 @@ impl Lobby {
         self.ask_marks(mods)
     }
 
-    pub(super) fn like(&mut self, of: ModKey, on: bool) -> Vec<Effect> {
+    pub(super) fn vote(&mut self, of: ModKey, vote: Option<Vote>) -> Vec<Effect> {
         if !matches!(self.connection, super::Connection::Online(_)) {
-            return self.fail("Liking a mod needs a relay connection.");
+            return self.fail("Voting on a mod needs a relay connection.");
         }
         if of.author == self.me {
             return Vec::new();
         }
-        let change = MarkChange::Like(on);
+        let change = MarkChange::Vote(vote);
         vec![self.mark(of, change)]
     }
 
