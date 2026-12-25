@@ -42,7 +42,7 @@ use crate::theme::{
     self, GAP, PAD, Tone, badge, button, checkbox, empty, gap, heading, pick_list, quiet, small,
     strip, text_input, title,
 };
-use crate::worlds::{WORLDS, landscape, light_theme};
+use crate::worlds::{WORLDS, landscape, landscape_height, light_theme};
 
 const CHAT_SHOWN: usize = 60;
 pub const CHAT_INPUT: &str = "chat-input";
@@ -62,12 +62,12 @@ const UNIT_WIDTH: f32 = 250.0;
 const SWATCH: f32 = 14.0;
 /// From the edge of a list of colours to its swatches.
 const SWATCH_LEFT: f32 = 11.0;
-/// The height of a mod in the list, of what is around the list on its page (a low landscape
-/// included), and of the warning about mods by strangers.
+/// The height of a mod in the list, of what is around the list on its page but for
+/// the landscape, and of the warning about mods by strangers.
 const MOD_ROW: f32 = 68.0;
 /// The light strip with the mods of a game over the mods to choose from.
 const CHOSEN_HEIGHT: f32 = 52.0;
-const MODS_AROUND: f32 = 76.0 + 44.0 + 44.0 + 96.0;
+const MODS_AROUND: f32 = 76.0 + 44.0 + 44.0;
 const WARNING_HEIGHT: f32 = 48.0;
 /// The longest description a mod's row shows, in characters.
 const DESCRIPTION_SHOWN: usize = 64;
@@ -183,7 +183,7 @@ fn window(lobby: &Lobby, size: Size) -> Element<'_, Msg> {
         },
         Page::Mods => match lobby.mod_prompt() {
             Some(p) => mod_prompt(lobby, p, narrow),
-            None => mods(lobby, narrow, size.height),
+            None => mods(lobby, narrow, size.height - landscape_height(size)),
         },
         Page::Friends => friends(lobby, narrow),
         Page::Settings => settings(lobby, narrow),
@@ -219,7 +219,7 @@ fn window(lobby: &Lobby, size: Size) -> Element<'_, Msg> {
     let mut layers = stack![if picking {
         Element::from(container(body).width(Fill).height(Fill))
     } else {
-        over_landscape(scrollable(body).id(PAGE))
+        scrollable(body).id(PAGE).width(Fill).height(Fill).into()
     }];
     let profiles = lobby.profiles();
     // the download prompt takes the place of what it was opened from
@@ -240,8 +240,9 @@ fn window(lobby: &Lobby, size: Size) -> Element<'_, Msg> {
         let readme = p.readme.as_ref().filter(|_| !asked);
         layers = layers.push(readme::layer(lobby, readme, covered, narrow));
     }
+    layers = layers.push(join_popup(lobby, narrow));
     // iced keeps focus and scrolling by position in the tree, which a notice must not move.
-    column![page, layers.width(Fill).height(Fill)].into()
+    column![page, layers.width(Fill).height(Fill), landscape(size)].into()
 }
 
 /// Whether a picker takes the whole page.
@@ -250,9 +251,18 @@ fn is_picking(lobby: &Lobby) -> bool {
         && (lobby.map_picker().is_some() || lobby.ban_picker().is_some())
 }
 
-/// What a page scrolls, with the landscape in the room it leaves.
-fn over_landscape<'a>(body: scrollable::Scrollable<'a, Msg>) -> Element<'a, Msg> {
-    column![body.width(Fill), landscape()].into()
+/// Who asks to join, over whatever page the host is on; the room itself lists them.
+fn join_popup(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
+    let Some((first, more)) = lobby.join_popup() else {
+        return space().into();
+    };
+    let mut card = column![request_row(first)].spacing(4.0);
+    if more > 0 {
+        card = card.push(small(format!("and {more} more in the room")));
+    }
+    container(opaque(theme::light(card, narrow)))
+        .align_bottom(Fill)
+        .into()
 }
 
 fn mod_prompt_header(p: &ModPrompt, narrow: bool) -> Element<'_, Msg> {
@@ -506,7 +516,7 @@ pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
 
 /// A scrolled layer that hides what is below it.
 fn cover(body: Element<'_, Msg>) -> Element<'_, Msg> {
-    covering(over_landscape(scrollable(body)))
+    covering(scrollable(body).width(Fill).height(Fill))
 }
 
 /// A layer that hides what is below it.
@@ -2435,7 +2445,7 @@ fn mods(lobby: &Lobby, narrow: bool, height: f32) -> Element<'_, Msg> {
         col = col.push(empty(says, "", narrow));
     }
     let strangers = rows.iter().any(|r| is_strangers(lobby, r));
-    // As many as fit over the landscape. A narrow window's rows have no one height, so it scrolls.
+    // As many as fit. A narrow window's rows have no one height, so it scrolls.
     let taken = MODS_AROUND
         + if strangers { WARNING_HEIGHT } else { 0.0 }
         + if choosing { CHOSEN_HEIGHT } else { 0.0 };

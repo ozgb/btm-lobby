@@ -135,6 +135,8 @@ pub enum Sub {
 /// Work for the outside world; its result, if any, comes back as a `Msg`.
 #[derive(Debug)]
 pub enum Effect {
+    /// Has the desktop point at the window, when the player is in another one: somebody asks to join.
+    AskAttention,
     SaveSettings(Settings),
     /// Reads btm's own settings for first-run defaults; answered by `Msg::BtmDefaults`.
     ReadBtmConfig,
@@ -1323,6 +1325,25 @@ impl Lobby {
                 declined: r.declined,
             })
             .collect()
+    }
+
+    /// The oldest join request and how many more there are, while the host is on a page that
+    /// doesn't list them.
+    pub fn join_popup(&self) -> Option<(RequestRow, usize)> {
+        let Session::Host(h) = &self.session else {
+            return None;
+        };
+        let listed = self.page_below() == Page::Room
+            && self.profile().is_none()
+            && !self.is_rules_open()
+            && self.map_picker().is_none()
+            && self.ban_picker().is_none()
+            && self.mod_prompt().is_none();
+        if h.phase != HostPhase::Open || listed {
+            return None;
+        }
+        let mut rows = self.request_rows().into_iter();
+        Some((rows.next()?, rows.len()))
     }
 
     /// The join rule of the hosted room, or of the host form.
@@ -2853,8 +2874,11 @@ impl Lobby {
                     self.kill_requested = true;
                     fx.push(Effect::KillBtm);
                 }
-                if new_request && !self.profiles.contains_key(&m.sender) {
-                    fx.push(Effect::FetchProfiles(vec![m.sender]));
+                if new_request {
+                    fx.push(Effect::AskAttention);
+                    if !self.profiles.contains_key(&m.sender) {
+                        fx.push(Effect::FetchProfiles(vec![m.sender]));
+                    }
                 }
                 fx
             }

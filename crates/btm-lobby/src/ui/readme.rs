@@ -15,9 +15,7 @@ use iced::{Alignment, Element, Fill, Font, Padding, Pixels, Theme};
 use lobby_core::mods::source_url;
 use lobby_core::text::{clean_lines, clean_text, has_hidden_in_lines};
 
-use super::{
-    asked_to_uninstall, covering, is_local, mod_actions, mod_author, over_landscape, row_title,
-};
+use super::{asked_to_uninstall, covering, is_local, mod_actions, mod_author, row_title};
 use crate::theme::{self, GAP, PAD, TEXT, button, quiet, small, strip, title};
 use crate::worlds;
 
@@ -39,7 +37,7 @@ pub(super) fn layer<'a>(
         return column![].into();
     };
     if covered {
-        return covering(column![column![], over_landscape(scrollable(column![]))]);
+        return covering(column![column![], scrollable(column![])]);
     }
     let shown = lobby.page_mod(r);
     let mut about = match &shown {
@@ -54,9 +52,11 @@ pub(super) fn layer<'a>(
     let question = shown.as_ref().and_then(|m| asked_to_uninstall(lobby, m));
     let mut page = column![theme::light(head(lobby, shown.as_ref(), narrow), narrow)]
         .push(question.map(|q| theme::news(q, narrow)))
-        .push(over_landscape(scrollable(
-            strip(theme::parts(about), narrow).padding([PAD, 0.0]),
-        )));
+        .push(
+            scrollable(strip(theme::parts(about), narrow).padding([PAD, 0.0]))
+                .width(Fill)
+                .height(Fill),
+        );
     if let Some(l) = &r.link {
         page = page.push(theme::news(link(l), narrow));
     }

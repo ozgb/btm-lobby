@@ -182,6 +182,7 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
             Effect::Copy(_) => "copy",
             Effect::LoadMaps(_) => "maps",
             Effect::LoadUnits(_) => "units",
+            Effect::AskAttention => "attention",
         })
         .collect()
 }
@@ -365,6 +366,11 @@ fn seated_on(host_net: NetInfo, guest_net: NetInfo) -> (World, PublicKey, Public
         s => panic!("{s:?}"),
     }
     let requests = w.get(&hk).request_rows();
+    assert_eq!(w.get(&hk).join_popup(), None, "the room lists it");
+    w.send(hk, Msg::Tab(Tab::Settings));
+    let (asks, more) = w.get(&hk).join_popup().expect("shown over another page");
+    assert_eq!((asks.pubkey, more), (gk, 0));
+    w.send(hk, Msg::Tab(Tab::Room));
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].pubkey, gk);
     w.send(hk, Msg::AcceptRequest(gk));

@@ -653,7 +653,8 @@ impl Services {
     }
 
     /// Starts an effect. The synchronous part (queueing relay writes in order) happens now; the
-    /// returned future does the rest. `Effect::Copy` is the UI's and does nothing here.
+    /// returned future does the rest. `Effect::Copy` and
+    /// `Effect::AskAttention` are the UI's and do nothing here.
     pub fn run(&self, effect: Effect) -> Pending {
         let s = self.clone();
         match effect {
@@ -963,7 +964,7 @@ impl Services {
                 .err()
                 .map(|e| Msg::Failed(format!("Could not stop btm: {e}")))
             }),
-            Effect::Copy(_) => nothing(),
+            Effect::Copy(_) | Effect::AskAttention => nothing(),
             Effect::LoadMaps(dir) => Box::pin(async move {
                 let d = dir.clone();
                 let data = blocking(move || crate::maps::scan(&d)).await;

@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use btm_lobby::builds::Installed;
 use btm_lobby::lobby::mods::{ModEffect, ModFilter, ModMsg, ModScan};
 use btm_lobby::lobby::readme::ReadmeMsg;
-use btm_lobby::lobby::{JoinRule, NetInfo, Tab};
+use btm_lobby::lobby::{JoinRule, NetInfo, Session, Tab};
 use btm_lobby::manifest::read_checked;
 use btm_lobby::maps::{MapInfo, Picture};
 use btm_lobby::store::{InstalledMod, sha256};
@@ -24,7 +24,9 @@ use iced_test::Simulator;
 use lobby_core::client::Profile;
 use lobby_core::marks::{ModKey, ModMark};
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, Topic};
-use lobby_core::protocol::{Incoming, Listing, ListingContent, ListingState, Seat, SeatKind, Side};
+use lobby_core::protocol::{
+    Body, Incoming, Listing, ListingContent, ListingState, Message, Seat, SeatKind, Side,
+};
 use lobby_core::settings::BtmConfig;
 use lobby_core::{Identity, PublicKey, Settings};
 use lobby_net::{BtmLog, Ended, Outcome, Outside};
@@ -542,6 +544,29 @@ fn shots_of_a_room_and_its_match() {
     pass(&mut pair, 0, Msg::Tab(Tab::Room));
     pass(&mut pair, 0, Msg::Tab(Tab::Settings));
     shot("room-settings", "Rust", WIDE, &pair[0].0);
+    pass(&mut pair, 0, Msg::JoinRule(JoinRule::Nobody));
+    let (game, btm) = match pair[0].0.session() {
+        Session::Host(h) => {
+            let room = h.room.as_ref().unwrap();
+            (room.game().to_string(), room.btm().to_string())
+        }
+        s => panic!("{s:?}"),
+    };
+    for name in ["Marrow", "Quill"] {
+        let body = Body::Join {
+            name: name.into(),
+            btm: btm.clone(),
+        };
+        pair[0].0.update(Msg::Incoming(Incoming {
+            sender: key(),
+            created_at: NOW,
+            message: Message {
+                game: game.clone(),
+                body,
+            },
+        }));
+    }
+    shot("room-asked", "Rust", WIDE, &pair[0].0);
     pass(&mut pair, 0, Msg::Tab(Tab::Room));
     pass(&mut pair, 0, Msg::Start);
     pass(&mut pair, 0, Msg::BtmStarted(Ok(())));
