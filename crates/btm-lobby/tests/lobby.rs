@@ -29,7 +29,7 @@ use btm_lobby::lobby::{
     JOIN_TRIES, JoinRule, Lobby, MapList, Msg, NetInfo, Page, READY_RESEND, ReleaseList, RoomBuild,
     Session, Sub, Tab, Trust, WAIT_MAX, short_npub,
 };
-use btm_lobby::maps::MapInfo;
+use btm_lobby::maps::{MapInfo, MapSource};
 use btm_lobby::packs::{Pack, PackChange, PackRef, Recent};
 use btm_lobby::store::{InstalledMod, Store, sha256};
 use btm_lobby::units::{UnitInfo, keep_ban_mod};
@@ -224,6 +224,7 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
             Effect::KillBtm => "kill",
             Effect::Copy(_) => "copy",
             Effect::LoadMaps(_) => "maps",
+            Effect::LoadModMaps { .. } => "mod-maps",
             Effect::LoadUnits(_) => "units",
             Effect::AskAttention => "attention",
         })
@@ -716,6 +717,7 @@ fn map(name: &str) -> MapInfo {
         tidal: None,
         gravity: None,
         picture: None,
+        source: MapSource::Folder,
     }
 }
 
@@ -2839,6 +2841,68 @@ fn scanned(mods: &[&InstalledMod]) -> Msg {
     })))
 }
 
+/// A mod with a map of its own.
+fn a_map_pack() -> InstalledMod {
+    let json = format!(
+        r#"{{"format": 1, "name": "Pack", "version": "1", "parts": [{{"kind": "data", "digest": "{}", "path": "maps/New.ota"}}]}}"#,
+        sha256(b"map")
+    );
+    InstalledMod {
+        digest: sha256(json.as_bytes()),
+        manifest: Arc::new(btm_lobby::manifest::read_checked(json.as_bytes()).unwrap()),
+    }
+}
+
+#[test]
+fn the_map_picker_has_the_maps_of_the_chosen_mods() {
+    let (mut l, _) = ready("Hostess");
+    let (plain, pack) = (a_mod("Plain", "1"), a_map_pack());
+    l.update(maps_loaded(&["Lava Run"]));
+    l.update(Msg::OpenHostForm);
+    l.update(scanned(&[&plain, &pack]));
+    let choose = |l: &mut Lobby, m: &InstalledMod| l.update(Msg::Mods(ModMsg::Add(m.digest)));
+    assert!(!kinds(&choose(&mut l, &plain)).contains(&"mod-maps"));
+    assert!(kinds(&choose(&mut l, &pack)).contains(&"mod-maps"));
+    assert!(l.is_reading_mod_maps());
+    assert_eq!(l.map_list().len(), 1, "the game's own meanwhile");
+    assert_eq!(
+        l.map_problem("New").as_deref(),
+        Some("Reading the maps of the mods…")
+    );
+
+    let loaded = |mods: Vec<Digest>, names: &[&str]| Msg::ModMapsLoaded {
+        dir: "/games/ta".into(),
+        mods,
+        result: Ok(Arc::new(names.iter().map(|n| map(n)).collect())),
+    };
+    l.update(loaded(vec![], &["Stale"]));
+    assert!(l.is_reading_mod_maps(), "an answer about other mods");
+    let fx = l.update(loaded(vec![pack.digest], &["Lava Run", "New"]));
+    assert!(fx.is_empty(), "read once");
+    l.update(Msg::OpenMapPicker);
+    l.update(Msg::PickMap("New".into()));
+    l.update(Msg::UseMap);
+    assert_eq!(l.host_form().unwrap().map, "New");
+    assert_eq!(l.map_problem("New"), None);
+
+    l.update(Msg::ReloadMaps);
+    let reading = l.map_problem("Lava Run");
+    assert_eq!(
+        reading.as_deref(),
+        Some("Reading the maps of the mods…"),
+        "a mod may hide it"
+    );
+    l.update(loaded(vec![pack.digest], &[]));
+    assert!(l.mods_leave_no_maps());
+    assert!(l.map_problem("Lava Run").unwrap().contains("no maps"));
+    l.update(maps_loaded(&["Lava Run"]));
+
+    l.update(Msg::Mods(ModMsg::Remove(1)));
+    assert!(!l.mods_leave_no_maps());
+    assert!(l.map_info("New").is_none());
+    assert!(l.map_problem("New").unwrap().contains("Choose another map"));
+}
+
 /// The mod a lobby makes of these banned units.
 fn banning(units: &[&str]) -> InstalledMod {
     let dir = tempfile::tempdir().unwrap();
@@ -3462,6 +3526,37 @@ fn a_mods_page_follows_what_happens_to_the_mod() {
     assert_eq!(shown(&l).label.digest, build.digest);
     l.update(scanned(&[]));
     assert!(l.page_readme().is_none(), "nothing is left of it");
+}
+
+#[test]
+fn a_mods_repository_is_the_one_its_author_published_it_from_last() {
+    let (mut l, _) = ready("Me");
+    let (ann, bob) = (Identity::generate(), Identity::generate());
+    let keys = a_mod("Keys", "1");
+    l.update(Msg::Tab(Tab::Mods));
+    let fx = l.update(Msg::Mods(ModMsg::Everyone(true)));
+    let from = |author: &Identity, repo: &str, at| {
+        let (listing, mut version) = published(author, &keys, at);
+        let url = format!("https://github.com/{repo}/releases/download/v1/mod.json");
+        version.urls = vec![url.parse().unwrap()];
+        (listing, version)
+    };
+    let (_, before) = from(&ann, "ann/old", NOW - 9);
+    let (anns, last) = from(&ann, "ann/keys", NOW - 5);
+    let (bobs, mirror) = from(&bob, "bob/mirror", NOW);
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token: catalog_of(&fx),
+        result: Ok((vec![anns, bobs], vec![before, last, mirror])),
+    }));
+    let of = |author: &Identity| {
+        let rows = l.mod_rows();
+        let by = |r: &&ModRow| r.label.author == Some(author.public_key());
+        l.github_repo(&rows.iter().find(by).unwrap().label)
+    };
+    assert_eq!(of(&ann).as_deref(), Some("ann/keys"));
+    assert_eq!(of(&bob).as_deref(), Some("bob/mirror"));
+    let unpublished = l.mod_label(&sha256(b"x"));
+    assert_eq!(l.github_repo(&unpublished), None);
 }
 
 #[test]

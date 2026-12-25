@@ -92,6 +92,10 @@ zip -r parts.zip . -x '.git/*' parts.zip
 
 The name must be `parts.zip`. Keep the files in the repository or the release as well: lobbies up to 0.3.1 don't know about `parts.zip`, and a player who is missing only a few files gets those one by one.
 
+### Maps you may only pass on unchanged
+
+Some maps, such as Cavedog's bonus maps, may be shared only as the file they came in. Attach those files to the release as they are (`.exe` installers, `.ufo`, `.hpi`, `.ccx` or `.gp3`), with `mod.json` and any notice their terms ask for, and don't attach or commit the unpacked maps. Each player's lobby takes the maps out of the originals. Lobbies up to 0.4.0 can't, so say in the description that a later one is needed.
+
 ### Limits
 
 | What | At most |
@@ -129,6 +133,8 @@ A README that `mod.json` names is read from the folder of the mod's files, or wi
 ### What happens then
 
 **Check and publish** first downloads the whole mod from those places, as a player would, and checks every digest. If anything is wrong it says so and publishes nothing.
+
+A mod published from GitHub has a link to its repository at the top of its page. It comes from the addresses you publish, so there is nothing to fill in.
 
 The mod is published under your lobby identity. Players see mods by people they follow; others have to tick "Show mods from authors you don't follow", and see a warning. So tell players your npub. Keep a backup of `identity.nsec` from the lobby's settings folder (`~/.config/btm-lobby` on Linux) and never share it: without it you can't update your mods.
 

@@ -9,7 +9,7 @@ use lobby_core::PublicKey;
 use lobby_core::client::{Profile, RelayState};
 use lobby_core::identity::{npub, parse_public_key};
 use lobby_core::marks::Subject;
-use lobby_core::mods::RoomMod;
+use lobby_core::mods::{Digest, RoomMod};
 use lobby_core::protocol::{
     Build, Incoming, Listing, ListingBoard, ListingContent, MAX_SEATS, MIN_SEATS, RefuseReason,
     Rgb, Seat, SeatKind, SeatReady, Side, new_game_id,
@@ -28,6 +28,7 @@ use crate::btm_config::{self, BtmSettings};
 use crate::builds::{Installed, Release};
 use crate::colors::{self, Hsl, PlayerColors};
 use crate::maps::{self, MapInfo};
+use crate::store::InstalledMod;
 
 pub mod bans;
 pub mod comments;
@@ -244,6 +245,12 @@ pub enum Effect {
     Copy(String),
     /// Reads the maps and player colours of a game directory; answered by `Msg::MapsLoaded`.
     LoadMaps(PathBuf),
+    /// Reads the maps of a game directory as these mods leave them; answered by
+    /// `Msg::ModMapsLoaded`.
+    LoadModMaps {
+        dir: PathBuf,
+        mods: Vec<InstalledMod>,
+    },
     /// Reads the units of a game directory; answered by `BanMsg::Loaded`.
     LoadUnits(PathBuf),
 }
@@ -404,6 +411,11 @@ pub enum Msg {
     Followers(Result<Vec<PublicKey>, String>),
     Profiles(HashMap<PublicKey, Profile>),
     Followed(Result<(), String>),
+    ModMapsLoaded {
+        dir: PathBuf,
+        mods: Vec<Digest>,
+        result: Result<Arc<Vec<MapInfo>>, String>,
+    },
     MapsLoaded {
         dir: PathBuf,
         result: Result<Arc<Vec<MapInfo>>, String>,
@@ -505,6 +517,19 @@ pub enum MapList {
     Loading(PathBuf),
     Ready(PathBuf, Arc<Vec<MapInfo>>),
     Failed(PathBuf, String),
+}
+
+/// What is said when the mods hide every map.
+pub const NO_MAPS_LEFT: &str = "The mods leave no maps to play on.";
+
+/// The maps as the mods of the room or the host form leave them.
+#[derive(Debug, Clone, Default)]
+struct ModMapList {
+    /// The game directory and the installed mods that change the maps, in load order; `None`
+    /// when no mod does.
+    of: Option<(PathBuf, Vec<Digest>)>,
+    /// `None` while they are read.
+    result: Option<Result<Arc<Vec<MapInfo>>, String>>,
 }
 
 /// btm's own settings, for the settings page.
@@ -798,6 +823,7 @@ pub struct Lobby {
     chat_input: String,
     notice: Option<String>,
     maps: MapList,
+    mod_maps: ModMapList,
     game_search: GameSearch,
     /// The game the pointer was last over.
     pointed: Option<String>,
@@ -866,6 +892,7 @@ impl Lobby {
             chat_input: String::new(),
             notice: None,
             maps: MapList::None,
+            mod_maps: ModMapList::default(),
             game_search: GameSearch::NotRun,
             pointed: None,
             rules_open: false,
@@ -1051,15 +1078,58 @@ impl Lobby {
         self.colors.as_ref().unwrap_or(&colors::FALLBACK)
     }
 
-    /// The maps read from the game directory; empty until they are.
+    /// The maps the game can be played on: those of the game directory, as the mods of the room
+    /// or the host form leave them. Empty until they are read.
     pub fn map_list(&self) -> &[MapInfo] {
+        if let Some(Ok(list)) = &self.mod_maps.result {
+            return list;
+        }
         match &self.maps {
             MapList::Ready(_, list) => list,
             _ => &[],
         }
     }
 
-    /// The map of that name in this player's game data.
+    /// Whether the maps of the mods are being read.
+    pub fn is_reading_mod_maps(&self) -> bool {
+        self.mod_maps.of.is_some() && self.mod_maps.result.is_none()
+    }
+
+    /// Why the maps of the mods could not be read.
+    pub fn mod_maps_error(&self) -> Option<&str> {
+        match &self.mod_maps.result {
+            Some(Err(e)) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// Why no match can start on the map `name`, as far as this player's files say.
+    pub fn map_problem(&self, name: &str) -> Option<String> {
+        // the game's own list says nothing of what the mods hide
+        if self.is_reading_mod_maps() {
+            return Some("Reading the maps of the mods…".into());
+        }
+        if self.mods_leave_no_maps() {
+            return Some(NO_MAPS_LEFT.into());
+        }
+        // without a list the host types the map, and btm says whether it has it
+        if self.map_list().is_empty()
+            || self.mod_maps_error().is_some()
+            || self.map_info(name).is_some()
+        {
+            return None;
+        }
+        Some(format!(
+            "{name} is in neither your game nor the mods. Choose another map."
+        ))
+    }
+
+    /// Whether the mods hide every map there is.
+    pub fn mods_leave_no_maps(&self) -> bool {
+        matches!(&self.mod_maps.result, Some(Ok(list)) if list.is_empty())
+    }
+
+    /// The map of that name in this player's game data and mods.
     pub fn map_info(&self, name: &str) -> Option<&MapInfo> {
         maps::find(self.map_list(), name)
     }
@@ -1419,6 +1489,9 @@ impl Lobby {
                 (Some(_), HostPhase::Open) if self.room_mods_problem().is_some() => {
                     Err(self.room_mods_problem().unwrap_or_default())
                 }
+                (Some(r), HostPhase::Open) if self.map_problem(r.map()).is_some() => {
+                    Err(self.map_problem(r.map()).unwrap_or_default())
+                }
                 (Some(r), HostPhase::Open) => r.check_start().map_err(|e| match e {
                     RoomError::NoAddress => {
                         let names: Vec<String> = r
@@ -1732,15 +1805,38 @@ impl Lobby {
 
     /// Takes in one message; returns the effects to run.
     pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
-        let fx = self.take_in(msg);
+        let mut fx = self.handle(msg);
         // else it would open again by itself once its seat can be changed again
         if self.color_picker().is_none() {
             self.color_picker = None;
         }
+        fx.extend(self.load_mod_maps());
         fx
     }
 
-    fn take_in(&mut self, msg: Msg) -> Vec<Effect> {
+    /// Reads the maps again when the mods that change them, or the game directory, are others.
+    fn load_mod_maps(&mut self) -> Option<Effect> {
+        let mods: Vec<&InstalledMod> = self
+            .room_mods()
+            .unwrap_or_default()
+            .iter()
+            .filter(|m| m.bans.is_empty())
+            .filter_map(|m| self.installed_mod(&m.digest))
+            .filter(|m| maps::changes_maps(&m.manifest))
+            .collect();
+        let digests = mods.iter().map(|m| m.digest).collect();
+        let dir = self.settings.game_dir.clone().filter(|_| !mods.is_empty());
+        let of = dir.map(|d| (d, digests));
+        if self.mod_maps.of == of {
+            return None;
+        }
+        let mods = mods.into_iter().cloned().collect();
+        self.mod_maps = ModMapList { of, result: None };
+        let (dir, _) = self.mod_maps.of.clone()?;
+        Some(Effect::LoadModMaps { dir, mods })
+    }
+
+    fn handle(&mut self, msg: Msg) -> Vec<Effect> {
         match msg {
             Msg::FormName(v) => self.form.name = v,
             Msg::FormGameDir(v) => self.form.game_dir = v,
@@ -1970,7 +2066,10 @@ impl Lobby {
                 }
             }
             Msg::UseMap => return self.use_map(),
-            Msg::ReloadMaps => return self.load_maps().into_iter().collect(),
+            Msg::ReloadMaps => {
+                self.mod_maps = ModMapList::default();
+                return self.load_maps().into_iter().collect();
+            }
             Msg::CommanderDeath(on) => return self.with_room(|r| r.set_commander_death(on)),
             Msg::Ready(on) => return self.ready_up(on),
             Msg::Start => return self.start(),
@@ -2176,6 +2275,11 @@ impl Lobby {
                         Ok(list) => MapList::Ready(dir, list),
                         Err(e) => MapList::Failed(dir, e),
                     };
+                }
+            }
+            Msg::ModMapsLoaded { dir, mods, result } => {
+                if self.mod_maps.of == Some((dir, mods)) {
+                    self.mod_maps.result = Some(result);
                 }
             }
             Msg::Failed(e) => self.notice = Some(e),

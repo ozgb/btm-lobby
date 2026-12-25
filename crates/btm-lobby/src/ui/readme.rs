@@ -82,10 +82,15 @@ fn head(lobby: &Lobby, m: Option<&ModRow>, narrow: bool) -> Element<'static, Msg
             .align_y(Alignment::Center)
             .into();
     };
+    let repo = lobby.github_repo(&m.label).map(|repo| {
+        let page = format!("https://github.com/{repo}");
+        theme::github_link(repo, act(ReadmeMsg::Link(page)))
+    });
     let words = column![
         title(row_title(lobby, m)).wrapping(Wrapping::WordOrGlyph),
         mod_author(lobby, &m.label),
     ]
+    .push(repo)
     .spacing(4.0)
     .width(Fill);
     let actions = row![mod_actions(lobby, m), back]

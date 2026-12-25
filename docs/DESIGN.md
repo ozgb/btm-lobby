@@ -316,6 +316,8 @@ The manifest comes first, from `url`, then each `fallback`, then Blossom (step 4
 
 When the `github` release has a file `parts.zip` and at least half of the mod's parts, and more than one, are missing, that is downloaded first, whatever the order above. It holds the parts by their `path` or `name`, as they lie in the mod's folder, or in one folder around them. Each file is kept only when its digest is that of a part of that name, so an archive can leave parts out and can't bring a wrong one; the parts it doesn't bring, and all of them when it can't be read or is too large, come as above. When a part has no source of its own, the archives not read yet are the last resort. At most 512 MB is read out of an archive, and 4 files of one name. A lobby up to 0.3.1 doesn't look for it, so a mod's parts should be there one by one too.
 
+A release can also hold the originals its maps were first given out as: game archives (`.ufo`, `.hpi`, `.ccx`, `.gp3`), or installers (`.exe`) that hold one, whole or compressed as Wise installers do (`btm_lobby::originals`). Cavedog's terms let anyone pass on its untouched installers, but not their contents, so such a mod publishes only a manifest. They are the very last resort, for data parts that no source and no `parts.zip` has: a part comes from the file at its path (folded) when the digest is right. The lobby never runs them, and looks in at most 64 of them, of 64 MB each and 512 MB together.
+
 Every request says that gzip is taken, which makes `raw.githubusercontent.com` send text at about a third of its size.
 
 So a Lua-only mod needs no release, only a commit: `base` is `https://raw.githubusercontent.com/<owner>/<repo>/<commit>/` and the manifest sits under it. Modules and large data files can go in a GitHub release, named by `github`. GitHub lists every asset's SHA-256, so the lobby finds each part by its digest without a URL per part.
@@ -335,9 +337,11 @@ A mod in the list or on a profile opens its own page over that one when it is pr
 
 - What the lobby says of the mod, its author and the marker below stays above it and doesn't scroll away. The README is in a frame unlike anything else in the lobby.
 - An image is never loaded, since that would show its host who reads the README. Its alternative text and a link are there instead. HTML isn't shown.
-- Pressing a link shows the host and the whole address, and only a second button opens it in the browser. Only `http` and `https` addresses without a user name open.
+- Pressing a link, the repository's too, shows the host and the whole address, and only a second button opens it in the browser. Only `http` and `https` addresses without a user name open.
 - Characters that Markdown spells out, such as `&#x202E;`, are removed too.
 - A README nested over 24 deep, with over 4000 blocks and table cells or with over 200 struck out pieces is shown as it is written, since laying it out could stop or crash the lobby.
+
+Under the author is a link to the mod's GitHub repository, with GitHub's mark, when it is published from one: `<owner>/<repo>` of the newest 1063 by this author for this digest, from the first of its `url` and `fallback`s that is in a repository (`raw.githubusercontent.com`, or `github.com/<owner>/<repo>/raw/` or `/releases/`), else from its `github` tag, else from its `base`. That is the publisher's word, as all of a 1063 is; the lobby doesn't ask GitHub.
 
 Every mod by an author the player doesn't follow carries a warning marker and "Not from someone you follow", wherever it is shown: the mod list, a README, a profile, a room, the download prompt. The marker is a widget of its own, never part of a string from an event. An author is shown as their profile name, else their short npub, never a name from the mod's events. The one exception is a mod of the store that nobody publishes, by the word of every connected relay, and that never came through the download prompt: the player's own build. `downloaded-mods` in the config folder has the digests that did, since relays can lose a stranger's event.
 
@@ -518,7 +522,17 @@ Players comment on a mod, through all its versions, at the end of its page (7.5)
 
 Code: `lobby_core::comments` and `btm_lobby::lobby::comments`.
 
-### 7.14 Later
+### 7.14 Maps from mods
+
+A match mod can bring maps, as `data` parts at `maps/<name>.ota` and `.tnt`, and can hide the game's own. btm's host takes its maps from the game directory with the mods over it, so the map picker does too (`btm_lobby::maps::scan_with`).
+
+- The list is read again when the mods of the room or the host form that change maps are others, in another order, or have been downloaded. Meanwhile the game's own maps are shown. Of two mods with a file at one path the later one's is used.
+- The picker groups the maps by where they come from: each mod, then Total Annihilation, The Core Contingency and Battle Tactics (told by the names of their archives), then any other archive with several maps by its file name, and last the single maps the player added. Its search finds maps by those names too.
+- A room can't start on a map that is in neither the host's game nor its mods, such as when the map's mod was removed, nor while the maps are being read, since a mod may hide the one chosen.
+- A mod is a stranger's: its name and its maps' texts are cleaned and cut, pictures are at most 256 pixels a side, and one list keeps at most 128 MiB of them.
+- A guest who hasn't downloaded the mods yet sees the map's name and that it doesn't have it.
+
+### 7.15 Later
 
 Counting the games played with a mod ([#43](https://github.com/ozgb/btm-lobby/issues/43)); a pack's name in the room; taking a loaded pack out again as one; a guest suggesting a pack or recent mods to the host; a README for packs; the player's private packs on all their computers (encrypted to their own key); sharing a pack by link without listing it; choosing another version of a mod already in a room; client mods (`--client-mod`, spec 4.16) and the host's `client_mod_policy`; sending a missing file between seated players over the room's connection; dependencies between mods; uploading to Blossom from the lobby; removing files no mod the player keeps uses.
 

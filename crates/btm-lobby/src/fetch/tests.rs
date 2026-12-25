@@ -493,6 +493,55 @@ fn github_file_urls_must_name_a_commit() {
 }
 
 #[test]
+fn a_mods_repository_is_read_from_where_it_is_published() {
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let raw = format!("https://raw.githubusercontent.com/o/r.x/{commit}/m/mod.json");
+    let folder = format!("https://raw.githubusercontent.com/o/files/{commit}/");
+    let elsewhere = "https://a.example/o/r/releases/mod.json";
+    let release = GithubRelease::new("me/parts", "v1");
+    let repo = |url: &str, github: &Option<GithubRelease>, base: Option<&str>| {
+        let draft = ModDraft {
+            mod_id: "keys".into(),
+            digest: Digest([1; 32]),
+            size: 1,
+            name: "Keys".into(),
+            version: "1".into(),
+            url: source_url(url).unwrap(),
+            sources: PartSources {
+                base: base.and_then(base_url),
+                github: github.clone(),
+                parts: Vec::new(),
+            },
+            description: String::new(),
+            readme: None,
+            topics: Vec::new(),
+        };
+        let keys = Identity::generate();
+        let events = draft.to_events(keys.keys(), 1.into(), 1.into()).unwrap();
+        github_repo(&ModVersion::from_event(&events.0).unwrap())
+    };
+    let is = |s: &str| Some(s.to_string());
+    assert_eq!(repo(&raw, &release, Some(&folder)), is("o/r.x"));
+    for url in [
+        format!("https://github.com/o/r/raw/{commit}/mod.json"),
+        "https://github.com/o/r/releases/download/v1/mod.json".into(),
+    ] {
+        assert_eq!(repo(&url, &None, None), is("o/r"), "{url}");
+    }
+    assert_eq!(repo(elsewhere, &release, Some(&folder)), is("me/parts"));
+    assert_eq!(repo(elsewhere, &None, Some(&folder)), is("o/files"));
+    for url in [
+        elsewhere,
+        "https://github.com/user-attachments/files/123/mod.json",
+        "https://github.com/o",
+        "https://raw.githubusercontent.com/o%2F..%2Fp/r/main/mod.json",
+        "https://github.com.evil.example/o/r/raw/main/mod.json",
+    ] {
+        assert_eq!(repo(url, &None, None), None, "{url}");
+    }
+}
+
+#[test]
 fn a_source_that_stalls_is_passed_over() {
     let c = Case::new();
     c.server.put("/mod.json", manifest());
@@ -1229,4 +1278,103 @@ fn an_archives_junk_is_read_only_so_far() {
     assert!(!read(&[junk[0], script], 4 + SCRIPT.len() as u64 - 1));
     // the same part again counts once
     assert!(read(&[script, ("t/main.lua", SCRIPT)], MOD_MAX));
+}
+
+#[test]
+fn a_mods_maps_come_out_of_the_originals_in_its_release() {
+    use crate::originals::tests::given_out;
+    let part = |path: &str, bytes: &str| {
+        let d = sha256(bytes.as_bytes());
+        format!(r#"{{"kind": "data", "digest": "{d}", "path": "{path}"}}"#)
+    };
+    let maps = [
+        ("maps/One.ota", "one"),
+        ("maps/Two.ota", "two"),
+        ("maps/Three.ota", "three"),
+    ];
+    let parts = maps.map(|(p, b)| part(p, b)).join(", ");
+    let json = format!(r#"{{"format": 1, "name": "Keys", "version": "0.2", "parts": [{parts}]}}"#);
+    let c = Case::new();
+    let names = ["one.ufo", "two.exe", "three.EXE"];
+    let mut assets = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let (path, bytes) = maps[i];
+        // the maps' folder may be spelled in another way
+        let file = given_out(&path.to_uppercase(), bytes.as_bytes())[i].clone();
+        let at = format!("/dl/{name}");
+        c.server.put(&at, file);
+        assets.push(format!(
+            r#"{{"browser_download_url": "{}"}}"#,
+            c.server.url(&at)
+        ));
+    }
+    let list = format!(r#"{{"assets": [{}]}}"#, assets.join(", "));
+    c.server
+        .put("/m/mod.json", json.clone())
+        .put(RELEASE_ASKED, list);
+    let sources = PartSources {
+        github: GithubRelease::new("me/mods", "v1"),
+        ..PartSources::default()
+    };
+    let mut v = version(c.server.url("/m/mod.json"), sources);
+    v.digest = sha256(json.as_bytes());
+    let want = ModFetch {
+        digest: v.digest,
+        versions: vec![v],
+        blossom: Vec::new(),
+    };
+    let progress = c.run(|f| {
+        f.fetch(&want).unwrap();
+        f.shared.lock().unwrap().progress
+    });
+    assert_eq!((progress.files, progress.files_total), (3, 4));
+    assert_eq!(
+        c.server.asked(),
+        [
+            "/m/mod.json",
+            RELEASE_ASKED,
+            "/dl/one.ufo",
+            "/dl/two.exe",
+            "/dl/three.EXE"
+        ]
+    );
+    assert_eq!(c.store().scan().len(), 1);
+}
+
+#[test]
+fn originals_are_only_for_maps_nothing_else_has() {
+    let c = Case::new();
+    let want = archived(&c, b"no archive".to_vec());
+    let exe = c.server.url("/dl/helper.exe");
+    let list = format!(
+        r#"{{"assets": [{{"browser_download_url": "{exe}"}}, {{"browser_download_url": "{exe}"}}]}}"#
+    );
+    c.server
+        .put(RELEASE_ASKED, list)
+        .put("/dl/helper.exe", "MZ");
+    c.fetch(&want).unwrap();
+    let asked = |c: &Case| {
+        let all = c.server.asked().into_iter();
+        all.filter(|p| p == "/dl/helper.exe").count()
+    };
+    assert_eq!(asked(&c), 0, "every file is there by itself");
+
+    let c2 = Case::new();
+    let want = archived(&c2, b"no archive".to_vec());
+    let exe = c2.server.url("/dl/helper.exe");
+    let asset = format!(r#"{{"browser_download_url": "{exe}"}}"#);
+    c2.server
+        .put(
+            RELEASE_ASKED,
+            format!(r#"{{"assets": [{asset}, {asset}]}}"#),
+        )
+        .put("/dl/helper.exe", "MZ");
+    c2.server.files.lock().unwrap().remove("/m/main.lua");
+    c2.fetch(&want).unwrap_err();
+    assert_eq!(asked(&c2), 0, "a script is in no original");
+    c2.server.put("/m/main.lua", SCRIPT);
+    let data = "/m/units/A%2BB%231.fbi";
+    c2.server.files.lock().unwrap().remove(data);
+    c2.fetch(&want).unwrap_err();
+    assert_eq!(asked(&c2), 1, "read once");
 }
