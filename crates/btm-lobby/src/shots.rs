@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use btm_lobby::builds::Installed;
+use btm_lobby::fetch::ModFetch;
 use btm_lobby::lobby::mods::{ModEffect, ModFilter, ModMsg, ModScan};
 use btm_lobby::lobby::readme::ReadmeMsg;
 use btm_lobby::lobby::{JoinRule, NetInfo, Session, Tab};
@@ -36,6 +37,20 @@ use crate::{theme, ui, worlds};
 
 const NOW: u64 = 1_800_000_000;
 const WIDE: Size = Size::new(860.0, 640.0);
+
+/// Has the lobby ask whether to install the first `n` of `versions`.
+fn ask_to_install(l: &mut Lobby, versions: &[ModVersion], n: usize) {
+    let fx = l.update(Msg::Mods(ModMsg::Install(versions[0].digest, None)));
+    let [Effect::Mods(ModEffect::LookUp { token, .. })] = fx[..] else {
+        panic!("{fx:?}");
+    };
+    let found = versions[..n].iter().map(|v| {
+        let all = vec![v.clone()];
+        ModFetch::new(v.digest, all, None, |_| false, &HashMap::new(), &[], false)
+    });
+    let result = Ok(found.collect());
+    l.update(Msg::Mods(ModMsg::LookedUp { token, result }));
+}
 
 /// The world being shown is one for the whole program, and tests run side by side.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -231,7 +246,7 @@ fn list(l: &mut Lobby) {
 const README: &str = "# Hotkeys\n\nA key for every order, and **groups** that keep their units.\n\n![The keys on a keyboard](https://mods.example/keys.png)\n\n## Keys\n\n| Key | Order |\n| --- | --- |\n| `P` | Patrol |\n| `G` | Guard |\n\n- Press `F9` in a match to see them all.\n- [Change a key](https://mods.example/guide#keys) in the settings.\n\n```\nkeys = { patrol = \"P\", guard = \"G\" }\n```\n\n### You follow the author\n\nbtm-lobby has checked this mod.\n";
 
 /// Opens the mod list, with made-up mods.
-fn mods(l: &mut Lobby) {
+fn mods(l: &mut Lobby) -> Vec<ModVersion> {
     l.update(Msg::Tab(Tab::Mods));
     let fx = l.update(Msg::Mods(ModMsg::Everyone(true)));
     let token = fx.into_iter().find_map(|e| match e {
@@ -284,7 +299,7 @@ fn mods(l: &mut Lobby) {
     }));
     l.update(Msg::Mods(ModMsg::Catalog {
         token: token.expect("a catalog query"),
-        result: Ok((listings, versions)),
+        result: Ok((listings, versions.clone())),
     }));
     let keys: Vec<ModKey> = l.mod_rows().into_iter().filter_map(|r| r.key).collect();
     let circle = [key(), key(), key()];
@@ -304,6 +319,7 @@ fn mods(l: &mut Lobby) {
         known_to_friends: Some(circle.into()),
         marks,
     }));
+    versions
 }
 
 /// Gives `to` a message and carries what the two lobbies send each other.
@@ -656,8 +672,14 @@ fn shots_of_people_mods_and_settings() {
     l.update(Msg::Follows(Ok(more(&follows))));
     l.update(Msg::Followers(Ok(more(&followers))));
     shot("friends", "Rust", WIDE, &l);
-    mods(&mut l);
+    let versions = mods(&mut l);
     shot("mods", "Rust", WIDE, &l);
+    ask_to_install(&mut l, &versions, 1);
+    shot("mods-install", "Rust", WIDE, &l);
+    l.update(Msg::Mods(ModMsg::ClosePrompt));
+    l.update(Msg::OpenHostForm);
+    shot("mods-for-game", "Rust", WIDE, &l);
+    l.update(Msg::CloseHostForm);
     let row = l.mod_rows().into_iter().find(|r| r.label.name == "Hotkeys");
     let row = row.unwrap();
     let readme = |m| Msg::Mods(ModMsg::Readme(m));
@@ -765,4 +787,21 @@ fn a_mods_page_makes_way_for_the_download_prompt() {
     assert!(!shows(&l, "Version"));
     l.update(Msg::Mods(ModMsg::ClosePrompt));
     assert!(shows(&l, "Version"), "the page is still open below");
+}
+
+#[test]
+fn the_download_prompt_says_whether_it_is_one_mod() {
+    let (mut l, _) = lobby("Vesper");
+    let versions = mods(&mut l);
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (n, title, button) in [
+        (1, "Install this mod?", "Install mod"),
+        (2, "Install these mods?", "Install mods"),
+    ] {
+        ask_to_install(&mut l, &versions, n);
+        let mut ui = Simulator::with_size(iced::Settings::default(), WIDE, ui::view(&l));
+        assert!(ui.find(title).is_ok() && ui.find(button).is_ok(), "{n}");
+        drop(ui);
+        l.update(Msg::Mods(ModMsg::ClosePrompt));
+    }
 }

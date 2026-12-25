@@ -76,7 +76,7 @@ const DESCRIPTION_SHOWN: usize = 64;
 /// A name in a list of people.
 const PERSON: f32 = 220.0;
 /// The buttons that add a mod to a game.
-const ADD_WIDTH: f32 = 124.0;
+const ADD_WIDTH: f32 = 144.0;
 /// What a group of people is, beside them.
 const GROUP: f32 = 210.0;
 /// The side, colour and team of a seat.
@@ -273,11 +273,16 @@ fn join_popup(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
 }
 
 fn mod_prompt_header(p: &ModPrompt, narrow: bool) -> Element<'_, Msg> {
+    let to_install = p.to_fetch().count();
+    let one = p.mods.len() == 1;
     let title = match p.stage {
-        PromptStage::LookingUp => "Looking for the mods…",
-        PromptStage::Asking => "Get these mods?",
-        PromptStage::Fetching => "Getting the mods",
-        PromptStage::Failed => "Not every mod came",
+        PromptStage::LookingUp => "Looking for mods…",
+        PromptStage::Asking if one || to_install == 1 => "Install this mod?",
+        PromptStage::Asking => "Install these mods?",
+        PromptStage::Fetching if one => "Installing the mod",
+        PromptStage::Fetching => "Installing the mods",
+        PromptStage::Failed if one => "The mod wasn't installed",
+        PromptStage::Failed => "Not every mod was installed",
     };
     let close = if p.stage == PromptStage::Failed {
         "Close"
@@ -286,9 +291,13 @@ fn mod_prompt_header(p: &ModPrompt, narrow: bool) -> Element<'_, Msg> {
     };
     let mut actions = vec![quiet(close).on_press(act(ModMsg::ClosePrompt)).into()];
     if p.stage == PromptStage::Asking {
-        let some = p.to_fetch().next().is_some();
-        let on = some.then(|| act(ModMsg::Confirm));
-        actions.push(button("Get mods").on_press_maybe(on).into());
+        let on = (to_install > 0).then(|| act(ModMsg::Confirm));
+        let label = if one || to_install == 1 {
+            "Install mod"
+        } else {
+            "Install mods"
+        };
+        actions.push(button(label).on_press_maybe(on).into());
     }
     top(title.into(), actions, narrow)
 }
@@ -1580,9 +1589,14 @@ fn room(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
         col = col.push(strip(text(why).style(text::warning), narrow).padding([4.0, 0.0]));
     }
     if matches!(lobby.session(), Session::Guest(_)) && lobby.can_download_mods() {
+        let (says, label) = if lobby.missing_mods().len() == 1 {
+            ("This room plays with a mod you don't have.", "Install mod")
+        } else {
+            ("This room plays with mods you don't have.", "Install mods")
+        };
         let line = row![
-            text("This room plays with mods you don't have.").width(Fill),
-            button("Get the mods").on_press(act(ModMsg::Download)),
+            text(says).width(Fill),
+            button(label).on_press(act(ModMsg::Download)),
         ]
         .align_y(Alignment::Center);
         col = col.push(theme::news(line, narrow));
@@ -2719,7 +2733,7 @@ fn game_action(lobby: &Lobby, r: &ModRow) -> Element<'static, Msg> {
             .width(ADD_WIDTH)
             .on_press(choose)
             .into(),
-        Offer::Install | Offer::Update => button(text("Get and add").width(Fill).center())
+        Offer::Install | Offer::Update => button(text("Install and add").width(Fill).center())
             .style(button::outlined)
             .width(ADD_WIDTH)
             .on_press(choose)

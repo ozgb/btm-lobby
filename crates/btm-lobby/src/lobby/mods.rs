@@ -1224,7 +1224,7 @@ impl Lobby {
             .collect()
     }
 
-    fn missing_mods(&self) -> Vec<Digest> {
+    pub fn missing_mods(&self) -> Vec<Digest> {
         let mods = self.room_mods().unwrap_or_default();
         mods.iter()
             .filter(|m| m.bans.is_empty())
