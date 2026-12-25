@@ -268,7 +268,11 @@ impl Fetcher<'_> {
                 let m = checked(&bytes)?;
                 // what the archive has shows when the mod is checked
                 let archived = assets.archive().is_some();
-                let lost = |p: &&Part| !archived && !assets.by_digest.contains_key(&p.digest);
+                let originals = assets.originals().next().is_some();
+                let lost = |p: &&Part| {
+                    let inside = originals && matches!(p.kind, PartKind::Data { .. });
+                    !archived && !inside && !assets.by_digest.contains_key(&p.digest)
+                };
                 missing.extend(
                     m.parts
                         .iter()
