@@ -1,25 +1,25 @@
-//! How many players downloaded a mod and voted on it, in all and in the player's circle
+//! How many players downloaded a mod, and voted on it or on a mod pack, in all and in the player's circle
 //! (docs/DESIGN.md 7.10).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use lobby_core::PublicKey;
-use lobby_core::marks::{MarkChange, ModKey, ModMark, Vote};
+use lobby_core::marks::{MarkChange, ModKey, ModMark, Subject, Vote};
 use lobby_core::mods::Digest;
 
 use super::mods::ModEffect;
 use super::{Effect, Lobby, Page};
 use crate::fetch::ModFetch;
 
-/// What the relays said of mods.
+/// What the relays said of mods and mod packs.
 #[derive(Debug, Default)]
 pub(super) struct Marks {
     /// Everyone the player's friends follow.
     known_to_friends: HashSet<PublicKey>,
-    /// The marks by others of each mod the relays have been asked about.
-    of: HashMap<ModKey, HashMap<PublicKey, ModMark>>,
+    /// The marks by others of each one the relays have been asked about.
+    of: HashMap<Subject, HashMap<PublicKey, ModMark>>,
     /// The player's own, whether or not the relays were asked.
-    own: HashMap<ModKey, ModMark>,
+    own: HashMap<Subject, ModMark>,
 }
 
 /// A count in all, and of the player's circle: whom the player follows and whom their friends
@@ -40,9 +40,9 @@ pub struct Tally {
 }
 
 impl Lobby {
-    /// What players say of a mod; `None` until the relays have been asked. Its author doesn't
+    /// What players say of a mod or a mod pack; `None` until the relays have been asked. Its author doesn't
     /// count.
-    pub fn tally(&self, of: &ModKey) -> Option<Tally> {
+    pub fn tally(&self, of: &Subject) -> Option<Tally> {
         let marks = self.marks.of.get(of)?;
         let mut tally = Tally::default();
         let own = self.marks.own.get(of).map(|m| (&self.me, m));
@@ -74,12 +74,12 @@ impl Lobby {
     }
 
     pub(super) fn downloads(&self, of: Option<&ModKey>) -> usize {
-        of.and_then(|k| self.tally(k))
+        of.and_then(|k| self.tally(&k.clone().into()))
             .map_or(0, |t| t.downloads.all)
     }
 
-    /// Asks what players say of these mods.
-    pub(super) fn ask_marks(&self, mods: Vec<ModKey>) -> Option<Effect> {
+    /// Asks what players say of these.
+    pub(super) fn ask_marks(&self, mods: Vec<Subject>) -> Option<Effect> {
         (!mods.is_empty()).then(|| {
             Effect::Mods(ModEffect::Marks {
                 mods,
@@ -91,7 +91,7 @@ impl Lobby {
 
     pub(super) fn got_marks(
         &mut self,
-        mods: Vec<ModKey>,
+        mods: Vec<Subject>,
         known_to_friends: Option<HashSet<PublicKey>>,
         marks: Vec<ModMark>,
     ) -> Vec<Effect> {
@@ -112,7 +112,7 @@ impl Lobby {
             }
         }
         // those of the circle are asked for by name
-        let open = circle_changed.then(|| self.open_mod()).flatten();
+        let open = circle_changed.then(|| self.open_subject()).flatten();
         open.map(|of| self.ask_comments(of)).into_iter().collect()
     }
 
@@ -124,17 +124,18 @@ impl Lobby {
         }
     }
 
-    /// The mods of the mods page that can have marks.
-    fn marked_mods(&self) -> Vec<ModKey> {
+    /// The mods of the mods page that can have marks, and the pack whose page is open.
+    fn marked(&self) -> Vec<Subject> {
         let rows = self.all_mod_rows().into_iter().chain(self.unlisted_mods());
-        let keys: BTreeSet<ModKey> = rows.filter_map(|r| r.key).collect();
-        keys.into_iter().collect()
+        let keys = rows.filter_map(|r| r.key).map(Subject::from);
+        let all: BTreeSet<Subject> = keys.chain(self.open_pack_subject()).collect();
+        all.into_iter().collect()
     }
 
     /// Asks again about all of the mods page.
     pub(super) fn ask_all_marks(&self) -> Option<Effect> {
         let shown = self.page_below() == Page::Mods;
-        shown.then(|| self.ask_marks(self.marked_mods())).flatten()
+        shown.then(|| self.ask_marks(self.marked())).flatten()
     }
 
     /// Asks about those of the mods page the relays weren't asked about.
@@ -142,14 +143,14 @@ impl Lobby {
         if self.page_below() != Page::Mods {
             return None;
         }
-        let mut mods = self.marked_mods();
+        let mut mods = self.marked();
         mods.retain(|m| !self.marks.of.contains_key(m));
         self.ask_marks(mods)
     }
 
-    pub(super) fn vote(&mut self, of: ModKey, vote: Option<Vote>) -> Vec<Effect> {
+    pub(super) fn vote(&mut self, of: Subject, vote: Option<Vote>) -> Vec<Effect> {
         if !matches!(self.connection, super::Connection::Online(_)) {
-            return self.fail("Voting on a mod needs a relay connection.");
+            return self.fail("Voting needs a relay connection.");
         }
         if of.author == self.me {
             return Vec::new();
@@ -158,7 +159,7 @@ impl Lobby {
         vec![self.mark(of, change)]
     }
 
-    fn mark(&self, of: ModKey, change: MarkChange) -> Effect {
+    fn mark(&self, of: Subject, change: MarkChange) -> Effect {
         let known = self.marks.own.get(&of).cloned();
         Effect::Mods(ModEffect::Mark { of, change, known })
     }
@@ -177,7 +178,7 @@ impl Lobby {
     pub(super) fn count_download(&self, d: &Digest) -> Option<Effect> {
         let prompt = self.mods.prompt.as_ref()?;
         let m = prompt.mods.iter().find(|m| m.fetch.digest == *d)?;
-        let of = self.counts_download(&m.fetch)?;
+        let of = self.counts_download(&m.fetch)?.into();
         let said = self.marks.own.get(&of).is_some_and(|m| m.downloaded);
         (!said).then(|| self.mark(of, MarkChange::Downloaded))
     }

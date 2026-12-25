@@ -5,7 +5,7 @@ use std::fmt;
 use std::ops::Range;
 
 use iced::widget::markdown::Content;
-use lobby_core::marks::ModKey;
+use lobby_core::marks::Subject;
 use lobby_core::mods::{GithubRelease, ModVersion, source_url};
 use lobby_core::text::{clean_lines, clean_text};
 use pulldown_cmark::{Event, Options, Parser, Tag};
@@ -250,10 +250,13 @@ impl Lobby {
         }
     }
 
-    /// The mod whose page is on the screen.
-    pub(super) fn open_mod(&mut self) -> Option<ModKey> {
-        let readme = self.readme_place()?.as_ref()?;
-        readme.row.as_ref()?.key.clone()
+    /// The mod or the mod pack whose page is on the screen.
+    pub(super) fn open_subject(&mut self) -> Option<Subject> {
+        if let Some(Some(readme)) = self.readme_place() {
+            return readme.row.as_ref()?.key.clone().map(Subject::from);
+        }
+        let shown = self.page == Page::Mods && self.shows_packs();
+        shown.then(|| self.open_pack_subject()).flatten()
     }
 
     pub(super) fn update_readme(&mut self, msg: ReadmeMsg) -> Vec<Effect> {
@@ -272,7 +275,10 @@ impl Lobby {
         };
         if opened.is_some() {
             *place = opened;
-            return of.map(|of| self.ask_comments(of)).into_iter().collect();
+            return of
+                .map(|of| self.ask_comments(of.into()))
+                .into_iter()
+                .collect();
         }
         let Some(readme) = place else {
             return Vec::new();

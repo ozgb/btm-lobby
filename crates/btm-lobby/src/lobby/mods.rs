@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::builds::Release;
 use crate::interfaces::Interfaces;
 use lobby_core::comments::{CommentVote, ModComment};
-use lobby_core::marks::{MarkChange, ModKey, ModMark, Vote};
+use lobby_core::marks::{MarkChange, ModKey, ModMark, Subject, Vote};
 use lobby_core::mods::{
     Digest, GithubRelease, MOD_WORD_MAX, ModDraft, ModListing, ModVersion, PartSources, RoomMod,
     TOPICS_MAX, Topic, base_url, check_mods, check_room_mods, is_mod_id, source_url,
@@ -84,14 +84,14 @@ pub enum ModEffect {
     /// Asks the relays what players say of these mods, and whom the friends follow; answered by
     /// `ModMsg::Marks`.
     Marks {
-        mods: Vec<ModKey>,
+        mods: Vec<Subject>,
         friends: Vec<PublicKey>,
         follows: Vec<PublicKey>,
     },
     /// Says in public that the player downloaded a mod, or votes on it; answered by
     /// `ModMsg::Marked`.
     Mark {
-        of: ModKey,
+        of: Subject,
         change: MarkChange,
         /// What the lobby last heard that the player says.
         known: Option<ModMark>,
@@ -99,24 +99,24 @@ pub enum ModEffect {
     /// Asks the relays for the comments on a mod, those by `first` before the rest; answered by
     /// `CommentMsg::Read`.
     Comments {
-        of: ModKey,
+        of: Subject,
         first: Vec<PublicKey>,
     },
     /// Asks the relays for what goes with these comments; answered by `CommentMsg::Details`.
     CommentDetails {
-        of: ModKey,
+        of: Subject,
         comments: Vec<ModComment>,
         first: Vec<PublicKey>,
     },
     /// Publishes a comment, or a reply to `parent`; answered by `CommentMsg::Posted`.
     Comment {
-        of: ModKey,
+        of: Subject,
         parent: Option<ModComment>,
         text: String,
     },
     /// Votes on a comment; answered by `CommentMsg::Voted`.
     VoteComment {
-        of: ModKey,
+        of: Subject,
         on: EventId,
         vote: Option<Vote>,
         /// The player's vote the lobby last heard of.
@@ -124,7 +124,7 @@ pub enum ModEffect {
     },
     /// Deletes one of the player's own; answered by `CommentMsg::Removed`.
     RemoveComment {
-        of: ModKey,
+        of: Subject,
         id: EventId,
     },
     /// Finds every source of these for the download prompt; answered by `ModMsg::LookedUp`.
@@ -216,11 +216,11 @@ pub enum ModMsg {
 
     Readme(ReadmeMsg),
     /// Votes on a mod, or takes the vote back.
-    Vote(ModKey, Option<Vote>),
-    Comment(ModKey, CommentMsg),
+    Vote(Subject, Option<Vote>),
+    Comment(Subject, CommentMsg),
 
     Marks {
-        mods: Vec<ModKey>,
+        mods: Vec<Subject>,
         /// `None` when no relay answered.
         known_to_friends: Option<HashSet<PublicKey>>,
         marks: Vec<ModMark>,

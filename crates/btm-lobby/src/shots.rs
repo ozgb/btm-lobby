@@ -31,7 +31,7 @@ use iced::{Point, Size};
 use iced_test::Simulator;
 use lobby_core::client::Profile;
 use lobby_core::comments::{CommentDetails, CommentList, CommentVote, ModComment};
-use lobby_core::marks::{MarkChange, ModKey, ModMark, Vote};
+use lobby_core::marks::{MarkChange, ModMark, Subject, Vote};
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, RoomMod, Topic};
 use lobby_core::packs::{PackBody, PackContent, PackKey, PublishedPack};
 use lobby_core::protocol::{
@@ -326,7 +326,8 @@ fn mods(l: &mut Lobby) -> Vec<ModVersion> {
         token: token.expect("a catalog query"),
         result: Ok((listings, versions.clone())),
     }));
-    let keys: Vec<ModKey> = l.mod_rows().into_iter().filter_map(|r| r.key).collect();
+    let keys = l.mod_rows().into_iter().filter_map(|r| r.key);
+    let keys: Vec<Subject> = keys.map(Subject::from).collect();
     let circle = [key(), key(), key()];
     let marks = keys.iter().filter(|k| k.id.as_str() < "mod-5");
     let marks = marks.flat_map(|k| {
@@ -352,7 +353,7 @@ fn mods(l: &mut Lobby) -> Vec<ModVersion> {
 }
 
 /// Has the relays answer with comments on `of`, some of them the player's own.
-fn comments(l: &mut Lobby, of: &ModKey) {
+fn comments(l: &mut Lobby, of: &Subject) {
     let says = |by: PublicKey, to: Option<&ModComment>, days: u64, text: &str| {
         let keys = Identity::generate();
         let at = NOW - days * 24 * 60 * 60;
@@ -822,7 +823,7 @@ fn shots_of_people_mods_and_settings() {
     let row = l.mod_rows().into_iter().find(|r| r.label.name == "Hotkeys");
     let row = row.unwrap();
     let readme = |m| Msg::Mods(ModMsg::Readme(m));
-    let of = row.key.clone().unwrap();
+    let of = Subject::from(row.key.clone().unwrap());
     l.update(readme(ReadmeMsg::Open(Box::new(row))));
     comments(&mut l, &of);
     shot("readme", "Rust", WIDE, &l);
@@ -910,7 +911,7 @@ fn a_thumb_is_pressed_to_vote() {
     let (mut l, me) = lobby("Vesper");
     mods(&mut l);
     let row = l.mod_rows().remove(0);
-    let of = row.key.clone().unwrap();
+    let of = Subject::from(row.key.clone().unwrap());
     l.update(Msg::Mods(ModMsg::Readme(ReadmeMsg::Open(Box::new(row)))));
     let own = ModMark {
         created_at: NOW,
@@ -997,6 +998,44 @@ fn shots_of_mod_packs() {
     shot("packs-narrow", "Frost", Size::new(360.0, 640.0), &l);
     l.update(Msg::Packs(PackMsg::Open(Some(friday.at()))));
     shot("pack", "Lagoon", WIDE, &l);
+    let winter = l.pack_rows().into_iter().find(|r| r.name == "Winter");
+    let winter = winter.unwrap();
+    let on = l.pack_subject(&winter).unwrap();
+    l.update(Msg::Packs(PackMsg::Open(Some(winter.at))));
+    let votes = [Vote::Up, Vote::Up, Vote::Up, Vote::Down].map(|vote| ModMark {
+        vote: Some(vote),
+        ..ModMark::none(key(), on.clone())
+    });
+    l.update(Msg::Mods(ModMsg::Marks {
+        mods: vec![on.clone()],
+        known_to_friends: Some([votes[0].by].into()),
+        marks: votes.to_vec(),
+    }));
+    let says = |by, to: Option<&ModComment>, hours: u64, text: &str| {
+        let keys = Identity::generate();
+        let at = NOW - hours * 60 * 60;
+        let event = ModComment::to_event(&on, to, text, keys.keys(), at.into()).unwrap();
+        ModComment {
+            by,
+            ..ModComment::from_event(&event).unwrap()
+        }
+    };
+    let top = says(key(), None, 30, "The snow and the music go well together.");
+    let reply = says(ann, Some(&top), 2, "Thank you! More trees are on the way.");
+    let list = CommentList {
+        comments: vec![top, reply],
+        more: false,
+        complete: true,
+    };
+    let read = CommentMsg::Read(Ok(list));
+    l.update(Msg::Mods(ModMsg::Comment(on, read)));
+    shot("pack-comments", "Rust", Size::new(860.0, 1080.0), &l);
+    shot(
+        "pack-comments-narrow",
+        "Frost",
+        Size::new(360.0, 1300.0),
+        &l,
+    );
     let tanks = l.packs().iter().find(|p| p.id == "only-tanks").unwrap();
     let mut fork = Pack::new("Tanks and snow", of(&[1, 2, 5]), &[]).unwrap();
     fork.forked_from = Some(PackKey {
