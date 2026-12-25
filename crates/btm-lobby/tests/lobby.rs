@@ -1810,7 +1810,7 @@ fn the_start_waits_for_a_guest_to_ready_up() {
     let (mut w, hk, gk) = seated();
     let shown = |w: &World, at: &PublicKey| -> Vec<Option<bool>> {
         let rows = w.get(at).seat_rows();
-        rows.iter().map(|r| r.seat.ready).collect()
+        rows.iter().map(|r| r.seat.is_ready()).collect()
     };
     let waits = |w: &World| w.get(&gk).guest_waits().unwrap();
     assert_eq!(w.get(&hk).check_start(), Ok(()));
@@ -1830,7 +1830,7 @@ fn the_start_waits_for_a_guest_to_ready_up() {
     readies(&mut w, gk);
     w.send(hk, Msg::CommanderDeath(false));
     assert_eq!(w.get(&hk).check_start(), Err(why.into()));
-    assert_eq!(waits(&w), "The host changed the match, so ready up again.");
+    assert_eq!(waits(&w), "The match has changed, so ready up again.");
     readies(&mut w, gk);
     w.send(hk, Msg::Ready(false));
     assert_eq!(
@@ -1856,17 +1856,26 @@ fn a_ready_the_host_never_got_is_sent_again() {
     let guest = w.lobbies.get_mut(&gk).unwrap();
     let lost = guest.update(Msg::Ready(true));
     assert_eq!(kinds(&lost), ["send"]);
-    let mine = |l: &Lobby| l.seat_rows()[1].seat.ready;
+    let mine = |l: &Lobby| l.seat_rows()[1].seat.is_ready();
     assert_eq!(mine(guest), Some(true), "shown before the host answers");
     assert!(w.get(&hk).check_start().is_err());
     w.send(gk, Msg::Tick(NOW + READY_RESEND - 1));
     assert!(w.get(&hk).check_start().is_err());
     w.send(gk, Msg::Tick(NOW + READY_RESEND));
     assert_eq!(w.get(&hk).check_start(), Ok(()));
-    let resent = |fx: &[Effect]| kinds(fx).contains(&"send");
-    w.take(&gk);
+
+    // and goes on, so that a guest that missed a change of the match finds out
+    let host = w.lobbies.get_mut(&hk).unwrap();
+    assert!(kinds(&host.update(Msg::CommanderDeath(false))).contains(&"send"));
+    assert!(w.get(&hk).check_start().is_err());
+    w.take(&hk);
     w.send(gk, Msg::Tick(NOW + 2 * READY_RESEND));
-    assert!(!resent(&w.take(&gk)), "the host has it");
+    assert_eq!(kinds(&w.take(&hk)), ["send"], "the host only answers");
+    assert_eq!(mine(w.get(&gk)), Some(false));
+    assert!(!w.get(&gk).room_commander_death());
+    w.take(&gk);
+    w.send(gk, Msg::Tick(NOW + 3 * READY_RESEND));
+    assert!(!kinds(&w.take(&gk)).contains(&"send"), "nothing to say");
 }
 
 fn launch_from_host_at(host_net: NetInfo, guest_net: NetInfo) -> (World, PublicKey, PublicKey) {
@@ -2088,7 +2097,6 @@ fn a_guest_does_not_start_btm_with_an_invite_it_cannot_read() {
             invite: Some("not an invite".into()),
             mods: Some(Vec::new()),
             mods_rev: 0,
-            ready_rev: 0,
             started: false,
         }),
     );

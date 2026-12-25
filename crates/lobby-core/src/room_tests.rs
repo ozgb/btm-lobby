@@ -323,7 +323,6 @@ fn host_only_messages_from_guests_are_dropped() {
             invite: None,
             mods: Some(Vec::new()),
             mods_rev: 0,
-            ready_rev: 0,
             started: false,
         },
     ] {
@@ -1030,7 +1029,6 @@ fn guest_ignores_strangers_and_stale_rooms() {
             invite: None,
             mods: Some(Vec::new()),
             mods_rev: 0,
-            ready_rev: 0,
             started: false,
         })
     };
@@ -1331,7 +1329,6 @@ fn an_accept_that_a_room_overtook_keeps_the_newer_invite() {
         invite: Some("NEWER".into()),
         mods: Some(Vec::new()),
         mods_rev: 0,
-        ready_rev: 0,
         started: false,
     });
     assert_eq!(g.handle(host, &room), Some(GuestEvent::RoomChanged));
@@ -1817,7 +1814,7 @@ fn everyone_sees_who_is_ready_but_the_listing_does_not() {
     assert_eq!(out[0].to, [a.me, b.me]);
     match &out[0].message.body {
         Body::Room { seats, .. } => {
-            let ready: Vec<_> = seats.iter().map(|s| s.ready).collect();
+            let ready: Vec<_> = seats.iter().map(Seat::is_ready).collect();
             assert_eq!(ready, [None, Some(true), Some(false), None]);
         }
         other => panic!("{other:?}"),
@@ -1840,11 +1837,9 @@ fn a_changed_match_asks_everyone_to_be_ready_again() {
         says(&mut r, &mut a, true);
         assert!(!a.is_ready_undone());
         // said about the room as it was, and still on its way when the host changes it
-        let late = msg(Body::Ready {
-            rev: 0,
-            on: true,
-            seq: 9,
-        });
+        says(&mut r, &mut a, false);
+        let late = a.clone().set_ready(true).unwrap().message;
+        says(&mut r, &mut a, true);
         let out = change(&mut r);
         assert_eq!(r.guests_not_ready(), [a.me], "{what}");
         for o in r.handle(a.me, &late, 0) {
@@ -1896,7 +1891,7 @@ fn a_guest_whose_lobby_cannot_say_it_is_ready_is_not_waited_for() {
     let mut view = GuestView::new(GAME, r.host(), key());
     r.handle(view.me, &view.join("new", BTM).message, 0);
     r.accept_request(&view.me).unwrap();
-    assert_eq!(r.seats()[1].ready, Some(false));
+    assert_eq!(r.seats()[1].is_ready(), Some(false));
 }
 
 #[test]
@@ -1920,7 +1915,6 @@ fn a_guest_is_not_asked_by_an_older_host() {
         invite: None,
         mods: Some(Vec::new()),
         mods_rev: 0,
-        ready_rev: 0,
         started: false,
     });
     view.handle(host, &room);
@@ -1956,7 +1950,7 @@ fn a_ready_taken_back_during_the_start_does_not_count() {
     let off = a.set_ready(false).unwrap();
     let answer = r.handle(a.me, &off.message, 0);
     assert_eq!(answer.len(), 1, "it is told how things stand");
-    assert_eq!(r.seats()[1].ready, Some(true));
+    assert_eq!(r.seats()[1].is_ready(), Some(true));
     for o in &out {
         a.handle(host, &o.message);
     }
@@ -1980,26 +1974,161 @@ fn a_ready_taken_back_during_the_start_does_not_count() {
 fn a_lost_or_overtaken_ready_is_sent_again() {
     let (mut r, _) = room(3);
     let mut a = seat_view(&mut r, "alice");
+    let me = a.me;
     assert_eq!(a.ready_again(), None, "nothing said");
     let on = a.set_ready(true).unwrap();
     assert_eq!(a.ready_again(), Some(on.clone()), "lost");
     let off = a.set_ready(false).unwrap();
     // the relays pass them on in the wrong order
-    let me = a.me;
     for late in [off, on] {
         deliver(&mut r, me, &mut [&mut a], vec![late]);
         assert_eq!(r.guests_not_ready(), [me]);
     }
     assert_eq!(a.ready_again(), None);
 
-    // a `join` sent twice arrives late, and the host starts over with this guest
+    // a `join` sent twice arrives late, and the host asks this guest anew
     says(&mut r, &mut a, true);
-    let mut again = a.clone();
-    let join = again.join("alice", BTM);
+    let join = a.clone().join("alice", BTM);
     deliver(&mut r, me, &mut [&mut a], vec![join]);
     assert_eq!(r.guests_not_ready(), [me]);
-    assert!(a.is_ready());
-    let ready = a.ready_again().unwrap();
-    deliver(&mut r, me, &mut [&mut a], vec![ready]);
+    assert!(!a.is_ready() && a.is_ready_undone());
+}
+
+#[test]
+fn a_ready_is_sent_until_the_host_shows_that_very_one() {
+    let (mut r, _) = room(3);
+    let mut a = seat_view(&mut r, "alice");
+    let me = a.me;
+    // the host has the first, but its answer is lost, and so is the second
+    let on = a.set_ready(true).unwrap();
+    r.handle(me, &on.message, 0);
+    a.set_ready(false).unwrap();
+    assert_eq!(a.my_seat().unwrap().is_ready(), Some(false), "looks right");
     assert_eq!(r.check_start(), Ok(()));
+    let again = a.ready_again().unwrap();
+    deliver(&mut r, me, &mut [&mut a], vec![again]);
+    assert_eq!(r.guests_not_ready(), [me]);
+    assert_eq!(a.ready_again(), None);
+}
+
+#[test]
+fn a_ready_from_an_earlier_stay_does_not_count() {
+    let (mut r, host) = room(3);
+    let mut old = seat_view(&mut r, "alice");
+    let me = old.me;
+    says(&mut r, &mut old, true);
+    says(&mut r, &mut old, false);
+    let late = old.set_ready(true).unwrap();
+    let leave = old.leave();
+    r.handle(me, &leave.message, 0);
+    let mut new = GuestView::new(GAME, host, me);
+    let join = new.join("alice", BTM);
+    deliver(&mut r, me, &mut [&mut new], vec![join]);
+    r.handle(me, &late.message, 100);
+    assert_eq!(r.guests_not_ready(), [me]);
+    says(&mut r, &mut new, true);
+    assert_eq!(r.check_start(), Ok(()));
+}
+
+#[test]
+fn a_ready_guest_that_missed_a_change_finds_out() {
+    let (mut r, _) = room(3);
+    let mut a = seat_view(&mut r, "alice");
+    let me = a.me;
+    says(&mut r, &mut a, true);
+    r.set_map("Two Rivers").unwrap();
+    assert!(a.is_ready());
+    let again = a.ready_again().unwrap();
+    deliver(&mut r, me, &mut [&mut a], vec![again]);
+    assert_eq!(a.map(), "Two Rivers");
+    assert!(!a.is_ready() && a.is_ready_undone());
+    assert_eq!(r.guests_not_ready(), [me]);
+}
+
+/// Relays lose, repeat and reorder messages, and a guest may leave and join again meanwhile. The
+/// host never has a guest as ready that didn't say so about this match in this stay, and once
+/// messages arrive again both sides agree.
+#[test]
+fn host_and_guest_agree_on_ready_after_any_loss() {
+    let mut was_ready = 0;
+    for seed in 1..=2000u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut pick = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let (mut r, host) = room(3);
+        let mut view = seat_view(&mut r, "alice");
+        let me = view.me;
+        let (mut to_host, mut to_guest) = (Vec::<Message>::new(), Vec::<Message>::new());
+        // whether the guest has said it is ready since the host last asked anew
+        let mut said = false;
+        // far enough apart for the rate limit
+        let mut now = 0;
+        for _ in 0..80 {
+            now += 10;
+            match pick(15) {
+                0..=2 => {
+                    let on = pick(2) == 0;
+                    let current = view.my_seat().and_then(|s| s.ready).map(|s| s.rev);
+                    let asked = r.seats()[1].ready.map(|s| s.rev);
+                    if let Some(o) = view.set_ready(on) {
+                        said |= on && current == asked;
+                        to_host.push(o.message);
+                    }
+                }
+                3 => {
+                    let out = r.set_commander_death(!r.commander_death()).unwrap();
+                    said = false;
+                    to_guest.extend(out.into_iter().map(|o| o.message));
+                }
+                4 => {
+                    r.handle(me, &view.leave().message, now);
+                    said = false;
+                    view = GuestView::new(GAME, host, me);
+                    let join = view.join("alice", BTM);
+                    for o in r.handle(me, &join.message, now) {
+                        view.handle(host, &o.message);
+                    }
+                }
+                5..=8 if !to_host.is_empty() => {
+                    let m = to_host.swap_remove(pick(to_host.len()));
+                    to_guest.extend(r.handle(me, &m, now).into_iter().map(|o| o.message));
+                }
+                9..=11 if !to_guest.is_empty() => {
+                    let m = to_guest.swap_remove(pick(to_guest.len()));
+                    view.handle(host, &m);
+                }
+                12 if !to_host.is_empty() => {
+                    to_host.swap_remove(pick(to_host.len()));
+                }
+                13 if !to_guest.is_empty() => {
+                    to_guest.swap_remove(pick(to_guest.len()));
+                }
+                14 if !to_host.is_empty() => to_host.push(to_host[pick(to_host.len())].clone()),
+                _ => to_host.extend(view.ready_again().map(|o| o.message)),
+            }
+            let theirs = r.seats()[1].is_ready() == Some(true);
+            assert!(said || !theirs, "seed {seed}: ready without having said so");
+            was_ready += usize::from(theirs);
+        }
+        // what is still on its way arrives late and unanswered, then messages get through
+        for m in std::mem::take(&mut to_host) {
+            now += 10;
+            r.handle(me, &m, now);
+        }
+        for _ in 0..2 {
+            now += 10;
+            if let Some(o) = view.ready_again() {
+                for o in r.handle(me, &o.message, now) {
+                    view.handle(host, &o.message);
+                }
+            }
+        }
+        let theirs = r.seats()[1].is_ready();
+        assert_eq!(theirs, Some(view.is_ready()), "seed {seed}");
+    }
+    assert!(was_ready > 10_000, "the test reaches it: {was_ready}");
 }

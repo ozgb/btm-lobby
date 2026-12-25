@@ -416,7 +416,7 @@ fn a_guest_can_be_kicked_at_any_width() {
     pass(&mut pair, 1, Msg::Ready(false));
     let guest = pair[1].1;
     let mut seats = pair[0].0.seat_rows();
-    assert_eq!(seats[1].seat.ready, Some(false));
+    assert_eq!(seats[1].seat.is_ready(), Some(false));
     let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     for name in ["Bo", "Commander", "WWWWWWWWWWWW"] {
         seats[1].label = name.into();

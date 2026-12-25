@@ -103,10 +103,30 @@ pub struct Seat {
     pub side: Side,
     pub color: u8,
     pub team: u8,
-    /// Whether this guest is ready to play, in `room` messages only. `None` for a seat nobody
-    /// waits for: the host's, a computer's, an open one, or a guest whose lobby can't say.
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_bool01")]
-    pub ready: Option<bool>,
+    /// What the host has heard from this guest about being ready, in `room` messages only.
+    /// `None` for a seat nobody waits for: the host's, a computer's, an open one, or a guest
+    /// whose lobby can't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<SeatReady>,
+}
+
+impl Seat {
+    /// Whether this guest is ready, or `None` when nobody waits for this seat.
+    pub fn is_ready(&self) -> Option<bool> {
+        self.ready.map(|r| r.on)
+    }
+}
+
+/// What the host asks a guest, and the guest's last `ready` that counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeatReady {
+    /// Another number each time the guest is asked anew: when it is seated, and when the match
+    /// changes. A `ready` with another `rev` is about something else.
+    pub rev: u64,
+    #[serde(with = "bool01")]
+    pub on: bool,
+    /// The `seq` of that `ready`, 0 before the first, by which the guest knows that it arrived.
+    pub seq: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -293,14 +313,11 @@ pub enum Body {
         mods: Option<Vec<RoomMod>>,
         #[serde(default)]
         mods_rev: u64,
-        /// Counts up with every change of the room that takes back what guests said in `ready`.
-        #[serde(default)]
-        ready_rev: u64,
         /// The host has started the match, so `launch` follows and `ready` no longer counts.
         #[serde(default, with = "bool01")]
         started: bool,
     },
-    /// The guest is ready to play the room as it was at `rev`, or no longer is.
+    /// The guest is ready to play, or no longer is, as asked with `rev` in its seat.
     Ready {
         rev: u64,
         #[serde(with = "bool01")]
@@ -743,22 +760,6 @@ mod bool01 {
     }
 }
 
-/// As [`bool01`], for a field that can be missing.
-mod opt_bool01 {
-    use serde::{Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(value: &Option<bool>, s: S) -> Result<S::Ok, S::Error> {
-        match value {
-            Some(value) => super::bool01::serialize(value, s),
-            None => s.serialize_none(),
-        }
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
-        super::bool01::deserialize(d).map(Some)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -993,7 +994,6 @@ mod tests {
                 invite: Some("INVITE-CODE".into()),
                 mods: Some(Vec::new()),
                 mods_rev: 0,
-                ready_rev: 0,
                 started: false,
             },
             Body::Room {
@@ -1004,7 +1004,6 @@ mod tests {
                 invite: None,
                 mods: Some(Vec::new()),
                 mods_rev: 0,
-                ready_rev: 2,
                 started: true,
             },
             Body::Ready {
@@ -1138,20 +1137,20 @@ mod tests {
         );
         let mut s = seat(1, SeatKind::Human);
         assert!(!serde_json::to_string(&s).unwrap().contains("ready"));
-        for (ready, wire) in [(true, r#""ready":1"#), (false, r#""ready":0"#)] {
-            s.ready = Some(ready);
+        for (on, wire) in [
+            (true, r#""ready":{"rev":2,"on":1,"seq":4}"#),
+            (false, r#""ready":{"rev":2,"on":0,"seq":4}"#),
+        ] {
+            s.ready = Some(SeatReady { rev: 2, on, seq: 4 });
             let json = serde_json::to_string(&s).unwrap();
             assert!(json.contains(wire), "{json}");
             assert_eq!(serde_json::from_str::<Seat>(&json).unwrap(), s);
         }
         let old = r#"{"v":1,"game":"0123456789abcdef","type":"room","seats":[{"slot":1,"kind":"human","side":"ARM","color":1,"team":0}],"map":"m","commander_death":0}"#;
         match Message::from_json(old).unwrap().unwrap().body {
-            Body::Room {
-                seats,
-                ready_rev,
-                started,
-                ..
-            } => assert_eq!((seats[0].ready, ready_rev, started), (None, 0, false)),
+            Body::Room { seats, started, .. } => {
+                assert_eq!((seats[0].ready, started), (None, false))
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -1457,7 +1456,6 @@ mod tests {
             invite: None,
             mods: Some(Vec::new()),
             mods_rev: 0,
-            ready_rev: 0,
             started: false,
         }) {
             Body::Room { seats, map, .. } => {
@@ -1480,7 +1478,6 @@ mod tests {
             invite: None,
             mods: Some(Vec::new()),
             mods_rev: 0,
-            ready_rev: 0,
             started: false,
         };
         assert!(Message::from_json(&Message::new(G, body).to_json()).is_err());

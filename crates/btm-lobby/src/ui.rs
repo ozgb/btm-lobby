@@ -1756,7 +1756,7 @@ pub(crate) fn seat_row(
         name = name.push(small("you"));
     }
     // Its own widget, like trust_badge, so a player's chosen name can't pass for it.
-    match r.seat.ready {
+    match r.seat.is_ready() {
         Some(true) => name = name.push(badge("ready", Tone::Good)),
         Some(false) => name = name.push(small("not ready")),
         None => {}

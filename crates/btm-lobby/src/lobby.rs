@@ -11,7 +11,7 @@ use lobby_core::identity::{npub, parse_public_key};
 use lobby_core::mods::RoomMod;
 use lobby_core::protocol::{
     Build, Incoming, Listing, ListingBoard, ListingContent, MAX_SEATS, MIN_SEATS, RefuseReason,
-    Seat, SeatKind, Side, new_game_id,
+    Seat, SeatKind, SeatReady, Side, new_game_id,
 };
 use lobby_core::room::{
     Admit, ChatLine, GuestEvent, GuestStatus, GuestView, LaunchPlan, Near, Outgoing, PlayerKind,
@@ -46,8 +46,8 @@ pub const JOIN_RESEND: u64 = 5;
 pub const JOIN_TRIES: u32 = 6;
 /// Seconds a guest waits on the host's request list before it gives up and leaves.
 pub const WAIT_MAX: u64 = 600;
-/// Seconds between `ready`s while the host's `room` says otherwise.
-pub const READY_RESEND: u64 = 10;
+/// Seconds between `ready`s from a guest that is ready, or that the host has otherwise.
+pub const READY_RESEND: u64 = 20;
 /// Ticks between relay status and outside address checks.
 pub const SLOW_TICKS: u64 = 5;
 pub const DEFAULT_MAP: &str = "Painted Desert";
@@ -1350,7 +1350,7 @@ impl Lobby {
             let names: Vec<String> = view
                 .seats()
                 .iter()
-                .filter(|s| s.ready == Some(false) && s.pubkey != Some(self.me))
+                .filter(|s| s.is_ready() == Some(false) && s.pubkey != Some(self.me))
                 .map(|s| s.name.clone().unwrap_or_else(|| "Player".into()))
                 .collect();
             return Some(if names.is_empty() {
@@ -1363,7 +1363,7 @@ impl Lobby {
             if !view.is_mods_ready() {
                 "You can ready up once you have the room's mods."
             } else if view.is_ready_undone() {
-                "The host changed the match, so ready up again."
+                "The match has changed, so ready up again."
             } else {
                 "Ready up when you want to play."
             }
@@ -1451,7 +1451,10 @@ impl Lobby {
                 let mut seat = s.clone();
                 if mine && let Session::Guest(g) = &self.session {
                     // what this player just clicked, before the host's answer is back
-                    seat.ready = seat.ready.map(|_| g.view.is_ready());
+                    seat.ready = seat.ready.map(|r| SeatReady {
+                        on: g.view.is_ready(),
+                        ..r
+                    });
                 }
                 SeatRow {
                     seat,
