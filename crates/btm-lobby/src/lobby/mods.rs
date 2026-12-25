@@ -30,7 +30,6 @@ use crate::fetch::{
     GithubLink, LinkedMod, ModFetch, Progress, PublishRequest, SourceLine, check_pinned,
 };
 use crate::manifest::{PartKind, SettingKind};
-use crate::packs::{self, Pack};
 use crate::store::InstalledMod;
 use crate::units::{bans_as_said, is_ban_mod};
 
@@ -64,19 +63,9 @@ pub enum ModJob {
     Check(Box<PublishRequest>),
 }
 
-/// What to do to the saved packs.
-#[derive(Debug, Clone, PartialEq)]
-pub enum PackChange {
-    Nothing,
-    Save { pack: Pack, new: bool },
-    Delete(String),
-}
-
 /// Work for the outside world about mods.
 #[derive(Debug)]
 pub enum ModEffect {
-    /// Changes the saved packs, if anything, and reads them; answered by `ModMsg::Packs`.
-    Packs(PackChange),
     /// Reads the store, once the mod that bans these units is in it; answered by
     /// `ModMsg::Scanned`.
     Scan(Vec<String>),
@@ -201,18 +190,6 @@ pub enum ModMsg {
     MoveDown(usize),
     /// Puts the mod at the first place right after the one at the second.
     MoveAfter(usize, usize),
-    /// Text typed for the name of a pack to save.
-    PackName(String),
-    /// Saves the game's mods as a pack of that name.
-    SavePack,
-    /// Loads a pack, after a question when the game has mods.
-    PickPack(String),
-    /// Answers the question.
-    LoadPack(bool),
-    /// Deletes the pack asked about.
-    DeletePack,
-    /// The saved packs, and why a change of them failed.
-    Packs(Vec<Pack>, Option<String>),
     /// Text typed for a setting that isn't set yet.
     Draft(usize, String, String),
     /// Gives a setting of the mod at this place a value.
@@ -344,8 +321,10 @@ pub struct ModPrompt {
     over: Option<u64>,
     /// The mod goes into the player's game once it is there.
     add: Option<Digest>,
-    /// The pack that takes the place of the game's mods once all of it is there.
-    load: Option<Pack>,
+    /// The list, and its name, that takes the place of the game's mods once all of it is there.
+    load: Option<(String, Vec<RoomMod>)>,
+    /// The mods are of a list, which says itself where each is from.
+    listed: bool,
     pub stage: PromptStage,
     pub mods: Vec<PromptMod>,
 }
@@ -610,10 +589,6 @@ pub(super) struct Mods {
     /// The mod page open over the mods page.
     pub(super) readme: Option<Readme>,
     drafts: HashMap<(Digest, String), String>,
-    packs: Vec<Pack>,
-    pack_name: String,
-    /// The pack the player is asked about before it replaces the game's mods.
-    pack_asked: Option<String>,
     /// The number of the newest scan heard of.
     scan: u64,
     support: Option<(PathBuf, Result<Option<Interfaces>, String>)>,
@@ -719,7 +694,7 @@ impl Lobby {
 
     /// What goes when this mod is uninstalled: its other versions by its author, or, when nobody
     /// is known to publish it, the copies that share its row.
-    fn to_uninstall(&self, d: &Digest) -> Vec<Digest> {
+    pub(super) fn to_uninstall(&self, d: &Digest) -> Vec<Digest> {
         let here = |d: &Digest| self.installed_mod(d).is_some();
         let known = self.known_versions().any(|v| v.digest == *d);
         if known || self.mods.downloaded.contains(d) {
@@ -970,7 +945,7 @@ impl Lobby {
         *pk == self.me || self.is_following(pk)
     }
 
-    fn followed_authors(&self) -> Vec<PublicKey> {
+    pub(super) fn followed_authors(&self) -> Vec<PublicKey> {
         let mut keys = self.follows.clone();
         if !keys.contains(&self.me) {
             keys.push(self.me);
@@ -1476,7 +1451,7 @@ impl Lobby {
     }
 
     /// Whether the mods being edited are those of the single-player form.
-    fn is_single_form(&self) -> bool {
+    pub(super) fn is_single_form(&self) -> bool {
         matches!(self.session, Session::None) && self.host_form.as_ref().is_some_and(|f| f.single)
     }
 
@@ -1561,6 +1536,7 @@ impl Lobby {
     pub(super) fn refresh_mods(&mut self) -> Vec<Effect> {
         let mut fx = vec![self.scan_mods()];
         fx.extend(self.fetch_catalog());
+        fx.extend(self.fetch_packs());
         fx
     }
 
@@ -1577,7 +1553,7 @@ impl Lobby {
         }))
     }
 
-    fn find(&self, digests: impl IntoIterator<Item = Digest>) -> Option<Effect> {
+    pub(super) fn find(&self, digests: impl IntoIterator<Item = Digest>) -> Option<Effect> {
         let digests: Vec<Digest> = digests
             .into_iter()
             .filter(|d| self.mods.found.get(d).is_none_or(Vec::is_empty))
@@ -1659,7 +1635,7 @@ impl Lobby {
         })
     }
 
-    fn edit_all_mods(&mut self, f: impl FnOnce(&mut Vec<RoomMod>)) -> Vec<Effect> {
+    pub(super) fn edit_all_mods(&mut self, f: impl FnOnce(&mut Vec<RoomMod>)) -> Vec<Effect> {
         if !self.can_edit_mods() {
             return Vec::new();
         }
@@ -1707,122 +1683,6 @@ impl Lobby {
         conflicts::find(&manifests)
     }
 
-    /// The packs the player saved, by name.
-    pub fn packs(&self) -> &[Pack] {
-        &self.mods.packs
-    }
-
-    pub fn pack_name(&self) -> &str {
-        &self.mods.pack_name
-    }
-
-    /// The saved pack that saving under the name typed replaces.
-    pub fn pack_to_replace(&self) -> Option<&Pack> {
-        packs::with_name(&self.mods.pack_name, &self.mods.packs)
-    }
-
-    /// The pack the player is asked about.
-    pub fn pack_asked(&self) -> Option<&Pack> {
-        let id = self.mods.pack_asked.as_ref()?;
-        self.mods.packs.iter().find(|p| p.id == *id)
-    }
-
-    fn pack_answered(&mut self, yes: bool) -> Vec<Effect> {
-        let pack = self.pack_asked().cloned();
-        self.mods.pack_asked = None;
-        match pack.filter(|_| yes) {
-            Some(p) => self.load_pack(p),
-            None => Vec::new(),
-        }
-    }
-
-    fn save_pack(&mut self) -> Vec<Effect> {
-        let mods = self.room_mods().unwrap_or_default().to_vec();
-        if mods.is_empty() {
-            return Vec::new();
-        }
-        let new = self.pack_to_replace().is_none();
-        let Some(pack) = Pack::named(&self.mods.pack_name, mods, &self.mods.packs) else {
-            return Vec::new();
-        };
-        self.mods.pack_name.clear();
-        vec![Effect::Mods(ModEffect::Packs(PackChange::Save {
-            pack,
-            new,
-        }))]
-    }
-
-    /// Loads a pack, after the download prompt when some of its mods aren't installed.
-    fn load_pack(&mut self, pack: Pack) -> Vec<Effect> {
-        if !self.can_edit_mods() {
-            return Vec::new();
-        }
-        let missing: Vec<Digest> = pack
-            .listed()
-            .map(|m| m.digest)
-            .filter(|d| self.installed_mod(d).is_none())
-            .collect();
-        if missing.is_empty() {
-            return self.put_pack(pack);
-        }
-        let fx = self.open_prompt(missing, None);
-        if !fx.is_empty()
-            && let Some(p) = &mut self.mods.prompt
-        {
-            p.load = Some(pack);
-        }
-        fx
-    }
-
-    /// Makes the game's mods those of a pack.
-    fn put_pack(&mut self, pack: Pack) -> Vec<Effect> {
-        let single = self.is_single_form();
-        let mut left_out = Vec::new();
-        let mut mods: Vec<RoomMod> = pack.listed().cloned().collect();
-        for m in &mut mods {
-            let Some(manifest) = self.installed_mod(&m.digest).map(|i| i.manifest.clone()) else {
-                continue;
-            };
-            // a pack made for playing alone has the settings that no room sends
-            let own = manifest.client_settings.iter().filter(|_| single);
-            let known: Vec<_> = manifest.settings.iter().chain(own).collect();
-            m.settings.retain(|name, value| {
-                let ok = known
-                    .iter()
-                    .any(|s| s.name == *name && s.kind.accepts(value));
-                if !ok && !manifest.client_settings.iter().any(|s| s.name == *name) {
-                    left_out.push(format!("{name} of {}", manifest.name));
-                }
-                ok
-            });
-        }
-        let bans = pack.mods.iter().flat_map(|m| m.bans.iter().cloned());
-        let bans: BTreeSet<String> = bans.collect();
-        let mut says = String::new();
-        if !left_out.is_empty() {
-            says = format!(
-                " These settings are at their defaults, as the mod doesn't take the pack's: {}.",
-                left_out.join(", ")
-            );
-        }
-        if !single {
-            mods.extend(crate::units::ban_mod(bans));
-        } else if !bans.is_empty() {
-            // its form can't show or change them
-            says += " Its banned units are left out, as only a room can ban units.";
-        }
-        let before = self.notice.take();
-        let fx = self.edit_all_mods(|all| *all = mods);
-        if self.notice.is_none() {
-            self.notice = if says.is_empty() {
-                before
-            } else {
-                Some(format!("{} was loaded.{says}", pack.name))
-            };
-        }
-        fx
-    }
-
     fn set_mod_setting(&mut self, at: usize, name: String, text: &str) -> Vec<Effect> {
         let Some(digest) = self.room_mods().and_then(|m| m.get(at)).map(|m| m.digest) else {
             return Vec::new();
@@ -1859,7 +1719,11 @@ impl Lobby {
         })
     }
 
-    fn open_prompt(&mut self, digests: Vec<Digest>, first: Option<PublicKey>) -> Vec<Effect> {
+    pub(super) fn open_prompt(
+        &mut self,
+        digests: Vec<Digest>,
+        first: Option<PublicKey>,
+    ) -> Vec<Effect> {
         if self.mod_prompt().is_some() || digests.is_empty() {
             return Vec::new();
         }
@@ -1875,6 +1739,7 @@ impl Lobby {
             over: self.profile().map(|p| p.token),
             add: None,
             load: None,
+            listed: false,
             stage: PromptStage::LookingUp,
             mods: Vec::new(),
         });
@@ -1885,6 +1750,48 @@ impl Lobby {
             followed: self.followed_authors(),
             blossom: self.settings.blossom_servers.clone(),
         })]
+    }
+
+    /// `open_prompt` for the mods a list to load lacks.
+    pub(super) fn open_prompt_for(
+        &mut self,
+        missing: Vec<Digest>,
+        name: String,
+        mods: Vec<RoomMod>,
+    ) -> Vec<Effect> {
+        let fx = self.open_prompt(missing, None);
+        if !fx.is_empty()
+            && let Some(p) = &mut self.mods.prompt
+        {
+            p.load = Some((name, mods));
+            p.listed = true;
+        }
+        fx
+    }
+
+    /// The prompt just opened is for the mods of a list.
+    pub(super) fn keep_origins(&mut self) {
+        if let Some(p) = &mut self.mods.prompt {
+            p.listed = true;
+        }
+    }
+
+    /// The version a mod's listing points at.
+    pub(super) fn latest_of(&self, key: &ModKey) -> Option<Digest> {
+        let mut listings = self.mods.listings.iter();
+        let listing = listings.find(|l| ModKey::from(*l) == *key)?;
+        Some(listing.digest)
+    }
+
+    /// The packs, and how many of the last matches, that need what the player is asked about
+    /// uninstalling.
+    pub fn uninstall_breaks(&self) -> (Vec<&str>, usize) {
+        let all = self.mods.uninstalling.map(|d| self.to_uninstall(&d));
+        self.lists_with(&all.unwrap_or_default())
+    }
+
+    pub(super) fn close_mod_page(&mut self) {
+        self.mods.readme = None;
     }
 
     fn looked_up(&mut self, token: u64, result: Result<Vec<ModFetch>, String>) -> Vec<Effect> {
@@ -1954,10 +1861,13 @@ impl Lobby {
         };
         let mut fx: Vec<Effect> = count.into_iter().collect();
         let (mut add, mut load) = (None, None);
+        let (mut first, mut origin) = (None, None);
         if let Some(p) = self.mods.prompt.as_mut().filter(|p| p.token == token) {
             if let Some(m) = p.mods.iter_mut().find(|m| m.fetch.digest == digest) {
                 m.state = state;
+                first = m.fetch.versions.first().cloned();
             }
+            origin = first.filter(|_| ok).map(|v| (v, p.listed));
             let ended = !p
                 .mods
                 .iter()
@@ -1974,6 +1884,9 @@ impl Lobby {
                 }
             }
         }
+        if let Some((v, listed)) = origin {
+            self.note_origin(&v, listed);
+        }
         if ok {
             fx.push(self.scan_mods());
             fx.extend(self.tell_mods_ready());
@@ -1981,8 +1894,8 @@ impl Lobby {
         if let Some(d) = add {
             fx.extend(self.add_mod(d));
         }
-        if let Some(pack) = load {
-            fx.extend(self.put_pack(pack));
+        if let Some((name, mods)) = load {
+            fx.extend(self.put_mods(&name, &mods));
         }
         fx
     }
@@ -2148,7 +2061,8 @@ impl Lobby {
             ModMsg::Everyone(on) => {
                 self.mods.everyone = on;
                 if on {
-                    return self.fetch_catalog().into_iter().collect();
+                    let mods = self.fetch_catalog();
+                    return mods.into_iter().chain(self.fetch_packs()).collect();
                 }
             }
             ModMsg::Refresh => return self.refresh_mods(),
@@ -2201,26 +2115,6 @@ impl Lobby {
                         mods[from..=to].rotate_left(1);
                     }
                 });
-            }
-            ModMsg::PackName(s) => self.mods.pack_name = s,
-            ModMsg::SavePack => return self.save_pack(),
-            ModMsg::PickPack(id) => {
-                self.mods.pack_asked = Some(id);
-                if self.room_mods().is_none_or(<[RoomMod]>::is_empty) {
-                    return self.pack_answered(true);
-                }
-            }
-            ModMsg::LoadPack(yes) => return self.pack_answered(yes),
-            ModMsg::DeletePack => {
-                if let Some(id) = self.mods.pack_asked.take() {
-                    return vec![Effect::Mods(ModEffect::Packs(PackChange::Delete(id)))];
-                }
-            }
-            ModMsg::Packs(all, problem) => {
-                self.mods.packs = all;
-                if let Some(e) = problem {
-                    return self.fail(&format!("Mod packs: {e}"));
-                }
             }
             ModMsg::MoveDown(i) => {
                 return self.edit_mods(|mods| {

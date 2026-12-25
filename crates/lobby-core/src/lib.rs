@@ -6,6 +6,7 @@ mod error;
 pub mod identity;
 pub mod marks;
 pub mod mods;
+pub mod packs;
 pub mod protocol;
 pub mod room;
 pub mod settings;
