@@ -7,6 +7,7 @@ mod profile;
 mod readme;
 mod swatches;
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use btm_lobby::btm_config::{Kind, Setting, Value};
@@ -24,11 +25,11 @@ use btm_lobby::lobby::packs::{ModsOf, PackMsg};
 use btm_lobby::lobby::readme::ReadmeMsg;
 use btm_lobby::lobby::{
     AfterDownload, BtmChoice, BtmSettingsState, BtmState, Connection, GameSearch, GuestPhase,
-    HostForm, JoinPrompt, JoinRule, Lobby, MapList, MapPicker, Msg, Page, ReleaseList,
-    ReleaseOption, RequestRow, SeatRow, Session, Tab, Trust, VersionCheck, short_npub,
+    HostForm, JoinPrompt, JoinRule, Lobby, MapList, MapPicker, Msg, NO_MAPS_LEFT, Page,
+    ReleaseList, ReleaseOption, RequestRow, SeatRow, Session, Tab, Trust, VersionCheck, short_npub,
 };
 use btm_lobby::manifest::SettingKind;
-use btm_lobby::maps::MapInfo;
+use btm_lobby::maps::{MapInfo, MapSource};
 use btm_lobby::units::UnitInfo;
 use iced::widget::{
     Text, column, container, image, mouse_area, opaque, responsive, row, scrollable, space, stack,
@@ -392,7 +393,11 @@ fn map_line(lobby: &Lobby, name: &str) -> Element<'static, Msg> {
 fn map_missing(lobby: &Lobby) -> Option<Element<'static, Msg>> {
     let why = match lobby.maps() {
         MapList::Ready(_, list) if !list.is_empty() => {
-            "This map is not in your game data.".to_string()
+            match (lobby.is_reading_mod_maps(), lobby.mod_maps_error()) {
+                (true, _) => "Reading the maps of the mods…".to_string(),
+                (_, Some(e)) => format!("Could not read the maps of the mods: {e}"),
+                _ => "This map is in neither your game nor the mods you have.".to_string(),
+            }
         }
         _ => maps_status(lobby)?,
     };
@@ -1273,6 +1278,9 @@ fn map_picture(m: &MapInfo, side: f32) -> Element<'static, Msg> {
 
 /// Why a map can't be shown from the game data, if there is something to say.
 fn maps_status(lobby: &Lobby) -> Option<String> {
+    if lobby.mods_leave_no_maps() {
+        return Some(NO_MAPS_LEFT.into());
+    }
     match lobby.maps() {
         MapList::None => None,
         MapList::Loading(_) => Some("Reading the game's maps…".into()),
@@ -1322,6 +1330,7 @@ fn map_details(m: &MapInfo) -> iced::widget::Column<'static, Msg> {
             col = col.push(small(facts));
         }
     }
+    col = col.push(small(format!("From {}", m.source.label())));
     if !m.description.is_empty() {
         col = col.push(text(m.description.clone()));
     }
@@ -1428,6 +1437,13 @@ fn map_picker<'a>(lobby: &'a Lobby, p: &'a MapPicker, narrow: bool) -> Element<'
     if let Some(s) = maps_status(lobby) {
         col = col.push(strip(text(s), narrow).padding([PAD, 0.0]));
     }
+    if lobby.is_reading_mod_maps() {
+        let reading = strip(text("Reading the maps of the mods…"), narrow);
+        col = col.push(reading.padding([PAD, 0.0]));
+    } else if let Some(e) = lobby.mod_maps_error() {
+        let failed = text(format!("Could not read the maps of the mods: {e}"));
+        col = col.push(strip(failed.style(text::warning), narrow).padding([PAD, 0.0]));
+    }
     let shown: Vec<&MapInfo> = lobby
         .map_list()
         .iter()
@@ -1437,11 +1453,22 @@ fn map_picker<'a>(lobby: &'a Lobby, p: &'a MapPicker, narrow: bool) -> Element<'
         col = col.push(strip(text("No map matches."), narrow).padding([PAD, 0.0]));
     }
     let picked_name = picked.map(|m| m.name.as_str());
-    let tiles = shown
-        .into_iter()
-        .map(|m| map_tile(m, Some(m.name.as_str()) == picked_name));
-    let grid = row(tiles).spacing(GAP).wrap().vertical_spacing(GAP);
-    col.push(scrollable(strip(grid, narrow).padding([PAD, 0.0])).height(Fill))
+    let mut sources: BTreeMap<&MapSource, Vec<&MapInfo>> = BTreeMap::new();
+    for m in shown {
+        sources.entry(&m.source).or_default().push(m);
+    }
+    let groups = sources.into_iter().map(|(source, maps)| {
+        let title = format!("{} ({})", source.label(), maps.len());
+        let tiles = maps
+            .into_iter()
+            .map(|m| map_tile(m, Some(m.name.as_str()) == picked_name));
+        let grid = row(tiles).spacing(GAP).wrap().vertical_spacing(GAP);
+        column![heading(title, theme::SECTION), grid]
+            .spacing(GAP)
+            .into()
+    });
+    let groups = column(groups).spacing(GAP * 3.0).width(Fill);
+    col.push(scrollable(strip(groups, narrow).padding([PAD, 0.0])).height(Fill))
         .height(Fill)
         .into()
 }

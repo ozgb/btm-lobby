@@ -1,22 +1,82 @@
-//! The maps of the game directory, for the map picker: what btm's skirmish screen reads.
+//! The maps of the game directory and of a game's mods, for the map picker: what btm's skirmish
+//! screen reads.
 //!
 //! A map is a \`maps\<name>.ota\` with a network schema; its picture is the minimap of
 //! \`maps\<name>.tnt\` in the colours of \`palettes\palette.pal\`.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use btm_files::ota::Ota;
 use btm_files::pal::Palette;
-use btm_files::vfs::{GameFiles, LoadOutcome, ReadAtOutcome};
+use btm_files::vfs::{FindSource, GameFiles, LoadOutcome, ReadAtOutcome};
 use iced::widget::image::Handle;
+use lobby_core::mods::Digest;
 use lobby_core::protocol::MAP_MAX;
 use lobby_core::text::clean_text;
 
 use crate::colors::{self, PlayerColors};
+use crate::manifest::{Manifest, PartKind, fold};
+use crate::store::{InstalledMod, Store};
 
 /// The longest minimap side read; retail minimaps are 252 by 252.
 const MINIMAP_MAX: u32 = 1024;
 const TNT_HEADER: usize = 0x40;
+
+/// Where a map comes from, in the order the picker shows them.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MapSource {
+    /// The mod of this name.
+    Mod(String),
+    TotalAnnihilation,
+    CoreContingency,
+    BattleTactics,
+    /// Another archive of the game directory, by its file name.
+    Archive(String),
+    /// Loose files of the game directory, and archives with one map each.
+    Folder,
+}
+
+impl MapSource {
+    /// By the name of an archive of the game directory: the ones the game and its expansions
+    /// come in, else the archive itself.
+    fn of_archive(name: &str) -> Self {
+        let n = name.to_ascii_lowercase();
+        let numbered = |stem: &str| {
+            let digits = n.strip_prefix(stem).and_then(|n| n.strip_suffix(".hpi"));
+            digits.is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        };
+        match n.as_str() {
+            "rev31.gp3" | "worlds.hpi" => Self::TotalAnnihilation,
+            "ccdata.ccx" | "ccmaps.ccx" | "ccmiss.ccx" => Self::CoreContingency,
+            "btdata.ccx" | "btmaps.ccx" => Self::BattleTactics,
+            _ if numbered("totala") => Self::TotalAnnihilation,
+            _ if numbered("tactics") => Self::BattleTactics,
+            _ => Self::Archive(name.to_string()),
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Mod(name) | Self::Archive(name) => name,
+            Self::TotalAnnihilation => "Total Annihilation",
+            Self::CoreContingency => "The Core Contingency",
+            Self::BattleTactics => "Battle Tactics",
+            Self::Folder => "Added to your game folder",
+        }
+    }
+}
+
+/// The longest side of a map's picture; a larger minimap is shown smaller.
+const PICTURE_MAX: usize = 256;
+/// How many bytes the pictures of one list take at most, some 500 maps: the rest go without, so
+/// that a small mod naming one minimap thousands of times can't fill the memory.
+const PICTURES_MAX: usize = 128 << 20;
+/// The longest text shown of a map.
+const TEXT_MAX: usize = 1000;
 
 /// One map, as the picker shows it.
 #[derive(Debug, Clone)]
@@ -35,14 +95,16 @@ pub struct MapInfo {
     pub tidal: Option<i64>,
     pub gravity: Option<i64>,
     pub picture: Option<Picture>,
+    pub source: MapSource,
 }
 
 impl MapInfo {
-    /// Whether \`query\` is part of the map's name or title, ignoring case.
+    /// Whether \`query\` is part of the map's name, title or source, ignoring case.
     pub fn matches(&self, query: &str) -> bool {
         let q = query.trim().to_lowercase();
         q.is_empty()
             || self.name.to_lowercase().contains(&q)
+            || self.source.label().to_lowercase().contains(&q)
             || self
                 .title
                 .as_ref()
@@ -87,7 +149,7 @@ pub struct GameData {
 
 /// Reads the maps and player colours of the game in `game_dir`.
 pub fn scan(game_dir: &Path) -> Result<GameData, String> {
-    let files = mounted(game_dir)?;
+    let mut files = mounted(game_dir)?;
     let palette = match files.load(b"palettes\\palette.pal") {
         LoadOutcome::Data(d) => Palette::parse(&d).ok(),
         _ => None,
@@ -98,9 +160,103 @@ pub fn scan(game_dir: &Path) -> Result<GameData, String> {
             LoadOutcome::Data(d) => colors::from_game(d.to_vec(), p),
             _ => None,
         });
+    let archives = files.mount().mounted;
+    let maps = list(&files, &archives, palette.as_ref(), &ModMaps::default());
+    Ok(GameData { maps, colors })
+}
+
+/// The files a mod's maps are made of, by the path in the game's namespace.
+fn is_map_file(path: &str) -> bool {
+    let path = fold(path.as_bytes());
+    path.strip_prefix(b"MAPS/")
+        .is_some_and(|f| !f.contains(&b'/') && (f.ends_with(b".OTA") || f.ends_with(b".TNT")))
+}
+
+/// Whether a mod can change which maps there are, or what the picker shows of one.
+pub fn changes_maps(m: &Manifest) -> bool {
+    let has = m
+        .parts
+        .iter()
+        .any(|p| matches!(&p.kind, PartKind::Data { path, synced: true } if is_map_file(path)));
+    has || m.hides.iter().any(|h| {
+        let h = fold(h.as_bytes());
+        h == b"MAPS" || h.starts_with(b"MAPS/")
+    })
+}
+
+/// The files of the mods' maps that stay in the store until they are read, by folded path.
+#[derive(Default)]
+struct ModMaps {
+    terrain: HashMap<Vec<u8>, PathBuf>,
+    /// The name of the mod each `.ota` is from.
+    names: HashMap<Vec<u8>, String>,
+}
+
+/// Reads the maps of the game in `game_dir` as `mods`, in load order, leave them.
+pub fn scan_with(
+    game_dir: &Path,
+    store: &Store,
+    mods: &[InstalledMod],
+) -> Result<Vec<MapInfo>, String> {
+    let mut files = mounted(game_dir)?;
+    let palette = match files.load(b"palettes\\palette.pal") {
+        LoadOutcome::Data(d) => Palette::parse(&d).ok(),
+        _ => None,
+    };
+    let mut from = ModMaps::default();
+    let mut headers = Vec::new();
+    // parts can share one file
+    let mut read: HashMap<Digest, Arc<Vec<u8>>> = HashMap::new();
+    // of two mods with a file at one path, btm uses the later one's
+    for m in mods.iter().rev() {
+        let name = match clean_text(&m.manifest.name, 64) {
+            n if n.is_empty() => format!("Mod {}", m.digest.short()),
+            n => n,
+        };
+        for p in &m.manifest.parts {
+            let PartKind::Data { path, synced: true } = &p.kind else {
+                continue;
+            };
+            if !is_map_file(path) {
+                continue;
+            }
+            let folded = fold(path.as_bytes());
+            if folded.ends_with(b".TNT") {
+                from.terrain
+                    .entry(folded)
+                    .or_insert_with(|| store.path_of(&p.digest));
+            } else {
+                from.names.entry(folded).or_insert_with(|| {
+                    // one too large to be a map's header still goes before an earlier mod's
+                    let bytes = read.entry(p.digest).or_insert_with(|| {
+                        Arc::new(store.small_file(&p.digest).unwrap_or_default())
+                    });
+                    headers.push((path.as_bytes().to_vec(), bytes.clone()));
+                    name.clone()
+                });
+            }
+        }
+    }
+    files.set_mod_files(headers);
+    let hides = mods.iter().flat_map(|m| &m.manifest.hides);
+    files.set_hidden(hides.map(|h| h.as_bytes().to_vec()).collect());
+    let archives = files.mount().mounted;
+    Ok(list(&files, &archives, palette.as_ref(), &from))
+}
+
+/// Every multiplayer map of `files`, sorted by name ignoring case.
+fn list(
+    files: &GameFiles,
+    archives: &[String],
+    palette: Option<&Palette>,
+    from: &ModMaps,
+) -> Vec<MapInfo> {
     let mut seen: Vec<String> = Vec::new();
+    let mut pictures = 0;
     let mut maps = Vec::new();
-    for file in files.list(b"maps\\*.ota", false) {
+    for entry in files.find(b"maps\\*.ota", -1, 1) {
+        // as `GameFiles::list`, with where each file is
+        let file = &entry.name;
         let Some(base) = file
             .len()
             .checked_sub(4)
@@ -118,13 +274,55 @@ pub fn scan(game_dir: &Path) -> Result<GameData, String> {
             LoadOutcome::Data(d) => d,
             _ => continue,
         };
-        let tnt = read_tnt(&files, &path(base, b".tnt"));
-        if let Some(info) = map_info(&name, &ota, tnt.as_ref(), palette.as_ref()) {
+        let terrain = path(base, b".tnt");
+        let tnt = match from.terrain.get(&fold(&terrain)) {
+            Some(stored) => File::open(stored).ok().and_then(|mut f| {
+                read_tnt(|at, len| {
+                    let mut bytes = vec![0; len];
+                    f.seek(SeekFrom::Start(at)).ok()?;
+                    f.read_exact(&mut bytes).ok()?;
+                    Some(bytes)
+                })
+            }),
+            None => read_tnt(|at, len| {
+                match files.read_at(&terrain, i64::try_from(at).ok()?, i64::try_from(len).ok()?) {
+                    ReadAtOutcome::Buffer(b) => Some(b),
+                    _ => None,
+                }
+            }),
+        };
+        if let Some(mut info) = map_info(&name, &ota, tnt.as_ref(), palette) {
+            info.source = match entry.source {
+                FindSource::Archive(at) => archives
+                    .get(at)
+                    .map_or(MapSource::Folder, |a| MapSource::of_archive(a)),
+                FindSource::Mod => from
+                    .names
+                    .get(&fold(&path(base, b".ota")))
+                    .map_or(MapSource::Folder, |m| MapSource::Mod(m.clone())),
+                FindSource::Disk => MapSource::Folder,
+            };
+            if let Some(p) = &info.picture {
+                pictures += (p.width * p.height * 4) as usize;
+            }
+            if pictures > PICTURES_MAX {
+                info.picture = None;
+            }
             maps.push(info);
         }
     }
+    // a header for every downloaded map on its own would say nothing its name doesn't
+    let mut held: HashMap<MapSource, usize> = HashMap::new();
+    for m in &maps {
+        *held.entry(m.source.clone()).or_default() += 1;
+    }
+    for m in &mut maps {
+        if matches!(m.source, MapSource::Archive(_)) && held[&m.source] == 1 {
+            m.source = MapSource::Folder;
+        }
+    }
     maps.sort_by_key(|m| m.name.to_lowercase());
-    Ok(GameData { maps, colors })
+    maps
 }
 
 /// The game's files, archives included.
@@ -158,22 +356,21 @@ fn word(b: &[u8], at: usize) -> u32 {
         .map_or(0, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
 }
 
-/// Reads the header and minimap of a terrain file without reading its tiles.
-fn read_tnt(files: &GameFiles, name: &[u8]) -> Option<TntPart> {
-    let ReadAtOutcome::Buffer(head) = files.read_at(name, 0, TNT_HEADER as i64) else {
-        return None;
-    };
+/// Reads the header and minimap of a terrain file without reading its tiles. `read` gives the
+/// bytes at an offset.
+fn read_tnt(mut read: impl FnMut(u64, usize) -> Option<Vec<u8>>) -> Option<TntPart> {
+    let head = read(0, TNT_HEADER)?;
     let mut part = tnt_header(&head)?;
     let Some((offset, _)) = minimap_offset(&head) else {
         return Some(part);
     };
-    if let ReadAtOutcome::Buffer(dims) = files.read_at(name, i64::from(offset), 8) {
+    if let Some(dims) = read(u64::from(offset), 8) {
         let (w, h) = (word(&dims, 0), word(&dims, 4));
-        if (1..=MINIMAP_MAX).contains(&w) && (1..=MINIMAP_MAX).contains(&h) {
-            let at = i64::from(offset) + 8;
-            if let ReadAtOutcome::Buffer(px) = files.read_at(name, at, i64::from(w * h)) {
-                part.minimap = Some((w, h, px));
-            }
+        if (1..=MINIMAP_MAX).contains(&w)
+            && (1..=MINIMAP_MAX).contains(&h)
+            && let Some(px) = read(u64::from(offset) + 8, (w * h) as usize)
+        {
+            part.minimap = Some((w, h, px));
         }
     }
     Some(part)
@@ -213,14 +410,15 @@ pub fn map_info(
         return None;
     }
     let global = ota.global()?;
-    let text = |key: &str| global.first_value(key).map(decode).unwrap_or_default();
+    let shown = |bytes: &[u8]| clean_text(&decode(bytes), TEXT_MAX);
+    let text = |key: &str| global.first_value(key).map(shown).unwrap_or_default();
     let int = |key: &str| {
         global
             .first_value(key)
             .and_then(|v| decode(v).parse::<i64>().ok())
     };
-    let title = decode(&ota.mission_name);
-    let mut size = decode(&ota.size);
+    let title = shown(&ota.mission_name);
+    let mut size = shown(&ota.size);
     if size.is_empty()
         && let Some(t) = tnt
     {
@@ -234,8 +432,8 @@ pub fn map_info(
     Some(MapInfo {
         name: name.to_string(),
         title: (!title.is_empty() && !title.eq_ignore_ascii_case(name)).then_some(title),
-        description: decode(&ota.mission_description),
-        players: decode(&ota.num_players),
+        description: shown(&ota.mission_description),
+        players: shown(&ota.num_players),
         size,
         planet: text("planet"),
         wind,
@@ -249,6 +447,7 @@ pub fn map_info(
                 handle: Handle::from_rgba(width, height, rgba),
             })
         }),
+        source: MapSource::Folder,
     })
 }
 
@@ -274,14 +473,15 @@ pub fn picture_pixels(tnt: &TntPart, palette: &Palette) -> Option<(u32, u32, Vec
     } else {
         (((aw * mh as u64 / ah) as usize).clamp(1, mw), mh)
     };
-    let mut rgba = Vec::with_capacity(w * h * 4);
-    for y in 0..h {
-        for &i in &px[y * mw..y * mw + w] {
+    let step = w.max(h).div_ceil(PICTURE_MAX);
+    let mut rgba = Vec::with_capacity(w.div_ceil(step) * h.div_ceil(step) * 4);
+    for y in (0..h).step_by(step) {
+        for &i in px[y * mw..y * mw + w].iter().step_by(step) {
             let c = palette.colors[usize::from(i)];
             rgba.extend_from_slice(&[c.r, c.g, c.b, 255]);
         }
     }
-    Some((w as u32, h as u32, rgba))
+    Some((w.div_ceil(step) as u32, h.div_ceil(step) as u32, rgba))
 }
 
 /// Windows-1252 text, as the retail files are written; control characters dropped.
@@ -499,5 +699,141 @@ mod tests {
     #[test]
     fn decodes_windows_1252() {
         assert_eq!(decode(b"  Caf\xe9 \x93hot\x94\r\n"), "Café “hot”");
+    }
+
+    /// A mod of the store with these files and hidden paths.
+    fn a_mod(store: &Store, name: &str, files: &[(&str, &[u8])], hides: &str) -> InstalledMod {
+        let parts: Vec<String> = files
+            .iter()
+            .map(|(path, bytes)| {
+                let digest = store.put(bytes).unwrap();
+                format!(r#"{{"kind": "data", "digest": "{digest}", "path": "{path}"}}"#)
+            })
+            .collect();
+        let json = format!(
+            r#"{{"format": 1, "name": "{name}", "version": "1", "parts": [{}], "hides": {hides}}}"#,
+            parts.join(", ")
+        );
+        let digest = store.put(json.as_bytes()).unwrap();
+        store.installed(&digest).unwrap()
+    }
+
+    /// A terrain file with a 4 by 4 minimap all of one colour.
+    fn terrain(colour: u8) -> Vec<u8> {
+        let mut tnt = vec![0u8; 0x40];
+        for (at, v) in [
+            (0, btm_files::tnt::VERSION_CANONICAL),
+            (4, 16),
+            (8, 16),
+            (0x28, 0x40),
+            (0x2c, 1),
+        ] {
+            tnt[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        tnt.extend([4u32.to_le_bytes(), 4u32.to_le_bytes()].concat());
+        tnt.extend([colour; 16]);
+        tnt
+    }
+
+    #[test]
+    fn an_archive_tells_which_game_a_map_is_from() {
+        for (archive, label) in [
+            ("totala2.hpi", "Total Annihilation"),
+            ("REV31.GP3", "Total Annihilation"),
+            ("CCMAPS.CCX", "The Core Contingency"),
+            ("btmaps.ccx", "Battle Tactics"),
+            ("tactics8.hpi", "Battle Tactics"),
+            ("totala.hpi", "totala.hpi"),
+            ("AAMaps551.ufo", "AAMaps551.ufo"),
+        ] {
+            assert_eq!(MapSource::of_archive(archive).label(), label);
+        }
+    }
+
+    #[test]
+    fn a_large_minimap_is_shown_smaller() {
+        let large = TntPart {
+            width: 4096,
+            height: 4096,
+            minimap: Some((1024, 1024, vec![3; 1024 * 1024])),
+        };
+        let (w, h, rgba) = picture_pixels(&large, &palette()).unwrap();
+        assert!(w as usize <= PICTURE_MAX && h as usize <= PICTURE_MAX);
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+    }
+
+    #[test]
+    fn a_mods_name_is_shown_without_hidden_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("store"));
+        let labels = |name: &str| {
+            let m = a_mod(&store, name, &[("maps/New.ota", OTA)], "[]");
+            let maps = scan_with(dir.path(), &store, std::slice::from_ref(&m)).unwrap();
+            (maps[0].source.label().to_string(), m.digest.short())
+        };
+        assert_eq!(labels("Pa\u{202e}ck").0, "Pack");
+        let (blank, short) = labels("\u{200b}");
+        assert_eq!(blank, format!("Mod {short}"));
+    }
+
+    #[test]
+    fn mods_add_replace_and_hide_maps() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        std::fs::create_dir_all(game.join("maps")).unwrap();
+        std::fs::create_dir_all(game.join("palettes")).unwrap();
+        std::fs::write(game.join("palettes/palette.pal"), palette().raw).unwrap();
+        for name in ["Old", "Lava Run"] {
+            std::fs::write(game.join(format!("maps/{name}.ota")), OTA).unwrap();
+        }
+        let store = Store::at(dir.path().join("store"));
+        let names = |mods: &[InstalledMod]| -> Vec<(String, MapSource)> {
+            let maps = scan_with(&game, &store, mods).unwrap();
+            maps.into_iter().map(|m| (m.name, m.source)).collect()
+        };
+        let own = |n: &str| (n.to_string(), MapSource::Folder);
+        let of = |n: &str, m: &str| (n.to_string(), MapSource::Mod(m.to_string()));
+
+        let ota = String::from_utf8(OTA.to_vec()).unwrap();
+        let other = ota.replace("planet=Lava", "planet=Ice");
+        let pack = a_mod(
+            &store,
+            "Pack",
+            &[
+                ("maps/New.ota", OTA),
+                ("Maps/New.TNT", &terrain(9)),
+                ("maps/lava run.ota", OTA),
+            ],
+            "[]",
+        );
+        let later = a_mod(
+            &store,
+            "Later",
+            &[("maps/NEW.ota", other.as_bytes())],
+            r#"["maps/Old.ota"]"#,
+        );
+        assert_eq!(names(&[]), [own("Lava Run"), own("Old")]);
+        assert_eq!(
+            names(std::slice::from_ref(&pack)),
+            [of("lava run", "Pack"), of("New", "Pack"), own("Old")]
+        );
+        let both = [pack.clone(), later.clone()];
+        assert_eq!(names(&both), [of("lava run", "Pack"), of("NEW", "Later")]);
+        let maps = scan_with(&game, &store, &both).unwrap();
+        let new = find(&maps, "new").unwrap();
+        assert_eq!(new.planet, "Ice", "the later mod's header");
+        assert!(new.picture.is_some(), "with the earlier mod's terrain");
+        assert!(new.matches("later"), "found by its mod's name");
+
+        assert!(changes_maps(&pack.manifest) && changes_maps(&later.manifest));
+        for (files, hides, changes) in [
+            (vec![("units/a.fbi", OTA)], "[]", false),
+            (vec![("maps/deep/a.ota", OTA)], "[]", false),
+            (vec![], r#"["mapsother"]"#, false),
+            (vec![], r#"["maps"]"#, true),
+        ] {
+            let m = a_mod(&store, "Other", &files, hides);
+            assert_eq!(changes_maps(&m.manifest), changes, "{files:?} {hides}");
+        }
     }
 }

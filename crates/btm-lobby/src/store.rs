@@ -92,7 +92,7 @@ impl Store {
         &self.root
     }
 
-    fn path_of(&self, d: &Digest) -> PathBuf {
+    pub(crate) fn path_of(&self, d: &Digest) -> PathBuf {
         let hex = d.to_string();
         self.root.join("blobs").join(&hex[..2]).join(hex)
     }

@@ -1221,6 +1221,19 @@ impl Services {
                     colors,
                 })
             }),
+            Effect::LoadModMaps { dir, mods } => {
+                let store = s.store();
+                Box::pin(async move {
+                    let (d, m) = (dir.clone(), mods.clone());
+                    let result = async {
+                        let store = store?;
+                        blocking(move || crate::maps::scan_with(&d, &store, &m)).await
+                    };
+                    let result = result.await.map(Arc::new);
+                    let mods = mods.iter().map(|m| m.digest).collect();
+                    Some(Msg::ModMapsLoaded { dir, mods, result })
+                })
+            }
             Effect::LoadUnits(dir) => Box::pin(async move {
                 let d = dir.clone();
                 let result = blocking(move || crate::units::scan(&d)).await.map(Arc::new);
