@@ -2692,7 +2692,20 @@ fn the_map_picker_has_the_maps_of_the_chosen_mods() {
     assert_eq!(l.host_form().unwrap().map, "New");
     assert_eq!(l.map_problem("New"), None);
 
+    l.update(Msg::ReloadMaps);
+    let reading = l.map_problem("Lava Run");
+    assert_eq!(
+        reading.as_deref(),
+        Some("Reading the maps of the mods…"),
+        "a mod may hide it"
+    );
+    l.update(loaded(vec![pack.digest], &[]));
+    assert!(l.mods_leave_no_maps());
+    assert!(l.map_problem("Lava Run").unwrap().contains("no maps"));
+    l.update(maps_loaded(&["Lava Run"]));
+
     l.update(Msg::Mods(ModMsg::Remove(1)));
+    assert!(!l.mods_leave_no_maps());
     assert!(l.map_info("New").is_none());
     assert!(l.map_problem("New").unwrap().contains("Choose another map"));
 }

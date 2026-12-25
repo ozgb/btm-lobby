@@ -521,7 +521,8 @@ A match mod can bring maps, as `data` parts at `maps/<name>.ota` and `.tnt`, and
 
 - The list is read again when the mods of the room or the host form that change maps are others, in another order, or have been downloaded. Meanwhile the game's own maps are shown. Of two mods with a file at one path the later one's is used.
 - The picker groups the maps by where they come from: each mod, then Total Annihilation, The Core Contingency and Battle Tactics (told by the names of their archives), then any other archive with several maps by its file name, and last the single maps the player added. Its search finds maps by those names too.
-- A room can't start on a map that is in neither the host's game nor its mods, such as when the map's mod was removed.
+- A room can't start on a map that is in neither the host's game nor its mods, such as when the map's mod was removed, nor while the maps are being read, since a mod may hide the one chosen.
+- A mod is a stranger's: its name and its maps' texts are cleaned and cut, pictures are at most 256 pixels a side, and one list keeps at most 128 MiB of them.
 - A guest who hasn't downloaded the mods yet sees the map's name and that it doesn't have it.
 
 ### 7.15 Later

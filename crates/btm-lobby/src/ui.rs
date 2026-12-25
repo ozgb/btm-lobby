@@ -25,8 +25,8 @@ use btm_lobby::lobby::packs::{ModsOf, PackMsg};
 use btm_lobby::lobby::readme::ReadmeMsg;
 use btm_lobby::lobby::{
     AfterDownload, BtmChoice, BtmSettingsState, BtmState, Connection, GameSearch, GuestPhase,
-    HostForm, JoinPrompt, JoinRule, Lobby, MapList, MapPicker, Msg, Page, ReleaseList,
-    ReleaseOption, RequestRow, SeatRow, Session, Tab, Trust, VersionCheck, short_npub,
+    HostForm, JoinPrompt, JoinRule, Lobby, MapList, MapPicker, Msg, NO_MAPS_LEFT, Page,
+    ReleaseList, ReleaseOption, RequestRow, SeatRow, Session, Tab, Trust, VersionCheck, short_npub,
 };
 use btm_lobby::manifest::SettingKind;
 use btm_lobby::maps::{MapInfo, MapSource};
@@ -1278,6 +1278,9 @@ fn map_picture(m: &MapInfo, side: f32) -> Element<'static, Msg> {
 
 /// Why a map can't be shown from the game data, if there is something to say.
 fn maps_status(lobby: &Lobby) -> Option<String> {
+    if lobby.mods_leave_no_maps() {
+        return Some(NO_MAPS_LEFT.into());
+    }
     match lobby.maps() {
         MapList::None => None,
         MapList::Loading(_) => Some("Reading the game's maps…".into()),

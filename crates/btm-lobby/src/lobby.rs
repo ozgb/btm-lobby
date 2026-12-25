@@ -499,6 +499,9 @@ pub enum MapList {
     Failed(PathBuf, String),
 }
 
+/// What is said when the mods hide every map.
+pub const NO_MAPS_LEFT: &str = "The mods leave no maps to play on.";
+
 /// The maps as the mods of the room or the host form leave them.
 #[derive(Debug, Clone, Default)]
 struct ModMapList {
@@ -1029,6 +1032,13 @@ impl Lobby {
 
     /// Why no match can start on the map `name`, as far as this player's files say.
     pub fn map_problem(&self, name: &str) -> Option<String> {
+        // the game's own list says nothing of what the mods hide
+        if self.is_reading_mod_maps() {
+            return Some("Reading the maps of the mods…".into());
+        }
+        if self.mods_leave_no_maps() {
+            return Some(NO_MAPS_LEFT.into());
+        }
         // without a list the host types the map, and btm says whether it has it
         if self.map_list().is_empty()
             || self.mod_maps_error().is_some()
@@ -1036,11 +1046,14 @@ impl Lobby {
         {
             return None;
         }
-        Some(if self.is_reading_mod_maps() {
-            "Reading the maps of the mods…".into()
-        } else {
-            format!("{name} is in neither your game nor the mods. Choose another map.")
-        })
+        Some(format!(
+            "{name} is in neither your game nor the mods. Choose another map."
+        ))
+    }
+
+    /// Whether the mods hide every map there is.
+    pub fn mods_leave_no_maps(&self) -> bool {
+        matches!(&self.mod_maps.result, Some(Ok(list)) if list.is_empty())
     }
 
     /// The map of that name in this player's game data and mods.

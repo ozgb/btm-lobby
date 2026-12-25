@@ -14,6 +14,7 @@ use btm_files::ota::Ota;
 use btm_files::pal::Palette;
 use btm_files::vfs::{FindSource, GameFiles, LoadOutcome, ReadAtOutcome};
 use iced::widget::image::Handle;
+use lobby_core::mods::Digest;
 use lobby_core::protocol::MAP_MAX;
 use lobby_core::text::clean_text;
 
@@ -68,6 +69,14 @@ impl MapSource {
         }
     }
 }
+
+/// The longest side of a map's picture; a larger minimap is shown smaller.
+const PICTURE_MAX: usize = 256;
+/// How many bytes the pictures of one list take at most, some 500 maps: the rest go without, so
+/// that a small mod naming one minimap thousands of times can't fill the memory.
+const PICTURES_MAX: usize = 128 << 20;
+/// The longest text shown of a map.
+const TEXT_MAX: usize = 1000;
 
 /// One map, as the picker shows it.
 #[derive(Debug, Clone)]
@@ -196,8 +205,14 @@ pub fn scan_with(
     };
     let mut from = ModMaps::default();
     let mut headers = Vec::new();
+    // parts can share one file
+    let mut read: HashMap<Digest, Arc<Vec<u8>>> = HashMap::new();
     // of two mods with a file at one path, btm uses the later one's
     for m in mods.iter().rev() {
+        let name = match clean_text(&m.manifest.name, 64) {
+            n if n.is_empty() => format!("Mod {}", m.digest.short()),
+            n => n,
+        };
         for p in &m.manifest.parts {
             let PartKind::Data { path, synced: true } = &p.kind else {
                 continue;
@@ -213,9 +228,11 @@ pub fn scan_with(
             } else {
                 from.names.entry(folded).or_insert_with(|| {
                     // one too large to be a map's header still goes before an earlier mod's
-                    let bytes = store.small_file(&p.digest).unwrap_or_default();
-                    headers.push((path.as_bytes().to_vec(), Arc::new(bytes)));
-                    m.manifest.name.clone()
+                    let bytes = read.entry(p.digest).or_insert_with(|| {
+                        Arc::new(store.small_file(&p.digest).unwrap_or_default())
+                    });
+                    headers.push((path.as_bytes().to_vec(), bytes.clone()));
+                    name.clone()
                 });
             }
         }
@@ -235,6 +252,7 @@ fn list(
     from: &ModMaps,
 ) -> Vec<MapInfo> {
     let mut seen: Vec<String> = Vec::new();
+    let mut pictures = 0;
     let mut maps = Vec::new();
     for entry in files.find(b"maps\\*.ota", -1, 1) {
         // as `GameFiles::list`, with where each file is
@@ -284,6 +302,12 @@ fn list(
                     .map_or(MapSource::Folder, |m| MapSource::Mod(m.clone())),
                 FindSource::Disk => MapSource::Folder,
             };
+            if let Some(p) = &info.picture {
+                pictures += (p.width * p.height * 4) as usize;
+            }
+            if pictures > PICTURES_MAX {
+                info.picture = None;
+            }
             maps.push(info);
         }
     }
@@ -386,14 +410,15 @@ pub fn map_info(
         return None;
     }
     let global = ota.global()?;
-    let text = |key: &str| global.first_value(key).map(decode).unwrap_or_default();
+    let shown = |bytes: &[u8]| clean_text(&decode(bytes), TEXT_MAX);
+    let text = |key: &str| global.first_value(key).map(shown).unwrap_or_default();
     let int = |key: &str| {
         global
             .first_value(key)
             .and_then(|v| decode(v).parse::<i64>().ok())
     };
-    let title = decode(&ota.mission_name);
-    let mut size = decode(&ota.size);
+    let title = shown(&ota.mission_name);
+    let mut size = shown(&ota.size);
     if size.is_empty()
         && let Some(t) = tnt
     {
@@ -407,8 +432,8 @@ pub fn map_info(
     Some(MapInfo {
         name: name.to_string(),
         title: (!title.is_empty() && !title.eq_ignore_ascii_case(name)).then_some(title),
-        description: decode(&ota.mission_description),
-        players: decode(&ota.num_players),
+        description: shown(&ota.mission_description),
+        players: shown(&ota.num_players),
         size,
         planet: text("planet"),
         wind,
@@ -448,14 +473,15 @@ pub fn picture_pixels(tnt: &TntPart, palette: &Palette) -> Option<(u32, u32, Vec
     } else {
         (((aw * mh as u64 / ah) as usize).clamp(1, mw), mh)
     };
-    let mut rgba = Vec::with_capacity(w * h * 4);
-    for y in 0..h {
-        for &i in &px[y * mw..y * mw + w] {
+    let step = w.max(h).div_ceil(PICTURE_MAX);
+    let mut rgba = Vec::with_capacity(w.div_ceil(step) * h.div_ceil(step) * 4);
+    for y in (0..h).step_by(step) {
+        for &i in px[y * mw..y * mw + w].iter().step_by(step) {
             let c = palette.colors[usize::from(i)];
             rgba.extend_from_slice(&[c.r, c.g, c.b, 255]);
         }
     }
-    Some((w as u32, h as u32, rgba))
+    Some((w.div_ceil(step) as u32, h.div_ceil(step) as u32, rgba))
 }
 
 /// Windows-1252 text, as the retail files are written; control characters dropped.
@@ -722,6 +748,32 @@ mod tests {
         ] {
             assert_eq!(MapSource::of_archive(archive).label(), label);
         }
+    }
+
+    #[test]
+    fn a_large_minimap_is_shown_smaller() {
+        let large = TntPart {
+            width: 4096,
+            height: 4096,
+            minimap: Some((1024, 1024, vec![3; 1024 * 1024])),
+        };
+        let (w, h, rgba) = picture_pixels(&large, &palette()).unwrap();
+        assert!(w as usize <= PICTURE_MAX && h as usize <= PICTURE_MAX);
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+    }
+
+    #[test]
+    fn a_mods_name_is_shown_without_hidden_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("store"));
+        let labels = |name: &str| {
+            let m = a_mod(&store, name, &[("maps/New.ota", OTA)], "[]");
+            let maps = scan_with(dir.path(), &store, std::slice::from_ref(&m)).unwrap();
+            (maps[0].source.label().to_string(), m.digest.short())
+        };
+        assert_eq!(labels("Pa\u{202e}ck").0, "Pack");
+        let (blank, short) = labels("\u{200b}");
+        assert_eq!(blank, format!("Mod {short}"));
     }
 
     #[test]

@@ -124,29 +124,39 @@ fn map(name: &str, size: &str, planet: &str, low: [u8; 3], high: [u8; 3]) -> Map
 }
 
 fn maps() -> Msg {
+    let from = |source: MapSource, m: MapInfo| MapInfo { source, ..m };
     Msg::MapsLoaded {
         dir: "/games/ta".into(),
         result: Ok(Arc::new(vec![
-            map(
-                "Glass Basin",
-                "10 x 10",
-                "Ice",
-                [90, 140, 190],
-                [225, 240, 250],
+            from(
+                MapSource::Mod("Northern maps".into()),
+                map(
+                    "Glass Basin",
+                    "10 x 10",
+                    "Ice",
+                    [90, 140, 190],
+                    [225, 240, 250],
+                ),
             ),
-            map(
-                "Iron Coast",
-                "16 x 16",
-                "Metal",
-                [70, 60, 58],
-                [130, 116, 108],
+            from(
+                MapSource::Mod("Northern maps".into()),
+                map(
+                    "Iron Coast",
+                    "16 x 16",
+                    "Metal",
+                    [70, 60, 58],
+                    [130, 116, 108],
+                ),
             ),
-            map(
-                "Low Isle",
-                "14 x 14",
-                "Archipelago",
-                [30, 80, 120],
-                [214, 200, 140],
+            from(
+                MapSource::CoreContingency,
+                map(
+                    "Low Isle",
+                    "14 x 14",
+                    "Archipelago",
+                    [30, 80, 120],
+                    [214, 200, 140],
+                ),
             ),
             map(
                 "Painted Shelf",
