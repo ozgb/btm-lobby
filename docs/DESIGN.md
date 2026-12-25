@@ -317,9 +317,11 @@ A mod in the list or on a profile opens its own page over that one when it is pr
 
 - What the lobby says of the mod, its author and the marker below stays above it and doesn't scroll away. The README is in a frame unlike anything else in the lobby.
 - An image is never loaded, since that would show its host who reads the README. Its alternative text and a link are there instead. HTML isn't shown.
-- Pressing a link shows the host and the whole address, and only a second button opens it in the browser. Only `http` and `https` addresses without a user name open.
+- Pressing a link, the repository's too, shows the host and the whole address, and only a second button opens it in the browser. Only `http` and `https` addresses without a user name open.
 - Characters that Markdown spells out, such as `&#x202E;`, are removed too.
 - A README nested over 24 deep, with over 4000 blocks and table cells or with over 200 struck out pieces is shown as it is written, since laying it out could stop or crash the lobby.
+
+Under the author is a link to the mod's GitHub repository, with GitHub's mark, when it is published from one: `<owner>/<repo>` of the newest 1063 by this author for this digest, from the first of its `url` and `fallback`s that is in a repository (`raw.githubusercontent.com`, or `github.com/<owner>/<repo>/raw/` or `/releases/`), else from its `github` tag, else from its `base`. That is the publisher's word, as all of a 1063 is; the lobby doesn't ask GitHub.
 
 Every mod by an author the player doesn't follow carries a warning marker and "Not from someone you follow", wherever it is shown: the mod list, a README, a profile, a room, the download prompt. The marker is a widget of its own, never part of a string from an event. An author is shown as their profile name, else their short npub, never a name from the mod's events. The one exception is a mod of the store that nobody publishes, by the word of every connected relay, and that never came through the download prompt: the player's own build. `downloaded-mods` in the config folder has the digests that did, since relays can lose a stranger's event.
 

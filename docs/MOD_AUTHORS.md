@@ -130,6 +130,8 @@ A README that `mod.json` names is read from the folder of the mod's files, or wi
 
 **Check and publish** first downloads the whole mod from those places, as a player would, and checks every digest. If anything is wrong it says so and publishes nothing.
 
+A mod published from GitHub has a link to its repository at the top of its page. It comes from the addresses you publish, so there is nothing to fill in.
+
 The mod is published under your lobby identity. Players see mods by people they follow; others have to tick "Show mods from authors you don't follow", and see a warning. So tell players your npub. Keep a backup of `identity.nsec` from the lobby's settings folder (`~/.config/btm-lobby` on Linux) and never share it: without it you can't update your mods.
 
 ## 6. Update

@@ -3241,6 +3241,37 @@ fn a_mods_page_follows_what_happens_to_the_mod() {
 }
 
 #[test]
+fn a_mods_repository_is_the_one_its_author_published_it_from_last() {
+    let (mut l, _) = ready("Me");
+    let (ann, bob) = (Identity::generate(), Identity::generate());
+    let keys = a_mod("Keys", "1");
+    l.update(Msg::Tab(Tab::Mods));
+    let fx = l.update(Msg::Mods(ModMsg::Everyone(true)));
+    let from = |author: &Identity, repo: &str, at| {
+        let (listing, mut version) = published(author, &keys, at);
+        let url = format!("https://github.com/{repo}/releases/download/v1/mod.json");
+        version.urls = vec![url.parse().unwrap()];
+        (listing, version)
+    };
+    let (_, before) = from(&ann, "ann/old", NOW - 9);
+    let (anns, last) = from(&ann, "ann/keys", NOW - 5);
+    let (bobs, mirror) = from(&bob, "bob/mirror", NOW);
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token: catalog_of(&fx),
+        result: Ok((vec![anns, bobs], vec![before, last, mirror])),
+    }));
+    let of = |author: &Identity| {
+        let rows = l.mod_rows();
+        let by = |r: &&ModRow| r.label.author == Some(author.public_key());
+        l.github_repo(&rows.iter().find(by).unwrap().label)
+    };
+    assert_eq!(of(&ann).as_deref(), Some("ann/keys"));
+    assert_eq!(of(&bob).as_deref(), Some("bob/mirror"));
+    let unpublished = l.mod_label(&sha256(b"x"));
+    assert_eq!(l.github_repo(&unpublished), None);
+}
+
+#[test]
 fn a_profiles_readme_stays_with_that_profile() {
     let (mut l, _) = ready("Me");
     let (ann, bob) = (Identity::generate(), Identity::generate());

@@ -11,6 +11,8 @@ use lobby_core::text::{clean_lines, clean_text};
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use url::Url;
 
+use crate::fetch::github_repo;
+
 use super::mods::{ModEffect, ModLabel, ModRow, Offer};
 use super::{Effect, Lobby, Page};
 
@@ -28,7 +30,7 @@ pub enum ReadmeMsg {
     /// Shows the README of the mod in the publish form.
     Preview,
     Close,
-    /// Asks before it opens a link of the README.
+    /// Asks before it opens a link of the page.
     Link(String),
     OpenLink,
     CopyLink,
@@ -51,7 +53,7 @@ impl fmt::Debug for Body {
     }
 }
 
-/// A link of a README that was pressed.
+/// A link of a mod's page that was pressed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Link {
     /// Waiting for the player to say yes.
@@ -191,6 +193,13 @@ impl Lobby {
 
     fn is_version_of(&self, v: &ModVersion, l: &ModLabel) -> bool {
         v.digest == l.digest && Some(v.author) == l.author
+    }
+
+    /// `owner/repo` of the GitHub repository a mod is published from, by its publisher's word.
+    pub fn github_repo(&self, l: &ModLabel) -> Option<String> {
+        let of = |v: &&_| self.is_version_of(v, l);
+        let published = self.known_versions().filter(of);
+        github_repo(published.max_by_key(|v| v.created_at)?)
     }
 
     /// The other versions its author published, the newest first.

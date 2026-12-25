@@ -257,6 +257,19 @@ pub fn readme_problem(text: &str) -> Option<String> {
     })
 }
 
+/// Whether this can be a GitHub repository's `owner/repo`.
+pub fn is_github_repo(repo: &str) -> bool {
+    let word = |s: &str| {
+        (1..=100).contains(&s.len())
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    repo.split_once('/')
+        .is_some_and(|(owner, name)| word(owner) && word(name))
+}
+
 /// A GitHub release that holds a mod's files.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GithubRelease {
@@ -268,19 +281,12 @@ pub struct GithubRelease {
 impl GithubRelease {
     /// `None` unless `repo` is `owner/repo` and the tag is plain text.
     pub fn new(repo: &str, tag: &str) -> Option<Self> {
-        let word = |s: &str| {
-            (1..=100).contains(&s.len())
-                && s != "."
-                && s != ".."
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        };
         let (owner, name) = repo.split_once('/')?;
         let tag_ok = (1..=200).contains(&tag.len())
             && tag.bytes().all(|b| b.is_ascii_graphic())
             // these would climb out of the API's path
             && !tag.split(['/', '\\']).any(|s| s == "." || s == "..");
-        (word(owner) && word(name) && tag_ok).then(|| Self {
+        (is_github_repo(repo) && tag_ok).then(|| Self {
             owner: owner.into(),
             repo: name.into(),
             tag: tag.into(),
