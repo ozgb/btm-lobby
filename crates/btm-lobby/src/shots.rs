@@ -24,8 +24,8 @@ use btm_lobby::packs::Pack;
 use btm_lobby::store::{InstalledMod, sha256};
 use btm_lobby::units::UnitInfo;
 use btm_lobby::{Effect, Lobby, Msg};
-use iced::Size;
 use iced::widget::image::Handle;
+use iced::{Point, Size};
 use iced_test::Simulator;
 use lobby_core::client::Profile;
 use lobby_core::marks::{ModKey, ModMark};
@@ -60,6 +60,11 @@ fn ask_to_install(l: &mut Lobby, versions: &[ModVersion], n: usize) {
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 fn shot(name: &str, world: &str, size: Size, lobby: &Lobby) {
+    shot_with(name, world, size, lobby, None);
+}
+
+/// A picture with the pointer at a place in the window.
+fn shot_with(name: &str, world: &str, size: Size, lobby: &Lobby, pointer: Option<Point>) {
     let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     worlds::choose(world);
     let settings = iced::Settings {
@@ -68,6 +73,9 @@ fn shot(name: &str, world: &str, size: Size, lobby: &Lobby) {
         ..iced::Settings::default()
     };
     let mut ui = Simulator::with_size(settings, size, ui::view(lobby));
+    if let Some(at) = pointer {
+        ui.point_at(at);
+    }
     let dir = PathBuf::from(std::env::var_os("BTM_LOBBY_SHOTS").expect("BTM_LOBBY_SHOTS"));
     let shot = ui.snapshot(&worlds::theme()).unwrap();
     shot.matches_image(dir.join(name)).unwrap();
@@ -678,6 +686,8 @@ fn shots_of_people_mods_and_settings() {
     shot("friends", "Rust", WIDE, &l);
     let versions = mods(&mut l);
     shot("mods", "Rust", WIDE, &l);
+    let on_a_mod = Some(Point::new(300.0, 250.0));
+    shot_with("mods-pointed-at", "Eclipse", WIDE, &l, on_a_mod);
     ask_to_install(&mut l, &versions, 1);
     shot("mods-install", "Rust", WIDE, &l);
     l.update(Msg::Mods(ModMsg::ClosePrompt));
