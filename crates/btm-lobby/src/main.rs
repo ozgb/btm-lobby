@@ -63,10 +63,11 @@ fn view(app: &App) -> iced::Element<'_, Msg> {
 fn update(app: &mut App, msg: Msg) -> Task<Msg> {
     let page = app.lobby.page_below();
     let sent = matches!(msg, Msg::SendChat);
-    let replies = matches!(
-        msg,
-        Msg::Mods(ModMsg::Comment(_, CommentMsg::Reply(Some(_))))
-    );
+    let pack = app.lobby.open_pack_ref().cloned();
+    let replies = match &msg {
+        Msg::Mods(ModMsg::Comment(of, CommentMsg::Reply(Some(_)))) => Some(ui::reply_input(of)),
+        _ => None,
+    };
     let writes = matches!(msg, Msg::Dms(DmMsg::Send | DmMsg::Open(_)));
     if let Msg::World(name) = &msg {
         worlds::choose(name);
@@ -77,8 +78,8 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
         // Pressing Send takes the focus from the input.
         task = Task::batch([task, operation::focus(ui::CHAT_INPUT)]);
     }
-    if replies {
-        task = Task::batch([task, operation::focus(ui::REPLY_INPUT)]);
+    if let Some(input) = replies {
+        task = Task::batch([task, operation::focus(input)]);
     }
     if writes {
         // The list of messages is anchored at its end, so its start is the newest one.
@@ -88,7 +89,7 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             operation::snap_to(ui::messages::TALK, RelativeOffset::START),
         ]);
     }
-    if app.lobby.page_below() != page {
+    if app.lobby.page_below() != page || app.lobby.open_pack_ref() != pack.as_ref() {
         // iced would keep the last page's offset.
         task = Task::batch([task, operation::snap_to(ui::PAGE, RelativeOffset::START)]);
     }

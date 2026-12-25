@@ -8,7 +8,7 @@ use std::sync::Arc;
 use lobby_core::PublicKey;
 use lobby_core::client::{Profile, RelayState};
 use lobby_core::identity::{npub, parse_public_key};
-use lobby_core::marks::ModKey;
+use lobby_core::marks::Subject;
 use lobby_core::mods::RoomMod;
 use lobby_core::protocol::{
     Build, Incoming, Listing, ListingBoard, ListingContent, MAX_SEATS, MIN_SEATS, RefuseReason,
@@ -744,7 +744,7 @@ pub struct Lobby {
     packs: Packs,
     marks: marks::Marks,
     /// The comments on the mods whose pages were opened.
-    threads: HashMap<ModKey, comments::Thread>,
+    threads: HashMap<Subject, comments::Thread>,
     trail: Trail,
     dms: Dms,
     focused: bool,

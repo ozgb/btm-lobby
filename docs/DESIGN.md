@@ -404,6 +404,7 @@ There is no server to count, so each player says it in public. One event for eac
 - The lobby changes its own by reading the newest first and keeping the other mark, and refuses when it knows of none and not every connected relay has answered, since the new event replaces the old one everywhere.
 - **Downloaded** is said once a mod is fetched through the download prompt, unless `count_downloads` is off in the settings (it is on by default). The prompt says that it will be. It stays when the mod is uninstalled. It shows anyone which mods a key downloaded.
 - **A vote** is said only when the player presses it on the mod's page. Each player has one per mod: the other one replaces it, and it can be taken back. An older lobby knows only `liked`, and drops a thumbs down when it changes the mark.
+- **A mod pack** that is public (7.11) has votes in the same way, on its page: its address, `30780:<author's hex key>:<pack id>`, is in `d` and `a`, and the `t` is `btm-modpack`. It has no downloads. An older lobby ignores these.
 - The author's own marks don't count.
 - Keys cost nothing, so a total can be made up. Each count is therefore shown twice: of everyone, and of the player's circle, which is whom the player follows and whom the player's friends (2.3) follow, by their newest kind 3 (at most 1000 keys of each). The marks of the circle are asked for apart, so that a flood can't crowd them out.
 - The lobby asks each relay for older marks until it has no more, at most ten times per 100 mods. It asks by name for the marks of at most 1000 players of the circle, those the player follows first.
@@ -413,7 +414,7 @@ Code: `lobby_core::marks` and `btm_lobby::lobby::marks`.
 
 ### 7.11 Mod packs
 
-A pack is a saved list of mods: their digests, order and settings, and the banned units (7.9). It holds no files. Saved packs are in `packs/<author's pubkey, hex>/<pack id>.json` in the config directory: `{"v":1, "name", "description", "topics", "mods", "events"}`, with `mods` as in a room (2.1). Keys the lobby doesn't know stay when it saves over a pack. The id is made from the name, with a number when another pack of the player's has it.
+A pack is a saved list of mods: their digests, order and settings, and the banned units (7.9). It holds no files. Saved packs are in `packs/<author's pubkey, hex>/<pack id>.json` in the config directory: `{"v":1, "name", "description", "topics", "mods", "events"}`, with `mods` as in a room (2.1). Keys the lobby doesn't know stay when it saves over a pack. The id is made from the name, with a number when another pack of the player's has it, or had it on the relays: the votes and comments on a deleted pack (7.10, 7.13) must not show on a new one.
 
 **Private and public.** A pack is private until its author publishes it, and saving one never does. A private pack is only a file on the player's computer: no relay gets it, not even encrypted, so it isn't on the player's other computers either. Each of the player's own packs is marked "Private" or "Public", with one button for the other:
 
@@ -459,6 +460,8 @@ Only the mods come back. The map, seats and btm build are the form's own, and bt
 
 **Forks.** A pack's page says what it was forked from, and lists its forks: the packs whose newest event has its address in an `a` tag, asked of the relays when the page opens. They are listed by the rule of the mods screen, so those of strangers only with its checkbox. After finding them by that tag the lobby asks for each fork by its own address, as a withdrawal has no `a` and a relay that missed it would bring the fork back. The tag is the fork's author's word, and the page says so; the original's author has no part in it. The page of a private pack has no such list.
 
+**Votes and comments.** A public pack's page has both, as a mod's has (7.10, 7.13). They belong to the author and pack id, so a fork starts without any.
+
 **Loading.** "Load pack", in the host form, the single-player form and for the host of an open room, shows the pack's mods and which version of each to play:
 
 - **Pack's version**, the default: the digest in the pack.
@@ -500,7 +503,7 @@ Under the mods of the host form and of a room, the lobby says which get in each 
 
 ### 7.13 Comments: kind 1111 (NIP-22), signed by the player
 
-Players comment on a mod, through all its versions, at the end of its page (7.5), reply to comments and vote on them.
+Players comment on a mod, through all its versions, at the end of its page (7.5), reply to comments and vote on them. A public mod pack (7.11) has comments in the same way: below, its address stands for the listing's, 30780 for 30778 and "PA" ("Pack Author") for "MA". A private pack has none, as nobody else knows of it; when a pack is made private, what was said of it stays on the relays and shows again once it is public.
 
 - Tags: `["A", <the listing's address, as in 7.10>]`, `["K", "30778"]`, `["P", <the mod's author>]`, then what it is to. A comment on the mod has the same as `a`, `k` and `p`; a reply has `["e", <the comment's id>]`, `["k", "1111"]`, `["p", <who wrote that>]`. The content is plain text. The lobby leaves out NIP-22's `e` tag with the id of the listing's event, which changes with each version.
 - A comment is shown as one paragraph: line ends and runs of spaces become one space, hidden characters go (2), and it is cut to 1000 characters. Links are plain text. Who wrote it stands above it as elsewhere, by profile name, else short npub, with the friend or following marker as a widget of its own, and "MA" when it is the mod's author, which says "Mod Author" under the pointer. One dated over 300 s ahead is dropped.

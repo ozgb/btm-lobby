@@ -36,6 +36,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Border, Color, ContentFit, Element, Fill, Length, Size, Theme};
 use lobby_core::PublicKey;
+use lobby_core::marks::Subject;
 use lobby_core::mods::{TOPICS_MAX, Topic};
 use lobby_core::protocol::{Build, Listing, MAP_MAX, MAX_TEAM, SeatKind, Side};
 use lobby_core::room::DECLINES_MAX;
@@ -51,7 +52,6 @@ use crate::worlds::{WORLDS, landscape, landscape_height, light_theme};
 
 const CHAT_SHOWN: usize = 60;
 pub const CHAT_INPUT: &str = "chat-input";
-pub const REPLY_INPUT: &str = "reply-input";
 pub const PAGE: &str = "page";
 /// The first run's name field, which has the focus from the start.
 pub const SETUP_NAME: &str = "setup-name";
@@ -579,6 +579,11 @@ pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
 /// A scrolled layer that hides what is below it.
 fn cover(body: Element<'_, Msg>) -> Element<'_, Msg> {
     covering(scrollable(body).width(Fill).height(Fill))
+}
+
+/// The page of a pack stays there under that of a mod, so each has its own.
+pub fn reply_input(of: &Subject) -> String {
+    format!("reply-input {}", of.address())
 }
 
 /// A layer that hides what is below it.
@@ -2759,7 +2764,7 @@ fn mod_row(lobby: &Lobby, r: ModRow, narrow: bool) -> Element<'static, Msg> {
 
 /// How many downloaded a mod, when anyone did.
 fn downloads(lobby: &Lobby, r: &ModRow) -> Option<Element<'static, Msg>> {
-    let n = lobby.tally(r.key.as_ref()?)?.downloads.all;
+    let n = lobby.tally(&r.key.clone()?.into())?.downloads.all;
     (n > 0).then(|| theme::download_count(n))
 }
 
