@@ -37,7 +37,7 @@ pub(super) fn section(lobby: &Lobby, of: ModKey, narrow: bool) -> Element<'stati
     let hint = if thread.draft.chars().count() >= COMMENT_MAX {
         too_long()
     } else {
-        "Comments and votes are public. MA marks the mod's author, whose comments come first with those of your circle: whom you follow and whom your friends follow. In brackets: votes by your circle.".into()
+        "Comments and votes are public. MA marks the mod's author, whose comments come first with those of your circle: whom you follow and whom your friends follow. A second pair of thumbs counts your circle's votes.".into()
     };
     let form = column![
         theme::section("Comments"),
@@ -145,22 +145,24 @@ fn comment(
 
     let tally = lobby.comment_tally(c);
     let vote = |n: Count, vote: Vote| {
-        let mut count = n.all.to_string();
-        if n.circle > 0 {
-            count += &format!(" ({})", n.circle);
-        }
         let own = tally.vote == Some(vote);
         let change = if own { None } else { Some(vote) };
         let press = (!mine).then(|| act(CommentMsg::Vote(c.id, change)));
-        theme::vote(vote, count, own, press)
+        theme::vote(vote, n.all.to_string(), own, press)
     };
-    let mut actions = row![
-        vote(tally.up, Vote::Up),
-        vote(tally.down, Vote::Down),
-        quiet("Reply").on_press(act(CommentMsg::Reply(Some(c.id)))),
-    ]
-    .spacing(GAP * 2.0)
-    .align_y(Alignment::Center);
+    let (up, down) = (tally.up.circle, tally.down.circle);
+    let circle = (up + down > 0).then(|| {
+        row![
+            theme::circle_votes(Vote::Up, up),
+            theme::circle_votes(Vote::Down, down),
+        ]
+        .spacing(GAP * 2.0)
+    });
+    let mut actions = row![vote(tally.up, Vote::Up), vote(tally.down, Vote::Down)]
+        .push(circle)
+        .push(quiet("Reply").on_press(act(CommentMsg::Reply(Some(c.id)))))
+        .spacing(GAP * 2.0)
+        .align_y(Alignment::Center);
     if thread.asked == Some(c.id) {
         actions = actions
             .push(text("Delete this comment?"))

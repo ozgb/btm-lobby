@@ -131,14 +131,12 @@ fn facts(lobby: &Lobby, m: &ModRow, narrow: bool) -> Vec<Element<'static, Msg>> 
     if let Some(key) = &m.key
         && let Some(t) = lobby.tally(key)
     {
-        let says = |c: Count| {
-            row![
-                text(format!("{} in all", c.all)),
-                small(format!("{} in your circle", c.circle)),
-            ]
-            .spacing(GAP * 2.0)
-        };
-        out.push(theme::field("Downloads", "", says(t.downloads), narrow));
+        let downloads = row![
+            theme::downloads(t.downloads.all, false),
+            theme::downloads(t.downloads.circle, true),
+        ]
+        .spacing(GAP * 3.0);
+        out.push(theme::field("Downloads", "", downloads, narrow));
         let all = |count: Count, vote| {
             let own = t.vote == Some(vote);
             let change = if own { None } else { Some(vote) };

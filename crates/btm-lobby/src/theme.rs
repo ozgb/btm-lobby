@@ -692,37 +692,45 @@ pub fn vote<'a, M: Clone + 'a>(
     hint(thumb, says)
 }
 
-/// A thumb and how many of the player's circle gave it, in the colour of the friend marker.
+/// A thumb and how many of the player's circle gave it.
 pub fn circle_votes<'a, M: 'a>(vote: Vote, n: usize) -> Element<'a, M> {
-    let count = row![
-        icon(
-            Icon::Thumb { vote, full: false },
-            THUMB,
-            worlds::world().good
-        ),
-        text(n)
-            .size(TEXT)
-            .style(text::success)
-            .wrapping(text::Wrapping::None),
-    ]
-    .spacing(6.0)
-    .align_y(Alignment::Center);
     let says = match vote {
         Vote::Up => "Thumbs up in your circle",
         Vote::Down => "Thumbs down in your circle",
     };
-    hint(count, says)
+    counted(Icon::Thumb { vote, full: false }, n, true, says)
 }
 
-/// How many comments there are: a speech bubble and the number.
+/// How many downloaded a mod: everyone, or the player's `circle`.
+pub fn downloads<'a, M: 'a>(n: usize, circle: bool) -> Element<'a, M> {
+    let says = if circle {
+        "Downloads in your circle"
+    } else {
+        "Downloads"
+    };
+    counted(Icon::Download, n, circle, says)
+}
+
+/// How many comments there are.
 pub fn comment_count<'a, M: 'a>(n: usize) -> Element<'a, M> {
+    counted(Icon::Comment, n, false, "Comments, at the end of this page")
+}
+
+/// An icon and a number. One of the player's `circle` has the colour of the friend marker.
+fn counted<'a, M: 'a>(of: Icon, n: usize, circle: bool, says: &'static str) -> Element<'a, M> {
+    let w = worlds::world();
+    let number = text(n).size(TEXT).wrapping(text::Wrapping::None);
     let count = row![
-        icon(Icon::Comment, THUMB, worlds::world().text),
-        text(n).size(TEXT).wrapping(text::Wrapping::None),
+        icon(of, THUMB, if circle { w.good } else { w.text }),
+        if circle {
+            number.style(text::success)
+        } else {
+            number
+        },
     ]
     .spacing(6.0)
     .align_y(Alignment::Center);
-    hint(count, "Comments, at the end of this page")
+    hint(count, says)
 }
 
 /// Says this while the pointer is on `of`.
@@ -740,7 +748,7 @@ fn text_muted(theme: &Theme) -> container::Style {
 
 /// The size of an icon beside text, and the square its strokes are drawn on.
 const ICON: f32 = 14.0;
-/// The size of a thumb or a speech bubble.
+/// The size of an icon that is pressed or has a tooltip.
 const THUMB: f32 = 18.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -761,21 +769,22 @@ fn icon<'a, M: 'a>(icon: Icon, size: f32, color: Color) -> Element<'a, M> {
 fn icon_handle(icon: Icon, size: f32, color: Color) -> Handle {
     /// More than the icons of one world.
     const KEPT: usize = 16;
-    type Made = (Icon, Color, Handle);
+    type Made = (Icon, usize, Color, Handle);
     thread_local! {
         static LAST: RefCell<Vec<Made>> = const { RefCell::new(Vec::new()) };
     }
+    // two pixels to one of the window's, for screens that show more of them
+    let side = size as usize * 2;
     LAST.with_borrow_mut(|last| {
-        if let Some((.., handle)) = last.iter().find(|(i, c, _)| *i == icon && *c == color) {
+        let mut made = last.iter();
+        if let Some((.., handle)) = made.find(|m| (m.0, m.1, m.2) == (icon, side, color)) {
             return handle.clone();
         }
-        // two pixels to one of the window's, for screens that show more of them
-        let side = size as usize * 2;
         let handle = Handle::from_rgba(side as u32, side as u32, draw_icon(icon, side, color));
         if last.len() == KEPT {
             last.remove(0);
         }
-        last.push((icon, color, handle.clone()));
+        last.push((icon, side, color, handle.clone()));
         handle
     })
 }
