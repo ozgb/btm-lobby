@@ -642,8 +642,8 @@ pub fn tag<'a, M: 'a>(label: &'static str) -> Element<'a, M> {
 /// How many downloaded something: the number and an arrow into a tray.
 pub fn download_count<'a, M: 'a>(n: usize) -> Element<'a, M> {
     row![
-        text(n).style(text::success).wrapping(text::Wrapping::None),
-        icon(Icon::Download, ICON, worlds::world().good),
+        text(n).wrapping(text::Wrapping::None),
+        icon(Icon::Download, ICON, worlds::world().text),
     ]
     .spacing(4.0)
     .align_y(Alignment::Center)
