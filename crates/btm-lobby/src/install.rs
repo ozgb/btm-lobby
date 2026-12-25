@@ -306,7 +306,7 @@ fn menu_entry(program: &Path) -> Result<String, String> {
 /// player's IP address.
 pub fn find_update(version: &str) -> Result<Option<Release>, String> {
     Ok(newest(
-        builds::fetch_list(RELEASES_URL, is_offered)?,
+        builds::fetch_list(RELEASES_URL, |tag, _| is_offered(tag))?,
         version,
     ))
 }
