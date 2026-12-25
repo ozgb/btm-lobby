@@ -197,6 +197,7 @@ impl Lobby {
                     self.trail.profiles.pop();
                     if self.trail.profiles.is_empty() {
                         self.page = self.trail.from;
+                        return self.read_open_talk();
                     }
                 }
             }
@@ -277,7 +278,7 @@ impl Lobby {
     fn open_profile(&mut self, pubkey: PublicKey) -> Vec<Effect> {
         let mut fx = Vec::new();
         match self.page {
-            Page::Games | Page::Mods | Page::Friends | Page::Room => {
+            Page::Games | Page::Mods | Page::Friends | Page::Messages | Page::Room => {
                 self.trail = Trail {
                     from: self.page,
                     profiles: Vec::new(),

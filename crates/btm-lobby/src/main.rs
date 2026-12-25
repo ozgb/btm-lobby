@@ -11,11 +11,12 @@ use std::sync::Mutex;
 
 use btm_lobby::lobby::Page;
 use btm_lobby::lobby::comments::CommentMsg;
+use btm_lobby::lobby::dms::DmMsg;
 use btm_lobby::lobby::mods::ModMsg;
 use btm_lobby::services::BtmFiles;
 use btm_lobby::{Effect, Lobby, Msg, Services, Sub};
 use iced::widget::{operation, scrollable::RelativeOffset};
-use iced::{Size, Subscription, Task, window};
+use iced::{Event, Size, Subscription, Task, event, window};
 use lobby_core::{Identity, Settings, settings};
 
 struct App {
@@ -67,6 +68,7 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
         Msg::Mods(ModMsg::Comment(of, CommentMsg::Reply(Some(_)))) => Some(ui::reply_input(of)),
         _ => None,
     };
+    let writes = matches!(msg, Msg::Dms(DmMsg::Send | DmMsg::Open(_)));
     if let Msg::World(name) = &msg {
         worlds::choose(name);
     }
@@ -78,6 +80,14 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
     }
     if let Some(input) = replies {
         task = Task::batch([task, operation::focus(input)]);
+    }
+    if writes {
+        // The list of messages is anchored at its end, so its start is the newest one.
+        task = Task::batch([
+            task,
+            operation::focus(ui::messages::INPUT),
+            operation::snap_to(ui::messages::TALK, RelativeOffset::START),
+        ]);
     }
     if app.lobby.page_below() != page || app.lobby.open_pack_ref() != pack.as_ref() {
         // iced would keep the last page's offset.
@@ -99,7 +109,12 @@ impl Hash for SubKey {
 }
 
 fn subscription(app: &App) -> Subscription<Msg> {
-    Subscription::batch(app.lobby.subscriptions().into_iter().map(|sub| {
+    let focus = event::listen_with(|event, _, _| match event {
+        Event::Window(window::Event::Focused) => Some(Msg::Focused(true)),
+        Event::Window(window::Event::Unfocused) => Some(Msg::Focused(false)),
+        _ => None,
+    });
+    let subs = app.lobby.subscriptions().into_iter().map(|sub| {
         Subscription::run_with(
             SubKey {
                 sub,
@@ -107,7 +122,8 @@ fn subscription(app: &App) -> Subscription<Msg> {
             },
             |k| k.services.stream(k.sub),
         )
-    }))
+    });
+    Subscription::batch(subs.chain([focus]))
 }
 
 #[cfg(target_os = "linux")]

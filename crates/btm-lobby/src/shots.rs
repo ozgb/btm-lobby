@@ -15,9 +15,11 @@ use btm_lobby::fetch::ModFetch;
 use btm_lobby::install::{Place, Report, ThisCopy};
 use btm_lobby::lobby::bans::BanMsg;
 use btm_lobby::lobby::comments::CommentMsg;
+use btm_lobby::lobby::dms::{DmEffect, DmMsg};
 use btm_lobby::lobby::install::InstallMsg;
 use btm_lobby::lobby::mods::{ModEffect, ModFilter, ModMsg, ModScan};
 use btm_lobby::lobby::packs::{PackEffect, PackMsg, Question, Source};
+use btm_lobby::lobby::profile::ProfileMsg;
 use btm_lobby::lobby::readme::ReadmeMsg;
 use btm_lobby::lobby::{JoinRule, NetInfo, Session, Tab};
 use btm_lobby::manifest::read_checked;
@@ -31,6 +33,7 @@ use iced::{Point, Size};
 use iced_test::Simulator;
 use lobby_core::client::Profile;
 use lobby_core::comments::{CommentDetails, CommentList, CommentVote, ModComment};
+use lobby_core::dm::Dm;
 use lobby_core::marks::{MarkChange, ModMark, Subject, Vote};
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, RoomMod, Topic};
 use lobby_core::packs::{PackBody, PackContent, PackKey, PublishedPack};
@@ -785,6 +788,50 @@ fn shots_of_a_room_and_its_match() {
         pass(&mut pair, 0, Msg::AddComputer(slot));
     }
     shot("room-ten", "Eclipse", WIDE, &pair[0].0);
+}
+
+#[test]
+#[ignore = "draws pictures"]
+fn shots_of_messages() {
+    let (mut l, me) = lobby("Vesper");
+    let phone = Size::new(360.0, 640.0);
+    l.update(Msg::Tab(Tab::Messages));
+    shot("messages-none", "Ember", WIDE, &l);
+    let [ann, orrin, marrow, _] = people(&mut l);
+    let ridge = "Painted Shelf again. I want another try at holding the north ridge, now that I know where the metal is.";
+    let said = [
+        (orrin, me, "Thanks for the game yesterday.", 90_000),
+        (marrow, me, "Hi, is your room still open?", 4000),
+        (ann, me, "Are you on tonight?", 700),
+        (me, ann, "Yes, from nine. Which map?", 640),
+        (ann, me, ridge, 500),
+        (ann, me, "I'll host.", 30),
+    ];
+    for (from, to, text, before) in said {
+        let dm = Dm::new(from, to, text, NOW - before).unwrap();
+        l.update(Msg::Dms(DmMsg::Arrived(dm)));
+    }
+    shot("messages-list", "Lagoon", WIDE, &l);
+    shot("messages-list-narrow", "Frost", phone, &l);
+    l.update(Msg::Tab(Tab::Games));
+    shot("games-unread", "Rust", WIDE, &l);
+    shot("games-unread-narrow", "Rust", phone, &l);
+    l.update(Msg::Dms(DmMsg::Open(ann)));
+    l.update(Msg::Dms(DmMsg::Input("See you there.".into())));
+    let fx = l.update(Msg::Dms(DmMsg::Send));
+    let [Effect::Dms(DmEffect::Send(dm))] = &fx[..] else {
+        panic!("{fx:?}");
+    };
+    l.update(Msg::Dms(DmMsg::Sent {
+        peer: ann,
+        id: dm.id,
+        result: Err("no relay connected".into()),
+    }));
+    l.update(Msg::Dms(DmMsg::Input("Bring Orrin".into())));
+    shot("messages", "Rust", WIDE, &l);
+    shot("messages-narrow", "Frost", phone, &l);
+    l.update(Msg::Profile(ProfileMsg::Open(ann)));
+    shot("profile-message", "Rust", WIDE, &l);
 }
 
 #[test]

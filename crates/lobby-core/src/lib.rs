@@ -2,6 +2,7 @@
 
 pub mod client;
 pub mod comments;
+pub mod dm;
 mod error;
 pub mod identity;
 pub mod marks;
