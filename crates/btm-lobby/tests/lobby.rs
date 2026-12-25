@@ -4041,6 +4041,29 @@ fn the_settings_page_downloads_the_newest_btm() {
 }
 
 #[test]
+fn a_kept_prerelease_is_picked_only_when_prereleases_are_shown() {
+    let manual = "btm-playtest-60f3d68";
+    let (mut l, _) = bare("Me");
+    l.update(Msg::Builds(vec![kept(manual)]));
+    l.update(Msg::DownloadNewest);
+    l.update(releases(&[manual, "v0.1.5"]));
+    assert_eq!(l.release_options()[0].id, manual, "still offered");
+    assert_eq!(l.download().unwrap().id, "v0.1.5");
+
+    for (shown, pick) in [(false, "v0.1.5"), (true, manual)] {
+        let (mut l, _) = bare("Me");
+        l.update(Msg::ShowPrereleases(shown));
+        l.update(Msg::OpenHostForm);
+        l.update(releases(&[manual, "v0.1.5"]));
+        l.update(Msg::Builds(vec![kept(manual)]));
+        assert_eq!(
+            l.host_form().unwrap().btm,
+            Some(BtmChoice::Release(pick.into()))
+        );
+    }
+}
+
+#[test]
 fn hosting_goes_before_a_newest_btm_still_looked_up() {
     let (mut l, _) = ready("Me");
     l.update(Msg::Tab(Tab::Settings));

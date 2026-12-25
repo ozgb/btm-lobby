@@ -24,7 +24,7 @@ fn only_final_release_tags_with_a_digest_are_updates() {
         gh("v0.15.0/../x", false, false, &digest),
     ];
     let json = format!("[{}]", json.join(","));
-    let list = parse_list(&json, Some("linux-x86_64"), is_offered).unwrap();
+    let list = parse_list(&json, Some("linux-x86_64"), |tag, _| is_offered(tag)).unwrap();
     let mut got = ids(&list);
     got.sort();
     assert_eq!(got, ["v0.10.0", "v0.11.0", "v0.12.0", "v0.3.0"]);

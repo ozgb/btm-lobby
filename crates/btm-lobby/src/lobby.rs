@@ -1078,6 +1078,14 @@ impl Lobby {
         out
     }
 
+    /// The release the lobby picks by itself: the newest offered. A prerelease that joining a game
+    /// brought is offered too, but is picked only with "Show prereleases".
+    fn newest_release(&self) -> Option<ReleaseOption> {
+        self.release_options()
+            .into_iter()
+            .find(|o| !o.prerelease || self.settings.show_prereleases)
+    }
+
     /// The build a listing names, and whether this player has it: `None` when the listing's
     /// `btm` can't be read.
     pub fn listing_build(&self, listing: &Listing) -> Option<(Build, bool)> {
@@ -2076,6 +2084,7 @@ impl Lobby {
     /// local build.
     fn choose_default_btm(&mut self) {
         let options = self.release_options();
+        let newest = self.newest_release();
         let local = self.settings.local_btm.is_some();
         let Some(form) = &mut self.host_form else {
             return;
@@ -2087,7 +2096,7 @@ impl Lobby {
         let last = alone.or_else(|| self.settings.release.clone());
         let pick = last
             .filter(|id| options.iter().any(|o| o.id == *id))
-            .or_else(|| options.first().map(|o| o.id.clone()));
+            .or_else(|| newest.map(|o| o.id));
         form.btm = match pick {
             Some(id) => Some(BtmChoice::Release(id)),
             None if local => Some(BtmChoice::Local),
@@ -2151,7 +2160,7 @@ impl Lobby {
             let why = format!("Could not list btm's releases: {e}");
             return self.fail(&why);
         }
-        match self.release_options().into_iter().next() {
+        match self.newest_release() {
             None => self.fail("btm has no release for this computer."),
             Some(o) if o.installed => {
                 self.fail(&format!("You have the newest btm already, {}.", o.id))

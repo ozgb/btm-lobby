@@ -17,6 +17,8 @@ use crate::interfaces::Interfaces;
 pub const RELEASES_URL: &str = "https://api.github.com/repos/ozgb/btm/releases?per_page=100";
 /// The first release the lobby works with (docs/DESIGN.md 3).
 const OLDEST: (u64, u64, u64) = (0, 2, 0);
+/// When [`OLDEST`] was published. A manual run's tag has no version, so its date stands in for one.
+const OLDEST_PUBLISHED: &str = "2026-12-23T19:42:39Z";
 /// Kept next to a downloaded program: the release's publish date, to sort by.
 pub const PUBLISHED_FILE: &str = "published";
 pub const PROGRAM: &str = if cfg!(windows) {
@@ -128,10 +130,23 @@ pub fn is_prerelease_id(id: &str) -> bool {
     !is_final_tag(id)
 }
 
-/// A release id this module would install: a version tag from [`OLDEST`] on.
-pub fn is_offered_id(id: &str) -> bool {
+/// The tag of a manual run of btm's release workflow: `btm-playtest-60f3d68`.
+fn is_manual_tag(id: &str) -> bool {
+    id.strip_prefix("btm-playtest-").is_some_and(|hash| {
+        (7..=40).contains(&hash.len()) && hash.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+/// A release id this module could have installed: a version tag from [`OLDEST`] on, or a manual
+/// run's.
+fn is_offered_id(id: &str) -> bool {
     let new_enough = |v| v > OLDEST || (v == OLDEST && is_final_tag(id));
-    is_release_id(id) && tag_version(id).is_some_and(new_enough)
+    is_release_id(id) && (tag_version(id).is_some_and(new_enough) || is_manual_tag(id))
+}
+
+/// Whether the lobby works with release `id`, published at `published` (RFC 3339 in UTC).
+fn is_offered(id: &str, published: &str) -> bool {
+    is_offered_id(id) && (!is_manual_tag(id) || published >= OLDEST_PUBLISHED)
 }
 
 fn sha256_hex(digest: &str) -> Option<[u8; 32]> {
@@ -169,17 +184,17 @@ fn pick_asset(assets: &[GhAsset], platform: &str, ext: &str) -> Option<Asset> {
         })
 }
 
-/// The releases in GitHub's answer that the lobby offers, newest published first, release candidates
+/// The releases in GitHub's answer that the lobby offers, newest published first, prereleases
 /// included. Drafts are left out.
 pub fn parse_releases(json: &str, platform: Option<&str>) -> Result<Vec<Release>, String> {
-    parse_list(json, platform, is_offered_id)
+    parse_list(json, platform, is_offered)
 }
 
-/// The releases in GitHub's answer whose tag `offered` takes, newest published first, without drafts.
+/// The releases in GitHub's answer whose tag and publish date `offered` takes, newest published first, without drafts.
 pub(crate) fn parse_list(
     json: &str,
     platform: Option<&str>,
-    offered: fn(&str) -> bool,
+    offered: fn(&str, &str) -> bool,
 ) -> Result<Vec<Release>, String> {
     let list: Vec<GhRelease> =
         serde_json::from_str(json).map_err(|e| format!("GitHub's answer can't be read: {e}"))?;
@@ -188,11 +203,11 @@ pub(crate) fn parse_list(
         .filter(|r| !r.draft)
         .filter_map(|r| {
             let id = r.tag_name;
-            if !offered(&id) {
+            let published = r.published_at.or(r.created_at)?;
+            if !offered(&id, &published) {
                 return None;
             }
             let prerelease = r.prerelease || is_prerelease_id(&id);
-            let published = r.published_at.or(r.created_at)?;
             let asset = platform.and_then(|p| pick_asset(&r.assets, p, archive_ext(p)));
             let mods = platform.and_then(|p| pick_asset(&r.assets, p, MODS_EXT));
             Some(Release {
@@ -250,11 +265,15 @@ pub(crate) fn agent_with(adjust: impl FnOnce(AgentConfig) -> AgentConfig) -> ure
 /// Asks GitHub for btm's releases. Unauthenticated, so GitHub learns this player's IP address:
 /// call it only when the player is looking.
 pub fn fetch_releases() -> Result<Vec<Release>, String> {
-    fetch_list(RELEASES_URL, is_offered_id)
+    fetch_list(RELEASES_URL, is_offered)
 }
 
-/// The releases at a GitHub API address whose tag `offered` takes. GitHub learns this player's IP address.
-pub(crate) fn fetch_list(url: &str, offered: fn(&str) -> bool) -> Result<Vec<Release>, String> {
+/// The releases at a GitHub API address whose tag and publish date `offered` takes. GitHub learns
+/// this player's IP address.
+pub(crate) fn fetch_list(
+    url: &str,
+    offered: fn(&str, &str) -> bool,
+) -> Result<Vec<Release>, String> {
     let mut resp = agent()
         .get(url)
         .header("Accept", "application/vnd.github+json")
@@ -303,12 +322,12 @@ pub fn installed(versions: &Path) -> Vec<Installed> {
         .filter_map(|e| {
             let id = e.file_name().into_string().ok()?;
             let program = program(versions, &id);
-            if !is_offered_id(&id) || !program.is_file() {
-                return None;
-            }
             let published = fs::read_to_string(versions.join(&id).join(PUBLISHED_FILE))
                 .ok()
                 .map(|t| t.trim().to_string());
+            if !is_offered(&id, published.as_deref().unwrap_or_default()) || !program.is_file() {
+                return None;
+            }
             Some(Installed {
                 id,
                 program,
@@ -336,7 +355,7 @@ pub fn install(
     release: &Release,
     mut progress: impl FnMut(u64, u64) -> bool,
 ) -> Result<Installed, String> {
-    if !is_offered_id(&release.id) {
+    if !is_offered(&release.id, &release.published) {
         return Err(format!(
             "{:?} is not a release the lobby offers",
             release.id
@@ -585,8 +604,14 @@ mod tests {
             (
                 "btm-playtest-abc1234",
                 true,
-                "2026-12-26T20:00:00Z",
+                "2026-12-24T12:00:00Z",
                 "btm-playtest-abc1234",
+            ),
+            (
+                "btm-playtest-dc86f11",
+                true,
+                "2026-12-22T12:44:57Z",
+                "btm-playtest-dc86f11",
             ),
             (
                 "v0.2.0-rc.1",
@@ -615,25 +640,28 @@ mod tests {
     }
 
     #[test]
-    fn releases_are_versions_from_the_oldest_on_newest_published_first() {
+    fn releases_are_those_from_the_oldest_on_newest_published_first() {
         let got = parse_releases(&sample(), Some("linux-x86_64")).unwrap();
         let ids: Vec<&str> = got.iter().map(|r| r.id.as_str()).collect();
-        assert_eq!(ids, ["v0.3.0-rc.1", "v0.2.10", "v0.2.0"]);
+        assert_eq!(
+            ids,
+            ["v0.3.0-rc.1", "v0.2.10", "btm-playtest-abc1234", "v0.2.0"]
+        );
         let pre: Vec<bool> = got.iter().map(|r| r.prerelease).collect();
-        assert_eq!(pre, [true, false, false]);
-        assert_eq!(got[2].published, "2026-12-23T20:00:00Z");
-        let a = got[2].asset.as_ref().unwrap();
+        assert_eq!(pre, [true, false, true, false]);
+        assert_eq!(got[3].published, "2026-12-23T20:00:00Z");
+        let a = got[3].asset.as_ref().unwrap();
         assert_eq!(a.name, "btm-playtest-0.2.0-5da2922-linux-x86_64.tar.gz");
         assert_eq!(a.sha256, sha256_hex(DIGEST).unwrap());
-        let mods = got[2].mods.as_ref().unwrap();
+        let mods = got[3].mods.as_ref().unwrap();
         assert_eq!(
             mods.name,
             "btm-playtest-0.2.0-5da2922-linux-x86_64-mods.json"
         );
         let win = parse_releases(&sample(), Some("windows-x86_64")).unwrap();
-        assert_eq!(win[2].mods, None);
+        assert_eq!(win[3].mods, None);
         assert_eq!(
-            win[2].asset.as_ref().unwrap().name,
+            win[3].asset.as_ref().unwrap().name,
             "btm-playtest-0.2.0-5da2922-windows-x86_64.zip"
         );
         let mac = parse_releases(&sample(), Some("macos-universal")).unwrap();
@@ -724,8 +752,13 @@ mod tests {
     #[test]
     fn ids_are_checked() {
         for good in ["v0.2.0", "v0.2.1", "v1.0.0", "v0.2.1-rc.1", "v0.10.0"] {
-            assert!(is_offered_id(good), "{good:?}");
+            assert!(is_offered(good, ""), "{good:?}");
         }
+        let manual = "btm-playtest-60f3d68";
+        assert!(is_prerelease_id(manual));
+        assert!(is_offered(manual, "2026-12-24T18:19:19Z"));
+        assert!(!is_offered(manual, "2026-12-22T12:44:57Z"));
+        assert!(!is_offered(manual, ""), "no date to go by");
         assert!(is_prerelease_id("v0.3.0-rc.1") && !is_prerelease_id("v0.2.0"));
         for bad in [
             "v0.1.4",
@@ -734,7 +767,9 @@ mod tests {
             "v0.2",
             "nightly",
             "20261219-9efdd87",
-            "btm-playtest-dc86f11",
+            "btm-playtest-",
+            "btm-playtest-nothash",
+            "btm-playtest-60f3d68/..",
             "../v0.2.0",
         ] {
             assert!(!is_offered_id(bad), "{bad:?}");
@@ -877,7 +912,9 @@ mod tests {
             ("v0.2.10", Some("2026-12-24T18:00:00Z")),
             ("v0.2.1", None),
             ("v0.1.4", Some("2026-12-25T18:00:00Z")),
-            ("btm-playtest-dc86f11", Some("2026-12-25T18:00:00Z")),
+            ("btm-playtest-60f3d68", Some("2026-12-24T18:19:19Z")),
+            ("btm-playtest-dc86f11", Some("2026-12-22T12:44:57Z")),
+            ("btm-playtest-abc1234", None),
             ("junk", Some("2026-12-25T18:00:00Z")),
         ];
         for (id, date) in releases {
@@ -891,8 +928,14 @@ mod tests {
         fs::create_dir_all(dir.path().join(".v0.3.0.unpack")).unwrap();
         let got = installed(dir.path());
         let ids: Vec<&str> = got.iter().map(|i| i.id.as_str()).collect();
-        assert_eq!(ids, ["v0.2.10", "v0.2.0", "v0.2.1"], "undated ones last");
-        assert_eq!(got[0].published.as_deref(), Some("2026-12-24T18:00:00Z"));
+        assert_eq!(
+            ids,
+            ["btm-playtest-60f3d68", "v0.2.10", "v0.2.0", "v0.2.1"],
+            "undated ones last"
+        );
+        assert_eq!(got[1].published.as_deref(), Some("2026-12-24T18:00:00Z"));
+        remove(dir.path(), "btm-playtest-60f3d68").unwrap();
+        assert!(!dir.path().join("btm-playtest-60f3d68").exists());
         remove(dir.path(), "v0.2.0").unwrap();
         assert!(!dir.path().join("v0.2.0").exists());
         assert!(remove(dir.path(), "..").is_err());
