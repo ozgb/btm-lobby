@@ -12,6 +12,7 @@ use btm_lobby::fetch::{GithubLink, LinkedMod, ModFetch};
 use btm_lobby::install::{Place, Report, ThisCopy};
 use btm_lobby::interfaces::Interfaces;
 use btm_lobby::lobby::bans::BanMsg;
+use btm_lobby::lobby::comments::CommentMsg;
 use btm_lobby::lobby::install::{InstallEffect, InstallMsg, InstallState, UpdateState};
 use btm_lobby::lobby::mods::{
     ModEffect, ModFilter, ModJob, ModMsg, ModRow, ModScan, ModState, Offer, PackChange,
@@ -29,7 +30,8 @@ use btm_lobby::packs::Pack;
 use btm_lobby::store::{InstalledMod, Store, sha256};
 use btm_lobby::units::{UnitInfo, keep_ban_mod};
 use lobby_core::client::{FollowList, KeyList, Profile};
-use lobby_core::marks::{MarkChange, ModKey, ModMark};
+use lobby_core::comments::{COMMENT_MAX, CommentList, ModComment};
+use lobby_core::marks::{MarkChange, ModKey, ModMark, Vote};
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, RoomMod, Topic};
 use lobby_core::protocol::{
     Body, Build, Incoming, Listing, ListingContent, ListingState, Message, SeatKind, Side,
@@ -140,6 +142,9 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
                 ModEffect::Uninstall(_) => "mod-uninstall",
                 ModEffect::Marks { .. } => "mod-marks",
                 ModEffect::Mark { .. } => "mod-mark",
+                ModEffect::Comments { .. } => "mod-comments",
+                ModEffect::Comment { .. } => "mod-comment",
+                ModEffect::RemoveComment { .. } => "mod-comment-remove",
                 ModEffect::Publish(_) => "mod-publish",
                 ModEffect::Support(_) => "mod-support",
                 ModEffect::CheckSet(..) => "mod-check",
@@ -3138,7 +3143,7 @@ fn described(author: &Identity, m: &InstalledMod) -> (ModListing, ModVersion) {
 }
 
 #[test]
-fn a_readme_is_read_from_the_list_without_asking_anyone() {
+fn a_readme_is_read_from_the_list_without_asking_for_it() {
     let (mut l, _) = ready("Me");
     let ann = Identity::generate();
     let fx = l.update(Msg::Tab(Tab::Mods));
@@ -3155,7 +3160,7 @@ fn a_readme_is_read_from_the_list_without_asking_anyone() {
     let rows = l.mod_rows();
     assert_eq!(rows[0].readme, None, "a version without a listing");
     let open = readme(ReadmeMsg::Open(Box::new(rows[1].clone())));
-    assert!(l.update(open.clone()).is_empty());
+    assert_eq!(kinds(&l.update(open.clone())), ["mod-comments"]);
     let shown = |l: &Lobby| l.page_mod(l.page_readme().unwrap()).unwrap().label;
     assert!(matches!(
         l.page_readme().unwrap().body,
@@ -5240,7 +5245,7 @@ fn the_banned_units_stay_in_the_store_under_a_profile() {
 }
 
 #[test]
-fn downloads_and_likes_are_told_apart_by_circle() {
+fn downloads_and_votes_are_told_apart_by_circle() {
     let (mut l, me) = ready("Me");
     let keys: Vec<PublicKey> = (0..5).map(|_| Identity::generate().public_key()).collect();
     let [friend, followed, known, stranger, _] = keys[..] else {
@@ -5271,20 +5276,21 @@ fn downloads_and_likes_are_told_apart_by_circle() {
     assert_eq!(asked, Some((2, vec![friend])));
     assert_eq!(l.tally(&of), None, "not known yet");
 
-    let mark = |by, downloaded, liked| ModMark {
+    let (up, down) = (Some(Vote::Up), Some(Vote::Down));
+    let mark = |by, downloaded, vote| ModMark {
         created_at: NOW,
         downloaded,
-        liked,
+        vote,
         ..ModMark::none(by, of.clone())
     };
     let zebra = ModKey::from(&popular);
     let mut marks = vec![
-        mark(friend, true, true),
-        mark(followed, true, false),
-        mark(known, true, true),
-        mark(stranger, true, true),
-        mark(me, true, false),
-        mark(author, true, true),
+        mark(friend, true, up),
+        mark(followed, true, down),
+        mark(known, true, up),
+        mark(stranger, true, up),
+        mark(me, true, None),
+        mark(author, true, up),
     ];
     let names =
         |l: &Lobby| -> Vec<String> { l.mod_rows().into_iter().map(|r| r.label.name).collect() };
@@ -5300,11 +5306,12 @@ fn downloads_and_likes_are_told_apart_by_circle() {
     }));
     let t = l.tally(&of).unwrap();
     assert_eq!((t.downloads.all, t.downloads.circle), (5, 3), "{t:?}");
-    assert_eq!((t.likes.all, t.likes.circle), (3, 2), "{t:?}");
-    assert!(!t.liked);
+    assert_eq!((t.up.all, t.up.circle), (3, 2), "{t:?}");
+    assert_eq!((t.down.all, t.down.circle), (1, 1), "{t:?}");
+    assert_eq!(t.vote, None);
     assert_eq!(names(&l), ["Zebra", "Keys"], "the most downloaded first");
 
-    let fx = l.update(Msg::Mods(ModMsg::Like(of.clone(), true)));
+    let fx = l.update(Msg::Mods(ModMsg::Vote(of.clone(), up)));
     let [Effect::Mods(ModEffect::Mark { change, .. })] = &fx[..] else {
         panic!("{fx:?}")
     };
@@ -5312,20 +5319,20 @@ fn downloads_and_likes_are_told_apart_by_circle() {
         *change,
         Ok(ModMark {
             created_at: NOW + 1,
-            ..mark(me, true, true)
+            ..mark(me, true, up)
         }),
     )));
-    assert!(l.tally(&of).unwrap().liked);
+    assert_eq!(l.tally(&of).unwrap().vote, up);
     // a relay that hasn't got it yet doesn't take it back
     l.update(Msg::Mods(ModMsg::Marks {
         mods: vec![of.clone()],
         known_to_friends: None,
-        marks: vec![mark(me, true, false)],
+        marks: vec![mark(me, true, None)],
     }));
     let t = l.tally(&of).unwrap();
-    assert!(t.liked);
+    assert_eq!(t.vote, up);
     assert_eq!(t.downloads.all, 1);
-    // nor does a like of a mod the relays weren't asked about make a count of one
+    // nor does a vote on a mod the relays weren't asked about make a count of one
     let unasked = ModKey {
         id: "unasked".into(),
         ..of
@@ -5339,6 +5346,124 @@ fn downloads_and_likes_are_told_apart_by_circle() {
     // the friends of a new friend belong to the circle
     let fx = l.update(Msg::Followers(Ok(vec![friend, followed])));
     assert!(kinds(&fx).contains(&"mod-marks"), "{fx:?}");
+}
+
+fn comment(of: &ModKey, m: CommentMsg) -> Msg {
+    Msg::Mods(ModMsg::Comment(of.clone(), m))
+}
+
+/// A comment on `of` by `by`, as the relays have it.
+fn commented(of: &ModKey, by: &Identity, text: &str, at: u64) -> ModComment {
+    let event = ModComment::to_event(of, text, by.keys(), at.into()).unwrap();
+    ModComment::from_event(&event).unwrap()
+}
+
+/// A lobby with the page of a mod by `author` open, and what opening it asked for.
+fn on_a_mods_page(author: &Identity) -> (Lobby, PublicKey, ModKey, Vec<Effect>) {
+    let (mut l, me) = ready("Me");
+    l.update(Msg::Tab(Tab::Mods));
+    let fx = l.update(Msg::Mods(ModMsg::Everyone(true)));
+    let (listing, version) = published(author, &a_mod("Keys", "1"), NOW);
+    let of = ModKey::from(&listing);
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token: catalog_of(&fx),
+        result: Ok((vec![listing], vec![version])),
+    }));
+    let row = l.mod_rows().remove(0);
+    let fx = l.update(Msg::Mods(ModMsg::Readme(ReadmeMsg::Open(Box::new(row)))));
+    (l, me, of, fx)
+}
+
+#[test]
+fn a_mods_page_shows_the_comments_of_people_the_player_knows_first() {
+    let author = Identity::generate();
+    let (mut l, me, of, fx) = on_a_mods_page(&author);
+    assert_eq!(kinds(&fx), ["mod-comments"]);
+    let texts = |l: &Lobby| -> Vec<String> {
+        let all = l.comments(&of).into_iter();
+        all.map(|c| c.text.clone()).collect()
+    };
+    let (friend, stranger) = (Identity::generate(), Identity::generate());
+    l.update(Msg::Follows(Ok(vec![friend.public_key()])));
+    let list = CommentList {
+        comments: vec![
+            commented(&of, &stranger, "newest", NOW),
+            commented(&of, &friend, "friend", NOW - 9),
+            commented(&of, &author, "author", NOW - 5),
+            commented(&of, &stranger, "old", NOW - 7),
+        ],
+        more: false,
+    };
+    let fx = l.update(comment(&of, CommentMsg::Read(Ok(list))));
+    assert_eq!(kinds(&fx), ["profiles"], "their names");
+    assert_eq!(texts(&l), ["author", "friend", "newest", "old"]);
+
+    // what is known stays when the relays don't answer again
+    let fx = l.update(comment(&of, CommentMsg::Reload));
+    let [Effect::Mods(ModEffect::Comments { first, .. })] = &fx[..] else {
+        panic!("{fx:?}")
+    };
+    assert_eq!(*first, [me, author.public_key(), friend.public_key()]);
+    l.update(comment(&of, CommentMsg::Read(Err("no answer".into()))));
+    assert_eq!(texts(&l).len(), 4);
+    assert!(l.notice().is_some());
+}
+
+#[test]
+fn comments_that_could_not_be_read_can_be_asked_for_again() {
+    let (mut l, _, of, _) = on_a_mods_page(&Identity::generate());
+    l.update(comment(&of, CommentMsg::Read(Err("no answer".into()))));
+    let list = |l: &Lobby| l.thread(&of).unwrap().list.clone();
+    assert_eq!(list(&l), Loaded::Failed("no answer".into()));
+    let fx = l.update(comment(&of, CommentMsg::Reload));
+    assert_eq!(kinds(&fx), ["mod-comments"]);
+    assert_eq!(list(&l), Loaded::Asking);
+}
+
+#[test]
+fn a_comment_is_posted_once_and_deleted_after_a_question() {
+    let author = Identity::generate();
+    let (mut l, _, of, _) = on_a_mods_page(&author);
+    let draft = |l: &Lobby| l.thread(&of).unwrap().draft.clone();
+    let read = |comments| {
+        let list = CommentList {
+            comments,
+            more: false,
+        };
+        comment(&of, CommentMsg::Read(Ok(list)))
+    };
+    l.update(read(Vec::new()));
+    l.update(comment(&of, CommentMsg::Draft("  ".into())));
+    assert!(!l.can_comment(&of));
+    assert!(l.update(comment(&of, CommentMsg::Post)).is_empty());
+    l.update(comment(&of, CommentMsg::Draft("é".repeat(COMMENT_MAX + 1))));
+    assert_eq!(draft(&l).chars().count(), COMMENT_MAX);
+
+    l.update(comment(&of, CommentMsg::Draft("Good".into())));
+    let fx = l.update(comment(&of, CommentMsg::Post));
+    assert_eq!(kinds(&fx), ["mod-comment"]);
+    assert!(l.update(comment(&of, CommentMsg::Post)).is_empty(), "once");
+    l.update(comment(&of, CommentMsg::Posted(Err("refused".into()))));
+    assert_eq!(draft(&l), "Good", "kept to try again");
+
+    l.update(comment(&of, CommentMsg::Post));
+    l.update(comment(&of, CommentMsg::Draft("Good, and".into())));
+    let c = commented(&of, &Identity::generate(), "Good", NOW);
+    l.update(comment(&of, CommentMsg::Posted(Ok(c.clone()))));
+    assert_eq!(draft(&l), "Good, and", "typed since");
+    // whether or not the relay has passed it on
+    for known in [Vec::new(), vec![c.clone()]] {
+        l.update(read(known));
+        assert_eq!(l.comments(&of), [&c]);
+    }
+
+    assert!(l.update(comment(&of, CommentMsg::Remove)).is_empty());
+    l.update(comment(&of, CommentMsg::AskRemove(Some(c.id))));
+    let fx = l.update(comment(&of, CommentMsg::Remove));
+    assert_eq!(kinds(&fx), ["mod-comment-remove"]);
+    l.update(comment(&of, CommentMsg::Removed(c.id, Ok(()))));
+    l.update(read(vec![c]));
+    assert!(l.comments(&of).is_empty(), "a relay may still have it");
 }
 
 #[test]

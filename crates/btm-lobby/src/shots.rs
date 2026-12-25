@@ -14,6 +14,7 @@ use btm_lobby::builds::{Asset, Installed, Release};
 use btm_lobby::fetch::ModFetch;
 use btm_lobby::install::{Place, Report, ThisCopy};
 use btm_lobby::lobby::bans::BanMsg;
+use btm_lobby::lobby::comments::CommentMsg;
 use btm_lobby::lobby::install::InstallMsg;
 use btm_lobby::lobby::mods::{ModEffect, ModFilter, ModMsg, ModScan};
 use btm_lobby::lobby::readme::ReadmeMsg;
@@ -28,7 +29,8 @@ use iced::widget::image::Handle;
 use iced::{Point, Size};
 use iced_test::Simulator;
 use lobby_core::client::Profile;
-use lobby_core::marks::{ModKey, ModMark};
+use lobby_core::comments::{CommentList, ModComment};
+use lobby_core::marks::{ModKey, ModMark, Vote};
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, RoomMod, Topic};
 use lobby_core::protocol::{
     Body, Incoming, Listing, ListingContent, ListingState, Message, Seat, SeatKind, Side,
@@ -322,7 +324,11 @@ fn mods(l: &mut Lobby) -> Vec<ModVersion> {
         let by: Vec<PublicKey> = (0..n).map(|_| key()).chain(circle).collect();
         by.into_iter().enumerate().map(|(i, by)| ModMark {
             downloaded: true,
-            liked: i % 3 == 0,
+            vote: match i % 7 {
+                0 | 3 => Some(Vote::Up),
+                5 => Some(Vote::Down),
+                _ => None,
+            },
             ..ModMark::none(by, k.clone())
         })
     });
@@ -333,6 +339,33 @@ fn mods(l: &mut Lobby) -> Vec<ModVersion> {
         marks,
     }));
     versions
+}
+
+/// Has the relays answer with comments on `of`, one of them the player's own.
+fn comments(l: &mut Lobby, of: &ModKey) {
+    let says = |by: PublicKey, days: u64, text: &str| {
+        let keys = Identity::generate();
+        let at = NOW - days * 24 * 60 * 60;
+        let event = ModComment::to_event(of, text, keys.keys(), at.into()).unwrap();
+        ModComment {
+            by,
+            ..ModComment::from_event(&event).unwrap()
+        }
+    };
+    let friend = l.follows()[0];
+    let long = "The groups are what I came for. They stay when a unit is rebuilt, which the game never did, and the keys for patrol and guard are where I expect them. I would like one for the nearest idle builder too.";
+    let comments = vec![
+        says(of.author, 1, "Patrol is on P from the next version on."),
+        says(l.me(), 0, "Works well with the snow mod."),
+        says(friend, 3, long),
+        says(key(), 2, "Can the keys be changed in a match?"),
+    ];
+    let list = CommentList {
+        comments,
+        more: false,
+    };
+    let msg = CommentMsg::Read(Ok(list));
+    l.update(Msg::Mods(ModMsg::Comment(of.clone(), msg)));
 }
 
 /// Gives `to` a message and carries what the two lobbies send each other.
@@ -742,8 +775,13 @@ fn shots_of_people_mods_and_settings() {
     let row = l.mod_rows().into_iter().find(|r| r.label.name == "Hotkeys");
     let row = row.unwrap();
     let readme = |m| Msg::Mods(ModMsg::Readme(m));
+    let of = row.key.clone().unwrap();
     l.update(readme(ReadmeMsg::Open(Box::new(row))));
+    comments(&mut l, &of);
     shot("readme", "Rust", WIDE, &l);
+    shot("readme-comments", "Rust", Size::new(860.0, 1760.0), &l);
+    let tall = Size::new(360.0, 2100.0);
+    shot("readme-comments-narrow", "Frost", tall, &l);
     shot("readme-large", "Eclipse", Size::new(1916.0, 1159.0), &l);
     shot("readme-narrow", "Frost", Size::new(360.0, 640.0), &l);
     l.update(readme(ReadmeMsg::Link(

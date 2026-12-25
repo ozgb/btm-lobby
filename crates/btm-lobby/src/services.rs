@@ -26,6 +26,7 @@ use crate::find_game::{self, Places};
 use crate::install::{self, Layout};
 use crate::interfaces::{self, Interfaces};
 use crate::lobby::bans::BanMsg;
+use crate::lobby::comments::CommentMsg;
 use crate::lobby::install::{InstallEffect, InstallMsg};
 use crate::lobby::mods::{ModEffect, ModJob, ModMsg, ModScan, PackChange};
 use crate::lobby::profile::{ProfileEffect, ProfileMsg};
@@ -538,6 +539,32 @@ impl Services {
                         .map_err(|e| e.to_string())
                 };
                 mods(ModMsg::Marked(change, mark.await))
+            }),
+            ModEffect::Comments { of, first } => Box::pin(async move {
+                let read = async {
+                    let c = s.client().ok_or("not connected to a relay")?;
+                    let list = c.mod_comments(&of, &first).await;
+                    list.map_err(|e| e.to_string())
+                };
+                let msg = CommentMsg::Read(read.await);
+                mods(ModMsg::Comment(of, msg))
+            }),
+            ModEffect::Comment { of, text } => Box::pin(async move {
+                let post = async {
+                    let c = s.client().ok_or("not connected to a relay")?;
+                    let comment = c.comment_on_mod(&of, &text).await;
+                    comment.map_err(|e| e.to_string())
+                };
+                let msg = CommentMsg::Posted(post.await);
+                mods(ModMsg::Comment(of, msg))
+            }),
+            ModEffect::RemoveComment { of, id } => Box::pin(async move {
+                let remove = async {
+                    let c = s.client().ok_or("not connected to a relay")?;
+                    c.remove_comment(id).await.map_err(|e| e.to_string())
+                };
+                let msg = CommentMsg::Removed(id, remove.await);
+                mods(ModMsg::Comment(of, msg))
             }),
             ModEffect::Find { digests, followed } => Box::pin(async move {
                 let c = s.client()?;

@@ -1,6 +1,7 @@
 //! Identity, settings, the Nostr protocol and the room of btm-lobby (docs/DESIGN.md).
 
 pub mod client;
+pub mod comments;
 mod error;
 pub mod identity;
 pub mod marks;
@@ -13,5 +14,5 @@ pub mod text;
 pub use client::LobbyClient;
 pub use error::{Error, Result};
 pub use identity::Identity;
-pub use nostr::prelude::PublicKey;
+pub use nostr::prelude::{EventId, PublicKey};
 pub use settings::Settings;

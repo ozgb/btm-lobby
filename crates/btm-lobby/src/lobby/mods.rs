@@ -8,14 +8,15 @@ use std::sync::Arc;
 
 use crate::builds::Release;
 use crate::interfaces::Interfaces;
-use lobby_core::PublicKey;
-use lobby_core::marks::{MarkChange, ModKey, ModMark};
+use lobby_core::marks::{MarkChange, ModKey, ModMark, Vote};
 use lobby_core::mods::{
     Digest, GithubRelease, MOD_WORD_MAX, ModDraft, ModListing, ModVersion, PartSources, RoomMod,
     TOPICS_MAX, Topic, base_url, check_mods, check_room_mods, is_mod_id, source_url,
 };
 use lobby_core::text::clean_text;
+use lobby_core::{EventId, PublicKey};
 
+use super::comments::CommentMsg;
 use super::profile::Loaded;
 use lobby_net::{ModArg, ModSet};
 
@@ -97,13 +98,29 @@ pub enum ModEffect {
         friends: Vec<PublicKey>,
         follows: Vec<PublicKey>,
     },
-    /// Says in public that the player downloaded a mod, or likes it; answered by
+    /// Says in public that the player downloaded a mod, or votes on it; answered by
     /// `ModMsg::Marked`.
     Mark {
         of: ModKey,
         change: MarkChange,
         /// What the lobby last heard that the player says.
         known: Option<ModMark>,
+    },
+    /// Asks the relays for the comments on a mod, those by `first` before the rest; answered by
+    /// `CommentMsg::Read`.
+    Comments {
+        of: ModKey,
+        first: Vec<PublicKey>,
+    },
+    /// Publishes a comment; answered by `CommentMsg::Posted`.
+    Comment {
+        of: ModKey,
+        text: String,
+    },
+    /// Deletes one of the player's own; answered by `CommentMsg::Removed`.
+    RemoveComment {
+        of: ModKey,
+        id: EventId,
     },
     /// Finds every source of these for the download prompt; answered by `ModMsg::LookedUp`.
     LookUp {
@@ -205,7 +222,9 @@ pub enum ModMsg {
     Publish,
 
     Readme(ReadmeMsg),
-    Like(ModKey, bool),
+    /// Votes on a mod, or takes the vote back.
+    Vote(ModKey, Option<Vote>),
+    Comment(ModKey, CommentMsg),
 
     Marks {
         mods: Vec<ModKey>,
@@ -2248,14 +2267,15 @@ impl Lobby {
             ModMsg::PublishTag(v) => self.edit_publish(|f| f.tag = v),
             ModMsg::Publish => return self.publish(),
             ModMsg::Readme(m) => return self.update_readme(m),
-            ModMsg::Like(of, on) => return self.like(of, on),
+            ModMsg::Vote(of, vote) => return self.vote(of, vote),
+            ModMsg::Comment(of, m) => return self.update_comments(of, m),
             ModMsg::Marks {
                 mods,
                 known_to_friends,
                 marks,
             } => self.got_marks(mods, known_to_friends, marks),
             ModMsg::Marked(_, Ok(mark)) => self.keep_own_mark(mark),
-            ModMsg::Marked(MarkChange::Like(_), Err(e)) => {
+            ModMsg::Marked(MarkChange::Vote(_), Err(e)) => {
                 return self.fail(&format!("Could not save that: {e}"));
             }
             // only a count is lost, which is no news to the player

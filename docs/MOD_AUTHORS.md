@@ -143,6 +143,10 @@ Players who have the mod then see "Update to" the new version. Nothing updates b
 
 The lobby can't withdraw a published mod.
 
+### Votes and comments
+
+Players can give your mod a thumbs up or a thumbs down, and comment on it at the end of its page. You can answer there too; your comments are marked "author". Both are public, belong to the mod through all its versions, and can only be taken back by whoever made them.
+
 ### Correct the README
 
 You don't need a new version for this, as long as `mod.json` stays exactly as it is:

@@ -1,5 +1,6 @@
 //! The window: a view of the lobby's state that only turns input into messages.
 
+mod comments;
 mod profile;
 mod readme;
 mod swatches;

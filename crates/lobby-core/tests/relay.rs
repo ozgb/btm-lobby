@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use lobby_core::client::{PEOPLE_MAX, Updates};
-use lobby_core::marks::{MarkChange, ModKey, ModMark};
+use lobby_core::marks::{MarkChange, ModKey, ModMark, Vote};
 use lobby_core::mods::{ModDraft, PartSources, README_MAX};
 use lobby_core::protocol::{
     Body, Incoming, ListingBoard, ListingState, Message, RefuseReason, new_game_id,
@@ -642,7 +642,7 @@ async fn a_keys_blossom_servers_are_read() {
 }
 
 #[tokio::test]
-async fn downloads_and_likes_are_counted_and_taken_back() {
+async fn downloads_and_votes_are_counted_and_taken_back() {
     let Some(relay) = relay() else { return };
     let author = player(&relay).await;
     let (ann, bob) = (player(&relay).await, player(&relay).await);
@@ -651,13 +651,14 @@ async fn downloads_and_likes_are_counted_and_taken_back() {
         id: id.into(),
     };
     let (keys, other) = (key("keys"), key("other"));
-    // at once, as a like pressed while a download ends
+    // at once, as a vote pressed while a download ends
     let (one, two) = tokio::join!(
         ann.client.mark_mod(&keys, MarkChange::Downloaded, None),
-        ann.client.mark_mod(&keys, MarkChange::Like(true), None),
+        ann.client
+            .mark_mod(&keys, MarkChange::Vote(Some(Vote::Up)), None),
     );
     one.unwrap();
-    assert!(two.unwrap().liked);
+    assert!(two.unwrap().vote.is_some());
     bob.client
         .mark_mod(&keys, MarkChange::Downloaded, None)
         .await
@@ -669,14 +670,20 @@ async fn downloads_and_likes_are_counted_and_taken_back() {
     let got = marks(&[]).await;
     assert_eq!(got.len(), 2, "{got:?}");
     assert!(got.iter().all(|m| m.downloaded && m.of == keys));
-    assert_eq!(got.iter().filter(|m| m.liked).count(), 1);
+    assert_eq!(got.iter().filter(|m| m.vote == Some(Vote::Up)).count(), 1);
 
-    let off = MarkChange::Like(false);
+    let down = MarkChange::Vote(Some(Vote::Down));
+    ann.client.mark_mod(&keys, down, None).await.unwrap();
+    let got = marks(&[]).await;
+    let votes: Vec<Vote> = got.iter().filter_map(|m| m.vote).collect();
+    assert_eq!(votes, [Vote::Down], "in place of the other");
+
+    let off = MarkChange::Vote(None);
     let m = ann.client.mark_mod(&keys, off, None).await.unwrap();
-    assert!(m.downloaded && !m.liked);
+    assert!(m.downloaded && m.vote.is_none());
     let got = marks(&[ann.identity.public_key()]).await;
     assert_eq!(got.len(), 2);
-    assert!(got.iter().all(|m| !m.liked));
+    assert!(got.iter().all(|m| m.vote.is_none()));
 }
 
 #[tokio::test]
@@ -725,4 +732,43 @@ async fn marks_older_than_a_relay_sends_at_once_are_found() {
         .await;
     let got = ann.client.mod_marks(std::slice::from_ref(&of), &[]).await;
     assert_eq!(got.unwrap().len(), 620);
+}
+
+#[tokio::test]
+async fn comments_are_read_and_taken_back() {
+    let Some(relay) = relay() else { return };
+    let author = player(&relay).await;
+    let (ann, bob) = (player(&relay).await, player(&relay).await);
+    let of = ModKey {
+        author: author.identity.public_key(),
+        id: "keys".into(),
+    };
+    let first = ann.client.comment_on_mod(&of, "Good").await.unwrap();
+    let second = bob.client.comment_on_mod(&of, "Too\nloud").await.unwrap();
+    assert_eq!(second.text, "Too loud");
+    let other = ModKey {
+        id: "other".into(),
+        ..of.clone()
+    };
+    bob.client
+        .comment_on_mod(&other, "Elsewhere")
+        .await
+        .unwrap();
+
+    let read = async |first: &[PublicKey]| {
+        let list = author.client.mod_comments(&of, first).await.unwrap();
+        assert!(!list.more);
+        list.comments
+    };
+    assert_eq!(read(&[]).await.len(), 2);
+    let ann_first = read(&[ann.identity.public_key()]).await;
+    assert_eq!(ann_first, [first.clone(), second.clone()]);
+    let bob_first = read(&[bob.identity.public_key()]).await;
+    assert_eq!(bob_first, [second.clone(), first.clone()]);
+
+    // nobody else can
+    bob.client.remove_comment(first.id).await.unwrap();
+    assert_eq!(read(&[]).await.len(), 2);
+    ann.client.remove_comment(first.id).await.unwrap();
+    assert_eq!(read(&[]).await, [second]);
 }

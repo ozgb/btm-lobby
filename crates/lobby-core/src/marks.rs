@@ -1,6 +1,6 @@
-//! What a player says of a mod in public: that they downloaded it, and that they like it
-//! (DESIGN 7.10). One addressable event for each player and mod, so nobody counts twice and
-//! either can be taken back.
+//! What a player says of a mod in public: that they downloaded it, and their thumbs up or down
+//! (DESIGN 7.10). One addressable event for each player and mod, so nobody counts twice and a
+//! vote can be taken back.
 
 use std::collections::BTreeMap;
 
@@ -12,6 +12,7 @@ use crate::mods::{MOD_LISTING_KIND, MOD_TAG, ModListing, is_mod_id};
 pub const MOD_MARK_KIND: u16 = 30779;
 const DOWNLOADED: &str = "downloaded";
 const LIKED: &str = "liked";
+const DISLIKED: &str = "disliked";
 
 pub fn mod_mark_kind() -> Kind {
     Kind::from_u16(MOD_MARK_KIND)
@@ -30,7 +31,7 @@ impl ModKey {
         format!("{MOD_LISTING_KIND}:{}:{}", self.author, self.id)
     }
 
-    fn from_address(s: &str) -> Option<Self> {
+    pub(crate) fn from_address(s: &str) -> Option<Self> {
         let (kind, rest) = s.split_once(':')?;
         let (author, id) = rest.split_once(':')?;
         let key = Self {
@@ -51,6 +52,13 @@ impl From<&ModListing> for ModKey {
     }
 }
 
+/// A thumbs up or a thumbs down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Vote {
+    Up,
+    Down,
+}
+
 /// What a player says of a mod.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModMark {
@@ -58,14 +66,15 @@ pub struct ModMark {
     pub of: ModKey,
     pub created_at: u64,
     pub downloaded: bool,
-    pub liked: bool,
+    pub vote: Option<Vote>,
 }
 
 /// A change of the player's own mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarkChange {
     Downloaded,
-    Like(bool),
+    /// `None` takes the vote back.
+    Vote(Option<Vote>),
 }
 
 impl ModMark {
@@ -83,7 +92,11 @@ impl ModMark {
             of: ModKey::from_address(&event.tags.identifier()?)?,
             created_at: event.created_at.as_secs(),
             downloaded: says(DOWNLOADED),
-            liked: says(LIKED),
+            vote: match (says(LIKED), says(DISLIKED)) {
+                (true, false) => Some(Vote::Up),
+                (false, true) => Some(Vote::Down),
+                _ => None,
+            },
         })
     }
 
@@ -93,7 +106,7 @@ impl ModMark {
             of,
             created_at: 0,
             downloaded: false,
-            liked: false,
+            vote: None,
         }
     }
 
@@ -101,7 +114,7 @@ impl ModMark {
     pub fn with(mut self, change: MarkChange) -> Self {
         match change {
             MarkChange::Downloaded => self.downloaded = true,
-            MarkChange::Like(on) => self.liked = on,
+            MarkChange::Vote(vote) => self.vote = vote,
         }
         self
     }
@@ -113,7 +126,11 @@ impl ModMark {
             Tag::custom("a", [address.as_str()]),
             Tag::hashtag(MOD_TAG),
         ];
-        for (on, what) in [(self.downloaded, DOWNLOADED), (self.liked, LIKED)] {
+        for (on, what) in [
+            (self.downloaded, DOWNLOADED),
+            (self.vote == Some(Vote::Up), LIKED),
+            (self.vote == Some(Vote::Down), DISLIKED),
+        ] {
             if on {
                 tags.push(Tag::custom("mark", [what]));
             }
@@ -158,18 +175,40 @@ mod tests {
     #[test]
     fn a_mark_goes_there_and_back() {
         let me = Keys::generate();
-        for (downloaded, liked) in [(false, false), (true, false), (false, true), (true, true)] {
-            let m = ModMark {
-                downloaded,
-                liked,
-                ..mark(&me, 7)
-            };
-            assert_eq!(ModMark::from_event(&m.to_event(&me).unwrap()), Some(m));
+        for downloaded in [false, true] {
+            for vote in [None, Some(Vote::Up), Some(Vote::Down)] {
+                let m = ModMark {
+                    downloaded,
+                    vote,
+                    ..mark(&me, 7)
+                };
+                assert_eq!(ModMark::from_event(&m.to_event(&me).unwrap()), Some(m));
+            }
         }
         let m = mark(&me, 1).with(MarkChange::Downloaded);
-        let liked = m.clone().with(MarkChange::Like(true));
-        assert!(liked.downloaded && liked.liked, "one keeps the other");
-        assert_eq!(liked.with(MarkChange::Like(false)), m);
+        let up = m.clone().with(MarkChange::Vote(Some(Vote::Up)));
+        assert!(up.downloaded, "one keeps the other");
+        let down = up.with(MarkChange::Vote(Some(Vote::Down)));
+        assert_eq!(down.vote, Some(Vote::Down), "one vote each");
+        assert_eq!(down.with(MarkChange::Vote(None)), m);
+    }
+
+    #[test]
+    fn a_vote_both_ways_is_none() {
+        let me = Keys::generate();
+        let m = mark(&me, 7);
+        let address = m.of.address();
+        let event = EventBuilder::new(mod_mark_kind(), "")
+            .tags([
+                Tag::identifier(address.as_str()),
+                Tag::hashtag(MOD_TAG),
+                Tag::custom("mark", [LIKED]),
+                Tag::custom("mark", [DISLIKED]),
+            ])
+            .custom_created_at(Timestamp::from(7))
+            .finalize(&me)
+            .unwrap();
+        assert_eq!(ModMark::from_event(&event), Some(m));
     }
 
     #[test]
@@ -192,10 +231,10 @@ mod tests {
     #[test]
     fn a_player_counts_once_for_a_mod() {
         let me = Keys::generate();
-        let old = mark(&me, 1).with(MarkChange::Like(true));
+        let old = mark(&me, 1).with(MarkChange::Vote(Some(Vote::Up)));
         let new = ModMark {
             created_at: 2,
-            liked: false,
+            vote: None,
             ..old.clone()
         };
         let other = mark(&me, 1);

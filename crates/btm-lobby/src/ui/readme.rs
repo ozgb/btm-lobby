@@ -6,21 +6,25 @@ use std::sync::Arc;
 
 use btm_lobby::lobby::marks::Count;
 use btm_lobby::lobby::mods::{ModMsg, ModRow};
+use btm_lobby::lobby::profile::Loaded;
 use btm_lobby::lobby::readme::{Body, Link, Readme, ReadmeMsg};
 use btm_lobby::lobby::{Lobby, Msg};
 use iced::widget::markdown::{self, HeadingLevel, Settings, Style, Text, Uri};
 use iced::widget::text::{Span, Wrapping};
 use iced::widget::{column, container, rich_text, row, scrollable, span, text};
 use iced::{Alignment, Element, Fill, Font, Padding, Pixels, Theme};
+use lobby_core::marks::Vote;
 use lobby_core::mods::source_url;
 use lobby_core::text::{clean_lines, clean_text, has_hidden_in_lines};
 
-use super::{asked_to_uninstall, covering, is_local, mod_actions, mod_author, row_title};
+use super::{asked_to_uninstall, comments, covering, is_local, mod_actions, mod_author, row_title};
 use crate::theme::{self, GAP, PAD, TEXT, button, quiet, small, strip, title};
 use crate::worlds;
 
 /// The most settings and versions a page names.
 const NAMED_MAX: usize = 24;
+/// How wide the names of the two votes are, so that their counts line up.
+const VOTE_LABELS: f32 = 110.0;
 
 fn act(m: ReadmeMsg) -> Msg {
     Msg::Mods(ModMsg::Readme(m))
@@ -40,6 +44,7 @@ pub(super) fn layer<'a>(
         return covering(column![column![], scrollable(column![])]);
     }
     let shown = lobby.page_mod(r);
+    let key = shown.as_ref().and_then(|m| m.key.clone());
     let mut about = match &shown {
         Some(m) => facts(lobby, m, narrow),
         None => Vec::new(),
@@ -53,9 +58,18 @@ pub(super) fn layer<'a>(
     let mut page = column![theme::light(head(lobby, shown.as_ref(), narrow), narrow)]
         .push(question.map(|q| theme::news(q, narrow)))
         .push(
-            scrollable(strip(theme::parts(about), narrow).padding([PAD, 0.0]))
-                .width(Fill)
-                .height(Fill),
+            // the comments apart, so that their input keeps its place and focus when a fact comes in
+            scrollable(
+                strip(
+                    column![theme::parts(about)]
+                        .push(key.map(|k| comments::section(lobby, k, narrow)))
+                        .spacing(PAD),
+                    narrow,
+                )
+                .padding([PAD, 0.0]),
+            )
+            .width(Fill)
+            .height(Fill),
         );
     if let Some(l) = &r.link {
         page = page.push(theme::news(link(l), narrow));
@@ -108,11 +122,7 @@ fn facts(lobby: &Lobby, m: &ModRow, narrow: bool) -> Vec<Element<'static, Msg>> 
         m.label.version.clone()
     };
     if let Some(days) = lobby.published_days_ago(&m.label) {
-        version += &match days {
-            0 => ", published today".to_string(),
-            1 => ", published yesterday".to_string(),
-            n => format!(", published {n} days ago"),
-        };
+        version += &format!(", published {}", days_ago(days));
     }
     let mut lines = column![words(version)].spacing(2.0);
     let others = lobby.other_versions(&m.label);
@@ -131,23 +141,44 @@ fn facts(lobby: &Lobby, m: &ModRow, narrow: bool) -> Vec<Element<'static, Msg>> 
             .spacing(GAP * 2.0)
         };
         out.push(theme::field("Downloads", "", says(t.downloads), narrow));
-        let like = (key.author != lobby.me()).then(|| {
-            let label = if t.liked {
-                "Take back your like"
-            } else {
-                "Like it"
-            };
-            quiet(label).on_press(Msg::Mods(ModMsg::Like(key.clone(), !t.liked)))
-        });
-        let likes = column![
-            row![says(t.likes)]
-                .push(like)
-                .spacing(GAP * 3.0)
-                .align_y(Alignment::Center),
-            small("Your circle is whom you follow and whom your friends follow. Likes are public."),
+        let line = |label, count, vote| {
+            let own = t.vote == Some(vote);
+            let button = (key.author != lobby.me()).then(|| {
+                let change = if own { None } else { Some(vote) };
+                quiet(if own { "Take back" } else { "Vote" })
+                    .on_press(Msg::Mods(ModMsg::Vote(key.clone(), change)))
+            });
+            let label = text(label).width(VOTE_LABELS);
+            if narrow {
+                let first = row![label].push(button).align_y(Alignment::Center);
+                return column![first, says(count)];
+            }
+            column![
+                row![label, says(count)]
+                    .push(button)
+                    .spacing(GAP * 3.0)
+                    .align_y(Alignment::Center)
+            ]
+        };
+        let votes = column![
+            line("Thumbs up", t.up, Vote::Up),
+            line("Thumbs down", t.down, Vote::Down),
+            small("Your circle is whom you follow and whom your friends follow. Votes are public."),
         ]
         .spacing(4.0);
-        out.push(theme::field("Likes", "", likes, narrow));
+        out.push(theme::field("Votes", "", votes, narrow));
+        if let Some(Loaded::Ready(_)) = lobby.thread(key).map(|t| &t.list) {
+            let n = lobby.comments(key).len();
+            out.push(theme::field(
+                "Comments",
+                "",
+                text(match n {
+                    0 => "None yet".to_string(),
+                    n => format!("{n}, at the end of this page"),
+                }),
+                narrow,
+            ));
+        }
     }
     let installed = lobby.installed_mod(&m.label.digest);
     if let Some(manifest) = installed.map(|i| &i.manifest) {
@@ -160,6 +191,14 @@ fn facts(lobby: &Lobby, m: &ModRow, narrow: bool) -> Vec<Element<'static, Msg>> 
         }
     }
     out
+}
+
+pub(super) fn days_ago(days: u64) -> String {
+    match days {
+        0 => "today".into(),
+        1 => "yesterday".into(),
+        n => format!("{n} days ago"),
+    }
 }
 
 fn some(mut names: Vec<String>) -> String {

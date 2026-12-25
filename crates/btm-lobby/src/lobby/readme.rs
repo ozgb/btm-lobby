@@ -181,7 +181,11 @@ impl Lobby {
     pub fn published_days_ago(&self, l: &ModLabel) -> Option<u64> {
         let of = |v: &&_| self.is_version_of(v, l);
         let at = self.known_versions().filter(of).map(|v| v.created_at);
-        Some(self.now.saturating_sub(at.min()?) / (24 * 60 * 60))
+        Some(self.days_ago(at.min()?))
+    }
+
+    pub fn days_ago(&self, at: u64) -> u64 {
+        self.now.saturating_sub(at) / (24 * 60 * 60)
     }
 
     fn is_version_of(&self, v: &ModVersion, l: &ModLabel) -> bool {
@@ -241,12 +245,13 @@ impl Lobby {
             }
             _ => None,
         };
+        let of = opened.as_ref().and_then(|r| r.row.as_ref()?.key.clone());
         let Some(place) = self.readme_place() else {
             return Vec::new();
         };
         if opened.is_some() {
             *place = opened;
-            return Vec::new();
+            return of.map(|of| self.ask_comments(of)).into_iter().collect();
         }
         let Some(readme) = place else {
             return Vec::new();

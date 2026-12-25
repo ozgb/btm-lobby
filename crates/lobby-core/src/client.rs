@@ -18,6 +18,7 @@ use nostr_sdk::authenticator::SignerAuthenticator;
 use nostr_sdk::client::{Client, ClientNotification, ReqTarget};
 use url::Url;
 
+use crate::comments::{CommentList, ModComment, removal, removes};
 use crate::error::{Error, Result};
 use crate::identity::Identity;
 use crate::marks::{MarkChange, ModKey, ModMark, mod_mark_kind};
@@ -56,6 +57,10 @@ const MARK_PAGES: usize = 10;
 /// allow few.
 const MARKERS_ASKED: usize = 1000;
 const MARK_QUESTIONS: usize = 3;
+/// The most comments of one mod that are read.
+pub const COMMENTS_MAX: usize = 200;
+/// The most comments whose deletion is asked about at once.
+const REMOVALS_ASKED: usize = 100;
 /// The most keys of one player's follow list that count as people a friend knows.
 const CIRCLE_FOLLOWS_MAX: usize = 1000;
 
@@ -96,7 +101,7 @@ pub struct LobbyClient {
     client: Client,
     keys: Keys,
     contacts: Arc<Mutex<Option<Event>>>,
-    /// The player's own marks as last published. Held through a change, so that a like and a
+    /// The player's own marks as last published. Held through a change, so that a vote and a
     /// download at once don't undo each other.
     marks: Arc<tokio::sync::Mutex<HashMap<ModKey, ModMark>>>,
 }
@@ -695,6 +700,72 @@ impl LobbyClient {
         }
         own.insert(of.clone(), new.clone());
         Ok(new)
+    }
+
+    /// The comments on a mod, at most [`COMMENTS_MAX`]: those by `first`, then the rest, the newest
+    /// first in each. Those by `first` are asked for on their own, so that a flood by strangers
+    /// can't crowd them out. An error when no relay answered.
+    pub async fn mod_comments(&self, of: &ModKey, first: &[PublicKey]) -> Result<CommentList> {
+        let first = &first[..first.len().min(MARKERS_ASKED)];
+        let any = Filter::new()
+            .kind(Kind::Comment)
+            .custom_tag(SingleLetterTag::LOWERCASE_A, of.address())
+            .limit(COMMENTS_MAX);
+        let theirs = first
+            .chunks(MARKS_PAGE)
+            .map(|some| any.clone().authors(some.iter().copied()));
+        let asked = std::iter::once(any.clone())
+            .chain(theirs)
+            .map(|f| self.query(f, MODS_BYTES_MAX));
+        let answers = futures::future::join_all(asked).await;
+        if answers.iter().all(|a| !a.answered && a.events.is_empty()) {
+            return Err(Error::NoAnswer);
+        }
+        let mut more = answers.iter().any(|a| a.events.len() >= COMMENTS_MAX);
+        let latest = Timestamp::now().as_secs() + CLOCK_SKEW;
+        let mut seen = HashSet::new();
+        let mut comments: Vec<ModComment> = answers
+            .iter()
+            .flat_map(|a| &a.events)
+            .filter(|e| seen.insert(e.id) && e.verify().is_ok())
+            .filter_map(ModComment::from_event)
+            .filter(|c| c.of == *of && c.created_at <= latest)
+            .collect();
+        let first: HashSet<&PublicKey> = first.iter().collect();
+        comments.sort_by_key(|c| {
+            let newest = std::cmp::Reverse(c.created_at);
+            (!first.contains(&c.by), newest, c.id)
+        });
+        more |= comments.len() > COMMENTS_MAX;
+        comments.truncate(COMMENTS_MAX);
+        // a relay that missed the deletion still has the comment
+        let removals = comments.chunks(REMOVALS_ASKED).map(|some| {
+            let f = Filter::new()
+                .kind(Kind::EventDeletion)
+                .authors(some.iter().map(|c| c.by))
+                .events(some.iter().map(|c| c.id));
+            self.query(f, MODS_BYTES_MAX)
+        });
+        let removals = futures::future::join_all(removals).await;
+        let removals: Vec<&Event> = removals
+            .iter()
+            .flat_map(|a| &a.events)
+            .filter(|e| e.verify().is_ok())
+            .collect();
+        comments.retain(|c| !removals.iter().any(|e| removes(e, c)));
+        Ok(CommentList { comments, more })
+    }
+
+    /// Publishes a comment on a mod.
+    pub async fn comment_on_mod(&self, of: &ModKey, text: &str) -> Result<ModComment> {
+        let event = ModComment::to_event(of, text, &self.keys, Timestamp::now())?;
+        self.publish(&event).await?;
+        ModComment::from_event(&event).ok_or_else(|| Error::Protocol("not a comment".into()))
+    }
+
+    /// Asks the relays to delete a comment of the player's.
+    pub async fn remove_comment(&self, id: EventId) -> Result<()> {
+        self.publish(&removal(id, &self.keys)?).await
     }
 
     /// Asks every connected relay once, waiting for each one's EOSE up to [`FETCH_TIMEOUT`], or

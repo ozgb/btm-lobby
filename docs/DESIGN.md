@@ -313,7 +313,7 @@ A mod's author is the key that signed its 1063 or 30778. The mod list shows only
 
 Below the list, a checkbox "Show mods from authors you don't follow", off at every start and not saved. Next to it, always visible, a warning: "Anyone can publish a mod under any name, including the name of a mod you know. A mod changes the game and runs its code in it. Only install mods from people you trust."
 
-A mod in the list or on a profile opens its own page over that one when it is pressed (`btm_lobby::lobby::readme`): its name, author and what can be done with it, its description, topics, versions and, once installed, the names of its settings, then its README. All of it is from the listing and the store: nothing is fetched. The README is a stranger's text, so:
+A mod in the list or on a profile opens its own page over that one when it is pressed (`btm_lobby::lobby::readme`): its name, author and what can be done with it, its description, topics, versions and, once installed, the names of its settings, its votes (7.10), then its README and the comments (7.13). All but the comments, which are asked for when the page opens, is there already. The README is a stranger's text, so:
 
 - What the lobby says of the mod, its author and the marker below stays above it and doesn't scroll away. The README is in a frame unlike anything else in the lobby.
 - An image is never loaded, since that would show its host who reads the README. Its alternative text and a link are there instead. HTML isn't shown.
@@ -381,14 +381,14 @@ btm has no option for this, so the lobby makes a mod of the list, and every btm 
 
 Code: `btm_lobby::units` and `btm_lobby::lobby::bans`.
 
-### 7.10 Downloads and likes: kind 30779 (addressable), signed by the player
+### 7.10 Downloads and votes: kind 30779 (addressable), signed by the player
 
 There is no server to count, so each player says it in public. One event for each player and mod, so that nobody counts twice and what was said can be taken back:
 
-- Tags: `["d", <the listing's address: 30778:<author's hex key>:<mod id>>]`, `["a", <the same>]`, `["t", "btm-mod"]`, and `["mark", "downloaded"]`, `["mark", "liked"]` for what holds. The content is empty. An address in any other spelling is ignored.
+- Tags: `["d", <the listing's address: 30778:<author's hex key>:<mod id>>]`, `["a", <the same>]`, `["t", "btm-mod"]`, and `["mark", "downloaded"]`, and `["mark", "liked"]` (thumbs up) or `["mark", "disliked"]` (thumbs down) for what holds. With both votes there is none. The content is empty. An address in any other spelling is ignored.
 - The lobby changes its own by reading the newest first and keeping the other mark, and refuses when it knows of none and not every connected relay has answered, since the new event replaces the old one everywhere.
 - **Downloaded** is said once a mod is fetched through the download prompt, unless `count_downloads` is off in the settings (it is on by default). The prompt says that it will be. It stays when the mod is uninstalled. It shows anyone which mods a key downloaded.
-- **Liked** is said only when the player presses it on the mod's page.
+- **A vote** is said only when the player presses it on the mod's page. Each player has one per mod: the other one replaces it, and it can be taken back. An older lobby knows only `liked`, and drops a thumbs down when it changes the mark.
 - The author's own marks don't count.
 - Keys cost nothing, so a total can be made up. Each count is therefore shown twice: of everyone, and of the player's circle, which is whom the player follows and whom the player's friends (2.3) follow, by their newest kind 3 (at most 1000 keys of each). The marks of the circle are asked for apart, so that a flood can't crowd them out.
 - The lobby asks each relay for older marks until it has no more, at most ten times per 100 mods. It asks by name for the marks of at most 1000 players of the circle, those the player follows first.
@@ -414,7 +414,20 @@ Under the mods of the host form and of a room, the lobby says which get in each 
 - Two mods of one name: most likely two versions of one.
 - Files at the same path (folded, spec 4.4) with other content: the later mod's is used. It says how many of the earlier mod's files are lost, and when only unsynced ones are involved, that only what a player sees and hears changes. When the earlier mod loses at least half of its files, and the later one would lose a smaller share the other way round, "Fix order" puts the earlier one right after it.
 
-### 7.13 Later
+### 7.13 Comments: kind 1111 (NIP-22), signed by the player
+
+Players comment on a mod, through all its versions, at the end of its page (7.5).
+
+- Tags: `["A", <the listing's address, as in 7.10>]`, `["K", "30778"]`, `["P", <author>]`, and the same as `a`, `k` and `p`. The content is plain text. The lobby leaves out NIP-22's `e` tag with the id of the listing's event, which changes with each version.
+- Only comments on the mod itself are read (`A` and `a` both its address), not the replies to a comment that other Nostr clients can write.
+- A comment is shown as one paragraph: line ends and runs of spaces become one space, hidden characters go (2), and it is cut to 1000 characters. Links are plain text. Who wrote it stands above it as elsewhere, by profile name, else short npub, with the friend or following marker as a widget of its own. One dated over 300 s ahead is dropped.
+- At most 200 are read. Those by the player, the mod's author and the player's circle (7.10; at most 1000 keys, those the player follows first) are asked for by name and shown first, so that a flood by strangers can't crowd them out; the newest come first in each group.
+- A player can delete their own, after a question: a deletion request (NIP-09, kind 5). The lobby also asks for the requests about the comments it read, and leaves out those their own author took back, since a relay can have missed the request. Nobody else can delete a comment, the mod's author included.
+- They are asked for each time the page opens; there is no subscription.
+
+Code: `lobby_core::comments` and `btm_lobby::lobby::comments`.
+
+### 7.14 Later
 
 Publishing mod packs (ozgb/btm#237); client mods (`--client-mod`, spec 4.16) and the host's `client_mod_policy`; sending a missing file between seated players over the room's connection; dependencies between mods; uploading to Blossom from the lobby; removing files no mod the player keeps uses.
 
