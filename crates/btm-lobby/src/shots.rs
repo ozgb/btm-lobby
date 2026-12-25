@@ -21,7 +21,7 @@ use btm_lobby::lobby::packs::{PackEffect, PackMsg, Question, Source};
 use btm_lobby::lobby::readme::ReadmeMsg;
 use btm_lobby::lobby::{JoinRule, NetInfo, Session, Tab};
 use btm_lobby::manifest::read_checked;
-use btm_lobby::maps::{MapInfo, Picture};
+use btm_lobby::maps::{MapInfo, MapSource, Picture};
 use btm_lobby::packs::{Pack, PackRef, Recent};
 use btm_lobby::store::{InstalledMod, sha256};
 use btm_lobby::units::UnitInfo;
@@ -116,7 +116,7 @@ fn map(name: &str, size: &str, planet: &str, low: [u8; 3], high: [u8; 3]) -> Map
             height: SIDE as u32,
             handle: Handle::from_rgba(SIDE as u32, SIDE as u32, pixels.collect::<Vec<u8>>()),
         }),
-        from_mod: None,
+        source: MapSource::TotalAnnihilation,
     }
 }
 

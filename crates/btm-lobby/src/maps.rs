@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use btm_files::ota::Ota;
 use btm_files::pal::Palette;
-use btm_files::vfs::{GameFiles, LoadOutcome, ReadAtOutcome};
+use btm_files::vfs::{FindSource, GameFiles, LoadOutcome, ReadAtOutcome};
 use iced::widget::image::Handle;
 use lobby_core::protocol::MAP_MAX;
 use lobby_core::text::clean_text;
@@ -24,6 +24,50 @@ use crate::store::{InstalledMod, Store};
 /// The longest minimap side read; retail minimaps are 252 by 252.
 const MINIMAP_MAX: u32 = 1024;
 const TNT_HEADER: usize = 0x40;
+
+/// Where a map comes from, in the order the picker shows them.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MapSource {
+    /// The mod of this name.
+    Mod(String),
+    TotalAnnihilation,
+    CoreContingency,
+    BattleTactics,
+    /// Another archive of the game directory, by its file name.
+    Archive(String),
+    /// Loose files of the game directory, and archives with one map each.
+    Folder,
+}
+
+impl MapSource {
+    /// By the name of an archive of the game directory: the ones the game and its expansions
+    /// come in, else the archive itself.
+    fn of_archive(name: &str) -> Self {
+        let n = name.to_ascii_lowercase();
+        let numbered = |stem: &str| {
+            let digits = n.strip_prefix(stem).and_then(|n| n.strip_suffix(".hpi"));
+            digits.is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        };
+        match n.as_str() {
+            "rev31.gp3" | "worlds.hpi" => Self::TotalAnnihilation,
+            "ccdata.ccx" | "ccmaps.ccx" | "ccmiss.ccx" => Self::CoreContingency,
+            "btdata.ccx" | "btmaps.ccx" => Self::BattleTactics,
+            _ if numbered("totala") => Self::TotalAnnihilation,
+            _ if numbered("tactics") => Self::BattleTactics,
+            _ => Self::Archive(name.to_string()),
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Mod(name) | Self::Archive(name) => name,
+            Self::TotalAnnihilation => "Total Annihilation",
+            Self::CoreContingency => "The Core Contingency",
+            Self::BattleTactics => "Battle Tactics",
+            Self::Folder => "Added to your game folder",
+        }
+    }
+}
 
 /// One map, as the picker shows it.
 #[derive(Debug, Clone)]
@@ -42,20 +86,20 @@ pub struct MapInfo {
     pub tidal: Option<i64>,
     pub gravity: Option<i64>,
     pub picture: Option<Picture>,
-    /// The mod the map comes from, when it isn't the game's own.
-    pub from_mod: Option<String>,
+    pub source: MapSource,
 }
 
 impl MapInfo {
-    /// Whether \`query\` is part of the map's name, title or mod, ignoring case.
+    /// Whether \`query\` is part of the map's name, title or source, ignoring case.
     pub fn matches(&self, query: &str) -> bool {
         let q = query.trim().to_lowercase();
         q.is_empty()
             || self.name.to_lowercase().contains(&q)
-            || [&self.title, &self.from_mod]
-                .into_iter()
-                .flatten()
-                .any(|t| t.to_lowercase().contains(&q))
+            || self.source.label().to_lowercase().contains(&q)
+            || self
+                .title
+                .as_ref()
+                .is_some_and(|t| t.to_lowercase().contains(&q))
     }
 
     /// Why a room can't use this map, if it can't: the protocol cleans map names and cuts
@@ -96,7 +140,7 @@ pub struct GameData {
 
 /// Reads the maps and player colours of the game in `game_dir`.
 pub fn scan(game_dir: &Path) -> Result<GameData, String> {
-    let files = mounted(game_dir)?;
+    let mut files = mounted(game_dir)?;
     let palette = match files.load(b"palettes\\palette.pal") {
         LoadOutcome::Data(d) => Palette::parse(&d).ok(),
         _ => None,
@@ -107,7 +151,8 @@ pub fn scan(game_dir: &Path) -> Result<GameData, String> {
             LoadOutcome::Data(d) => colors::from_game(d.to_vec(), p),
             _ => None,
         });
-    let maps = list(&files, palette.as_ref(), &ModMaps::default());
+    let archives = files.mount().mounted;
+    let maps = list(&files, &archives, palette.as_ref(), &ModMaps::default());
     Ok(GameData { maps, colors })
 }
 
@@ -178,14 +223,22 @@ pub fn scan_with(
     files.set_mod_files(headers);
     let hides = mods.iter().flat_map(|m| &m.manifest.hides);
     files.set_hidden(hides.map(|h| h.as_bytes().to_vec()).collect());
-    Ok(list(&files, palette.as_ref(), &from))
+    let archives = files.mount().mounted;
+    Ok(list(&files, &archives, palette.as_ref(), &from))
 }
 
 /// Every multiplayer map of `files`, sorted by name ignoring case.
-fn list(files: &GameFiles, palette: Option<&Palette>, from: &ModMaps) -> Vec<MapInfo> {
+fn list(
+    files: &GameFiles,
+    archives: &[String],
+    palette: Option<&Palette>,
+    from: &ModMaps,
+) -> Vec<MapInfo> {
     let mut seen: Vec<String> = Vec::new();
     let mut maps = Vec::new();
-    for file in files.list(b"maps\\*.ota", false) {
+    for entry in files.find(b"maps\\*.ota", -1, 1) {
+        // as `GameFiles::list`, with where each file is
+        let file = &entry.name;
         let Some(base) = file
             .len()
             .checked_sub(4)
@@ -221,8 +274,27 @@ fn list(files: &GameFiles, palette: Option<&Palette>, from: &ModMaps) -> Vec<Map
             }),
         };
         if let Some(mut info) = map_info(&name, &ota, tnt.as_ref(), palette) {
-            info.from_mod = from.names.get(&fold(&path(base, b".ota"))).cloned();
+            info.source = match entry.source {
+                FindSource::Archive(at) => archives
+                    .get(at)
+                    .map_or(MapSource::Folder, |a| MapSource::of_archive(a)),
+                FindSource::Mod => from
+                    .names
+                    .get(&fold(&path(base, b".ota")))
+                    .map_or(MapSource::Folder, |m| MapSource::Mod(m.clone())),
+                FindSource::Disk => MapSource::Folder,
+            };
             maps.push(info);
+        }
+    }
+    // a header for every downloaded map on its own would say nothing its name doesn't
+    let mut held: HashMap<MapSource, usize> = HashMap::new();
+    for m in &maps {
+        *held.entry(m.source.clone()).or_default() += 1;
+    }
+    for m in &mut maps {
+        if matches!(m.source, MapSource::Archive(_)) && held[&m.source] == 1 {
+            m.source = MapSource::Folder;
         }
     }
     maps.sort_by_key(|m| m.name.to_lowercase());
@@ -350,7 +422,7 @@ pub fn map_info(
                 handle: Handle::from_rgba(width, height, rgba),
             })
         }),
-        from_mod: None,
+        source: MapSource::Folder,
     })
 }
 
@@ -638,6 +710,21 @@ mod tests {
     }
 
     #[test]
+    fn an_archive_tells_which_game_a_map_is_from() {
+        for (archive, label) in [
+            ("totala2.hpi", "Total Annihilation"),
+            ("REV31.GP3", "Total Annihilation"),
+            ("CCMAPS.CCX", "The Core Contingency"),
+            ("btmaps.ccx", "Battle Tactics"),
+            ("tactics8.hpi", "Battle Tactics"),
+            ("totala.hpi", "totala.hpi"),
+            ("AAMaps551.ufo", "AAMaps551.ufo"),
+        ] {
+            assert_eq!(MapSource::of_archive(archive).label(), label);
+        }
+    }
+
+    #[test]
     fn mods_add_replace_and_hide_maps() {
         let dir = tempfile::tempdir().unwrap();
         let game = dir.path().join("game");
@@ -648,12 +735,12 @@ mod tests {
             std::fs::write(game.join(format!("maps/{name}.ota")), OTA).unwrap();
         }
         let store = Store::at(dir.path().join("store"));
-        let names = |mods: &[InstalledMod]| -> Vec<(String, Option<String>)> {
+        let names = |mods: &[InstalledMod]| -> Vec<(String, MapSource)> {
             let maps = scan_with(&game, &store, mods).unwrap();
-            maps.into_iter().map(|m| (m.name, m.from_mod)).collect()
+            maps.into_iter().map(|m| (m.name, m.source)).collect()
         };
-        let own = |n: &str| (n.to_string(), None);
-        let of = |n: &str, m: &str| (n.to_string(), Some(m.to_string()));
+        let own = |n: &str| (n.to_string(), MapSource::Folder);
+        let of = |n: &str, m: &str| (n.to_string(), MapSource::Mod(m.to_string()));
 
         let ota = String::from_utf8(OTA.to_vec()).unwrap();
         let other = ota.replace("planet=Lava", "planet=Ice");

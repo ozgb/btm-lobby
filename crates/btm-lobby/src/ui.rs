@@ -6,6 +6,7 @@ mod profile;
 mod readme;
 mod swatches;
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use btm_lobby::btm_config::{Kind, Setting, Value};
@@ -27,7 +28,7 @@ use btm_lobby::lobby::{
     ReleaseOption, RequestRow, SeatRow, Session, Tab, Trust, VersionCheck, short_npub,
 };
 use btm_lobby::manifest::SettingKind;
-use btm_lobby::maps::MapInfo;
+use btm_lobby::maps::{MapInfo, MapSource};
 use btm_lobby::units::UnitInfo;
 use iced::widget::{
     Text, column, container, image, mouse_area, opaque, responsive, row, scrollable, space, stack,
@@ -1288,9 +1289,7 @@ fn map_details(m: &MapInfo) -> iced::widget::Column<'static, Msg> {
             col = col.push(small(facts));
         }
     }
-    if let Some(name) = &m.from_mod {
-        col = col.push(small(format!("From the mod {name}")));
-    }
+    col = col.push(small(format!("From {}", m.source.label())));
     if !m.description.is_empty() {
         col = col.push(text(m.description.clone()));
     }
@@ -1413,11 +1412,22 @@ fn map_picker<'a>(lobby: &'a Lobby, p: &'a MapPicker, narrow: bool) -> Element<'
         col = col.push(strip(text("No map matches."), narrow).padding([PAD, 0.0]));
     }
     let picked_name = picked.map(|m| m.name.as_str());
-    let tiles = shown
-        .into_iter()
-        .map(|m| map_tile(m, Some(m.name.as_str()) == picked_name));
-    let grid = row(tiles).spacing(GAP).wrap().vertical_spacing(GAP);
-    col.push(scrollable(strip(grid, narrow).padding([PAD, 0.0])).height(Fill))
+    let mut sources: BTreeMap<&MapSource, Vec<&MapInfo>> = BTreeMap::new();
+    for m in shown {
+        sources.entry(&m.source).or_default().push(m);
+    }
+    let groups = sources.into_iter().map(|(source, maps)| {
+        let title = format!("{} ({})", source.label(), maps.len());
+        let tiles = maps
+            .into_iter()
+            .map(|m| map_tile(m, Some(m.name.as_str()) == picked_name));
+        let grid = row(tiles).spacing(GAP).wrap().vertical_spacing(GAP);
+        column![heading(title, theme::SECTION), grid]
+            .spacing(GAP)
+            .into()
+    });
+    let groups = column(groups).spacing(GAP * 3.0).width(Fill);
+    col.push(scrollable(strip(groups, narrow).padding([PAD, 0.0])).height(Fill))
         .height(Fill)
         .into()
 }

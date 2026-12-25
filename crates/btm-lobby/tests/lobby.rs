@@ -28,7 +28,7 @@ use btm_lobby::lobby::{
     JOIN_TRIES, JoinRule, Lobby, MapList, Msg, NetInfo, Page, READY_RESEND, ReleaseList, RoomBuild,
     Session, Sub, Tab, Trust, WAIT_MAX, short_npub,
 };
-use btm_lobby::maps::MapInfo;
+use btm_lobby::maps::{MapInfo, MapSource};
 use btm_lobby::packs::{Pack, PackChange, PackRef, Recent};
 use btm_lobby::store::{InstalledMod, Store, sha256};
 use btm_lobby::units::{UnitInfo, keep_ban_mod};
@@ -682,7 +682,7 @@ fn map(name: &str) -> MapInfo {
         tidal: None,
         gravity: None,
         picture: None,
-        from_mod: None,
+        source: MapSource::Folder,
     }
 }
 

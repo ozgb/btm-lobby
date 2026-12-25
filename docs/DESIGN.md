@@ -502,7 +502,7 @@ Code: `lobby_core::comments` and `btm_lobby::lobby::comments`.
 A match mod can bring maps, as `data` parts at `maps/<name>.ota` and `.tnt`, and can hide the game's own. btm's host takes its maps from the game directory with the mods over it, so the map picker does too (`btm_lobby::maps::scan_with`).
 
 - The list is read again when the mods of the room or the host form that change maps are others, in another order, or have been downloaded. Meanwhile the game's own maps are shown. Of two mods with a file at one path the later one's is used.
-- The picker says which mod a map is from, and its search finds maps by the mod's name.
+- The picker groups the maps by where they come from: each mod, then Total Annihilation, The Core Contingency and Battle Tactics (told by the names of their archives), then any other archive with several maps by its file name, and last the single maps the player added. Its search finds maps by those names too.
 - A room can't start on a map that is in neither the host's game nor its mods, such as when the map's mod was removed.
 - A guest who hasn't downloaded the mods yet sees the map's name and that it doesn't have it.
 
