@@ -119,6 +119,8 @@ pub enum PackMsg {
     Refresh,
     Open(Option<PackRef>),
     Install(PackRef),
+    /// Makes a private pack of the player's own from a saved one.
+    Fork(PackRef),
 
     Edit(String),
     CloseForm,
@@ -1126,6 +1128,27 @@ impl Lobby {
         })]
     }
 
+    fn fork(&mut self, at: &PackRef) -> Vec<Effect> {
+        let Some(from) = self.saved_pack(at) else {
+            return Vec::new();
+        };
+        let Some(mut pack) = Pack::new(&from.name, from.mods.clone(), &self.packs.saved) else {
+            return Vec::new();
+        };
+        pack.description.clone_from(&from.description);
+        pack.topics.clone_from(&from.topics);
+        pack.events.clone_from(&from.events);
+        self.notice = Some(format!(
+            "{} is a private pack of yours now. To change its mods, load it in a game and save them under its name.",
+            pack.name
+        ));
+        self.packs.open = Some(pack.at());
+        vec![files(vec![PackChange::Save {
+            pack: Box::new(pack),
+            new: true,
+        }])]
+    }
+
     fn pack_installed(&mut self, pack: Pack) -> Vec<Effect> {
         let mut changes = Vec::new();
         let there = self.saved_pack(&pack.at());
@@ -1427,6 +1450,7 @@ impl Lobby {
                 return self.find(listed.map(|m| m.digest)).into_iter().collect();
             }
             PackMsg::Install(at) => return self.install_pack(&at),
+            PackMsg::Fork(at) => return self.fork(&at),
 
             PackMsg::Edit(id) => self.open_form(&id),
             PackMsg::CloseForm => {

@@ -6070,3 +6070,44 @@ fn a_failed_lookup_of_versions_is_tried_again() {
     assert_eq!(kinds(&fx), ["pack-versions"]);
     assert!(l.loader().unwrap().failed.is_none());
 }
+
+#[test]
+fn one_mod_of_a_loaded_pack_is_taken_out_of_an_open_room() {
+    let (mut w, hk, gk) = seated();
+    let (keys, cobs) = (a_mod("Keys", "0.2"), a_mod("Cobs", "1"));
+    w.send(hk, scanned(&[&keys, &cobs]));
+    let both = vec![RoomMod::new(keys.digest), RoomMod::new(cobs.digest)];
+    let p = Pack::named("Both", both.clone(), &[]).unwrap();
+    w.send(hk, pack(PackMsg::Saved(vec![p.clone()], None)));
+    w.send(hk, pack(PackMsg::OpenLoader));
+    w.send(hk, pack(PackMsg::Tick(own(p.id))));
+    w.send(hk, pack(PackMsg::Load { add: true }));
+    assert_eq!(w.get(&gk).room_mods(), Some(&both[..]));
+    w.send(hk, Msg::Mods(ModMsg::Remove(0)));
+    for pk in [hk, gk] {
+        assert_eq!(w.get(&pk).room_mods(), Some(&both[1..]));
+    }
+    assert_eq!(w.get(&hk).packs()[0].mods, both, "the pack keeps it");
+}
+
+#[test]
+fn a_fork_of_someones_pack_is_a_private_one_of_the_players() {
+    let ann = Identity::generate().public_key();
+    let keys = a_mod("Keys", "0.2");
+    let mut p = Pack::named("Anns", vec![RoomMod::new(keys.digest)], &[]).unwrap();
+    p.by = Some(ann);
+    p.created_at = Some(NOW);
+    p.topics = vec![Topic::Units];
+    p.events
+        .insert(keys.digest, EventId::from_byte_array([3; 32]));
+    let mut l = with_pack(&p, &[&keys], Vec::new());
+    does(&mut l, PackMsg::Fork(p.at()));
+    does(&mut l, PackMsg::Fork(p.at()));
+    assert!(l.packs().contains(&p), "the original stays");
+    let mine: Vec<&Pack> = l.packs().iter().filter(|p| p.by.is_none()).collect();
+    let names: Vec<&str> = mine.iter().map(|p| &p.name[..]).collect();
+    assert_eq!(names, ["Anns", "Anns 2"]);
+    assert_eq!((mine[0].created_at, mine[0].published), (None, None));
+    assert_eq!((&mine[0].topics, &mine[0].events), (&p.topics, &p.events));
+    assert_eq!(l.open_pack().unwrap().state, PackState::Private);
+}

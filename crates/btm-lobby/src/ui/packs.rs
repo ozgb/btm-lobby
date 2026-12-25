@@ -617,6 +617,7 @@ fn page(lobby: &Lobby, r: PackRow, narrow: bool) -> Element<'static, Msg> {
         }
     }
     if r.state != PackState::Install {
+        actions = actions.push(quiet("Fork").on_press(act(PackMsg::Fork(r.at.clone()))));
         let ask = act(PackMsg::Ask(Question::Delete(r.at.clone())));
         actions = actions.push(quiet("Delete").on_press(ask));
     }
