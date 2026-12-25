@@ -1,5 +1,6 @@
 //! The window: a view of the lobby's state that only turns input into messages.
 
+pub mod messages;
 mod packs;
 mod profile;
 mod readme;
@@ -54,8 +55,12 @@ pub const PAGE: &str = "page";
 pub const SETUP_NAME: &str = "setup-name";
 /// A window less wide than this stacks its rows.
 pub(crate) const NARROW: f32 = 700.0;
+/// A window less wide than this has the tabs on a line of their own.
+const ONE_LINE_HEADER: f32 = 860.0;
+/// The height of that line, with what is above it.
+const TABS_LINE: f32 = 36.0;
 /// A window less wide than this has shorter labels for the buttons beside the tabs.
-const FULL_HEADER: f32 = 860.0;
+const FULL_HEADER: f32 = 1000.0;
 /// Above and below the header's line.
 const HEADER: f32 = 18.0;
 const TILE: f32 = 112.0;
@@ -181,7 +186,8 @@ fn window(lobby: &Lobby, size: Size) -> Element<'_, Msg> {
     let narrow = size.width < NARROW;
     // The pickers scroll only their grid, so what is above it stays in view.
     let below = lobby.page_below();
-    let picking = is_picking(lobby);
+    // So does a conversation, which has its input below it.
+    let picking = is_picking(lobby) || below == Page::Messages;
     let body: Element<'_, Msg> = match below {
         Page::Setup => setup(lobby, narrow),
         Page::Games => match (lobby.map_picker(), lobby.ban_picker(), lobby.mod_prompt()) {
@@ -193,9 +199,17 @@ fn window(lobby: &Lobby, size: Size) -> Element<'_, Msg> {
         },
         Page::Mods => match lobby.mod_prompt() {
             Some(p) => mod_prompt(lobby, p, narrow),
-            None => mods(lobby, narrow, size.height - landscape_height(size)),
+            None => {
+                let tabs = if size.width < ONE_LINE_HEADER {
+                    TABS_LINE
+                } else {
+                    0.0
+                };
+                mods(lobby, narrow, size.height - landscape_height(size) - tabs)
+            }
         },
         Page::Friends => friends(lobby, narrow),
+        Page::Messages => messages::messages(lobby, narrow),
         Page::Settings => settings(lobby, narrow),
         Page::Room => match (lobby.map_picker(), lobby.ban_picker(), lobby.mod_prompt()) {
             (Some(p), _, _) => map_picker(lobby, p, narrow),
@@ -209,7 +223,7 @@ fn window(lobby: &Lobby, size: Size) -> Element<'_, Msg> {
         Page::Outcome => outcome(lobby, narrow),
         Page::Profile => column![].into(),
     };
-    let mut page = column![header(lobby, narrow, size.width < FULL_HEADER)];
+    let mut page = column![header(lobby, size.width)];
     if let Some(says) = missing_relays(lobby) {
         page = page.push(theme::news(says, narrow));
     }
@@ -441,6 +455,12 @@ fn room_header(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
         about = about.push(quiet("Add mods").on_press(Msg::Tab(Tab::Mods)));
     }
 
+    let unread = lobby.unread_dms();
+    if unread > 0 {
+        let label = format!("Messages ({unread})");
+        about = about.push(quiet(label).on_press(Msg::Tab(Tab::Messages)));
+    }
+
     let picture = info.filter(|_| !narrow).map(|m| map_picture(m, 64.0));
     let mut lines = column![
         top_line(lobby.room_title().to_string(), actions, narrow),
@@ -606,7 +626,9 @@ fn missing_relays(lobby: &Lobby) -> Option<Element<'_, Msg>> {
 
 /// The top of the window: the tabs, or on a page that leads back to another its title and what
 /// to do there.
-fn header(lobby: &Lobby, narrow: bool, short: bool) -> Element<'_, Msg> {
+fn header(lobby: &Lobby, width: f32) -> Element<'_, Msg> {
+    let narrow = width < NARROW;
+    let short = width < FULL_HEADER;
     let back = |label: &'static str, on: Msg| Element::from(quiet(label).on_press(on));
     if let Some(p) = lobby.mod_prompt() {
         return mod_prompt_header(p, narrow);
@@ -709,6 +731,10 @@ fn header(lobby: &Lobby, narrow: bool, short: bool) -> Element<'_, Msg> {
                 }
                 return room_header(lobby, narrow);
             }
+            Page::Messages if lobby.is_in_session() => {
+                let done = button("Back to room").on_press(Msg::Tab(Tab::Room));
+                return top("Messages".into(), vec![done.into()], narrow);
+            }
             Page::Settings if lobby.is_in_session() => {
                 let done = button("Back to room").on_press(Msg::Tab(Tab::Room));
                 return top("Settings".into(), vec![done.into()], narrow);
@@ -723,8 +749,13 @@ fn header(lobby: &Lobby, narrow: bool, short: bool) -> Element<'_, Msg> {
             Tab::Games => ("Games", Page::Games),
             Tab::Mods => ("Mods", Page::Mods),
             Tab::Friends => ("Friends", Page::Friends),
+            Tab::Messages => ("Messages", Page::Messages),
             Tab::Settings => ("Settings", Page::Settings),
             Tab::Room => ("Room", Page::Room),
+        };
+        let label = match (t, lobby.unread_dms()) {
+            (Tab::Messages, n @ 1..) => format!("{label} ({n})"),
+            _ => label.to_string(),
         };
         tabs = tabs.push(
             quiet(label)
@@ -750,13 +781,15 @@ fn header(lobby: &Lobby, narrow: bool, short: bool) -> Element<'_, Msg> {
             .on_press_maybe(lobby.can_play_single().then_some(Msg::OpenSinglePlayer))
     });
     let name = title("btm-lobby").wrapping(text::Wrapping::None);
-    let line: Element<'_, Msg> = if narrow {
+    let line: Element<'_, Msg> = if width < ONE_LINE_HEADER {
         column![
             row![name.size(theme::NAME), gap(), status]
                 .push(action)
                 .spacing(GAP * 2.0)
                 .align_y(Alignment::Center),
-            row![tabs, gap()].push(single).align_y(Alignment::Center),
+            row![container(tabs.wrap().vertical_spacing(4.0)).width(Fill)]
+                .push(single)
+                .spacing(GAP * 2.0),
         ]
         .spacing(GAP)
         .into()
@@ -2106,7 +2139,7 @@ fn person_row<'a>(lobby: &Lobby, pk: PublicKey, narrow: bool) -> Element<'a, Msg
             .width(Fill)
             .into()
     };
-    row![who, action]
+    row![who, messages::message_button(pk), action]
         .spacing(GAP * 2.0)
         .height(if narrow { 60 } else { 44 })
         .align_y(Alignment::Center)

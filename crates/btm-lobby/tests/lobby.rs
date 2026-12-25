@@ -12,6 +12,7 @@ use btm_lobby::fetch::{GithubLink, LinkedMod, ModFetch};
 use btm_lobby::install::{Place, Report, ThisCopy};
 use btm_lobby::interfaces::Interfaces;
 use btm_lobby::lobby::bans::BanMsg;
+use btm_lobby::lobby::dms::{Delivery, DmEffect, DmMsg, TALK_MAX, TALKS_MAX};
 use btm_lobby::lobby::install::{InstallEffect, InstallMsg, InstallState, UpdateState};
 use btm_lobby::lobby::mods::{
     ModEffect, ModFilter, ModJob, ModMsg, ModRow, ModScan, ModState, Offer, PromptStage,
@@ -32,6 +33,7 @@ use btm_lobby::packs::{Pack, PackChange, PackRef, Recent};
 use btm_lobby::store::{InstalledMod, Store, sha256};
 use btm_lobby::units::{UnitInfo, keep_ban_mod};
 use lobby_core::client::{FollowList, KeyList, Profile};
+use lobby_core::dm::Dm;
 use lobby_core::marks::{MarkChange, ModKey, ModMark};
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, RoomMod, Topic};
 use lobby_core::packs::{PackBody, PackKey, PublishedPack};
@@ -110,7 +112,15 @@ fn bare(name: &str) -> (Lobby, PublicKey) {
     let (mut l, fx) = Lobby::new(PathBuf::from("/cfg").join(name), settings(name), pk, NOW);
     assert_eq!(
         kinds(&fx),
-        ["builds", "mod-packs", "recent", "connect", "maps", "look"]
+        [
+            "builds",
+            "mod-packs",
+            "recent",
+            "dm-read",
+            "connect",
+            "maps",
+            "look"
+        ]
     );
     l.update(Msg::Builds(Vec::new()));
     l.update(Msg::Connected(Ok(1)));
@@ -164,6 +174,12 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
                 ProfileEffect::Follows { .. } => "person-follows",
                 ProfileEffect::Followers { .. } => "person-followers",
                 ProfileEffect::Mods { .. } => "person-mods",
+            },
+            Effect::Dms(d) => match d {
+                DmEffect::LoadRead => "dm-read",
+                DmEffect::MarkRead(..) => "dm-mark",
+                DmEffect::History(_) => "dm-history",
+                DmEffect::Send(_) => "dm-send",
             },
             Effect::Install(i) => match i {
                 InstallEffect::Look => "look",
@@ -419,7 +435,14 @@ fn first_run_needs_a_name_and_a_game_directory_and_reads_btms_defaults() {
     let (mut l, fx) = Lobby::new("/cfg".into(), Settings::default(), pk, NOW);
     assert_eq!(
         kinds(&fx),
-        ["builds", "mod-packs", "recent", "btm-config", "look"]
+        [
+            "builds",
+            "mod-packs",
+            "recent",
+            "dm-read",
+            "btm-config",
+            "look"
+        ]
     );
     assert_eq!(l.page(), Page::Setup);
     assert!(l.npub().starts_with("npub1"));
@@ -456,11 +479,11 @@ fn first_run_needs_a_name_and_a_game_directory_and_reads_btms_defaults() {
 
     assert_eq!(
         kinds(&l.update(Msg::Connected(Ok(7)))),
-        ["profile", "follows", "followers", "relays"]
+        ["profile", "follows", "followers", "relays", "dm-history"]
     );
     assert_eq!(
         l.subscriptions(),
-        [Sub::Tick, Sub::Listings(7), Sub::Messages(7)]
+        [Sub::Tick, Sub::Listings(7), Sub::Messages(7), Sub::Dms(7)]
     );
 }
 
@@ -657,9 +680,17 @@ fn a_complete_install_lists_its_builds_and_connects_at_once() {
     assert_eq!(l.page(), Page::Games);
     assert_eq!(
         kinds(&fx),
-        ["builds", "mod-packs", "recent", "connect", "maps", "look"]
+        [
+            "builds",
+            "mod-packs",
+            "recent",
+            "dm-read",
+            "connect",
+            "maps",
+            "look"
+        ]
     );
-    assert!(matches!(&fx[4], Effect::LoadMaps(d) if d == &PathBuf::from("/games/ta")));
+    assert!(matches!(&fx[5], Effect::LoadMaps(d) if d == &PathBuf::from("/games/ta")));
 }
 
 fn map(name: &str) -> MapInfo {
@@ -4504,7 +4535,10 @@ fn a_release_the_lobby_picks_is_asked_about_the_mods_too() {
 fn btms_settings_can_be_changed_from_a_room() {
     let (mut w, hk, gk) = seated();
     for pk in [hk, gk] {
-        assert_eq!(w.get(&pk).tabs(), [Tab::Room, Tab::Mods, Tab::Settings]);
+        assert_eq!(
+            w.get(&pk).tabs(),
+            [Tab::Room, Tab::Mods, Tab::Messages, Tab::Settings]
+        );
         w.send(pk, Msg::Tab(Tab::Games));
         assert_eq!(w.get(&pk).page(), Page::Room, "the room can't be left so");
         w.send(pk, Msg::Tab(Tab::Settings));
@@ -4893,7 +4927,10 @@ fn a_profile_opened_in_a_room_leaves_the_room_as_it_is() {
     w.send(gk, open_profile(hk));
     let g = w.get(&gk);
     assert_eq!((g.page(), g.page_below()), (Page::Profile, Page::Room));
-    assert_eq!(g.tabs(), [Tab::Room, Tab::Mods, Tab::Settings]);
+    assert_eq!(
+        g.tabs(),
+        [Tab::Room, Tab::Mods, Tab::Messages, Tab::Settings]
+    );
     assert_eq!(g.seats().len(), 3);
     assert!(!kinds(&w.take(&gk)).contains(&"close"));
     w.send(hk, Msg::ChatInput("hello".into()));
@@ -6348,4 +6385,272 @@ fn a_packs_page_keeps_up_with_its_forks() {
     assert!(l.forks_failed().is_some());
     refresh(&mut l);
     assert!(l.is_asking_forks() && l.forks_failed().is_none());
+}
+
+fn dm(from: PublicKey, to: PublicKey, text: &str, at: u64) -> Dm {
+    Dm::new(from, to, text, at).unwrap()
+}
+
+fn arrives(l: &mut Lobby, m: &Dm) -> Vec<Effect> {
+    l.update(Msg::Dms(DmMsg::Arrived(m.clone())))
+}
+
+fn says(l: &Lobby, peer: &PublicKey) -> Vec<String> {
+    l.talk(peer).iter().map(|m| m.dm.text.clone()).collect()
+}
+
+fn sent_dm(fx: &[Effect]) -> Dm {
+    match fx {
+        [Effect::Dms(DmEffect::Send(m))] => m.clone(),
+        _ => panic!("{fx:?}"),
+    }
+}
+
+/// Types a message in the open conversation and sends it.
+fn writes(l: &mut Lobby, text: &str) -> Dm {
+    l.update(Msg::Dms(DmMsg::Input(text.into())));
+    sent_dm(&l.update(Msg::Dms(DmMsg::Send)))
+}
+
+#[test]
+fn a_dm_that_fails_is_sent_again_as_the_same_message() {
+    let (mut l, me) = ready("Me");
+    let ann = Identity::generate().public_key();
+    l.update(Msg::Dms(DmMsg::Open(ann)));
+    assert_eq!(l.page(), Page::Messages);
+    assert!(l.update(Msg::Dms(DmMsg::Send)).is_empty(), "nothing typed");
+    let first = writes(&mut l, "gg");
+    assert_eq!((first.from, first.to, l.dm_input()), (me, ann, ""));
+    let second = writes(&mut l, "gg");
+    assert_ne!(first.id, second.id, "the same words in the same second");
+    assert_eq!(l.talk(&ann)[0].delivery, Delivery::Sending);
+
+    let result = |id, result| {
+        Msg::Dms(DmMsg::Sent {
+            peer: ann,
+            id,
+            result,
+        })
+    };
+    l.update(result(first.id, Err("no relay".into())));
+    l.update(result(second.id, Ok(true)));
+    let state =
+        |l: &Lobby| -> Vec<Delivery> { l.talk(&ann).iter().map(|m| m.delivery.clone()).collect() };
+    let failed = Delivery::Failed("no relay".into());
+    assert_eq!(state(&l), [failed, Delivery::Done]);
+    let retry = |id| Msg::Dms(DmMsg::Retry(id));
+    assert!(l.update(retry(second.id)).is_empty());
+    assert_eq!(sent_dm(&l.update(retry(first.id))), first);
+    // the relay's copy comes before the answer
+    arrives(&mut l, &first);
+    l.update(result(first.id, Err("late".into())));
+    assert_eq!(state(&l), [Delivery::Done, Delivery::Done]);
+
+    l.update(Msg::Dms(DmMsg::Input("kept".into())));
+    l.update(Msg::Connected(Err("down".into())));
+    assert!(l.update(Msg::Dms(DmMsg::Send)).is_empty());
+    assert_eq!(l.dm_input(), "kept");
+}
+
+#[test]
+fn dms_go_on_in_a_room() {
+    let (mut w, hk, gk) = seated();
+    w.send(gk, open_profile(hk));
+    w.send(gk, Msg::Dms(DmMsg::Open(hk)));
+    assert_eq!(w.get(&gk).page(), Page::Messages);
+    w.send(gk, Msg::Tab(Tab::Room));
+    assert_eq!(w.get(&gk).page(), Page::Room);
+    w.send(gk, Msg::Tab(Tab::Messages));
+    w.send(hk, Msg::Start);
+    w.send(hk, Msg::BtmStarted(Ok(())));
+    assert_eq!(w.get(&gk).page(), Page::Match);
+    w.send(gk, Msg::Dms(DmMsg::Open(hk)));
+    assert_eq!(w.get(&gk).page(), Page::Match, "not over a match");
+}
+
+/// The relays' answer about older messages.
+fn history(all: &[Dm], complete: bool) -> Msg {
+    Msg::Dms(DmMsg::History {
+        generation: 1,
+        result: Ok((all.to_vec(), complete)),
+    })
+}
+
+/// A lobby that has heard all the relays kept, and follows `ann`.
+fn caught_up(ann: PublicKey) -> (Lobby, PublicKey) {
+    let (mut l, me) = ready("Me");
+    l.update(Msg::Follows(Ok(vec![ann])));
+    l.update(history(&[], true));
+    (l, me)
+}
+
+fn key() -> PublicKey {
+    Identity::generate().public_key()
+}
+
+#[test]
+fn a_dm_is_unread_until_its_conversation_is_open() {
+    let ann = key();
+    let (mut l, me) = caught_up(ann);
+    let first = dm(ann, me, "one", NOW);
+    assert_eq!(kinds(&arrives(&mut l, &first)), ["profiles", "attention"]);
+    assert!(arrives(&mut l, &first).is_empty(), "from a second relay");
+    // delivered out of order; the name was asked for already
+    let zero = dm(ann, me, "zero", NOW - 1);
+    assert_eq!(kinds(&arrives(&mut l, &zero)), ["attention"]);
+    assert_eq!(says(&l, &ann), ["zero", "one"]);
+    assert_eq!(l.unread_dms(), 2);
+
+    l.update(Msg::Tab(Tab::Messages));
+    assert_eq!(l.unread_dms(), 2, "only listed");
+    let fx = l.update(Msg::Dms(DmMsg::Open(ann)));
+    assert!(
+        matches!(&fx[..], [Effect::Dms(DmEffect::MarkRead(pk, ids))]
+            if *pk == ann && ids == &[zero.id, first.id]),
+        "{fx:?}"
+    );
+    assert_eq!(l.unread_dms(), 0);
+    let two = dm(ann, me, "two", NOW + 1);
+    assert_eq!(kinds(&arrives(&mut l, &two)), ["dm-mark"]);
+
+    // a profile over the conversation hides it
+    l.update(open_profile(ann));
+    arrives(&mut l, &dm(ann, me, "three", NOW + 2));
+    assert_eq!(l.unread_dms(), 1);
+    assert_eq!(kinds(&l.update(BACK)), ["dm-mark"]);
+    assert_eq!((l.page(), l.unread_dms()), (Page::Messages, 0));
+}
+
+#[test]
+fn a_dm_in_an_open_conversation_waits_for_the_player_to_look() {
+    let ann = key();
+    let (mut l, me) = caught_up(ann);
+    l.update(Msg::Dms(DmMsg::Open(ann)));
+    l.update(Msg::Focused(false));
+    let fx = arrives(&mut l, &dm(ann, me, "now?", NOW));
+    assert_eq!(kinds(&fx), ["attention"]);
+    assert_eq!(l.unread_dms(), 1);
+    assert_eq!(kinds(&l.update(Msg::Focused(true))), ["dm-mark"]);
+    assert_eq!(l.unread_dms(), 0);
+}
+
+#[test]
+fn a_dm_that_was_late_is_still_unread() {
+    let ann = key();
+    let (mut l, me) = caught_up(ann);
+    l.update(Msg::Dms(DmMsg::Open(ann)));
+    arrives(&mut l, &dm(ann, me, "first", NOW - 900));
+    writes(&mut l, "are you there?");
+    l.update(Msg::Tab(Tab::Games));
+    // sent again after it failed, so it has the time of the first try
+    let fx = arrives(&mut l, &dm(ann, me, "on my way", NOW - 600));
+    assert_eq!(kinds(&fx), ["attention"]);
+    assert_eq!(says(&l, &ann), ["first", "on my way", "are you there?"]);
+    assert_eq!(l.unread_dms(), 1);
+}
+
+#[test]
+fn what_the_relays_kept_comes_quietly() {
+    let (mut l, me) = ready("Me");
+    let [ann, bob] = [key(), key()];
+    l.update(Msg::Follows(Ok(vec![ann, bob])));
+    let read = dm(ann, me, "read", NOW - 500);
+    l.update(Msg::Dms(DmMsg::Read([(ann, vec![read.id])].into())));
+    for n in 0..5 {
+        let fx = arrives(&mut l, &dm(bob, me, "old", NOW - 400 + n));
+        assert!(fx.is_empty(), "{fx:?}");
+    }
+    let all = [read, dm(ann, me, "not yet", NOW - 300)];
+    let old = Msg::Dms(DmMsg::History {
+        generation: 0,
+        result: Ok((all.to_vec(), true)),
+    });
+    l.update(old);
+    assert!(l.talk(&ann).is_empty(), "of an older connection");
+    let fx = l.update(history(&all, true));
+    assert!(
+        matches!(&fx[..], [Effect::FetchProfiles(k)] if k.len() == 2),
+        "both at once: {fx:?}"
+    );
+    let (contacts, strangers) = l.talks();
+    let peers: Vec<_> = contacts.iter().map(|r| (r.peer, r.unread)).collect();
+    assert_eq!(peers, [(ann, 1), (bob, 5)]);
+    assert!(strangers.is_empty());
+}
+
+#[test]
+fn older_dms_are_asked_for_again_when_a_relay_is_back() {
+    let relays = |on: bool| {
+        let state = |url: &str, connected| lobby_core::client::RelayState {
+            url: url.into(),
+            connected,
+        };
+        Msg::Relays(vec![state("ws://a", true), state("ws://b", on)])
+    };
+    let (mut l, _) = ready("Me");
+    assert!(l.update(relays(false)).is_empty());
+    l.update(history(&[], false));
+    assert!(l.dm_history_failed().is_some());
+    assert_eq!(kinds(&l.update(relays(true))), ["dm-history"]);
+    assert!(l.dm_history_failed().is_none());
+
+    // gone and back before the answer
+    l.update(relays(false));
+    assert!(l.update(relays(true)).is_empty());
+    assert_eq!(kinds(&l.update(history(&[], false))), ["dm-history"]);
+    assert!(l.update(history(&[], true)).is_empty());
+    l.update(relays(false));
+    assert!(l.update(relays(true)).is_empty(), "nothing is missing");
+}
+
+#[test]
+fn a_strangers_dm_asks_for_nothing_until_it_is_answered() {
+    let (mut l, me) = caught_up(key());
+    let eve = key();
+    let fx = arrives(&mut l, &dm(eve, me, "buy this", NOW));
+    assert_eq!(kinds(&fx), ["profiles"]);
+    assert_eq!(l.unread_dms(), 0);
+    let (contacts, strangers) = l.talks();
+    assert!(contacts.is_empty());
+    assert_eq!((strangers[0].peer, strangers[0].unread), (eve, 1));
+
+    l.update(Msg::Dms(DmMsg::Open(eve)));
+    writes(&mut l, "no");
+    assert_eq!(l.talks().0[0].peer, eve);
+    // also once the answer is too old to be kept
+    l.update(Msg::Dms(DmMsg::Close));
+    for n in 0..TALK_MAX as u64 {
+        arrives(&mut l, &dm(eve, me, "but", NOW + 1 + n));
+    }
+    assert!(l.talk(&eve).iter().all(|m| m.dm.from == eve));
+    assert_eq!(l.unread_dms(), TALK_MAX);
+}
+
+#[test]
+fn a_dm_without_a_copy_of_ones_own_says_so() {
+    let ann = key();
+    let (mut l, _) = caught_up(ann);
+    l.update(Msg::Dms(DmMsg::Open(ann)));
+    let id = writes(&mut l, "hi").id;
+    l.update(Msg::Dms(DmMsg::Sent {
+        peer: ann,
+        id,
+        result: Ok(false),
+    }));
+    assert_eq!(l.talk(&ann)[0].delivery, Delivery::Done);
+    assert!(l.notice().unwrap().contains("your own copy"));
+}
+
+#[test]
+fn strangers_cannot_push_out_a_friends_conversation() {
+    let (mut l, me) = ready("Me");
+    let ann = key();
+    let mut all = vec![dm(ann, me, "old", NOW - 9000)];
+    all.extend((0..TALKS_MAX as u64 + 5).map(|n| dm(key(), me, "spam", NOW - 1000 + n)));
+    // the relays can send them before the follow list
+    l.update(history(&all, true));
+    l.update(Msg::Follows(Ok(vec![ann])));
+    let (contacts, strangers) = l.talks();
+    assert_eq!((contacts.len(), strangers.len()), (1, TALKS_MAX - 1));
+    assert_eq!(says(&l, &ann), ["old"]);
 }

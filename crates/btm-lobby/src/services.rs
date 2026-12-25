@@ -23,11 +23,13 @@ use lobby_net::{Endpoint, ModSet, Mode, PortMapping, Running, SingleLaunch};
 
 use crate::btm_config;
 use crate::builds::{self, Release};
+use crate::dm_read;
 use crate::fetch::{Fetcher, MODS_AT_ONCE, ModFetch, each_at_once};
 use crate::find_game::{self, Places};
 use crate::install::{self, Layout};
 use crate::interfaces::{self, Interfaces};
 use crate::lobby::bans::BanMsg;
+use crate::lobby::dms::{DmEffect, DmMsg};
 use crate::lobby::install::{InstallEffect, InstallMsg};
 use crate::lobby::mods::{ModEffect, ModJob, ModMsg, ModScan};
 use crate::lobby::packs::{PackEffect, PackMsg, PublishAnswer, ToPublish};
@@ -276,6 +278,10 @@ impl Services {
             },
             Sub::Messages(g) => match self.client_of(g) {
                 Some(c) => c.messages().map(Msg::Incoming).boxed(),
+                None => stream::pending().boxed(),
+            },
+            Sub::Dms(g) => match self.client_of(g) {
+                Some(c) => c.dms().map(|dm| Msg::Dms(DmMsg::Arrived(dm))).boxed(),
                 None => stream::pending().boxed(),
             },
             Sub::Tick => stream::unfold((), |()| async {
@@ -727,6 +733,40 @@ impl Services {
         }
     }
 
+    async fn run_dms(&self, effect: DmEffect) -> Option<Msg> {
+        let config = self.inner.config_dir.clone();
+        Some(match effect {
+            DmEffect::LoadRead => {
+                let read = blocking(move || Ok(dm_read::read(&config))).await;
+                Msg::Dms(DmMsg::Read(read.unwrap_or_default()))
+            }
+            DmEffect::MarkRead(pk, ids) => {
+                let marked =
+                    blocking(move || dm_read::mark(&config, pk, &ids).map_err(|e| e.to_string()));
+                let e = marked.await.err()?;
+                Msg::Failed(format!("Could not note which messages are read: {e}"))
+            }
+            DmEffect::History(generation) => {
+                let result = match self.client_of(generation) {
+                    Some(c) => c.dm_history().await.map_err(|e| e.to_string()),
+                    None => Err("not connected to a relay".into()),
+                };
+                Msg::Dms(DmMsg::History { generation, result })
+            }
+            DmEffect::Send(dm) => {
+                let result = match self.client() {
+                    Some(c) => c.send_dm(&dm).await.map_err(|e| e.to_string()),
+                    None => Err("not connected to a relay".into()),
+                };
+                Msg::Dms(DmMsg::Sent {
+                    peer: dm.to,
+                    id: dm.id,
+                    result,
+                })
+            }
+        })
+    }
+
     async fn read_profile(&self, effect: ProfileEffect) -> Msg {
         let client = self.client().ok_or("not connected to a relay".to_string());
         Msg::Profile(match effect {
@@ -924,6 +964,7 @@ impl Services {
                     .map(|e| Msg::Failed(format!("Could not publish your profile: {e}")))
             }),
             Effect::Profile(effect) => Box::pin(async move { Some(s.read_profile(effect).await) }),
+            Effect::Dms(effect) => Box::pin(async move { s.run_dms(effect).await }),
             Effect::FetchFollows => Box::pin(async move {
                 let c = s.client()?;
                 Some(Msg::Follows(c.follows().await.map_err(|e| e.to_string())))

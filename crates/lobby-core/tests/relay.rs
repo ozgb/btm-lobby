@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use lobby_core::client::{PEOPLE_MAX, Updates};
+use lobby_core::dm::Dm;
 use lobby_core::marks::{MarkChange, ModKey, ModMark};
 use lobby_core::mods::{ModDraft, PartSources, README_MAX, RoomMod};
 use lobby_core::packs::{PackBody, PackContent, PackKey};
@@ -283,6 +284,51 @@ async fn fetch_wraps(
         .unwrap();
     client.shutdown().await;
     events.into_iter().collect()
+}
+
+#[tokio::test]
+async fn dms_arrive_and_both_sides_are_kept() {
+    let Some(relay) = relay() else { return };
+    let ann = player(&relay).await;
+    let bob = player(&relay).await;
+    let (ak, bk) = (ann.identity.public_key(), bob.identity.public_key());
+    let mut ann_in = ann.client.dms();
+    let mut bob_in = bob.client.dms();
+
+    let now = Timestamp::now().as_secs();
+    let ask = Dm::new(ak, bk, "a game tonight?", now - 1).unwrap();
+    // a stream subscribes when it is first polled
+    let (sent, got, own) = tokio::join!(
+        ann.client.send_dm(&ask),
+        next_where(&mut bob_in, |_| true),
+        next_where(&mut ann_in, |_| true),
+    );
+    assert!(sent.unwrap(), "the copy was kept");
+    assert_eq!((&got, &own), (&ask, &ask));
+    let answer = Dm::new(bk, ak, "yes", now).unwrap();
+    bob.client.send_dm(&answer).await.unwrap();
+    assert_eq!(next_where(&mut ann_in, |_| true).await, answer);
+    // sent twice, as after a failure
+    ann.client.send_dm(&ask).await.unwrap();
+    assert_eq!(next_where(&mut bob_in, |m| m.from == ak).await.id, ask.id);
+
+    let ahead = Dm::new(ak, bk, "from tomorrow", now + 86_400).unwrap();
+    ann.client.send_dm(&ahead).await.unwrap();
+    let got = next_where(&mut bob_in, |m| m.id == ahead.id).await;
+    assert!(got.at <= Timestamp::now().as_secs());
+
+    // A fresh start on the same key, which the relay hasn't asked to log in yet.
+    for p in [&ann, &bob] {
+        let again = LobbyClient::connect(&p.identity, std::slice::from_ref(&relay))
+            .await
+            .unwrap();
+        let (mut kept, complete) = again.dm_history().await.unwrap();
+        assert!(complete);
+        kept.sort_by_key(|m| m.at);
+        kept.dedup();
+        let ids: Vec<_> = kept.iter().map(|m| m.id).collect();
+        assert_eq!(ids, [ask.id, answer.id, ahead.id]);
+    }
 }
 
 #[tokio::test]

@@ -9,6 +9,7 @@ use lobby_core::PublicKey;
 use lobby_core::client::PEOPLE_MAX;
 use lobby_core::identity::npub;
 
+use super::messages::message_button;
 use super::{mod_row, trust_badge};
 use crate::theme::{self, GAP, PAD, Tone, badge, button, heading, quiet, small, strip};
 
@@ -166,7 +167,7 @@ fn relation(lobby: &Lobby, p: &Profile) -> Element<'static, Msg> {
     } else {
         button("Follow").on_press_maybe(online.then_some(Msg::FollowBack(pk)))
     };
-    row![action, text(mine), text(theirs)]
+    row![action, message_button(pk), text(mine), text(theirs)]
         .spacing(GAP)
         .align_y(Alignment::Center)
         .wrap()
