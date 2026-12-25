@@ -38,7 +38,7 @@ fn ago(now: u64, at: u64) -> String {
 }
 
 pub(super) fn messages(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
-    let (contacts, strangers) = lobby.talks();
+    let (contacts, strangers) = lobby.dm_talks();
     let none = contacts.is_empty() && strangers.is_empty();
     let failed = lobby.dm_history_failed().map(|why| {
         let says = row![

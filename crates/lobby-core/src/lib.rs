@@ -1,6 +1,7 @@
 //! Identity, settings, the Nostr protocol and the room of btm-lobby (docs/DESIGN.md).
 
 pub mod client;
+pub mod comments;
 pub mod dm;
 mod error;
 pub mod identity;

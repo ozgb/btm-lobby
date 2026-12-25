@@ -14,6 +14,7 @@ use btm_lobby::builds::{Asset, Installed, Release};
 use btm_lobby::fetch::ModFetch;
 use btm_lobby::install::{Place, Report, ThisCopy};
 use btm_lobby::lobby::bans::BanMsg;
+use btm_lobby::lobby::comments::CommentMsg;
 use btm_lobby::lobby::dms::{DmEffect, DmMsg};
 use btm_lobby::lobby::install::InstallMsg;
 use btm_lobby::lobby::mods::{ModEffect, ModFilter, ModMsg, ModScan};
@@ -31,8 +32,9 @@ use iced::widget::image::Handle;
 use iced::{Point, Size};
 use iced_test::Simulator;
 use lobby_core::client::Profile;
+use lobby_core::comments::{CommentDetails, CommentList, CommentVote, ModComment};
 use lobby_core::dm::Dm;
-use lobby_core::marks::{ModKey, ModMark};
+use lobby_core::marks::{MarkChange, ModKey, ModMark, Vote};
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, RoomMod, Topic};
 use lobby_core::packs::{PackBody, PackContent, PackKey, PublishedPack};
 use lobby_core::protocol::{
@@ -78,8 +80,10 @@ fn shot_with(name: &str, world: &str, size: Size, lobby: &Lobby, pointer: Option
         ..iced::Settings::default()
     };
     let mut ui = Simulator::with_size(settings, size, ui::view(lobby));
-    if let Some(at) = pointer {
-        ui.point_at(at);
+    if let Some(position) = pointer {
+        ui.point_at(position);
+        let moved = iced::mouse::Event::CursorMoved { position };
+        ui.simulate([iced::Event::Mouse(moved)]);
     }
     let dir = PathBuf::from(std::env::var_os("BTM_LOBBY_SHOTS").expect("BTM_LOBBY_SHOTS"));
     let shot = ui.snapshot(&worlds::theme()).unwrap();
@@ -327,7 +331,11 @@ fn mods(l: &mut Lobby) -> Vec<ModVersion> {
         let by: Vec<PublicKey> = (0..n).map(|_| key()).chain(circle).collect();
         by.into_iter().enumerate().map(|(i, by)| ModMark {
             downloaded: true,
-            liked: i % 3 == 0,
+            vote: match i % 7 {
+                0 | 3 => Some(Vote::Up),
+                5 => Some(Vote::Down),
+                _ => None,
+            },
             ..ModMark::none(by, k.clone())
         })
     });
@@ -338,6 +346,66 @@ fn mods(l: &mut Lobby) -> Vec<ModVersion> {
         marks,
     }));
     versions
+}
+
+/// Has the relays answer with comments on `of`, some of them the player's own.
+fn comments(l: &mut Lobby, of: &ModKey) {
+    let says = |by: PublicKey, to: Option<&ModComment>, days: u64, text: &str| {
+        let keys = Identity::generate();
+        let at = NOW - days * 24 * 60 * 60;
+        let event = ModComment::to_event(of, to, text, keys.keys(), at.into()).unwrap();
+        ModComment {
+            by,
+            ..ModComment::from_event(&event).unwrap()
+        }
+    };
+    let friend = l.follows()[0];
+    let long = "The groups are what I came for. They stay when a unit is rebuilt, which the game never did, and the keys for patrol and guard are where I expect them. I would like one for the nearest idle builder too.";
+    let top = says(friend, None, 3, long);
+    let builder = says(
+        of.author,
+        Some(&top),
+        2,
+        "That comes with the next version, on B.",
+    );
+    let thanks = says(
+        l.me(),
+        Some(&builder),
+        0,
+        "Then I can drop my own mod for it.",
+    );
+    let question = says(key(), None, 1, "Can the keys be changed in a match?");
+    let vote = |c: &ModComment, by, vote| CommentVote {
+        by,
+        on: c.id,
+        created_at: NOW,
+        vote: Some(vote),
+    };
+    let votes = vec![
+        vote(&top, l.me(), Vote::Up),
+        vote(&top, key(), Vote::Up),
+        vote(&builder, friend, Vote::Up),
+        vote(&builder, key(), Vote::Up),
+        vote(&question, key(), Vote::Down),
+    ];
+    let reply = question.id;
+    let list = CommentList {
+        comments: vec![top, builder, thanks, question],
+        more: false,
+        complete: true,
+    };
+    let details = CommentDetails {
+        votes,
+        ..CommentDetails::default()
+    };
+    for msg in [
+        CommentMsg::Read(Ok(list)),
+        CommentMsg::Details(details),
+        CommentMsg::Reply(Some(reply)),
+        CommentMsg::ReplyDraft("Yes, with F9".into()),
+    ] {
+        l.update(Msg::Mods(ModMsg::Comment(of.clone(), msg)));
+    }
 }
 
 /// Gives `to` a message and carries what the two lobbies send each other.
@@ -795,8 +863,19 @@ fn shots_of_people_mods_and_settings() {
     let row = l.mod_rows().into_iter().find(|r| r.label.name == "Hotkeys");
     let row = row.unwrap();
     let readme = |m| Msg::Mods(ModMsg::Readme(m));
+    let of = row.key.clone().unwrap();
     l.update(readme(ReadmeMsg::Open(Box::new(row))));
+    comments(&mut l, &of);
     shot("readme", "Rust", WIDE, &l);
+    let tall = Size::new(860.0, 1900.0);
+    shot("readme-comments", "Rust", tall, &l);
+    // the mark of the mod's author
+    let mark = iced::Point::new(206.0, 1155.0);
+    shot_with("readme-comments-author", "Rust", tall, &l, Some(mark));
+    let circle = iced::Point::new(350.0, 398.0);
+    shot_with("readme-circle", "Rust", WIDE, &l, Some(circle));
+    let tall = Size::new(360.0, 2400.0);
+    shot("readme-comments-narrow", "Frost", tall, &l);
     shot("readme-large", "Eclipse", Size::new(1916.0, 1159.0), &l);
     shot("readme-narrow", "Frost", Size::new(360.0, 640.0), &l);
     l.update(readme(ReadmeMsg::Link(
@@ -857,6 +936,36 @@ fn shots_of_people_mods_and_settings() {
     l.update(Msg::Tab(Tab::Settings));
     shot("settings", "Frost", Size::new(860.0, 900.0), &l);
     shot("settings-narrow", "Rust", Size::new(360.0, 640.0), &l);
+}
+
+/// Each thumb votes, and the player's own takes the vote back.
+#[test]
+fn a_thumb_is_pressed_to_vote() {
+    let (mut l, me) = lobby("Vesper");
+    mods(&mut l);
+    let row = l.mod_rows().remove(0);
+    let of = row.key.clone().unwrap();
+    l.update(Msg::Mods(ModMsg::Readme(ReadmeMsg::Open(Box::new(row)))));
+    let own = ModMark {
+        created_at: NOW,
+        vote: Some(Vote::Down),
+        ..ModMark::none(me, of.clone())
+    };
+    l.update(Msg::Mods(ModMsg::Marked(
+        MarkChange::Vote(own.vote),
+        Ok(own),
+    )));
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let t = l.tally(&of).unwrap();
+    for (count, want) in [(t.up.all, Some(Vote::Up)), (t.down.all, None)] {
+        let mut ui = Simulator::with_size(iced::Settings::default(), WIDE, ui::view(&l));
+        ui.click(count.to_string().as_str()).unwrap();
+        let said: Vec<Msg> = ui.into_messages().collect();
+        assert!(
+            matches!(&said[..], [Msg::Mods(ModMsg::Vote(on, vote))] if *on == of && *vote == want),
+            "{said:?}"
+        );
+    }
 }
 
 #[test]

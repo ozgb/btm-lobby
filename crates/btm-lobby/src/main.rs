@@ -10,7 +10,9 @@ use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 
 use btm_lobby::lobby::Page;
+use btm_lobby::lobby::comments::CommentMsg;
 use btm_lobby::lobby::dms::DmMsg;
+use btm_lobby::lobby::mods::ModMsg;
 use btm_lobby::services::BtmFiles;
 use btm_lobby::{Effect, Lobby, Msg, Services, Sub};
 use iced::widget::{operation, scrollable::RelativeOffset};
@@ -61,6 +63,10 @@ fn view(app: &App) -> iced::Element<'_, Msg> {
 fn update(app: &mut App, msg: Msg) -> Task<Msg> {
     let page = app.lobby.page_below();
     let sent = matches!(msg, Msg::SendChat);
+    let replies = matches!(
+        msg,
+        Msg::Mods(ModMsg::Comment(_, CommentMsg::Reply(Some(_))))
+    );
     let writes = matches!(msg, Msg::Dms(DmMsg::Send | DmMsg::Open(_)));
     if let Msg::World(name) = &msg {
         worlds::choose(name);
@@ -70,6 +76,9 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
     if sent {
         // Pressing Send takes the focus from the input.
         task = Task::batch([task, operation::focus(ui::CHAT_INPUT)]);
+    }
+    if replies {
+        task = Task::batch([task, operation::focus(ui::REPLY_INPUT)]);
     }
     if writes {
         // The list of messages is anchored at its end, so its start is the newest one.

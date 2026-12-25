@@ -6,16 +6,18 @@ use std::sync::Arc;
 
 use btm_lobby::lobby::marks::Count;
 use btm_lobby::lobby::mods::{ModMsg, ModRow};
+use btm_lobby::lobby::profile::Loaded;
 use btm_lobby::lobby::readme::{Body, Link, Readme, ReadmeMsg};
 use btm_lobby::lobby::{Lobby, Msg};
 use iced::widget::markdown::{self, HeadingLevel, Settings, Style, Text, Uri};
 use iced::widget::text::{Span, Wrapping};
 use iced::widget::{column, container, rich_text, row, scrollable, span, text};
 use iced::{Alignment, Element, Fill, Font, Padding, Pixels, Theme};
+use lobby_core::marks::Vote;
 use lobby_core::mods::source_url;
 use lobby_core::text::{clean_lines, clean_text, has_hidden_in_lines};
 
-use super::{asked_to_uninstall, covering, is_local, mod_actions, mod_author, row_title};
+use super::{asked_to_uninstall, comments, covering, is_local, mod_actions, mod_author, row_title};
 use crate::theme::{self, GAP, PAD, TEXT, button, quiet, small, strip, title};
 use crate::worlds;
 
@@ -40,6 +42,7 @@ pub(super) fn layer<'a>(
         return covering(column![column![], scrollable(column![])]);
     }
     let shown = lobby.page_mod(r);
+    let key = shown.as_ref().and_then(|m| m.key.clone());
     let mut about = match &shown {
         Some(m) => facts(lobby, m, narrow),
         None => Vec::new(),
@@ -53,9 +56,18 @@ pub(super) fn layer<'a>(
     let mut page = column![theme::light(head(lobby, shown.as_ref(), narrow), narrow)]
         .push(question.map(|q| theme::news(q, narrow)))
         .push(
-            scrollable(strip(theme::parts(about), narrow).padding([PAD, 0.0]))
-                .width(Fill)
-                .height(Fill),
+            // the comments apart, so that their input keeps its place and focus when a fact comes in
+            scrollable(
+                strip(
+                    column![theme::parts(about)]
+                        .push(key.map(|k| comments::section(lobby, k, narrow)))
+                        .spacing(PAD),
+                    narrow,
+                )
+                .padding([PAD, 0.0]),
+            )
+            .width(Fill)
+            .height(Fill),
         );
     if let Some(l) = &r.link {
         page = page.push(theme::news(link(l), narrow));
@@ -108,11 +120,7 @@ fn facts(lobby: &Lobby, m: &ModRow, narrow: bool) -> Vec<Element<'static, Msg>> 
         m.label.version.clone()
     };
     if let Some(days) = lobby.published_days_ago(&m.label) {
-        version += &match days {
-            0 => ", published today".to_string(),
-            1 => ", published yesterday".to_string(),
-            n => format!(", published {n} days ago"),
-        };
+        version += &format!(", published {}", days_ago(days));
     }
     let mut lines = column![words(version)].spacing(2.0);
     let others = lobby.other_versions(&m.label);
@@ -123,31 +131,28 @@ fn facts(lobby: &Lobby, m: &ModRow, narrow: bool) -> Vec<Element<'static, Msg>> 
     if let Some(key) = &m.key
         && let Some(t) = lobby.tally(key)
     {
-        let says = |c: Count| {
-            row![
-                text(format!("{} in all", c.all)),
-                small(format!("{} in your circle", c.circle)),
-            ]
-            .spacing(GAP * 2.0)
+        let ours = t.downloads.circle;
+        let downloads = row![theme::downloads(t.downloads.all, false)]
+            .push((ours > 0).then(|| theme::downloads(ours, true)))
+            .spacing(GAP * 3.0);
+        out.push(theme::field("Downloads", "", downloads, narrow));
+        let all = |count: Count, vote| {
+            let own = t.vote == Some(vote);
+            let change = if own { None } else { Some(vote) };
+            let press =
+                (key.author != lobby.me()).then(|| Msg::Mods(ModMsg::Vote(key.clone(), change)));
+            theme::vote(vote, count.all.to_string(), own, press)
         };
-        out.push(theme::field("Downloads", "", says(t.downloads), narrow));
-        let like = (key.author != lobby.me()).then(|| {
-            let label = if t.liked {
-                "Take back your like"
-            } else {
-                "Like it"
-            };
-            quiet(label).on_press(Msg::Mods(ModMsg::Like(key.clone(), !t.liked)))
-        });
-        let likes = column![
-            row![says(t.likes)]
-                .push(like)
-                .spacing(GAP * 3.0)
-                .align_y(Alignment::Center),
-            small("Your circle is whom you follow and whom your friends follow. Likes are public."),
-        ]
-        .spacing(4.0);
-        out.push(theme::field("Likes", "", likes, narrow));
+        let read = matches!(lobby.thread(key).map(|t| &t.list), Some(Loaded::Ready(_)));
+        let everyone = row![all(t.up, Vote::Up), all(t.down, Vote::Down)]
+            .spacing(GAP * 2.0)
+            .align_y(Alignment::Center);
+        let line = row![everyone]
+            .push(theme::circle_votes(t.up.circle, t.down.circle))
+            .push(read.then(|| theme::comment_count(lobby.comments(key).len())))
+            .spacing(GAP * 3.0)
+            .align_y(Alignment::Center);
+        out.push(theme::field("Feedback", "", line.wrap(), narrow));
     }
     let installed = lobby.installed_mod(&m.label.digest);
     if let Some(manifest) = installed.map(|i| &i.manifest) {
@@ -162,21 +167,25 @@ fn facts(lobby: &Lobby, m: &ModRow, narrow: bool) -> Vec<Element<'static, Msg>> 
     out
 }
 
+pub(super) fn days_ago(days: u64) -> String {
+    match days {
+        0 => "today".into(),
+        1 => "yesterday".into(),
+        n => format!("{n} days ago"),
+    }
+}
+
 fn some(mut names: Vec<String>) -> String {
     let more = names.len() > NAMED_MAX;
     names.truncate(NAMED_MAX);
     names.join(", ") + if more { "…" } else { "" }
 }
 
-/// A README, in a frame that says whose words it holds.
+/// A README, in its frame.
 fn framed(b: &Body) -> Element<'_, Msg> {
-    column![
-        theme::section("README"),
-        small("The author's own text. btm-lobby hasn't checked it."),
-        body(b),
-    ]
-    .spacing(GAP)
-    .into()
+    column![theme::section("README"), body(b),]
+        .spacing(GAP)
+        .into()
 }
 
 fn body(body: &Body) -> Element<'_, Msg> {

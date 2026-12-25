@@ -165,7 +165,7 @@ impl Lobby {
 
     /// The conversations, the newest first: those with players this one follows or has written to,
     /// and those that strangers began.
-    pub fn talks(&self) -> (Vec<TalkRow>, Vec<TalkRow>) {
+    pub fn dm_talks(&self) -> (Vec<TalkRow>, Vec<TalkRow>) {
         let mut rows: Vec<TalkRow> = self
             .dms
             .talks
@@ -383,7 +383,7 @@ impl Lobby {
         if self.dms.talks.len() <= max {
             return;
         }
-        let (contacts, strangers) = self.talks();
+        let (contacts, strangers) = self.dm_talks();
         let ranked = contacts.into_iter().chain(strangers).map(|r| r.peer);
         let open = self.dms.open;
         let dropped: Vec<PublicKey> = ranked.skip(max).filter(|pk| Some(*pk) != open).collect();
