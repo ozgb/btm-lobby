@@ -389,7 +389,7 @@ Code: `lobby_core::marks` and `btm_lobby::lobby::marks`.
 
 A pack is a saved list of mods: their digests, order and settings, and the banned units (7.9). It holds no files. The packs are the player's own, in `packs/<pubkey, hex>/<pack id>.json` in the config directory: `{"v":1, "name", "description", "topics", "mods", "events"}`, with `mods` as in a room (2.1). The lobby writes the other keys empty for now and keeps what they and unknown keys have when it saves over a pack. The id is made from the name, with a number when another pack has it.
 
-- "Save as pack", under the mods of the host form and of a room, saves them under the name typed. With the name of a pack that is there, whatever its case, the button says "Replace pack".
+- "Save as pack", above the mods of the host form and of a room, saves them under the name typed. With the name of a pack that is there, whatever its case, the button says "Replace pack".
 - "Load a mod pack" replaces the mods and the banned units of the form or the hosted room, after a question when there are any; the question can also delete the pack. Mods that aren't in the store go through the download prompt (7.6) first, and until the last one is in nothing changes; closing the form drops the pack with its prompt. Playing alone has no banned units, so there the pack's are left out, and the lobby says so.
 - A setting the mod doesn't have, or with a value it doesn't take, stays at its default, and the lobby names it.
 

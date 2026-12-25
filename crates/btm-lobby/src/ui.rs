@@ -3087,9 +3087,6 @@ fn room_mods(lobby: &Lobby) -> Element<'_, Msg> {
     let edit = lobby.can_edit_mods();
     let rows = lobby.room_mod_rows();
     let mut col = column![].spacing(PAD);
-    if let Some(why) = lobby.room_mods_problem() {
-        col = col.push(text(why).style(text::warning));
-    }
     let count = rows.len();
     let names: Vec<String> = rows.iter().map(|r| mod_title(&r.label)).collect();
     let warn = rows
@@ -3101,27 +3098,8 @@ fn room_mods(lobby: &Lobby) -> Element<'_, Msg> {
         .filter(|m| !rows.iter().any(|r| r.label.digest == m.digest))
         .map(ModOpt)
         .collect();
-    for (i, r) in rows.into_iter().enumerate() {
-        if i > 0 {
-            col = col.push(theme::faint_rule());
-        }
-        col = col.push(room_mod_row(lobby, i, count, r, edit));
-    }
-    if warn {
-        col = col.push(text(WARNING).style(text::warning));
-    }
-    let conflicts = lobby.mod_conflicts();
-    if !conflicts.is_empty() {
-        let mut list = column![].spacing(GAP);
-        for c in &conflicts {
-            list = list.push(conflict(c, &names, edit));
-        }
-        col = col.push(theme::faint_rule()).push(list);
-    }
+    // above the list, so that they stay in place however many mods there are
     if edit {
-        if count > 0 {
-            col = col.push(theme::faint_rule());
-        }
         // the form is still there on the way back
         let browse = button("Browse mods").on_press(Msg::Tab(Tab::Mods));
         let quick = (!options.is_empty()).then(|| {
@@ -3139,8 +3117,30 @@ fn room_mods(lobby: &Lobby) -> Element<'_, Msg> {
                 .wrap(),
         );
     }
-    if let Some(packs) = packs(lobby, count > 0, edit) {
-        col = col.push(theme::faint_rule()).push(packs);
+    let packs = packs(lobby, count > 0, edit);
+    let controls = edit || packs.is_some();
+    let problem = lobby.room_mods_problem();
+    col = col.push(packs);
+    if controls && (count > 0 || problem.is_some()) {
+        col = col.push(theme::faint_rule());
+    }
+    col = col.push(problem.map(|why| text(why).style(text::warning)));
+    for (i, r) in rows.into_iter().enumerate() {
+        if i > 0 {
+            col = col.push(theme::faint_rule());
+        }
+        col = col.push(room_mod_row(lobby, i, count, r, edit));
+    }
+    if warn {
+        col = col.push(text(WARNING).style(text::warning));
+    }
+    let conflicts = lobby.mod_conflicts();
+    if !conflicts.is_empty() {
+        let mut list = column![].spacing(GAP);
+        for c in &conflicts {
+            list = list.push(conflict(c, &names, edit));
+        }
+        col = col.push(theme::faint_rule()).push(list);
     }
     if matches!(lobby.session(), Session::Guest(_)) && lobby.can_download_mods() {
         col = col.push(button("Download mods").on_press(act(ModMsg::Download)));
