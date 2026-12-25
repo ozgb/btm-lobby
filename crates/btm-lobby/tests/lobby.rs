@@ -1004,6 +1004,62 @@ fn own_colours_are_picked_kept_and_given_to_btm() {
     assert_eq!(shown, [None, Some(green.0)]);
 }
 
+fn takes_own_colors(w: &mut World, host: PublicKey) {
+    let token = match w.get(&host).session() {
+        Session::Host(h) => h.token,
+        s => panic!("{s:?}"),
+    };
+    w.send(host, Msg::OwnColors { token, takes: true });
+}
+
+#[test]
+fn a_picked_colour_of_the_game_is_the_games() {
+    let (mut w, hk, gk) = seated();
+    takes_own_colors(&mut w, hk);
+    w.send(hk, Msg::OpenColorPicker(0));
+    w.send(hk, Msg::UseColor(Rgb(FALLBACK[1])));
+    assert_eq!(w.get(&hk).notice(), Some("Guest has that colour."));
+    w.send(hk, Msg::UseColor(Rgb(FALLBACK[6])));
+    let s = &w.get(&hk).seats()[0];
+    assert_eq!((s.color, s.rgb), (6, None));
+    w.send(gk, Msg::SeatColor(1, 6));
+    assert_eq!(w.get(&hk).seats()[1].color, 1, "the host has it");
+}
+
+#[test]
+fn a_colour_picker_that_lost_its_seat_stays_closed() {
+    let (mut w, hk, gk) = seated();
+    takes_own_colors(&mut w, hk);
+    w.send(gk, Msg::Leave);
+    w.send(hk, Msg::OpenColorPicker(1));
+    assert!(w.get(&hk).color_picker().is_some());
+    let (guest, pk) = ready("Late");
+    w.add(guest, pk);
+    w.send(hk, Msg::JoinRule(JoinRule::Everyone));
+    let game = w.listing.clone().unwrap().0;
+    let listing = Listing {
+        game: game.clone(),
+        host: hk,
+        created_at: NOW,
+        expires_at: Some(NOW + 120),
+        content: match w.get(&hk).session() {
+            Session::Host(h) => h.room.as_ref().unwrap().listing(),
+            s => panic!("{s:?}"),
+        },
+    };
+    w.send(pk, Msg::Listing(listing));
+    w.take(&pk);
+    w.send(pk, Msg::Join { game, host: hk });
+    let token = token_of(&w.take(&pk));
+    let result = Ok(net(50001));
+    w.send(pk, Msg::Discovered { token, result });
+    assert_eq!(w.get(&hk).seats()[1].pubkey, Some(pk));
+    assert_eq!(w.get(&hk).color_picker(), None);
+    w.send(hk, Msg::Kick(pk));
+    assert_eq!(w.get(&hk).seats()[1].kind, SeatKind::Open);
+    assert_eq!(w.get(&hk).color_picker(), None);
+}
+
 #[test]
 fn a_btm_that_answers_before_the_room_is_open_counts() {
     let (mut l, _) = ready("Hostess");

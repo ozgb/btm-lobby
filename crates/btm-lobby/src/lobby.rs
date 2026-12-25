@@ -1555,8 +1555,17 @@ impl Lobby {
             .map(|r| r.label)
     }
 
-    /// Like `color_holder`, for a colour of a player's own.
+    /// The number of the game's own colour that is exactly `rgb`.
+    fn game_color(&self, rgb: Rgb) -> Option<u8> {
+        let at = self.player_colors().iter().position(|c| *c == rgb.0)?;
+        u8::try_from(at).ok()
+    }
+
+    /// Like `color_holder`, for a colour from the picker.
     pub fn rgb_holder(&self, slot: u8, rgb: Rgb) -> Option<String> {
+        if let Some(color) = self.game_color(rgb) {
+            return self.color_holder(slot, color);
+        }
         self.seat_rows()
             .into_iter()
             .find(|r| {
@@ -1582,6 +1591,15 @@ impl Lobby {
 
     /// Takes in one message; returns the effects to run.
     pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
+        let fx = self.take_in(msg);
+        // else it would open again by itself once its seat can be changed again
+        if self.color_picker().is_none() {
+            self.color_picker = None;
+        }
+        fx
+    }
+
+    fn take_in(&mut self, msg: Msg) -> Vec<Effect> {
         match msg {
             Msg::FormName(v) => self.form.name = v,
             Msg::FormGameDir(v) => self.form.game_dir = v,
@@ -2937,10 +2955,13 @@ impl Lobby {
         self.color_picker = None;
         self.settings.note_color(color);
         let mut fx = vec![Effect::SaveSettings(self.settings.clone())];
+        // one of the game's goes by its number, which the room gives to one seat only
+        let of_game = self.game_color(color);
         fx.extend(self.change_seat(
             slot,
             SeatChange {
-                rgb: Some(color),
+                color: of_game,
+                rgb: of_game.is_none().then_some(color),
                 ..SeatChange::default()
             },
         ));
