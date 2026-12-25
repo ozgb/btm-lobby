@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use btm_lobby::builds::{Asset, Installed, Release};
+use btm_lobby::colors::Hsl;
 use btm_lobby::fetch::ModFetch;
 use btm_lobby::install::{Place, Report, ThisCopy};
 use btm_lobby::lobby::bans::BanMsg;
@@ -571,10 +572,20 @@ fn shots_of_own_colours() {
     }
     shot("own-colours-room", "Rust", WIDE, &pair[0].0);
     pass(&mut pair, 0, Msg::OpenColorPicker(0));
-    pass(&mut pair, 0, Msg::PickColor(Rgb([150, 90, 220])));
+    let hsl = |hue, saturation, lightness| Hsl {
+        hue,
+        saturation,
+        lightness,
+    };
+    pass(&mut pair, 0, Msg::PickColor(hsl(268, 65, 61)));
     shot("own-colours-picker", "Rust", WIDE, &pair[0].0);
+    let near = hsl(180, 72, 56);
+    pass(&mut pair, 0, Msg::PickColor(near));
+    shot("own-colours-close", "Rust", WIDE, &pair[0].0);
     let phone = Size::new(360.0, 640.0);
     shot("own-colours-picker-narrow", "Frost", phone, &pair[0].0);
+    pass(&mut pair, 0, Msg::UseColor(near.into()));
+    shot("own-colours-close-room", "Rust", WIDE, &pair[0].0);
 }
 
 #[test]

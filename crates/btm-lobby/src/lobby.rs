@@ -26,7 +26,7 @@ use lobby_net::{
 
 use crate::btm_config::{self, BtmSettings};
 use crate::builds::{Installed, Release};
-use crate::colors::{self, PlayerColors};
+use crate::colors::{self, Hsl, PlayerColors};
 use crate::maps::{self, MapInfo};
 
 pub mod bans;
@@ -311,7 +311,7 @@ pub enum Msg {
     /// Opens the picker of a colour of one's own, for the seat in this slot.
     OpenColorPicker(u8),
     CloseColorPicker,
-    PickColor(Rgb),
+    PickColor(Hsl),
     /// The text of the picker's field: a colour once it is six hex digits.
     ColorHex(String),
     /// Gives the picker's seat this colour.
@@ -518,6 +518,8 @@ pub struct MapPicker {
 pub struct ColorPicker {
     pub slot: u8,
     pub color: Rgb,
+    /// Where the sliders are, which a grey `color` can't say.
+    pub hsl: Hsl,
     pub hex: String,
 }
 
@@ -526,8 +528,23 @@ impl ColorPicker {
         Self {
             slot,
             color,
+            hsl: color.into(),
             hex: color.to_string(),
         }
+    }
+
+    fn slide(&mut self, hsl: Hsl) {
+        self.hsl = hsl;
+        self.color = hsl.into();
+        self.hex = self.color.to_string();
+    }
+
+    fn type_hex(&mut self, hex: String) {
+        if let Ok(color) = hex.trim().parse() {
+            self.color = color;
+            self.hsl = color.into();
+        }
+        self.hex = hex;
     }
 
     /// Whether the field holds a colour, which is then the picked one.
@@ -1555,6 +1572,47 @@ impl Lobby {
             .map(|r| r.label)
     }
 
+    /// The colour a seat is shown in.
+    fn shown_color(&self, seat: &Seat) -> Rgb {
+        let of_game = self.player_colors().get(usize::from(seat.color));
+        seat.rgb
+            .unwrap_or(Rgb(of_game.copied().unwrap_or_default()))
+    }
+
+    /// Whose colour is hard to tell from `rgb` on the seat `slot`: the nearest one's.
+    pub fn close_color(&self, slot: u8, rgb: Rgb) -> Option<String> {
+        self.seat_rows()
+            .into_iter()
+            .filter(|r| r.seat.slot != slot && r.seat.kind != SeatKind::Open)
+            .map(|r| (self.shown_color(&r.seat), r.label))
+            .filter(|(c, _)| colors::too_close(*c, rgb))
+            .min_by(|(a, _), (b, _)| {
+                colors::difference(*a, rgb).total_cmp(&colors::difference(*b, rgb))
+            })
+            .map(|(_, label)| label)
+    }
+
+    /// The players whose colours are hard to tell apart, a line for each two.
+    pub fn color_warnings(&self) -> Vec<String> {
+        let mut rows = self.seat_rows();
+        rows.retain(|r| r.seat.kind != SeatKind::Open);
+        let mut says = Vec::new();
+        for (i, a) in rows.iter().enumerate() {
+            for b in &rows[i + 1..] {
+                if colors::too_close(self.shown_color(&a.seat), self.shown_color(&b.seat)) {
+                    says.push(format!(
+                        "{} and {} (seats {} and {}) have colours that are hard to tell apart.",
+                        a.label,
+                        b.label,
+                        a.seat.slot + 1,
+                        b.seat.slot + 1
+                    ));
+                }
+            }
+        }
+        says
+    }
+
     /// The number of the game's own colour that is exactly `rgb`.
     fn game_color(&self, rgb: Rgb) -> Option<u8> {
         let at = self.player_colors().iter().position(|c| *c == rgb.0)?;
@@ -1746,20 +1804,17 @@ impl Lobby {
                 let Some(seat) = self.seats().iter().find(|s| s.slot == slot) else {
                     return Vec::new();
                 };
-                let of_game = self.player_colors().get(usize::from(seat.color));
-                let color = seat.rgb.or(of_game.map(|c| Rgb(*c)));
-                self.color_picker = Some(ColorPicker::new(slot, color.unwrap_or(Rgb([0; 3]))));
+                self.color_picker = Some(ColorPicker::new(slot, self.shown_color(seat)));
             }
             Msg::CloseColorPicker => self.color_picker = None,
-            Msg::PickColor(color) => {
+            Msg::PickColor(hsl) => {
                 if let Some(p) = &mut self.color_picker {
-                    *p = ColorPicker::new(p.slot, color);
+                    p.slide(hsl);
                 }
             }
             Msg::ColorHex(v) => {
                 if let Some(p) = &mut self.color_picker {
-                    p.color = v.trim().parse().unwrap_or(p.color);
-                    p.hex = v;
+                    p.type_hex(v);
                 }
             }
             Msg::UseColor(color) => return self.use_color(color),

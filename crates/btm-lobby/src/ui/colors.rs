@@ -1,5 +1,6 @@
 //! The colour of a seat: its list in the room, and the picker of a colour of the player's own.
 
+use btm_lobby::colors::Hsl;
 use btm_lobby::lobby::ColorPicker;
 use iced::gradient::Linear;
 use iced::widget::column;
@@ -107,10 +108,14 @@ pub fn choice(lobby: &Lobby, seat: &Seat) -> Element<'static, Msg> {
 
 pub fn picker<'a>(lobby: &'a Lobby, p: &'a ColorPicker, narrow: bool) -> Element<'a, Msg> {
     let holder = lobby.rgb_holder(p.slot, p.color);
-    let says = match &holder {
-        _ if !p.is_hex_read() => "Six hex digits, such as D4FF1E".to_string(),
-        Some(who) => format!("{who} has that colour"),
-        None => "Every player sees this colour".to_string(),
+    let says = if !p.is_hex_read() {
+        small("Six hex digits, such as D4FF1E")
+    } else if let Some(who) = &holder {
+        small(format!("{who} has that colour"))
+    } else if let Some(who) = lobby.close_color(p.slot, p.color) {
+        text(format!("Hard to tell from {who}'s colour")).style(text::warning)
+    } else {
+        small("Every player sees this colour")
     };
     let on = (p.is_hex_read() && holder.is_none()).then_some(Msg::UseColor(p.color));
     let hex = row![
@@ -124,22 +129,13 @@ pub fn picker<'a>(lobby: &'a Lobby, p: &'a ColorPicker, narrow: bool) -> Element
     .align_y(Alignment::Center);
     let top = row![
         swatch(to_color(p.color), BIG_SWATCH),
-        column![hex, small(says)].spacing(GAP).width(Fill),
+        column![hex, says].spacing(GAP).width(Fill),
     ]
     .spacing(GAP * 3.0)
     .align_y(Alignment::Center);
     let mut col = column![
         theme::light(top, narrow),
-        strip(
-            column![
-                channel("Red", p.color, 0),
-                channel("Green", p.color, 1),
-                channel("Blue", p.color, 2),
-            ]
-            .spacing(PAD),
-            narrow
-        )
-        .padding([PAD * 2.0, 0.0]),
+        strip(sliders(p), narrow).padding([PAD * 2.0, 0.0]),
     ];
     let recent = &lobby.settings().recent_colors;
     if !recent.is_empty() {
@@ -170,26 +166,32 @@ pub fn picker_header(lobby: &Lobby, p: &ColorPicker, narrow: bool) -> Element<'s
     top("Choose a colour".into(), actions, narrow)
 }
 
-/// One of red, green and blue, on a rail that shows what moving it would give.
-fn channel(name: &'static str, color: Rgb, i: usize) -> Element<'static, Msg> {
-    let with = move |v: u8| {
-        let mut c = color;
-        c.0[i] = v;
-        c
+/// A slider on a rail of the colours it passes. `bends` are the values between which the
+/// colours run straight.
+fn slide(
+    name: &'static str,
+    (value, max, unit): (u16, u16, &'static str),
+    handle: Rgb,
+    bends: &'static [u16],
+    at: impl Fn(u16) -> Rgb + 'static,
+    to: impl Fn(u16) -> Hsl + 'static,
+) -> Element<'static, Msg> {
+    let part = move |from: u16, to: u16| {
+        let across = |v: u16| f32::from(v - from) / f32::from((to - from).max(1));
+        let inner = bends.iter().copied().filter(|b| from < *b && *b < to);
+        let mut line = Linear::new(Radians(std::f32::consts::FRAC_PI_2));
+        for v in std::iter::once(from).chain(inner) {
+            line = line.add_stop(across(v), to_color(at(v)));
+        }
+        Gradient::Linear(line.add_stop(1.0, to_color(at(to)))).into()
     };
-    let blend = |from: Rgb, to: Rgb| {
-        let across = Linear::new(Radians(std::f32::consts::FRAC_PI_2))
-            .add_stop(0.0, to_color(from))
-            .add_stop(1.0, to_color(to));
-        Gradient::Linear(across).into()
-    };
-    let rail = iced::widget::slider(0..=255, color.0[i], move |v| Msg::PickColor(with(v)))
+    let rail = iced::widget::slider(0..=max, value, move |v| Msg::PickColor(to(v)))
         .height(26)
         .style(move |theme: &Theme, _| {
             let base = theme.extended_palette().background.base;
             slider::Style {
                 rail: Rail {
-                    backgrounds: (blend(with(0), color), blend(color, with(255))),
+                    backgrounds: (part(0, value), part(value, max)),
                     width: 14.0,
                     border: Border::default(),
                 },
@@ -198,18 +200,67 @@ fn channel(name: &'static str, color: Rgb, i: usize) -> Element<'static, Msg> {
                         width: 10,
                         border_radius: 0.into(),
                     },
-                    background: to_color(color).into(),
+                    background: to_color(handle).into(),
                     border_width: 2.0,
                     border_color: base.text,
                 },
             }
         });
     row![
-        text(name).width(56),
+        text(name).width(76),
         rail.width(Fill),
-        text(color.0[i].to_string()).width(32),
+        text(format!("{value}{unit}")).width(44),
     ]
     .spacing(PAD)
     .align_y(Alignment::Center)
+    .into()
+}
+
+fn sliders(p: &ColorPicker) -> Element<'static, Msg> {
+    let c = p.hsl;
+    let hue = move |hue| Hsl { hue, ..c };
+    let saturation = move |v| Hsl {
+        saturation: v as u8,
+        ..c
+    };
+    let lightness = move |v| Hsl {
+        lightness: v as u8,
+        ..c
+    };
+    // at full strength, as a grey's own would be grey all along
+    let pure = |hue| {
+        Rgb::from(Hsl {
+            hue,
+            saturation: 100,
+            lightness: 50,
+        })
+    };
+    column![
+        slide(
+            "Hue",
+            (c.hue, 359, "°"),
+            p.color,
+            &[60, 120, 180, 240, 300],
+            pure,
+            hue
+        ),
+        slide(
+            "Saturation",
+            (c.saturation.into(), 100, "%"),
+            p.color,
+            &[],
+            move |v| saturation(v).into(),
+            saturation
+        ),
+        slide(
+            "Lightness",
+            (c.lightness.into(), 100, "%"),
+            p.color,
+            &[50],
+            move |v| lightness(v).into(),
+            lightness
+        ),
+    ]
+    .spacing(PAD)
     .into()
 }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use btm_lobby::btm_config::{self, BtmSettings, Value};
 use btm_lobby::builds::{Asset, Installed, Release};
-use btm_lobby::colors::FALLBACK;
+use btm_lobby::colors::{FALLBACK, Hsl};
 use btm_lobby::fetch::{GithubLink, LinkedMod, ModFetch};
 use btm_lobby::install::{Place, Report, ThisCopy};
 use btm_lobby::interfaces::Interfaces;
@@ -970,8 +970,16 @@ fn own_colours_are_picked_kept_and_given_to_btm() {
     assert!(!picker.is_hex_read() && picker.color == Rgb(FALLBACK[1]));
     w.send(gk, Msg::ColorHex("#d4ff1e".into()));
     assert_eq!(w.get(&gk).color_picker().unwrap().color, green);
-    w.send(gk, Msg::PickColor(blue));
+    let hsl = |hue, saturation, lightness| Hsl {
+        hue,
+        saturation,
+        lightness,
+    };
+    w.send(gk, Msg::PickColor(hsl(240, 100, 50)));
     assert_eq!(w.get(&gk).color_picker().unwrap().hex, "0000FF");
+    w.send(gk, Msg::PickColor(hsl(240, 0, 50)));
+    let picker = w.get(&gk).color_picker().unwrap();
+    assert_eq!((picker.hsl.hue, picker.color), (240, Rgb([128; 3])));
     w.take(&gk);
     w.send(gk, Msg::UseColor(green));
     assert_eq!(w.get(&gk).color_picker(), None);
@@ -1010,6 +1018,35 @@ fn takes_own_colors(w: &mut World, host: PublicKey) {
         s => panic!("{s:?}"),
     };
     w.send(host, Msg::OwnColors { token, takes: true });
+}
+
+#[test]
+fn colours_that_are_too_close_are_warned_of() {
+    let (mut w, hk, gk) = seated();
+    takes_own_colors(&mut w, hk);
+    assert!(w.get(&hk).color_warnings().is_empty());
+    let orange = Rgb([255, 128, 0]);
+    w.send(gk, Msg::OpenColorPicker(1));
+    w.send(gk, Msg::UseColor(orange));
+    let near = Rgb([255, 140, 20]);
+    let host = w.get(&hk);
+    assert_eq!(host.close_color(0, near).as_deref(), Some("Guest"));
+    assert_eq!(host.close_color(1, near), None, "its own seat");
+    assert_eq!(host.close_color(0, Rgb([0, 0, 255])), None);
+    w.send(hk, Msg::OpenColorPicker(0));
+    w.send(hk, Msg::UseColor(near));
+    assert_eq!(
+        w.get(&hk).seats()[0].rgb,
+        Some(near),
+        "it is only a warning"
+    );
+    for who in [hk, gk] {
+        let says = w.get(&who).color_warnings();
+        assert_eq!(says.len(), 1);
+        assert!(says[0].contains("(seats 1 and 2)"), "{says:?}");
+    }
+    w.send(hk, Msg::SeatColor(0, 0));
+    assert!(w.get(&hk).color_warnings().is_empty());
 }
 
 #[test]
