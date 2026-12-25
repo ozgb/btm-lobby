@@ -8,10 +8,11 @@ use iced::{
     Border, Color, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, Vector,
 };
 
-/// `list` with these colours in its menu, one for each option and in their order.
+/// `list` with these colours in its menu, one for each option and in their order; `None` for an
+/// option that isn't a colour.
 pub fn with_swatches<'a, M: 'a>(
     list: impl Into<Element<'a, M>>,
-    colors: Vec<Color>,
+    colors: Vec<Option<Color>>,
     size: f32,
     left: f32,
 ) -> Element<'a, M> {
@@ -25,7 +26,7 @@ pub fn with_swatches<'a, M: 'a>(
 
 struct Swatched<'a, M> {
     list: Element<'a, M>,
-    colors: Vec<Color>,
+    colors: Vec<Option<Color>>,
     size: f32,
     /// From the menu's edge to a swatch.
     left: f32,
@@ -139,7 +140,7 @@ impl<M> Widget<M, Theme, Renderer> for Swatched<'_, M> {
 
 struct Menu<'a, M> {
     menu: overlay::Element<'a, M, Theme, Renderer>,
-    colors: &'a [Color],
+    colors: &'a [Option<Color>],
     size: f32,
     left: f32,
 }
@@ -178,6 +179,7 @@ impl<M> overlay::Overlay<M, Theme, Renderer> for Menu<'_, M> {
         );
         renderer.with_layer(shown, |renderer| {
             for (i, color) in self.colors.iter().enumerate() {
+                let Some(color) = color else { continue };
                 let middle = options.y + height * (i as f32 + 0.5);
                 let at = Point::new(options.x + self.left, (middle - self.size / 2.0).round());
                 let quad = renderer::Quad {

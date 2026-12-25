@@ -2,10 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::{Error, Result};
-use crate::protocol::is_game_id;
+use crate::protocol::{Rgb, is_game_id};
 use crate::text::clean_text;
 
 /// Replaces the config directory, so two lobbies can run on one machine.
@@ -24,6 +24,9 @@ pub const LOGS_DIR: &str = "logs";
 pub const BTM_CONFIG_FILE: &str = "btm-config.toml";
 /// The longest name btm shows, in characters.
 pub const NAME_MAX: usize = 12;
+
+/// Own colours kept to choose again.
+pub const RECENT_COLORS_MAX: usize = 12;
 
 /// Relays a new install starts with; players can change them in `settings.toml`.
 pub const DEFAULT_RELAYS: &[&str] = &[
@@ -86,6 +89,17 @@ pub struct Settings {
     pub world: String,
     /// Says in public which mods the player downloads, for their counts (DESIGN 7.10).
     pub count_downloads: bool,
+    /// The player's own colours last used, the newest first; at most [`RECENT_COLORS_MAX`].
+    #[serde(deserialize_with = "readable_colors")]
+    pub recent_colors: Vec<Rgb>,
+}
+
+/// Leaves out what isn't a colour, so that a slip in the file doesn't cost the other settings.
+fn readable_colors<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<Rgb>, D::Error> {
+    let list = toml::Value::deserialize(d)?;
+    let colors = list.as_array().into_iter().flatten();
+    let colors = colors.filter_map(|c| c.as_str()?.parse().ok());
+    Ok(colors.take(RECENT_COLORS_MAX).collect())
 }
 
 impl Default for Settings {
@@ -102,6 +116,7 @@ impl Default for Settings {
             check_updates: true,
             world: String::new(),
             count_downloads: true,
+            recent_colors: Vec::new(),
         }
     }
 }
@@ -132,6 +147,13 @@ impl Settings {
         let tmp = dir.join(format!("{SETTINGS_FILE}.tmp"));
         std::fs::write(&tmp, text).map_err(|e| Error::io(&tmp, e))?;
         std::fs::rename(&tmp, &path).map_err(|e| Error::io(path, e))
+    }
+
+    /// Puts a colour first in `recent_colors`.
+    pub fn note_color(&mut self, color: Rgb) {
+        self.recent_colors.retain(|c| *c != color);
+        self.recent_colors.insert(0, color);
+        self.recent_colors.truncate(RECENT_COLORS_MAX);
     }
 
     /// Whether first-run setup is done: a name and a game directory.
@@ -228,6 +250,7 @@ mod tests {
         s.check_updates = false;
         s.world = "Frost".into();
         s.count_downloads = false;
+        s.note_color(Rgb([212, 255, 30]));
         s.blossom_servers = vec!["https://cdn.example.com".into()];
         s.game_dir = Some("/games/ta".into());
         s.relays = vec!["ws://127.0.0.1:7777".into()];
@@ -246,6 +269,21 @@ mod tests {
         assert_eq!(s.name, "x");
         assert_eq!(s.relays, Settings::default().relays);
         assert!(s.check_updates);
+    }
+
+    #[test]
+    fn recent_colours_are_the_last_used_without_repeats() {
+        let mut s = Settings::default();
+        for c in (0..20).chain([15]) {
+            s.note_color(Rgb([c, 0, 0]));
+        }
+        let kept: Vec<u8> = s.recent_colors.iter().map(|c| c.0[0]).collect();
+        assert_eq!(kept, [15, 19, 18, 17, 16, 14, 13, 12, 11, 10, 9, 8]);
+        let file = "name = \"x\"\nrecent_colors = [\"D4FF1E\", \"green\", 112233, \"#0000ff\"]\n";
+        let s: Settings = toml::from_str(file).unwrap();
+        assert_eq!(s.recent_colors, [Rgb([212, 255, 30]), Rgb([0, 0, 255])]);
+        let s: Settings = toml::from_str("name = \"x\"\nrecent_colors = \"D4FF1E\"\n").unwrap();
+        assert_eq!((s.name.as_str(), s.recent_colors), ("x", Vec::new()));
     }
 
     #[test]

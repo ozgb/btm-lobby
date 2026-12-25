@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use btm_lobby::btm_config::{self, BtmSettings, Value};
 use btm_lobby::builds::{Asset, Installed, Release};
-use btm_lobby::colors::FALLBACK;
+use btm_lobby::colors::{FALLBACK, Hsl};
 use btm_lobby::fetch::{GithubLink, LinkedMod, ModFetch};
 use btm_lobby::install::{Place, Report, ThisCopy};
 use btm_lobby::interfaces::Interfaces;
@@ -40,7 +40,7 @@ use lobby_core::marks::{MarkChange, ModKey, ModMark, Subject, Vote, What};
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, RoomMod, Topic};
 use lobby_core::packs::{PackBody, PackKey, PublishedPack};
 use lobby_core::protocol::{
-    Body, Build, Incoming, Listing, ListingContent, ListingState, Message, SeatKind, Side,
+    Body, Build, Incoming, Listing, ListingContent, ListingState, Message, Rgb, SeatKind, Side,
 };
 use lobby_core::room::DECLINES_MAX;
 use lobby_core::settings::BtmConfig;
@@ -209,6 +209,7 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
             Effect::Unfollow(_) => "unfollow",
             Effect::RelayStatus => "relays",
             Effect::OpenEndpoint { .. } => "open",
+            Effect::AskOwnColors { .. } => "own-colours",
             Effect::QueryOutside { .. } => "outside",
             Effect::CloseEndpoint { .. } => "close",
             Effect::Send(_) => "send",
@@ -370,10 +371,13 @@ fn seated_on(host_net: NetInfo, guest_net: NetInfo) -> (World, PublicKey, Public
     let fx = w.take(&hk);
     assert!(matches!(
         fx[..],
-        [Effect::OpenEndpoint {
-            role: Role::Host,
-            ..
-        }]
+        [
+            Effect::OpenEndpoint {
+                role: Role::Host,
+                ..
+            },
+            Effect::AskOwnColors { .. }
+        ]
     ));
     let token = token_of(&fx);
     assert_eq!(w.get(&hk).page(), Page::Room);
@@ -973,6 +977,191 @@ fn failed_maps_can_be_read_again() {
 }
 
 #[test]
+fn own_colours_are_picked_kept_and_given_to_btm() {
+    let (mut w, hk, gk) = seated();
+    let green = Rgb([212, 255, 30]);
+    let blue = Rgb([0, 0, 255]);
+    w.send(gk, Msg::OpenColorPicker(1));
+    assert_eq!(w.get(&gk).color_picker(), None, "btm hasn't said it can");
+    let token = match w.get(&hk).session() {
+        Session::Host(h) => h.token,
+        s => panic!("{s:?}"),
+    };
+    let takes = |token| Msg::OwnColors { token, takes: true };
+    w.send(hk, takes(token + 1));
+    assert!(!w.get(&hk).takes_own_colors(), "another room's answer");
+    w.send(hk, takes(token));
+    assert!(w.get(&hk).takes_own_colors() && w.get(&gk).takes_own_colors());
+
+    w.send(gk, Msg::OpenColorPicker(0));
+    assert_eq!(w.get(&gk).color_picker(), None, "the host's seat");
+    w.send(gk, Msg::OpenColorPicker(1));
+    let picker = w.get(&gk).color_picker().unwrap();
+    assert_eq!(picker.color, Rgb(FALLBACK[1]), "starts from the seat's");
+    w.send(gk, Msg::ColorHex("#d4ff1".into()));
+    let picker = w.get(&gk).color_picker().unwrap();
+    assert!(!picker.is_hex_read() && picker.color == Rgb(FALLBACK[1]));
+    w.send(gk, Msg::ColorHex("#d4ff1e".into()));
+    assert_eq!(w.get(&gk).color_picker().unwrap().color, green);
+    let hsl = |hue, saturation, lightness| Hsl {
+        hue,
+        saturation,
+        lightness,
+    };
+    w.send(gk, Msg::PickColor(hsl(240, 100, 50)));
+    assert_eq!(w.get(&gk).color_picker().unwrap().hex, "0000FF");
+    w.send(gk, Msg::PickColor(hsl(240, 0, 50)));
+    let picker = w.get(&gk).color_picker().unwrap();
+    assert_eq!((picker.hsl.hue, picker.color), (240, Rgb([128; 3])));
+    w.take(&gk);
+    w.send(gk, Msg::UseColor(green));
+    assert_eq!(w.get(&gk).color_picker(), None);
+    assert_eq!(w.get(&hk).seats()[1].rgb, Some(green));
+    assert_eq!(w.get(&gk).seats()[1].rgb, Some(green));
+    match &w.take(&gk)[0] {
+        Effect::SaveSettings(s) => assert_eq!(s.recent_colors, [green]),
+        e => panic!("{e:?}"),
+    }
+
+    w.send(hk, Msg::OpenColorPicker(0));
+    w.send(hk, Msg::UseColor(green));
+    assert_eq!(w.get(&hk).notice(), Some("Guest has that colour."));
+    assert!(w.get(&hk).settings().recent_colors.is_empty());
+    w.send(hk, Msg::UseColor(blue));
+    assert_eq!(w.get(&hk).seats()[0].rgb, Some(blue));
+    w.send(hk, Msg::SeatColor(0, 0));
+    assert_eq!(w.get(&hk).seats()[0].rgb, None, "back to the game's");
+    assert_eq!(w.get(&hk).settings().recent_colors, [blue]);
+
+    readies(&mut w, gk);
+    w.take(&hk);
+    w.send(hk, Msg::Start);
+    let fx = w.take(&hk);
+    let launch = fx.iter().find_map(|e| match e {
+        Effect::StartHost { launch, .. } => Some(launch),
+        _ => None,
+    });
+    let shown: Vec<_> = launch.unwrap().seats.iter().map(|s| s.rgb).collect();
+    assert_eq!(shown, [None, Some(green.0)]);
+}
+
+fn takes_own_colors(w: &mut World, host: PublicKey) {
+    let token = match w.get(&host).session() {
+        Session::Host(h) => h.token,
+        s => panic!("{s:?}"),
+    };
+    w.send(host, Msg::OwnColors { token, takes: true });
+}
+
+#[test]
+fn colours_that_are_too_close_are_warned_of() {
+    let (mut w, hk, gk) = seated();
+    takes_own_colors(&mut w, hk);
+    assert!(w.get(&hk).color_warnings().is_empty());
+    let orange = Rgb([255, 128, 0]);
+    w.send(gk, Msg::OpenColorPicker(1));
+    w.send(gk, Msg::UseColor(orange));
+    let near = Rgb([255, 140, 20]);
+    let host = w.get(&hk);
+    assert_eq!(host.close_color(0, near).as_deref(), Some("Guest"));
+    assert_eq!(host.close_color(1, near), None, "its own seat");
+    assert_eq!(host.close_color(0, Rgb([0, 0, 255])), None);
+    w.send(hk, Msg::OpenColorPicker(0));
+    w.send(hk, Msg::UseColor(near));
+    assert_eq!(
+        w.get(&hk).seats()[0].rgb,
+        Some(near),
+        "it is only a warning"
+    );
+    for who in [hk, gk] {
+        let says = w.get(&who).color_warnings();
+        assert_eq!(says.len(), 1);
+        assert!(says[0].says.contains("(seats 1 and 2)"), "{says:?}");
+        assert!(says[0].can_fix);
+    }
+
+    let rgbs = |w: &World| [0, 1].map(|i: usize| w.get(&hk).seats()[i].rgb);
+    w.send(gk, Msg::FixColors(0, 1));
+    assert!(w.get(&hk).color_warnings().is_empty());
+    let [host, guest] = rgbs(&w);
+    assert!(host == Some(near) && guest != Some(orange), "only its own");
+    w.send(hk, Msg::OpenColorPicker(0));
+    w.send(hk, Msg::UseColor(Rgb([1, 2, 3])));
+    w.send(gk, Msg::OpenColorPicker(1));
+    w.send(gk, Msg::UseColor(Rgb([4, 5, 6])));
+    w.send(hk, Msg::FixColors(0, 1));
+    assert!(w.get(&gk).color_warnings().is_empty());
+    let [host, guest] = rgbs(&w);
+    assert!(
+        host != Some(Rgb([1, 2, 3])) && guest != Some(Rgb([4, 5, 6])),
+        "both"
+    );
+    assert_eq!(w.get(&hk).settings().recent_colors[0], Rgb([1, 2, 3]));
+    w.send(hk, Msg::SeatColor(0, 0));
+    assert!(w.get(&hk).color_warnings().is_empty());
+}
+
+#[test]
+fn a_picked_colour_of_the_game_is_the_games() {
+    let (mut w, hk, gk) = seated();
+    takes_own_colors(&mut w, hk);
+    w.send(hk, Msg::OpenColorPicker(0));
+    w.send(hk, Msg::UseColor(Rgb(FALLBACK[1])));
+    assert_eq!(w.get(&hk).notice(), Some("Guest has that colour."));
+    w.send(hk, Msg::UseColor(Rgb(FALLBACK[6])));
+    let s = &w.get(&hk).seats()[0];
+    assert_eq!((s.color, s.rgb), (6, None));
+    w.send(gk, Msg::SeatColor(1, 6));
+    assert_eq!(w.get(&hk).seats()[1].color, 1, "the host has it");
+}
+
+#[test]
+fn a_colour_picker_that_lost_its_seat_stays_closed() {
+    let (mut w, hk, gk) = seated();
+    takes_own_colors(&mut w, hk);
+    w.send(gk, Msg::Leave);
+    w.send(hk, Msg::OpenColorPicker(1));
+    assert!(w.get(&hk).color_picker().is_some());
+    let (guest, pk) = ready("Late");
+    w.add(guest, pk);
+    w.send(hk, Msg::JoinRule(JoinRule::Everyone));
+    let game = w.listing.clone().unwrap().0;
+    let listing = Listing {
+        game: game.clone(),
+        host: hk,
+        created_at: NOW,
+        expires_at: Some(NOW + 120),
+        content: match w.get(&hk).session() {
+            Session::Host(h) => h.room.as_ref().unwrap().listing(),
+            s => panic!("{s:?}"),
+        },
+    };
+    w.send(pk, Msg::Listing(listing));
+    w.take(&pk);
+    w.send(pk, Msg::Join { game, host: hk });
+    let token = token_of(&w.take(&pk));
+    let result = Ok(net(50001));
+    w.send(pk, Msg::Discovered { token, result });
+    assert_eq!(w.get(&hk).seats()[1].pubkey, Some(pk));
+    assert_eq!(w.get(&hk).color_picker(), None);
+    w.send(hk, Msg::Kick(pk));
+    assert_eq!(w.get(&hk).seats()[1].kind, SeatKind::Open);
+    assert_eq!(w.get(&hk).color_picker(), None);
+}
+
+#[test]
+fn a_btm_that_answers_before_the_room_is_open_counts() {
+    let (mut l, _) = ready("Hostess");
+    l.update(Msg::OpenHostForm);
+    let token = token_of(&l.update(Msg::CreateRoom));
+    l.update(Msg::OwnColors { token, takes: true });
+    assert!(!l.takes_own_colors());
+    let result = Ok(net(40000));
+    l.update(Msg::Discovered { token, result });
+    assert!(l.takes_own_colors());
+}
+
+#[test]
 fn host_and_guest_chat_change_seats_and_launch_in_order() {
     let (mut w, hk, gk) = seated();
     let room_seats = |w: &World| w.get(&hk).seats().to_vec();
@@ -1479,6 +1668,7 @@ fn friends_following_and_followers() {
         pubkey: Some(stranger),
         side: Side::Arm,
         color: 0,
+        rgb: None,
         team: 0,
         ready: None,
     }];
@@ -2155,6 +2345,7 @@ fn a_guest_does_not_start_btm_with_an_invite_it_cannot_read() {
             mods: Some(Vec::new()),
             mods_rev: 0,
             started: false,
+            own_colors: false,
         }),
     );
     w.take(&gk);
@@ -2281,7 +2472,7 @@ fn the_host_form_offers_kept_releases_first_and_downloads_before_the_room_opens(
         token,
         result: Ok(kept("v0.1.5")),
     });
-    assert_eq!(kinds(&fx), ["builds", "save", "open"]);
+    assert_eq!(kinds(&fx), ["builds", "save", "open", "own-colours"]);
     assert!(matches!(&fx[1], Effect::SaveSettings(s) if s.release.as_deref() == Some("v0.1.5")));
     assert!(!l.subscriptions().contains(&Sub::Download(token)));
     match l.session() {
@@ -2429,7 +2620,7 @@ fn a_host_on_a_local_build_takes_guests_on_the_same_one() {
     );
     w.send(hk, Msg::CreateRoom);
     let fx = w.take(&hk);
-    assert_eq!(kinds(&fx), ["save", "open"]);
+    assert_eq!(kinds(&fx), ["save", "open", "own-colours"]);
     assert!(matches!(&fx[0], Effect::SaveSettings(s) if s.local_btm == Some(PathBuf::from(LOCAL))));
     w.send(
         hk,
@@ -2511,6 +2702,7 @@ fn a_listing_whose_build_cannot_be_read_cannot_be_joined() {
                     pubkey: Some(host),
                     side: Side::Arm,
                     color: 0,
+                    rgb: None,
                     team: 0,
                     ready: None,
                 },
@@ -2521,6 +2713,7 @@ fn a_listing_whose_build_cannot_be_read_cannot_be_joined() {
                     pubkey: None,
                     side: Side::Core,
                     color: 1,
+                    rgb: None,
                     team: 0,
                     ready: None,
                 },
@@ -4322,7 +4515,7 @@ fn hosting_goes_before_a_newest_btm_still_looked_up() {
     l.update(Msg::DownloadNewest);
     l.update(Msg::Tab(Tab::Games));
     l.update(Msg::OpenHostForm);
-    assert_eq!(kinds(&l.update(Msg::CreateRoom)), ["open"]);
+    assert_eq!(kinds(&l.update(Msg::CreateRoom)), ["open", "own-colours"]);
     l.update(Msg::Leave);
     assert!(l.update(releases(&["v0.1.5", RELEASE])).is_empty());
     assert!(l.download().is_none());
@@ -4339,7 +4532,11 @@ fn a_newest_btm_downloading_gives_way_to_a_game() {
     };
     let (mut l, _) = ready("Me");
     let token = downloading(&mut l);
-    assert_eq!(kinds(&l.update(Msg::CreateRoom)), ["open"], "on a kept one");
+    assert_eq!(
+        kinds(&l.update(Msg::CreateRoom)),
+        ["open", "own-colours"],
+        "on a kept one"
+    );
     l.update(Msg::Downloaded {
         token,
         result: Ok(kept("v0.1.5")),
@@ -4356,7 +4553,7 @@ fn a_newest_btm_downloading_gives_way_to_a_game() {
         token,
         result: Ok(kept("v0.1.5")),
     });
-    assert_eq!(kinds(&fx), ["builds", "save", "open"]);
+    assert_eq!(kinds(&fx), ["builds", "save", "open", "own-colours"]);
 
     let (mut l, _) = bare("Me");
     let token = downloading(&mut l);

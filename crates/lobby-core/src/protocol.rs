@@ -83,6 +83,49 @@ pub enum Side {
     Core,
 }
 
+/// A colour of the player's own: red, green and blue, written as six hex digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub struct Rgb(pub [u8; 3]);
+
+impl std::fmt::Display for Rgb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [r, g, b] = self.0;
+        write!(f, "{r:02X}{g:02X}{b:02X}")
+    }
+}
+
+impl std::str::FromStr for Rgb {
+    type Err = Error;
+
+    /// Six hex digits, with or without a `#` before them.
+    fn from_str(s: &str) -> Result<Self> {
+        let digits = s.strip_prefix('#').unwrap_or(s);
+        let is_hex = digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit());
+        match u32::from_str_radix(digits, 16) {
+            Ok(n) if is_hex => {
+                let [_, r, g, b] = n.to_be_bytes();
+                Ok(Rgb([r, g, b]))
+            }
+            _ => Err(Error::Protocol("a colour is six hex digits".into())),
+        }
+    }
+}
+
+impl From<Rgb> for String {
+    fn from(c: Rgb) -> Self {
+        c.to_string()
+    }
+}
+
+impl TryFrom<String> for Rgb {
+    type Error = Error;
+
+    fn try_from(s: String) -> Result<Self> {
+        s.parse()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SeatKind {
@@ -102,6 +145,9 @@ pub struct Seat {
     pub pubkey: Option<PublicKey>,
     pub side: Side,
     pub color: u8,
+    /// What the player is shown in, in place of `color`, which the seat keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rgb: Option<Rgb>,
     pub team: u8,
     /// What the host has heard from this guest about being ready, in `room` messages only.
     /// `None` for a seat nobody waits for: the host's, a computer's, an open one, or a guest
@@ -316,6 +362,9 @@ pub enum Body {
         /// The host has started the match, so `launch` follows and `ready` no longer counts.
         #[serde(default, with = "bool01")]
         started: bool,
+        /// The room's btm can show seats in an `rgb`, so the host takes one in a `seat`.
+        #[serde(default, with = "bool01")]
+        own_colors: bool,
     },
     /// The guest is ready to play, or no longer is, as asked with `rev` in its seat.
     Ready {
@@ -333,8 +382,11 @@ pub enum Body {
     Seat {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         side: Option<Side>,
+        /// Without `rgb` it takes the seat's `rgb` away.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rgb: Option<Rgb>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         team: Option<u8>,
     },
@@ -780,6 +832,7 @@ mod tests {
             pubkey: None,
             side: Side::Arm,
             color: slot,
+            rgb: None,
             team: 0,
             ready: None,
         }
@@ -1000,6 +1053,7 @@ mod tests {
                 mods: Some(Vec::new()),
                 mods_rev: 0,
                 started: false,
+                own_colors: false,
             },
             Body::Room {
                 seats: vec![],
@@ -1010,6 +1064,7 @@ mod tests {
                 mods: Some(Vec::new()),
                 mods_rev: 0,
                 started: true,
+                own_colors: true,
             },
             Body::Ready {
                 rev: 2,
@@ -1019,6 +1074,7 @@ mod tests {
             Body::Seat {
                 side: Some(Side::Core),
                 color: None,
+                rgb: Some(Rgb([212, 255, 30])),
                 team: Some(1),
             },
             Body::Addr {
@@ -1080,6 +1136,7 @@ mod tests {
             Body::Seat {
                 side: None,
                 color: Some(4),
+                rgb: None,
                 team: None,
             },
         )
@@ -1088,6 +1145,34 @@ mod tests {
             json,
             r#"{"v":1,"game":"0123456789abcdef","type":"seat","color":4}"#
         );
+    }
+
+    #[test]
+    fn own_colours_are_six_hex_digits_and_older_lobbies_leave_them_out() {
+        let green = Rgb([212, 255, 30]);
+        assert_eq!(green.to_string(), "D4FF1E");
+        for ok in ["D4FF1E", "#d4ff1e"] {
+            assert_eq!(ok.parse::<Rgb>().unwrap(), green);
+        }
+        for bad in [
+            "", "#", "D4FF1", "D4FF1E0", "+4FF1E", "D4FF1G", "##D4FF1E", "ééé",
+        ] {
+            assert!(bad.parse::<Rgb>().is_err(), "{bad:?}");
+        }
+        let mut s = seat(1, SeatKind::Human);
+        assert!(!serde_json::to_string(&s).unwrap().contains("rgb"));
+        s.rgb = Some(green);
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains(r#""rgb":"D4FF1E""#), "{json}");
+        assert_eq!(serde_json::from_str::<Seat>(&json).unwrap(), s);
+        let old = r#"{"v":1,"game":"0123456789abcdef","type":"room","seats":[],"map":"m","commander_death":0}"#;
+        assert!(matches!(
+            Message::from_json(old).unwrap().unwrap().body,
+            Body::Room {
+                own_colors: false,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1462,6 +1547,7 @@ mod tests {
             mods: Some(Vec::new()),
             mods_rev: 0,
             started: false,
+            own_colors: false,
         }) {
             Body::Room { seats, map, .. } => {
                 assert_eq!(seats[1].name.as_deref(), Some("xy"));
@@ -1484,6 +1570,7 @@ mod tests {
             mods: Some(Vec::new()),
             mods_rev: 0,
             started: false,
+            own_colors: false,
         };
         assert!(Message::from_json(&Message::new(G, body).to_json()).is_err());
         let mut c = content();

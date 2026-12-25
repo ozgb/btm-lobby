@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use btm_lobby::builds::{Asset, Installed, Release};
+use btm_lobby::colors::Hsl;
 use btm_lobby::fetch::ModFetch;
 use btm_lobby::install::{Place, Report, ThisCopy};
 use btm_lobby::lobby::bans::BanMsg;
@@ -38,7 +39,7 @@ use lobby_core::marks::{MarkChange, ModMark, Subject, Vote};
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, RoomMod, Topic};
 use lobby_core::packs::{PackBody, PackContent, PackKey, PublishedPack};
 use lobby_core::protocol::{
-    Body, Incoming, Listing, ListingContent, ListingState, Message, Seat, SeatKind, Side,
+    Body, Incoming, Listing, ListingContent, ListingState, Message, Rgb, Seat, SeatKind, Side,
 };
 use lobby_core::settings::BtmConfig;
 use lobby_core::{EventId, Identity, PublicKey, Settings};
@@ -238,6 +239,7 @@ fn game(n: u64, host: PublicKey, title: &str, map: &str, seats: [usize; 2], btm:
         pubkey: None,
         side: Side::Arm,
         color: i as u8,
+        rgb: None,
         team: 0,
         ready: None,
     });
@@ -560,6 +562,51 @@ fn shots_of_the_colours() {
         shot.matches_image(dir.join(format!("colours-{world}")))
             .unwrap();
     }
+}
+
+#[test]
+#[ignore = "draws pictures"]
+fn shots_of_own_colours() {
+    let mut pair = room(4);
+    let own = [
+        [212, 255, 30],
+        [255, 105, 180],
+        [64, 224, 208],
+        [255, 128, 0],
+    ];
+    let token = match pair[0].0.session() {
+        Session::Host(h) => h.token,
+        s => panic!("{s:?}"),
+    };
+    pass(&mut pair, 0, Msg::OwnColors { token, takes: true });
+    for (at, slot, color) in [
+        (1, 1, own[2]),
+        (0, 2, own[1]),
+        (0, 0, own[3]),
+        (0, 0, own[0]),
+    ] {
+        pass(&mut pair, at, Msg::OpenColorPicker(slot));
+        pass(&mut pair, at, Msg::UseColor(Rgb(color)));
+    }
+    shot("own-colours-room", "Rust", WIDE, &pair[0].0);
+    pass(&mut pair, 0, Msg::OpenColorPicker(0));
+    let hsl = |hue, saturation, lightness| Hsl {
+        hue,
+        saturation,
+        lightness,
+    };
+    pass(&mut pair, 0, Msg::PickColor(hsl(268, 65, 61)));
+    shot("own-colours-picker", "Rust", WIDE, &pair[0].0);
+    let near = hsl(180, 72, 56);
+    pass(&mut pair, 0, Msg::PickColor(near));
+    shot("own-colours-close", "Rust", WIDE, &pair[0].0);
+    let phone = Size::new(360.0, 640.0);
+    shot("own-colours-picker-narrow", "Frost", phone, &pair[0].0);
+    pass(&mut pair, 0, Msg::UseColor(near.into()));
+    shot("own-colours-close-room", "Rust", WIDE, &pair[0].0);
+    shot("own-colours-close-room-narrow", "Frost", phone, &pair[0].0);
+    pass(&mut pair, 0, Msg::FixColors(0, 1));
+    shot("own-colours-fixed-room", "Rust", WIDE, &pair[0].0);
 }
 
 #[test]
