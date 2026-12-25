@@ -10,6 +10,7 @@ MVP: internet play, friends, room chat, mods (7). Not in the MVP: logging in wit
 - `identity.nsec`: the player's Nostr secret key, bech32 `nsec1…`, one line. Made on first run; mode 0600 on Unix. Never logged.
 - `settings.toml`: `name` (shown in btm, at most 12 characters), `game_dir`, `relays` (list of `ws://` or `wss://` URLs), `local_btm` (the local build last used, 6), `release` (the release last hosted with), `single_release` (the release last played alone on), `show_prereleases`, `blossom_servers` (list of URLs where mods are looked for too, 7.4; empty by default and only set in the file), `check_updates` (an installed lobby asks for a newer one at its start, 8; on by default), `world` (the landscape and colours of the window, by name; empty, the default, for one at random at each start), `count_downloads` (says in public which mods the player downloads, 7.10; on by default). `BTM_LOBBY_RELAYS` (comma-separated) replaces `relays`. An older file's `btm` (the path of `btm-playtest`) is read as `local_btm`. There is no default build: each room says which build it runs (6).
 - `runs/<game id>/`: the `--net-out` directory of each match.
+- `packs/<pubkey, hex>/`: the player's mod packs (7.11).
 - Data directory: `dirs::data_dir()/btm-lobby` (`~/.local/share/btm-lobby` on Linux, `$XDG_DATA_HOME`). `BTM_LOBBY_DATA_DIR` replaces it. `versions/<release id>/` holds one downloaded release (6): `btm-playtest` (`btm-playtest.exe` on Windows) and the archive's `LICENSE*` files from the archive, and `published`, the release's publish date (RFC 3339), which the lobby writes to sort by. `logs/` holds what btm printed in the last matches (3.8).
 - An installed lobby (8): its program, menu entry, icon and command, in the player's own XDG folders. `BTM_LOBBY_DATA_DIR` doesn't move them.
 - btm's own settings, `dirs::config_dir()/btm/btm-config.toml` (3.5). The settings page shows and writes them. The first-run page offers the file's `game_dir` as the default when it has one, else it looks for the game (5). `BTM_LOBBY_CONFIG_DIR` doesn't move this file: btm reads it where it is (3.5), so two lobbies on one machine share it.
@@ -86,6 +87,7 @@ The host picks who joins without asking when it opens a room, and can change it 
 
 A `join` from a key the rule lets in is answered as before: `accept`, or a `refuse`. A `join` from any other key, when the room is open and has a free seat, goes on the room's request list and is answered with `waiting`; a key asking again keeps one place, with its new name. The list keeps at most 20 requests; past that the oldest is dropped without an answer, and its guest gives up when its wait runs out. The `join` rate limit applies as before. The host's room page shows each request with the key's profile name (cleaned, 2) if known, else its short npub, a "follows you" marker when the key follows the host, and the name from the `join` as secondary text; with Accept and Decline:
 
+- While the host is on a page that doesn't show the list, the oldest request lies over that page, with Accept and Decline and how many more there are. The desktop is asked to point at the window for each new one.
 - Accept seats the guest exactly as a `join` the rule lets in would (`accept`, then `room` to everyone). With no seat open the request stays and the host is told.
 - Decline sends `refuse` with `declined`. The key may ask again, and goes back on the list even if the rule would now let it in; the host's row shows how often it was declined. The third decline adds the key to the room's kicked set, so a later `join` from it gets `declined` straight away.
 
@@ -215,7 +217,7 @@ Single player is a form like the host form with only the build, as in 6, and the
 - `btm_lobby::lobby`: the state machine. `Lobby::update(Msg) -> Vec<Effect>`, `Lobby::subscriptions() -> Vec<Sub>`; no I/O, no clock (time comes in `Msg::Tick`).
 - `btm_lobby::services`: runs each `Effect` as a future whose result is a `Msg`, and builds each `Sub`'s stream. Blocking lobby-net calls run on blocking threads. Relay writes (messages and the listing) go out in the order the state machine made them.
 - `btm_lobby::driver`: the same loop without a window, for tests. The iced binary maps effects to `Task`s and subs to `Subscription`s.
-- `worlds.rs`, in the binary: the worlds, each a landscape along the bottom of the window and the colours that go with it. One is picked at random at each start unless the settings name one (`world`). The pictures (`art/`, 1280 by 76, indexed PNG) are the lobby's own and have nothing of the game in them. The top of a picture dissolves into the page's colour in an ordered dither. Its pixels cover two of the window's each way whatever the window's size, so it stays a low skyline in a large one. A page's content comes first: the picture takes the height that is left, and goes when that is too little.
+- `worlds.rs`, in the binary: the worlds, each a landscape along the bottom of the window and the colours that go with it. One is picked at random at each start unless the settings name one (`world`). The pictures (`art/`, 1280 by 76, indexed PNG) are the lobby's own and have nothing of the game in them. The top of a picture dissolves into the page's colour in an ordered dither. Its pixels cover two of the window's each way whatever the window's size, so it stays a low skyline in a large one. It takes at most 24% of the window's height, has the same place and height on every page, and is left out of a window too low for it.
 - `theme.rs`, in the binary: the look, which is dark whatever the system prefers. It holds the iced themes made from each world's colours, the styles and the small widgets of the pages; its tests keep text at a contrast of at least 4.5:1 in every world. A page is a column of strips as wide as the window, one of which can be light (`theme::light`): what is selected, or the player's own seat. Pages use its `button`, `quiet`, `text_input`, `pick_list` and `checkbox` in place of iced's, and `badge` for what the lobby itself says of a player or a mod. Names and titles are in Btm Lobby Display, which is Jersey 15 with the figure 1 of Pixelify Sans (both under the SIL Open Font License; `fonts/make_display_font.py` makes it), built into the program.
 - `shots.rs`, in the binary's tests: draws the pages with made-up data, for the screenshots of a pull request.
 - The host holds an `Endpoint` (`Role::Host`) while its room is open; a guest holds one (`Role::Guest`) from joining until `launch`, waiting included, sends `addr` once accepted, and again when the keepalive sees its outside address move. A guest whose own outside address has port 0 doesn't send `join`. The `PortMapping` from `release` is kept until btm exits.
@@ -283,6 +285,10 @@ The manifest comes first, from `url`, then each `fallback`, then Blossom (step 4
 3. `base` followed by the part's `path` (`data` parts) or `name` (`lua` and `module` parts), with every byte outside `A-Z a-z 0-9 - . _ ~ /` percent-encoded;
 4. Blossom: `GET <server>/<D>` on each server of the author's kind 10063 list (BUD-03), then on each of the player's `blossom_servers` (1).
 
+When the `github` release has a file `parts.zip` and at least half of the mod's parts, and more than one, are missing, that is downloaded first, whatever the order above. It holds the parts by their `path` or `name`, as they lie in the mod's folder, or in one folder around them. Each file is kept only when its digest is that of a part of that name, so an archive can leave parts out and can't bring a wrong one; the parts it doesn't bring, and all of them when it can't be read, come as above. A lobby up to 0.3.1 doesn't look for it, so a mod's parts should be there one by one too.
+
+Every request says that gzip is taken, which makes `raw.githubusercontent.com` send text at about a third of its size.
+
 So a Lua-only mod needs no release, only a commit: `base` is `https://raw.githubusercontent.com/<owner>/<repo>/<commit>/` and the manifest sits under it. Modules and large data files can go in a GitHub release, named by `github`. GitHub lists every asset's SHA-256, so the lobby finds each part by its digest without a URL per part.
 
 - URLs are `https://` only, redirects included (`http://` too in loopback mode, 4, for tests).
@@ -329,8 +335,8 @@ The guide for mod authors is [MOD_AUTHORS.md](MOD_AUTHORS.md).
 
 "Publish mod", on the mods screen, asks for a link to the manifest on GitHub, as copied from the browser, and "Look up" fills in the rest (`btm_lobby::fetch::GithubLink`):
 
-- **A file in a repository** (`github.com/.../blob/` or `/raw/`, or `raw.githubusercontent.com`): a branch, tag or short commit becomes the commit it names now (`GET /repos/<owner>/<repo>/commits?sha=<ref>`). A branch's name can have slashes, so up to 4 places to split the link are tried, until one has the file. `url` is the raw URL at that commit and `base` its folder. Of the repository's 30 newest releases, the one with the most of the manifest's parts by digest becomes `github`, if any has one; when they can't be listed the form says so and goes on without.
-- **A release** (`/releases/download/<tag>/<file>`, or its page `/releases/tag/<tag>`, where the manifest is `mod.json` or else the only JSON file): `url` is the file's download URL and `github` the release. Parts are matched by digest, and those the release doesn't have are named; the form can't go on until they are attached, or the player gives their folder by hand.
+- **A file in a repository** (`github.com/.../blob/` or `/raw/`, or `raw.githubusercontent.com`): a branch, tag or short commit becomes the commit it names now (`GET /repos/<owner>/<repo>/commits?sha=<ref>`). A branch's name can have slashes, so up to 4 places to split the link are tried, until one has the file. `url` is the raw URL at that commit and `base` its folder. Of the repository's 30 newest releases, the one with the most of the manifest's parts by digest becomes `github`, if any has one, but before all others one that has this very manifest and a `parts.zip` (7.4); when they can't be listed the form says so and goes on without.
+- **A release** (`/releases/download/<tag>/<file>`, or its page `/releases/tag/<tag>`, where the manifest is `mod.json` or else the only JSON file): `url` is the file's download URL and `github` the release. Parts are matched by digest, and those the release doesn't have are named, unless it has a `parts.zip`, which the check before publishing reads; the form can't go on until they are attached, or the player gives their folder by hand.
 
 The mod id is the one the player last published a mod of that name under, else made from the name, with a number when another of the player's mods has it. Until a relay has answered which mods the player published, the form doesn't publish under an id it suggested. The form says what the id does (a new mod, or an update of which one), with a button to change it. The description is the manifest's `description`, which the form shows as text; a mod without one gets that of the player's last version of it, in an optional field. The player can change both, and a later look-up doesn't replace what the player typed. The look-up reads the manifest, its README and GitHub's API only, and downloads no parts.
 
@@ -379,9 +385,27 @@ There is no server to count, so each player says it in public. One event for eac
 
 Code: `lobby_core::marks` and `btm_lobby::lobby::marks`.
 
-### 7.11 Later
+### 7.11 Mod packs
 
-Mod presets (ozgb/btm#237); client mods (`--client-mod`, spec 4.16) and the host's `client_mod_policy`; sending a missing file between seated players over the room's connection; dependencies between mods; uploading to Blossom from the lobby; removing files no mod the player keeps uses.
+A pack is a saved list of mods: their digests, order and settings, and the banned units (7.9). It holds no files. The packs are the player's own, in `packs/<pubkey, hex>/<pack id>.json` in the config directory: `{"v":1, "name", "description", "topics", "mods", "events"}`, with `mods` as in a room (2.1). The lobby writes the other keys empty for now and keeps what they and unknown keys have when it saves over a pack. The id is made from the name, with a number when another pack has it.
+
+- "Save as pack", under the mods of the host form and of a room, saves them under the name typed. With the name of a pack that is there, whatever its case, the button says "Replace pack".
+- "Load a mod pack" replaces the mods and the banned units of the form or the hosted room, after a question when there are any; the question can also delete the pack. Mods that aren't in the store go through the download prompt (7.6) first, and until the last one is in nothing changes.
+- A setting the mod doesn't have, or with a value it doesn't take, stays at its default, and the lobby names it.
+
+Publishing packs, and choosing another version of a pack's mod, aren't built. Code: `btm_lobby::packs`.
+
+### 7.12 Conflicts
+
+Under the mods of the host form and of a room, the lobby says which get in each other's way, from their manifests alone (`btm_lobby::conflicts`). It never refuses a list, which is btm's to do.
+
+- Both replace the same btm module: btm refuses them.
+- Two mods of one name: most likely two versions of one.
+- Files at the same path (folded, spec 4.4) with other content: the later mod's is used. It says how many of the earlier mod's files are lost, and when only unsynced ones are involved, that only what a player sees and hears changes. When the earlier mod loses at least half of its files, and the later one would lose a smaller share the other way round, "Fix order" puts the earlier one right after it.
+
+### 7.13 Later
+
+Publishing mod packs (ozgb/btm#237); client mods (`--client-mod`, spec 4.16) and the host's `client_mod_policy`; sending a missing file between seated players over the room's connection; dependencies between mods; uploading to Blossom from the lobby; removing files no mod the player keeps uses.
 
 ## 8. Installing and updating the lobby
 

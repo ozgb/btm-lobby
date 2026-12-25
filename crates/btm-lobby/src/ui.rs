@@ -8,6 +8,7 @@ use std::fmt;
 
 use btm_lobby::btm_config::{Kind, Setting, Value};
 use btm_lobby::colors::{COLORS, NAMES};
+use btm_lobby::conflicts::Conflict;
 use btm_lobby::fetch::LinkedMod;
 use btm_lobby::install::Place;
 use btm_lobby::lobby::bans::{BanMsg, BanPicker, UnitList};
@@ -24,6 +25,7 @@ use btm_lobby::lobby::{
 };
 use btm_lobby::manifest::SettingKind;
 use btm_lobby::maps::MapInfo;
+use btm_lobby::packs::Pack;
 use btm_lobby::units::UnitInfo;
 use iced::widget::{
     Text, column, container, image, mouse_area, opaque, responsive, row, scrollable, space, stack,
@@ -3070,6 +3072,7 @@ fn room_mods(lobby: &Lobby) -> Element<'_, Msg> {
         col = col.push(text(why).style(text::warning));
     }
     let count = rows.len();
+    let names: Vec<String> = rows.iter().map(|r| mod_title(&r.label)).collect();
     let warn = rows
         .iter()
         .any(|r| !r.label.followed && !lobby.is_local(&r.label.digest));
@@ -3087,6 +3090,14 @@ fn room_mods(lobby: &Lobby) -> Element<'_, Msg> {
     }
     if warn {
         col = col.push(text(WARNING).style(text::warning));
+    }
+    let conflicts = lobby.mod_conflicts();
+    if !conflicts.is_empty() {
+        let mut list = column![].spacing(GAP);
+        for c in &conflicts {
+            list = list.push(conflict(c, &names, edit));
+        }
+        col = col.push(theme::faint_rule()).push(list);
     }
     if edit {
         if count > 0 {
@@ -3109,10 +3120,126 @@ fn room_mods(lobby: &Lobby) -> Element<'_, Msg> {
                 .wrap(),
         );
     }
+    if let Some(packs) = packs(lobby, count > 0, edit) {
+        col = col.push(theme::faint_rule()).push(packs);
+    }
     if matches!(lobby.session(), Session::Guest(_)) && lobby.can_download_mods() {
         col = col.push(button("Download mods").on_press(act(ModMsg::Download)));
     }
     col.into()
+}
+
+/// What two of the game's mods do to each other, and the way out when there is one.
+fn conflict(c: &Conflict, names: &[String], edit: bool) -> Element<'static, Msg> {
+    let (earlier, later) = c.places();
+    let (Some(a), Some(b)) = (names.get(earlier), names.get(later)) else {
+        return column![].into();
+    };
+    let fix = || quiet("Fix order").on_press(act(ModMsg::MoveAfter(earlier, later)));
+    match c {
+        Conflict::SameModule { module, .. } => text(format!(
+            "{a} and {b} both replace btm's module {module}, so they can't be played together."
+        ))
+        .style(text::danger)
+        .into(),
+        Conflict::SameMod { .. } => text(format!("{a} and {b} look like the same mod. Keep one."))
+            .style(text::warning)
+            .into(),
+        Conflict::Files {
+            lost,
+            of,
+            example,
+            looks_only,
+            swap,
+            ..
+        } => {
+            let files = match (lost, of) {
+                (1, 1) => format!("the only file of {a} ({example})"),
+                (l, o) if l == o => format!("all {o} files of {a}"),
+                (l, o) => format!("{l} of the {o} files of {a} (such as {example})"),
+            };
+            let looks = if *looks_only {
+                " Only what you see and hear changes."
+            } else {
+                ""
+            };
+            let says = text(format!("{b} replaces {files}.{looks}")).width(Fill);
+            row![if *swap {
+                says.style(text::warning)
+            } else {
+                says.style(text::secondary)
+            }]
+            .push((*swap && edit).then(fix))
+            .spacing(GAP * 2.0)
+            .align_y(Alignment::Center)
+            .into()
+        }
+    }
+}
+
+/// Loading a saved pack into the game, and saving the game's mods as one.
+fn packs(lobby: &Lobby, some: bool, edit: bool) -> Option<Element<'_, Msg>> {
+    if let Some(p) = lobby.pack_asked().filter(|_| edit) {
+        let n = p.listed().count();
+        let mods = if n == 1 { "mod" } else { "mods" };
+        let ask = text(format!(
+            "Replace this game's mods with the {n} {mods} of {}?",
+            p.name
+        ));
+        let answers = row![
+            button("Load it").on_press(act(ModMsg::LoadPack(true))),
+            quiet("Cancel").on_press(act(ModMsg::LoadPack(false))),
+            quiet("Delete this pack").on_press(act(ModMsg::DeletePack)),
+        ]
+        .spacing(GAP * 3.0)
+        .align_y(Alignment::Center);
+        return Some(column![ask, answers].spacing(GAP).into());
+    }
+    let mut line = row![].spacing(GAP * 2.0).align_y(Alignment::Center);
+    let saved: Vec<PackOpt> = lobby.packs().iter().map(PackOpt::from).collect();
+    let load = edit && !saved.is_empty();
+    if load {
+        let pick = pick_list(saved, None::<PackOpt>, |p| act(ModMsg::PickPack(p.id)));
+        line = line.push(pick.placeholder("Load a mod pack").width(220));
+    }
+    if some {
+        let named = !lobby.pack_name().trim().is_empty();
+        let label = if lobby.pack_to_replace().is_some() {
+            "Replace pack"
+        } else {
+            "Save as pack"
+        };
+        let save = named.then(|| act(ModMsg::SavePack));
+        line = line
+            .push(
+                text_input("Name for a mod pack", lobby.pack_name())
+                    .on_input(|s| act(ModMsg::PackName(s)))
+                    .width(200),
+            )
+            .push(quiet(label).on_press_maybe(save));
+    }
+    (load || some).then(|| line.wrap().into())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PackOpt {
+    id: String,
+    label: String,
+}
+
+impl From<&Pack> for PackOpt {
+    fn from(p: &Pack) -> Self {
+        Self {
+            id: p.id.clone(),
+            label: format!("{} ({})", p.name, p.listed().count()),
+        }
+    }
+}
+
+impl fmt::Display for PackOpt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.label)
+    }
 }
 
 fn room_mod_row(

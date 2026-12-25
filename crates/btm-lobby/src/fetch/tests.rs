@@ -8,10 +8,13 @@ use lobby_core::mods::{base_url, source_url};
 use super::*;
 use crate::store::sha256;
 
+/// A status, and the body or where a redirect goes, by path.
+type Files = HashMap<String, (u16, Vec<u8>)>;
+
 /// Answers GETs of the paths it was given, on 127.0.0.1, and remembers what was asked.
 struct Server {
     addr: String,
-    files: Arc<Mutex<HashMap<String, (u16, String)>>>,
+    files: Arc<Mutex<Files>>,
     asked: Arc<Mutex<Vec<String>>>,
     /// Lets requests under `/pair/` through two at a time.
     pair: Arc<Barrier>,
@@ -36,7 +39,7 @@ impl Server {
         s
     }
 
-    fn put(&self, path: &str, body: impl Into<String>) -> &Self {
+    fn put(&self, path: &str, body: impl Into<Vec<u8>>) -> &Self {
         self.files
             .lock()
             .unwrap()
@@ -45,7 +48,10 @@ impl Server {
     }
 
     fn redirect(&self, path: &str, to: String) {
-        self.files.lock().unwrap().insert(path.into(), (302, to));
+        self.files
+            .lock()
+            .unwrap()
+            .insert(path.into(), (302, to.into()));
     }
 
     fn url(&self, path: &str) -> Url {
@@ -57,12 +63,7 @@ impl Server {
     }
 }
 
-fn answer(
-    mut conn: TcpStream,
-    files: &Mutex<HashMap<String, (u16, String)>>,
-    asked: &Mutex<Vec<String>>,
-    pair: &Barrier,
-) {
+fn answer(mut conn: TcpStream, files: &Mutex<Files>, asked: &Mutex<Vec<String>>, pair: &Barrier) {
     let mut lines = BufReader::new(conn.try_clone().unwrap()).lines();
     let Some(Ok(first)) = lines.next() else {
         return;
@@ -81,14 +82,18 @@ fn answer(
     asked.lock().unwrap().push(path);
     let (status, header, body) = match found {
         Some((200, body)) => ("200 OK", String::new(), body),
-        Some((_, to)) => ("302 Found", format!("Location: {to}\r\n"), String::new()),
-        None => ("404 Not Found", String::new(), String::new()),
+        Some((_, to)) => {
+            let to = String::from_utf8(to).unwrap();
+            ("302 Found", format!("Location: {to}\r\n"), Vec::new())
+        }
+        None => ("404 Not Found", String::new(), Vec::new()),
     };
     let _ = write!(
         conn,
-        "HTTP/1.1 {status}\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
+    let _ = conn.write_all(&body);
 }
 
 const SCRIPT: &str = "return 1";
@@ -1050,4 +1055,107 @@ fn work_is_shared_out_once_each_and_stops_when_told() {
         *i < 2
     });
     assert_eq!(*done.lock().unwrap(), [0, 1, 2]);
+}
+
+fn zipped(files: &[(&str, &str)]) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for (name, text) in files {
+        zip.start_file(*name, opts).unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// A mod whose release has the archive `zip`, and whose single files are under `/m/`.
+fn archived(c: &Case, zip: Vec<u8>) -> ModFetch {
+    let url = c.server.url("/dl/parts.zip");
+    let list = format!(r#"{{"assets": [{{"browser_download_url": "{url}"}}]}}"#);
+    c.server
+        .put("/m/mod.json", manifest())
+        .put("/m/main.lua", SCRIPT)
+        .put("/m/units/A%2BB%231.fbi", DATA)
+        .put("/repos/me/mods/releases/tags/v1", list)
+        .put("/dl/parts.zip", zip);
+    let sources = PartSources {
+        github: GithubRelease::new("me/mods", "v1"),
+        ..c.base()
+    };
+    want(vec![version(c.server.url("/m/mod.json"), sources)], &[])
+}
+
+const RELEASE_ASKED: &str = "/repos/me/mods/releases/tags/v1";
+
+#[test]
+fn an_archive_brings_all_parts_at_once() {
+    for folder in ["", "./", "keys-1.0/"] {
+        let c = Case::new();
+        let names = ["main.lua", "units/A+B#1.fbi"].map(|n| format!("{folder}{n}"));
+        let zip = zipped(&[
+            ("../../escape", "x"),
+            (&names[0], SCRIPT),
+            (&names[1], DATA),
+            ("README.md", "not a part"),
+        ]);
+        let want = archived(&c, zip);
+        let progress = c.run(|f| {
+            f.fetch(&want).unwrap();
+            f.shared.lock().unwrap().progress
+        });
+        assert_eq!((progress.files, progress.files_total), (2, 3));
+        assert_eq!(
+            c.server.asked(),
+            ["/m/mod.json", RELEASE_ASKED, "/dl/parts.zip"]
+        );
+        assert_eq!(c.store().scan().len(), 1);
+        let left = std::fs::read_dir(c.dir.path().join("tmp")).unwrap().count();
+        assert_eq!(left, 0, "nothing half-done stays");
+    }
+}
+
+#[test]
+fn what_an_archive_lacks_or_has_wrong_comes_one_by_one() {
+    let data = "/m/units/A%2BB%231.fbi";
+    for (zip, then) in [
+        (zipped(&[("main.lua", SCRIPT)]), vec![data]),
+        (
+            zipped(&[("main.lua", SCRIPT), ("units/A+B#1.fbi", "other")]),
+            vec![data],
+        ),
+        (b"no archive".to_vec(), vec!["/m/main.lua", data]),
+    ] {
+        let c = Case::new();
+        let want = archived(&c, zip);
+        c.fetch(&want).unwrap();
+        assert_eq!(c.server.asked()[3..], then);
+    }
+}
+
+#[test]
+fn one_missing_file_does_not_bring_the_archive() {
+    let c = Case::new();
+    let want = archived(&c, zipped(&[("main.lua", SCRIPT)]));
+    c.store().put(SCRIPT.as_bytes()).unwrap();
+    c.fetch(&want).unwrap();
+    assert!(!c.server.asked().contains(&"/dl/parts.zip".to_string()));
+}
+
+#[test]
+fn the_release_with_the_manifest_and_an_archive_is_the_mods() {
+    let c = Case::new();
+    let release = |tag: &str, manifest: &str| {
+        let d = sha256(manifest.as_bytes());
+        format!(
+            r#"{{"tag_name": "{tag}", "assets": [
+                {{"browser_download_url": "https://x.example/{tag}/mod.json", "digest": "sha256:{d}"}},
+                {{"browser_download_url": "https://x.example/{tag}/parts.zip"}}]}}"#
+        )
+    };
+    let list = format!("[{}, {}]", release("v2", "{}"), release("v1", &manifest()));
+    c.server.put("/repos/me/mods/releases?per_page=30", list);
+    let m = checked(manifest().as_bytes()).ok().unwrap();
+    let d = sha256(manifest().as_bytes());
+    let found = c.run(|f| f.release_with("me/mods", &m, &d).ok().unwrap());
+    assert_eq!(found, GithubRelease::new("me/mods", "v1"));
 }

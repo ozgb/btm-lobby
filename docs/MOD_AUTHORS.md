@@ -81,6 +81,17 @@ If `mod.json` is attached and names a README, attach that too, under the same fi
 
 You can use both: the lobby looks for each part in the release first, then in the folder.
 
+### Faster downloads
+
+A mod with many files, or with large ones, downloads much faster from one compressed file. Zip the mod's folder as `parts.zip` and attach it to the release together with `mod.json`, then copy the link of either `mod.json`:
+
+```
+cd my-mod
+zip -r parts.zip . -x '.git/*' parts.zip
+```
+
+The name must be `parts.zip`. Keep the files in the repository or the release as well: lobbies up to 0.3.1 don't know about `parts.zip`, and a player who is missing only a few files gets those one by one.
+
 ### Limits
 
 | What | At most |

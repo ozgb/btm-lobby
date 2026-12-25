@@ -33,6 +33,8 @@ const REDIRECTS_MAX: usize = 5;
 /// How many mods are fetched at the same time, and how many files of each.
 pub(crate) const MODS_AT_ONCE: usize = 3;
 const PARTS_AT_ONCE: usize = 6;
+/// The file of a mod's GitHub release that has its parts compressed, by their paths in the mod's folder.
+const ARCHIVE: &str = "parts.zip";
 const PROGRESS_STEP: u64 = 256 << 10;
 /// A body has to bring `SLOW_BYTES` in this time, or the next source is tried.
 const SLOW_AFTER: Duration = Duration::from_secs(30);
@@ -343,6 +345,12 @@ impl GhRelease {
 struct Assets {
     all: Vec<Url>,
     by_digest: HashMap<Digest, Url>,
+}
+
+impl Assets {
+    fn archive(&self) -> Option<&Url> {
+        self.all.iter().find(|u| link::is_named(u, ARCHIVE))
+    }
 }
 
 /// Runs `f` on `items`, started in their order, on up to `n` threads. Once it returns false, no more are started.
@@ -666,6 +674,101 @@ impl<'a> Fetcher<'a> {
         )))
     }
 
+    /// Gets what it can of `parts` from the archive of a release, and says which. What is wrong
+    /// with an archive only means that its parts come one by one.
+    fn archived(
+        &self,
+        parts: &[&Part],
+        sources: &[&PartSources],
+    ) -> Result<BTreeSet<Digest>, Miss> {
+        for g in sources.iter().filter_map(|s| s.github.as_ref()) {
+            let assets = self.release(g);
+            self.reported()?;
+            let Some(url) = assets.ok().and_then(|a| a.archive().cloned()) else {
+                continue;
+            };
+            match self.unpack(&url, parts) {
+                Ok(got) if got.is_empty() => {}
+                Err(Miss::Source(_)) => {}
+                done => return done,
+            }
+        }
+        Ok(BTreeSet::new())
+    }
+
+    fn unpack(&self, url: &Url, parts: &[&Part]) -> Result<BTreeSet<Digest>, Miss> {
+        let bad = |e: String| Miss::Source(format!("{ARCHIVE}: {e}"));
+        let mut file = self.store.scratch().map_err(Miss::Stop)?;
+        self.stream(url, &self.github.hosts, MOD_MAX, &mut file, &mut 0)?;
+        let archive = file.reopen().map_err(Miss::Stop)?;
+        let mut zip = zip::ZipArchive::new(archive).map_err(|e| bad(e.to_string()))?;
+        let mut wanted: HashMap<&str, Vec<&Part>> = HashMap::new();
+        for p in parts {
+            wanted.entry(file_name(p)).or_default().push(p);
+        }
+        let mut got = BTreeSet::new();
+        let mut kept = 0;
+        for i in 0..zip.len() {
+            self.reported()?;
+            let mut entry = zip.by_index(i).map_err(|e| bad(e.to_string()))?;
+            let Ok(name) = entry.name().map(|n| n.replace('\\', "/")) else {
+                continue;
+            };
+            let name = name.strip_prefix("./").unwrap_or(&name);
+            // the files may lie in one folder, as when a folder is what was compressed
+            let inside = name.split_once('/').map(|(_, rest)| rest);
+            let named = wanted
+                .get(name)
+                .or_else(|| wanted.get(inside.unwrap_or_default()));
+            let Some(named) = named.filter(|_| entry.is_file()) else {
+                continue;
+            };
+            let Some((d, size)) = self.unpack_one(&mut entry, named)? else {
+                continue;
+            };
+            got.insert(d);
+            kept += size;
+            if kept > MOD_MAX {
+                return Err(mod_too_large());
+            }
+        }
+        self.shared.lock().unwrap().kept += kept;
+        Ok(got)
+    }
+
+    /// Keeps a file of an archive when it is one of `parts`, and says which and how large it is.
+    fn unpack_one(
+        &self,
+        entry: &mut impl Read,
+        parts: &[&Part],
+    ) -> Result<Option<(Digest, u64)>, Miss> {
+        // a synced and an unsynced part can have one name; which this is, only its digest says
+        let mut file = self.store.scratch().map_err(Miss::Stop)?;
+        let mut hash = Hasher::new();
+        let mut buf = vec![0; 64 << 10];
+        let mut size = 0;
+        loop {
+            let n = match entry.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => return Ok(None),
+            };
+            size += n as u64;
+            if size > PART_MAX {
+                return Ok(None);
+            }
+            hash.update(&buf[..n]);
+            file.write_all(&buf[..n])
+                .map_err(|e| Miss::Stop(e.to_string()))?;
+        }
+        let d = hash.finish();
+        if !parts.iter().any(|p| p.digest == d) {
+            return Ok(None);
+        }
+        file.keep_as(d).map_err(Miss::Stop)?;
+        Ok(Some((d, size)))
+    }
+
     /// Fetches every part, those already in the store too when `again`.
     fn parts(
         &self,
@@ -677,10 +780,22 @@ impl<'a> Fetcher<'a> {
         let mut seen = BTreeSet::new();
         let parts: Vec<&Part> = m.parts.iter().filter(|p| seen.insert(p.digest)).collect();
         self.shared.lock().unwrap().progress.files_total = parts.len() + 1;
+        let lacking: Vec<&Part> = parts
+            .iter()
+            .filter(|p| again || !self.store.has(&p.digest))
+            .copied()
+            .collect();
+        // for a few files of a large mod, such as an update's, the archive is the longer way
+        let unpacked = if lacking.len() > 1 && lacking.len() * 2 >= parts.len() {
+            self.archived(&lacking, sources)?
+        } else {
+            BTreeSet::new()
+        };
         let failure = Mutex::new(None);
         each_at_once(self.parts_at_once, &parts, |p| {
             let get = || {
-                if again || !self.store.has(&p.digest) {
+                let here = unpacked.contains(&p.digest) || !again && self.store.has(&p.digest);
+                if !here {
                     self.part(p, sources, blossom)?;
                 }
                 self.advance(|now| now.files += 1)

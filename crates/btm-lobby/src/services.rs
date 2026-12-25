@@ -27,9 +27,10 @@ use crate::install::{self, Layout};
 use crate::interfaces::{self, Interfaces};
 use crate::lobby::bans::BanMsg;
 use crate::lobby::install::{InstallEffect, InstallMsg};
-use crate::lobby::mods::{ModEffect, ModJob, ModMsg, ModScan};
+use crate::lobby::mods::{ModEffect, ModJob, ModMsg, ModScan, PackChange};
 use crate::lobby::profile::{ProfileEffect, ProfileMsg};
 use crate::lobby::{Effect, Msg, NetInfo, Sub};
+use crate::packs;
 use crate::store::Store;
 
 /// How long the host punches towards its guests before starting btm.
@@ -435,6 +436,22 @@ impl Services {
         let s = self.clone();
         let mods = |m| Some(Msg::Mods(m));
         match effect {
+            ModEffect::Packs(change) => Box::pin(async move {
+                let config = s.inner.config_dir.clone();
+                let me = s.inner.identity.public_key();
+                let done = blocking(move || {
+                    let changed = match change {
+                        PackChange::Nothing => Ok(()),
+                        PackChange::Save { pack, new } => packs::save(&config, &me, &pack, new),
+                        PackChange::Delete(id) => packs::delete(&config, &me, &id),
+                    };
+                    let read = packs::read(&config, &me);
+                    let problem = changed.err().or(read.as_ref().err().cloned());
+                    Ok((read.unwrap_or_default(), problem))
+                });
+                let (all, problem) = done.await.unwrap_or_else(|e| (Vec::new(), Some(e)));
+                mods(ModMsg::Packs(all, problem))
+            }),
             ModEffect::Scan(bans) => Box::pin(async move {
                 let scan = async {
                     let store = s.store()?;

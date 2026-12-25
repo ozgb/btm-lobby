@@ -16,6 +16,7 @@ use btm_lobby::lobby::readme::ReadmeMsg;
 use btm_lobby::lobby::{JoinRule, NetInfo, Session, Tab};
 use btm_lobby::manifest::read_checked;
 use btm_lobby::maps::{MapInfo, Picture};
+use btm_lobby::packs::Pack;
 use btm_lobby::store::{InstalledMod, sha256};
 use btm_lobby::{Effect, Lobby, Msg};
 use iced::Size;
@@ -23,7 +24,7 @@ use iced::widget::image::Handle;
 use iced_test::Simulator;
 use lobby_core::client::Profile;
 use lobby_core::marks::{ModKey, ModMark};
-use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, Topic};
+use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, RoomMod, Topic};
 use lobby_core::protocol::{
     Body, Incoming, Listing, ListingContent, ListingState, Message, Seat, SeatKind, Side,
 };
@@ -538,6 +539,44 @@ fn shots_of_a_room_and_its_match() {
     pass(&mut pair, 0, Msg::RoomRules(true));
     pass(&mut pair, 0, Msg::Mods(ModMsg::Add(digests[0])));
     shot("room-rules-mods", "Rust", WIDE, &pair[0].0);
+    let made = |name: &str, files: &[&str]| {
+        let parts: Vec<String> = files
+            .iter()
+            .map(|f| {
+                let digest = sha256(format!("{name} {f}").as_bytes());
+                format!(r#"{{"kind": "data", "digest": "{digest}", "path": "{f}"}}"#)
+            })
+            .collect();
+        let parts = parts.join(", ");
+        let json =
+            format!(r#"{{"format": 1, "name": "{name}", "version": "1.0", "parts": [{parts}]}}"#);
+        InstalledMod {
+            digest: sha256(json.as_bytes()),
+            manifest: Arc::new(read_checked(json.as_bytes()).unwrap()),
+        }
+    };
+    let clash = vec![
+        made("Slow tanks", &["units/armstump.fbi"]),
+        made(
+            "Tank pack",
+            &["units/armstump.fbi", "units/corraid.fbi", "units/new.fbi"],
+        ),
+    ];
+    let list: Vec<RoomMod> = clash.iter().map(|m| RoomMod::new(m.digest)).collect();
+    let scan = ModScan {
+        store: "/store".into(),
+        mods: clash,
+        commanders: HashMap::new(),
+        downloaded: Default::default(),
+    };
+    pass(&mut pair, 0, Msg::Mods(ModMsg::Scanned(Ok(scan))));
+    let pack = Pack::named("Friday tanks", list, &[]).unwrap();
+    let id = pack.id.clone();
+    pass(&mut pair, 0, Msg::Mods(ModMsg::Packs(vec![pack], None)));
+    pass(&mut pair, 0, Msg::Mods(ModMsg::PickPack(id)));
+    shot("room-pack-asked", "Rust", WIDE, &pair[0].0);
+    pass(&mut pair, 0, Msg::Mods(ModMsg::LoadPack(true)));
+    shot("room-conflict", "Rust", Size::new(860.0, 900.0), &pair[0].0);
     pass(&mut pair, 0, Msg::RoomRules(false));
     pass(&mut pair, 0, Msg::Mods(ModMsg::Remove(1)));
     pass(&mut pair, 0, Msg::Mods(ModMsg::Remove(0)));

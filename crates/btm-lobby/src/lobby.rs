@@ -37,7 +37,7 @@ pub mod readme;
 
 use bans::{BanMsg, Bans};
 use install::{InstallEffect, InstallMsg, Own};
-use mods::{ModEffect, ModMsg, Mods};
+use mods::{ModEffect, ModMsg, Mods, PackChange};
 use profile::{ProfileEffect, ProfileMsg, Trail};
 
 /// Seconds between `join`s while the host hasn't answered.
@@ -787,7 +787,10 @@ impl Lobby {
             btm_saving: Vec::new(),
             own: Own::default(),
         };
-        let mut fx = vec![Effect::ScanBuilds];
+        let mut fx = vec![
+            Effect::ScanBuilds,
+            Effect::Mods(ModEffect::Packs(PackChange::Nothing)),
+        ];
         if complete {
             fx.extend(lobby.connect());
         } else {

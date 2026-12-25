@@ -109,7 +109,7 @@ struct GhTagged {
     release: GhRelease,
 }
 
-fn is_named(url: &Url, name: &str) -> bool {
+pub(super) fn is_named(url: &Url, name: &str) -> bool {
     file_of(url) == Some(name)
 }
 
@@ -199,8 +199,14 @@ impl Fetcher<'_> {
         Ok(bytes)
     }
 
-    /// The release of `repo` with the most of the mod's parts, the newest of those.
-    fn release_with(&self, repo: &str, m: &Manifest) -> Result<Option<GithubRelease>, Miss> {
+    /// The release of `repo` with the most of the mod's parts, the newest of those. One with this
+    /// manifest and an archive has them all.
+    pub(super) fn release_with(
+        &self,
+        repo: &str,
+        m: &Manifest,
+        digest: &Digest,
+    ) -> Result<Option<GithubRelease>, Miss> {
         let all: Vec<GhTagged> =
             self.api(&format!("repos/{repo}/releases?per_page={RELEASES_ASKED}"))?;
         // GitHub lists the newest first, and max_by_key takes the last of equals
@@ -210,7 +216,10 @@ impl Fetcher<'_> {
             .filter_map(|r| {
                 let assets = r.release.by_digest();
                 let has = m.parts.iter().filter(|p| assets.contains_key(&p.digest));
-                Some((has.count(), GithubRelease::new(repo, &r.tag_name)?))
+                let archived =
+                    assets.contains_key(digest) && r.release.assets().archive().is_some();
+                let has = if archived { usize::MAX } else { has.count() };
+                Some((has, GithubRelease::new(repo, &r.tag_name)?))
             })
             .filter(|(has, _)| *has > 0)
             .max_by_key(|(has, _)| *has)
@@ -229,7 +238,7 @@ impl Fetcher<'_> {
             GithubLink::File { repo, ref_and_path } => {
                 let (url, bytes) = self.pinned(repo, ref_and_path)?;
                 let m = checked(&bytes)?;
-                let github = match self.release_with(repo, &m) {
+                let github = match self.release_with(repo, &m, &crate::store::sha256(&bytes)) {
                     Ok(r) => r,
                     // the files may all be in the repository
                     Err(Miss::Source(e)) => {
@@ -257,7 +266,9 @@ impl Fetcher<'_> {
                 })?;
                 let bytes = self.manifest_at(&url)?;
                 let m = checked(&bytes)?;
-                let lost = |p: &&Part| !assets.by_digest.contains_key(&p.digest);
+                // what the archive has shows when the mod is checked
+                let archived = assets.archive().is_some();
+                let lost = |p: &&Part| !archived && !assets.by_digest.contains_key(&p.digest);
                 missing.extend(
                     m.parts
                         .iter()

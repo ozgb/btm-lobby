@@ -32,7 +32,7 @@ const HOOKS: [(&str, u32, u32, bool); 19] = [
 ];
 
 /// A name folded for the data namespace (section 4.4): `\\` becomes `/` and ASCII letters upper case.
-fn fold(name: &[u8]) -> Vec<u8> {
+pub(crate) fn fold(name: &[u8]) -> Vec<u8> {
     name.iter()
         .map(|&b| {
             if b == b'\\' {
