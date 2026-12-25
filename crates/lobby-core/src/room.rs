@@ -611,16 +611,29 @@ impl Room {
     ) -> Result<Vec<Outgoing>, RoomError> {
         self.require_open()?;
         let before = self.seats.clone();
-        for (slot, change) in changes {
-            let changed = self
-                .index(*slot)
-                .and_then(|i| self.apply_change(i, *change));
-            if let Err(e) = changed {
-                self.seats = before;
-                return Err(e);
-            }
+        if let Err(e) = self.apply_changes(changes) {
+            self.seats = before;
+            return Err(e);
         }
         Ok(self.room_to_all())
+    }
+
+    fn apply_changes(&mut self, changes: &[(u8, SeatChange)]) -> Result<(), RoomError> {
+        // open until its turn, so that a seat can take the colour that a later one gives up
+        let mut kinds = Vec::new();
+        for (slot, _) in changes {
+            let i = self.index(*slot)?;
+            kinds.push((
+                i,
+                std::mem::replace(&mut self.seats[i].kind, SeatKind::Open),
+            ));
+        }
+        for ((i, kind), (_, change)) in kinds.into_iter().zip(changes) {
+            self.seats[i].color = self.free_color(i, self.seats[i].color);
+            self.seats[i].kind = kind;
+            self.apply_change(i, *change)?;
+        }
+        Ok(())
     }
 
     /// Removes a guest and refuses it from now on. `invite`, when given, replaces the invite

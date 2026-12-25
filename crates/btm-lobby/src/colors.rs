@@ -117,7 +117,10 @@ pub fn too_close(a: Rgb, b: Rgb) -> bool {
 
 /// How different two colours look: their distance in CIELAB (ΔE*ab, CIE 1976).
 pub fn difference(a: Rgb, b: Rgb) -> f32 {
-    let (a, b) = (cielab(a), cielab(b));
+    distance(cielab(a), cielab(b))
+}
+
+fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
     (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
 }
 
@@ -125,62 +128,68 @@ pub fn difference(a: Rgb, b: Rgb) -> f32 {
 /// `TOO_CLOSE`, two colours still look much alike.
 const APART: [f32; 3] = [50.0, 40.0, 30.0];
 
+/// How far `move_apart` moves a colour, so that a blue doesn't become a black, unless nothing
+/// nearer can be told from the others.
+const MOVE_MAX: f32 = 55.0;
+
 /// Moves the colours at these places away from each other and from all the others.
 pub fn move_apart(colors: &mut [Rgb], movable: &[usize]) {
-    for apart in APART {
-        let mut moved = colors.to_vec();
-        if push_apart(&mut moved, movable, apart) {
+    let tries = APART.map(|apart| (apart, MOVE_MAX));
+    for (apart, most) in tries.into_iter().chain([(TOO_CLOSE, f32::MAX)]) {
+        if let Some(moved) = moved_apart(colors, movable, apart, most) {
             colors.copy_from_slice(&moved);
             return;
         }
     }
-    // hemmed in between others, or against the edge of what a screen shows
-    for &i in movable {
-        let is_free = |c: Rgb| (0..colors.len()).all(|j| j == i || !too_close(c, colors[j]));
-        if is_free(colors[i]) {
-            continue;
-        }
-        let steps = || (0..=255).step_by(17);
-        let nearest = steps()
-            .flat_map(|r| steps().flat_map(move |g| steps().map(move |b| Rgb([r, g, b]))))
-            .filter(|c| is_free(*c))
-            .min_by(|a, b| difference(*a, colors[i]).total_cmp(&difference(*b, colors[i])));
-        colors[i] = nearest.unwrap_or(colors[i]);
-    }
 }
 
-/// Pushes the movable colours along the lines between them and what is nearer than `apart`;
-/// false when they don't come to rest.
-fn push_apart(colors: &mut [Rgb], movable: &[usize], apart: f32) -> bool {
-    for _ in 0..50 {
-        let mut moved = false;
-        for &i in movable {
-            for j in 0..colors.len() {
-                let gap = difference(colors[i], colors[j]);
-                // whole numbers of red, green and blue can't give the exact distance
-                if j == i || gap > apart - 1.0 {
-                    continue;
-                }
-                let (a, b) = (cielab(colors[i]), cielab(colors[j]));
-                let away = if gap == 0.0 {
-                    [1.0, 0.0, 0.0]
-                } else {
-                    [0, 1, 2].map(|k| (a[k] - b[k]) / gap)
-                };
-                let both = movable.contains(&j);
-                let step = (apart - gap) / if both { 2.0 } else { 1.0 };
-                colors[i] = from_cielab([0, 1, 2].map(|k| a[k] + away[k] * step));
-                if both {
-                    colors[j] = from_cielab([0, 1, 2].map(|k| b[k] - away[k] * step));
-                }
-                moved = true;
-            }
-        }
-        if !moved {
-            return true;
-        }
+fn moved_apart(was: &[Rgb], movable: &[usize], apart: f32, most: f32) -> Option<Vec<Rgb>> {
+    let mut colors = was.to_vec();
+    if let [i, j] = *movable {
+        (colors[i], colors[j]) = pushed_apart(was[i], was[j], apart);
     }
-    false
+    for &i in movable {
+        let others: Vec<[f32; 3]> = (0..colors.len())
+            .filter(|&j| j != i)
+            .map(|j| cielab(colors[j]))
+            .collect();
+        let start = cielab(was[i]);
+        let is_free = |lab: [f32; 3]| {
+            others.iter().all(|o| distance(lab, *o) >= apart) && distance(lab, start) <= most
+        };
+        if is_free(cielab(colors[i])) {
+            continue;
+        }
+        let steps = || (0..=255).step_by(15);
+        colors[i] = steps()
+            .flat_map(|r| steps().flat_map(move |g| steps().map(move |b| Rgb([r, g, b]))))
+            .map(|c| (c, cielab(c)))
+            .filter(|(_, lab)| is_free(*lab))
+            .min_by(|(_, a), (_, b)| distance(*a, start).total_cmp(&distance(*b, start)))?
+            .0;
+    }
+    Some(colors)
+}
+
+/// Two colours moved along the line between them, the same way each where a screen shows it.
+fn pushed_apart(mut a: Rgb, mut b: Rgb, apart: f32) -> (Rgb, Rgb) {
+    for _ in 0..20 {
+        let gap = difference(a, b);
+        if gap >= apart {
+            break;
+        }
+        let (from, to) = (cielab(a), cielab(b));
+        let away = if gap == 0.0 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0, 1, 2].map(|k| (from[k] - to[k]) / gap)
+        };
+        // a little more, as whole numbers of red, green and blue can't give the exact distance
+        let step = (apart + 1.0 - gap) / 2.0;
+        a = from_cielab([0, 1, 2].map(|k| from[k] + away[k] * step));
+        b = from_cielab([0, 1, 2].map(|k| to[k] - away[k] * step));
+    }
+    (a, b)
 }
 
 /// The nearest sRGB colour, each part cut to what a screen shows.
@@ -291,7 +300,7 @@ pub(crate) mod tests {
         let was = c;
         move_apart(&mut c, &[0, 1]);
         assert!(c[0] != was[0] && c[1] != was[1] && c[2] == was[2], "{c:?}");
-        assert!(difference(c[0], c[1]) > APART[0] - 1.0, "{c:?}");
+        assert!(difference(c[0], c[1]) >= APART[0], "{c:?}");
         assert!((0..2).all(|i| difference(c[i], was[i]) < APART[0]), "{c:?}");
 
         // a full room, with two in the middle of the others
@@ -300,6 +309,30 @@ pub(crate) mod tests {
         c[1] = Rgb([152, 150, 150]);
         move_apart(&mut c, &[0, 1]);
         assert!(is_apart(&c, 0) && is_apart(&c, 1), "{c:?}");
+
+        let blue = Rgb([23, 71, 231]);
+        let mut c = [[23, 71, 231], [15, 74, 242], [155, 119, 191], [7, 31, 123]].map(Rgb);
+        move_apart(&mut c, &[0]);
+        assert!(
+            is_apart(&c, 0) && difference(c[0], blue) <= MOVE_MAX,
+            "{c:?}"
+        );
+
+        let mut seed = 1u32;
+        let mut part = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        };
+        for n in 0..60 {
+            let mut c: Vec<Rgb> = (0..10).map(|_| Rgb([part(), part(), part()])).collect();
+            c[1] = c[0];
+            let was = c.clone();
+            let movable: &[usize] = if n % 2 == 0 { &[0, 1] } else { &[1] };
+            move_apart(&mut c, movable);
+            for &i in movable {
+                assert!(is_apart(&c, i), "{was:?} became {c:?}");
+            }
+        }
     }
 
     #[test]

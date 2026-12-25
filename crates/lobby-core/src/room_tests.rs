@@ -2246,6 +2246,31 @@ fn a_colour_hidden_by_an_own_one_can_be_taken() {
 }
 
 #[test]
+fn seats_changed_together_can_take_each_others_colours() {
+    let (mut r, _) = room(3);
+    r.set_own_colors(true).unwrap();
+    r.add_ai(1).unwrap();
+    r.add_ai(2).unwrap();
+    let color = |c| SeatChange {
+        color: Some(c),
+        ..SeatChange::default()
+    };
+    let own = SeatChange {
+        rgb: Some(Rgb([1, 2, 3])),
+        ..SeatChange::default()
+    };
+    let seen = |r: &Room| -> Vec<_> { r.seats().iter().map(|s| (s.color, s.rgb)).collect() };
+    r.change_seats(&[(0, color(1)), (1, own)]).unwrap();
+    assert_eq!(seen(&r), [(1, None), (0, own.rgb), (2, None)]);
+    r.change_seats(&[(0, color(2)), (2, color(1))]).unwrap();
+    assert_eq!(seen(&r), [(2, None), (0, own.rgb), (1, None)]);
+    let before = r.seats().to_vec();
+    let taken = r.change_seats(&[(1, color(5)), (0, color(1))]);
+    assert_eq!(taken, Err(RoomError::ColorTaken));
+    assert_eq!(r.seats(), before, "all or none");
+}
+
+#[test]
 fn an_open_seats_own_colour_goes_when_another_has_it_and_with_its_player() {
     let (mut r, _) = room(3);
     r.set_own_colors(true).unwrap();
