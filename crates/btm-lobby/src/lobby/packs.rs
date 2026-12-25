@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
-use lobby_core::marks::ModKey;
+use lobby_core::marks::{ModKey, Subject};
 use lobby_core::mods::{
     DESCRIPTION_MAX, Digest, ModListing, ModVersion, RoomMod, TOPICS_MAX, Topic, check_mods,
     check_room_mods,
@@ -463,6 +463,7 @@ impl Lobby {
         let Some(mut pack) = Pack::new(&name, mods.to_vec(), &self.packs.saved) else {
             return Vec::new();
         };
+        pack.id = self.fresh_id(&pack.name);
         pack.events = events;
         self.notice = Some(format!("Saved as the mod pack {}.", pack.name));
         vec![files(vec![PackChange::Save {
@@ -514,6 +515,9 @@ impl Lobby {
         let Some(mut pack) = Pack::named(&self.packs.name, mods, &self.packs.saved) else {
             return Vec::new();
         };
+        if new {
+            pack.id = self.fresh_id(&pack.name);
+        }
         pack.events = events;
         self.packs.name.clear();
         vec![files(vec![PackChange::Save {
@@ -944,6 +948,10 @@ impl Lobby {
         self.packs.form.as_ref()
     }
 
+    pub fn open_pack_ref(&self) -> Option<&PackRef> {
+        self.packs.open.as_ref()
+    }
+
     /// The pack whose page is open.
     pub fn open_pack(&self) -> Option<PackRow> {
         let at = self.packs.open.as_ref()?;
@@ -1005,6 +1013,24 @@ impl Lobby {
             author: at.by.unwrap_or(self.me),
             id: at.id.clone(),
         }
+    }
+
+    /// What players vote and comment on for this pack; a private one is known to nobody else.
+    pub fn pack_subject(&self, r: &PackRow) -> Option<Subject> {
+        (r.state != PackState::Private).then(|| self.pack_key(&r.at).into())
+    }
+
+    pub(super) fn open_pack_subject(&self) -> Option<Subject> {
+        self.open_pack().and_then(|r| self.pack_subject(&r))
+    }
+
+    /// Asks for the votes and the comments on the pack whose page is open.
+    fn ask_feedback(&mut self) -> Vec<Effect> {
+        let Some(of) = self.open_pack_subject() else {
+            return Vec::new();
+        };
+        let marks = self.ask_marks(vec![of.clone()]);
+        marks.into_iter().chain([self.ask_comments(of)]).collect()
     }
 
     /// The pack that this one says it was copied from, when the lobby knows it.
@@ -1200,6 +1226,7 @@ impl Lobby {
         let authors: Vec<PublicKey> = rows.iter().map(|r| r.author).collect();
         let mut fx = self.name_mods(&rows);
         fx.extend(self.ask_forks());
+        fx.extend(self.ask_feedback());
         fx.extend(self.fetch_unknown_profiles(authors));
         if !changes.is_empty() {
             fx.push(files(changes));
@@ -1241,6 +1268,7 @@ impl Lobby {
         let Some(mut pack) = Pack::new(&from.name, from.mods.clone(), &self.packs.saved) else {
             return Vec::new();
         };
+        pack.id = self.fresh_id(&pack.name);
         pack.description.clone_from(&from.description);
         pack.topics.clone_from(&from.topics);
         pack.events.clone_from(&from.events);
@@ -1269,7 +1297,7 @@ impl Lobby {
         if let Some(mine) = there.filter(only_here) {
             let mut moved = mine.clone();
             (moved.created_at, moved.published) = (None, None);
-            moved.id = packs::new_id(&moved.name, &self.packs.saved, |id| self.is_published(id));
+            moved.id = self.fresh_id(&moved.name);
             changes.push(PackChange::Save {
                 pack: Box::new(moved),
                 new: true,
@@ -1297,6 +1325,15 @@ impl Lobby {
     fn is_published(&self, id: &str) -> bool {
         let mut published = self.packs.published.iter();
         published.any(|p| p.author == self.me && p.id == id && p.content().is_some())
+    }
+
+    /// An id that no pack of the player's has or had: the votes and comments on one that was
+    /// deleted are still on the relays.
+    fn fresh_id(&self, name: &str) -> String {
+        packs::new_id(name, &self.packs.saved, |id| {
+            let mut published = self.packs.published.iter();
+            published.any(|p| p.author == self.me && p.id == id)
+        })
     }
 
     fn edit_form(&mut self, f: impl FnOnce(&mut PackForm)) {
@@ -1397,7 +1434,7 @@ impl Lobby {
             return self.fail("btm has to check the mods first. Download a btm in the settings.");
         };
         if pack.created_at.is_none() && self.is_published(&pack.id) {
-            pack.id = packs::new_id(&pack.name, &self.packs.saved, |id| self.is_published(id));
+            pack.id = self.fresh_id(&pack.name);
         }
         let picks = self.packs.form.as_ref().map(|f| f.picked.clone());
         self.edit_form(|f| f.is_publishing = true);
@@ -1561,6 +1598,7 @@ impl Lobby {
                 let listed = mods.iter().filter(|m| m.bans.is_empty());
                 let mut fx: Vec<Effect> = self.ask_forks().into_iter().collect();
                 fx.extend(self.find(listed.map(|m| m.digest)));
+                fx.extend(self.ask_feedback());
                 return fx;
             }
             PackMsg::Install(at) => return self.install_pack(&at),
@@ -1595,7 +1633,8 @@ impl Lobby {
                 let open = self.open_pack();
                 let open = open.map(|r| (r.at, r.state != PackState::Private));
                 if open.is_some() && open != self.packs.forks_for {
-                    return self.ask_forks().into_iter().collect();
+                    let forks = self.ask_forks();
+                    return forks.into_iter().chain(self.ask_feedback()).collect();
                 }
             }
             PackMsg::Recent(all) => {

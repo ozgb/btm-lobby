@@ -14,7 +14,7 @@ use iced::{Alignment, Element, Fill};
 use lobby_core::mods::{Digest, RoomMod, TOPICS_MAX, Topic};
 
 use super::profile::person_link;
-use super::{description, mod_author, mod_title, top};
+use super::{comments, description, mod_author, mod_title, top};
 use crate::theme::{
     self, GAP, PAD, Tone, badge, button, checkbox, empty, heading, pick_list, quiet, small, strip,
     text_input,
@@ -651,12 +651,21 @@ fn page(lobby: &Lobby, r: PackRow, narrow: bool) -> Element<'static, Msg> {
     if r.strangers > 0 {
         mods = mods.push(text(WARNING).style(text::warning));
     }
+    let subject = lobby.pack_subject(&r);
+    let feedback = subject.as_ref().and_then(|s| comments::feedback(lobby, s));
+    let feedback = feedback
+        .map(|f| strip(theme::field("Feedback", "", f, narrow), narrow).padding([PAD, 0.0]));
+    let said =
+        subject.map(|s| strip(comments::section(lobby, s, narrow), narrow).padding([PAD, 0.0]));
     column![
         theme::light(about, narrow),
         strip(asked.unwrap_or_else(|| actions.wrap().into()), narrow).padding([PAD, 0.0]),
+        // always there, so that the input of the comments keeps its place and focus
+        column![].push(feedback),
         strip(mods, narrow).padding([PAD, 0.0]),
     ]
     .push(forks(lobby, &r, narrow).map(|f| strip(f, narrow).padding([PAD, 0.0])))
+    .push(said)
     .into()
 }
 

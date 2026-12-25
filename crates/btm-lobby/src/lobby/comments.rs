@@ -1,4 +1,4 @@
-//! What players write under a mod, on its page, with the replies and votes (docs/DESIGN.md 7.13).
+//! What players write under a mod or a mod pack, on its page, with the replies and votes (docs/DESIGN.md 7.13).
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use lobby_core::comments::{
     COMMENT_MAX, CommentDetails, CommentList, CommentVote, ModComment, clean_comment,
 };
-use lobby_core::marks::{ModKey, Vote};
+use lobby_core::marks::{Subject, Vote};
 use lobby_core::{EventId, PublicKey};
 
 use super::marks::Count;
@@ -14,7 +14,7 @@ use super::mods::ModEffect;
 use super::profile::Loaded;
 use super::{Connection, Effect, Lobby};
 
-/// What happens to the comments on a mod.
+/// What happens to the comments on a mod or a mod pack.
 #[derive(Debug, Clone)]
 pub enum CommentMsg {
     /// Asks the relays again.
@@ -49,7 +49,7 @@ pub struct Reply {
     pub draft: String,
 }
 
-/// The comments on one mod.
+/// The comments on one mod or mod pack.
 #[derive(Debug)]
 pub struct Thread {
     pub list: Loaded<CommentList>,
@@ -136,7 +136,7 @@ impl Thread {
     }
 }
 
-/// A comment on the mod itself and all that was said below it.
+/// A comment on the subject itself and all that was said below it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Talk<'a> {
     pub id: EventId,
@@ -155,13 +155,13 @@ pub struct CommentTally {
 }
 
 impl Lobby {
-    /// The comments on a mod whose page has been opened.
-    pub fn thread(&self, of: &ModKey) -> Option<&Thread> {
+    /// The comments on a mod or a mod pack whose page has been opened.
+    pub fn thread(&self, of: &Subject) -> Option<&Thread> {
         self.threads.get(of)
     }
 
     /// The comments and replies there are, in no order.
-    pub fn comments(&self, of: &ModKey) -> Vec<&ModComment> {
+    pub fn comments(&self, of: &Subject) -> Vec<&ModComment> {
         let Some(t) = self.threads.get(of) else {
             return Vec::new();
         };
@@ -176,9 +176,9 @@ impl Lobby {
         all
     }
 
-    /// The comments as they are shown: first those where the player, the mod's author or the
+    /// The comments as they are shown: first those where the player, the subject's author or the
     /// player's circle said something, the newest first.
-    pub fn talks(&self, of: &ModKey) -> Vec<Talk<'_>> {
+    pub fn talks(&self, of: &Subject) -> Vec<Talk<'_>> {
         let all = self.comments(of);
         let by_id: HashMap<EventId, &ModComment> = all.iter().map(|c| (c.id, *c)).collect();
         let mut talks: HashMap<EventId, Talk<'_>> = HashMap::new();
@@ -229,13 +229,13 @@ impl Lobby {
     }
 
     /// Whether the player can publish the comment they typed.
-    pub fn can_comment(&self, of: &ModKey) -> bool {
+    pub fn can_comment(&self, of: &Subject) -> bool {
         let t = self.threads.get(of);
         t.is_some_and(|t| self.can_send(t, &t.draft))
     }
 
     /// Whether the player can publish the reply they typed.
-    pub fn can_reply(&self, of: &ModKey) -> bool {
+    pub fn can_reply(&self, of: &Subject) -> bool {
         let t = self.threads.get(of);
         t.is_some_and(|t| {
             let draft = t.reply.as_ref().map(|r| &r.draft);
@@ -249,8 +249,8 @@ impl Lobby {
             && !clean_comment(draft).is_empty()
     }
 
-    /// Asks for the comments on a mod; what is known of them stays until the answer.
-    pub(super) fn ask_comments(&mut self, of: ModKey) -> Effect {
+    /// Asks for the comments; what is known of them stays until the answer.
+    pub(super) fn ask_comments(&mut self, of: Subject) -> Effect {
         let first = self.circle_first(&of);
         let t = self.threads.entry(of.clone()).or_default();
         if matches!(t.list, Loaded::Failed(_)) {
@@ -260,7 +260,7 @@ impl Lobby {
     }
 
     /// Whose comments are asked for by name: only so many are, so those that matter most first.
-    fn circle_first(&self, of: &ModKey) -> Vec<PublicKey> {
+    fn circle_first(&self, of: &Subject) -> Vec<PublicKey> {
         let mut seen = HashSet::new();
         [self.me, of.author]
             .into_iter()
@@ -271,7 +271,7 @@ impl Lobby {
     }
 
     /// Publishes the typed comment, or the typed reply to `to`.
-    fn send_comment(&mut self, of: ModKey, to: Option<EventId>) -> Vec<Effect> {
+    fn send_comment(&mut self, of: Subject, to: Option<EventId>) -> Vec<Effect> {
         let parent = to.and_then(|id| self.comments(&of).into_iter().find(|c| c.id == id).cloned());
         if parent.is_none() && to.is_some() {
             return self.fail("The comment you reply to was deleted.");
@@ -287,7 +287,7 @@ impl Lobby {
         vec![Effect::Mods(ModEffect::Comment { of, parent, text })]
     }
 
-    fn posted(&mut self, of: &ModKey, c: ModComment) {
+    fn posted(&mut self, of: &Subject, c: ModComment) {
         let Some(t) = self.threads.get_mut(of) else {
             return;
         };
@@ -308,7 +308,7 @@ impl Lobby {
         }
     }
 
-    pub(super) fn update_comments(&mut self, of: ModKey, msg: CommentMsg) -> Vec<Effect> {
+    pub(super) fn update_comments(&mut self, of: Subject, msg: CommentMsg) -> Vec<Effect> {
         let online = matches!(self.connection, Connection::Online(_));
         let me = self.me;
         match msg {
@@ -421,7 +421,7 @@ fn cut(s: &str) -> String {
     s.chars().take(COMMENT_MAX).collect()
 }
 
-/// The comment on the mod itself that `c` is below, or the last one on the way that is missing.
+/// The comment on the subject itself that `c` is below, or the last one on the way that is missing.
 /// It ends: an id is made from what it replies to, so replies can't go in a circle.
 fn top_of(by_id: &HashMap<EventId, &ModComment>, c: &ModComment) -> EventId {
     let (mut id, mut parent) = (c.id, c.parent);
