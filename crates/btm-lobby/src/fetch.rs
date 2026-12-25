@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use lobby_core::PublicKey;
 use lobby_core::mods::{
-    Digest, GithubRelease, ModDraft, ModVersion, PartSources, Topic, readme_problem, source_url,
+    Digest, GithubRelease, ModDraft, ModVersion, PartSources, Topic, is_github_repo,
+    readme_problem, source_url,
 };
 use serde::Deserialize;
 use url::Url;
@@ -101,6 +102,30 @@ fn host_of(url: &Url) -> String {
 /// Whether a URL is one of github.com's, which answers with a redirect to where the file is.
 fn is_github(url: &Url) -> bool {
     matches!(url.host_str(), Some("github.com" | "www.github.com"))
+}
+
+/// `owner/repo` of the GitHub repository that a file's URL is in.
+fn repo_of(url: &Url) -> Option<String> {
+    let mut path = url.path_segments()?;
+    let repo = format!("{}/{}", path.next()?, path.next()?);
+    let in_repo = if is_github(url) {
+        // it has files outside of repositories too, such as those attached to a comment
+        matches!(path.next(), Some("raw" | "releases"))
+    } else {
+        url.host_str() == Some(RAW_HOST)
+    };
+    (in_repo && is_github_repo(&repo)).then_some(repo)
+}
+
+/// `owner/repo` of the GitHub repository a mod is published from, by its publisher's word: the
+/// manifest's, else that of its parts.
+pub fn github_repo(v: &ModVersion) -> Option<String> {
+    let parts = &v.sources;
+    v.urls
+        .iter()
+        .find_map(repo_of)
+        .or_else(|| parts.github.as_ref().map(GithubRelease::repo))
+        .or_else(|| parts.base.as_ref().and_then(repo_of))
 }
 
 /// The hosts a listed URL may send the lobby to.

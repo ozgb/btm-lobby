@@ -493,6 +493,55 @@ fn github_file_urls_must_name_a_commit() {
 }
 
 #[test]
+fn a_mods_repository_is_read_from_where_it_is_published() {
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let raw = format!("https://raw.githubusercontent.com/o/r.x/{commit}/m/mod.json");
+    let folder = format!("https://raw.githubusercontent.com/o/files/{commit}/");
+    let elsewhere = "https://a.example/o/r/releases/mod.json";
+    let release = GithubRelease::new("me/parts", "v1");
+    let repo = |url: &str, github: &Option<GithubRelease>, base: Option<&str>| {
+        let draft = ModDraft {
+            mod_id: "keys".into(),
+            digest: Digest([1; 32]),
+            size: 1,
+            name: "Keys".into(),
+            version: "1".into(),
+            url: source_url(url).unwrap(),
+            sources: PartSources {
+                base: base.and_then(base_url),
+                github: github.clone(),
+                parts: Vec::new(),
+            },
+            description: String::new(),
+            readme: None,
+            topics: Vec::new(),
+        };
+        let keys = Identity::generate();
+        let events = draft.to_events(keys.keys(), 1.into(), 1.into()).unwrap();
+        github_repo(&ModVersion::from_event(&events.0).unwrap())
+    };
+    let is = |s: &str| Some(s.to_string());
+    assert_eq!(repo(&raw, &release, Some(&folder)), is("o/r.x"));
+    for url in [
+        format!("https://github.com/o/r/raw/{commit}/mod.json"),
+        "https://github.com/o/r/releases/download/v1/mod.json".into(),
+    ] {
+        assert_eq!(repo(&url, &None, None), is("o/r"), "{url}");
+    }
+    assert_eq!(repo(elsewhere, &release, Some(&folder)), is("me/parts"));
+    assert_eq!(repo(elsewhere, &None, Some(&folder)), is("o/files"));
+    for url in [
+        elsewhere,
+        "https://github.com/user-attachments/files/123/mod.json",
+        "https://github.com/o",
+        "https://raw.githubusercontent.com/o%2F..%2Fp/r/main/mod.json",
+        "https://github.com.evil.example/o/r/raw/main/mod.json",
+    ] {
+        assert_eq!(repo(url, &None, None), None, "{url}");
+    }
+}
+
+#[test]
 fn a_source_that_stalls_is_passed_over() {
     let c = Case::new();
     c.server.put("/mod.json", manifest());

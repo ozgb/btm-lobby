@@ -18,7 +18,7 @@ use iced::theme::palette::{Background, Danger, Extended, Pair, Primary, Secondar
 use iced::theme::palette::{Warning, mix};
 use iced::widget::image::Handle;
 use iced::widget::{Button, Checkbox, Container, PickList, Row, Text, TextInput};
-use iced::widget::{column, container, image, row, space, text, themer, tooltip};
+use iced::widget::{column, container, image, rich_text, row, space, span, text, themer, tooltip};
 use iced::{Alignment, Border, Color, Element, Fill, Font, Gradient, Radians, Shadow, Theme};
 use iced::{Length, color};
 
@@ -742,6 +742,22 @@ fn counted<'a, M: 'a>(of: Icon, n: usize, circle: bool, says: &'static str) -> E
     hint(count, says)
 }
 
+/// A link to a mod's repository on GitHub, for a [`light`] strip.
+pub fn github_link<'a, M: Clone + 'a>(repo: String, press: M) -> Element<'a, M> {
+    let name = span::<(), Font>(repo).underline(true);
+    let name = rich_text([name])
+        .size(TEXT)
+        .wrapping(text::Wrapping::WordOrGlyph);
+    let content = row![icon(Icon::Github, THUMB, worlds::world().ground), name]
+        .spacing(6.0)
+        .align_y(Alignment::Center);
+    let link = iced::widget::button(content)
+        .padding(0)
+        .style(button::text)
+        .on_press(press);
+    hint(link, "The GitHub repository its publisher names")
+}
+
 /// Says this while the pointer is on `of`.
 pub fn hint<'a, M: 'a>(of: impl Into<Element<'a, M>>, says: &'static str) -> Element<'a, M> {
     let says = container(small(says)).padding([4, 8]).style(note);
@@ -764,6 +780,7 @@ const THUMB: f32 = 18.0;
 enum Icon {
     Download,
     Comment,
+    Github,
     Thumb { vote: Vote, full: bool },
 }
 
@@ -797,6 +814,31 @@ fn icon_handle(icon: Icon, size: f32, color: Color) -> Handle {
         handle
     })
 }
+
+/// The outline of GitHub's mark, on a square of [`ICON`]: `mark-github` of its Octicons (MIT
+/// licence), with its curves as short lines.
+#[rustfmt::skip]
+const GITHUB: &[&[[f32; 2]]] = &[&[
+    [5.92, 9.91], [4.97, 9.68], [4.15, 9.25], [3.71, 8.86], [3.42, 8.53], [3.02, 7.75],
+    [2.86, 7.02], [2.87, 6.32], [3.09, 5.5], [3.5, 4.8], [3.4, 4.32], [3.39, 3.68],
+    [3.52, 3.07], [3.56, 2.99], [3.66, 2.99], [4.05, 3.02], [4.51, 3.15], [4.95, 3.37],
+    [5.28, 3.61], [6.09, 3.43], [6.95, 3.36], [7.88, 3.42], [8.72, 3.6], [9.09, 3.33],
+    [9.54, 3.13], [10.01, 3.01], [10.45, 2.99], [10.56, 3.36], [10.6, 3.85], [10.58, 4.36],
+    [10.49, 4.79], [10.92, 5.5], [11.14, 6.38], [11.14, 7.02], [10.98, 7.75], [10.57, 8.52],
+    [10.29, 8.85], [9.84, 9.23], [9.02, 9.66], [8.05, 9.9], [8.47, 10.32], [8.74, 10.94],
+    [8.83, 11.47], [8.84, 13.1], [8.91, 13.33], [9.05, 13.48], [9.23, 13.55], [9.43, 13.55],
+    [10.04, 13.31], [10.91, 12.82], [11.7, 12.2], [12.41, 11.47], [12.87, 10.85], [13.26, 10.17],
+    [13.57, 9.45], [13.91, 8.15], [13.99, 7.31], [13.99, 6.67], [13.92, 5.96], [13.78, 5.27],
+    [13.31, 3.99], [12.61, 2.83], [11.7, 1.83], [10.62, 1.02], [9.4, 0.43], [8.05, 0.08],
+    [7.35, 0.01], [6.63, 0.01], [5.92, 0.08], [5.24, 0.22], [3.95, 0.7], [2.8, 1.4],
+    [1.81, 2.31], [1.01, 3.39], [0.42, 4.62], [0.14, 5.61], [0.01, 6.67], [0.03, 7.68],
+    [0.18, 8.59], [0.44, 9.48], [0.89, 10.43], [1.39, 11.2], [2.09, 11.99], [2.79, 12.59],
+    [3.68, 13.15], [4.59, 13.54], [4.97, 13.5], [5.16, 13.34], [5.24, 13.14], [5.25, 11.95],
+    [4.85, 12.06], [4.43, 12.08], [4.05, 12.02], [3.66, 11.85], [3.38, 11.63], [3.15, 11.35],
+    [2.54, 10.26], [2.33, 10.1], [1.99, 10.0], [1.93, 9.84], [2.06, 9.7], [2.3, 9.61],
+    [2.58, 9.6], [2.83, 9.67], [3.24, 9.95], [3.91, 10.73], [4.16, 10.87], [4.44, 10.92],
+    [4.76, 10.89], [5.05, 10.75], [5.92, 9.91],
+]];
 
 /// Red, green, blue and alpha of the icon, `side` pixels wide and high.
 fn draw_icon(icon: Icon, side: usize, color: Color) -> Vec<u8> {
@@ -837,6 +879,7 @@ fn draw_icon(icon: Icon, side: usize, color: Color) -> Vec<u8> {
     let (lines, full, turned) = match icon {
         Icon::Download => (DOWNLOAD, false, false),
         Icon::Comment => (BUBBLE, false, false),
+        Icon::Github => (GITHUB, true, false),
         Icon::Thumb { vote, full } => (THUMB_UP, full, vote == Vote::Down),
     };
     let [r, g, b, _] = color.into_rgba8();
@@ -852,7 +895,7 @@ fn draw_icon(icon: Icon, side: usize, color: Color) -> Vec<u8> {
         strokes.map(|s| from(s[0], s[1])).fold(f32::MAX, f32::min)
     };
     // a point is inside when a line from it to the right crosses the outline an odd number of times
-    let is_in_hand = |x: f32, y: f32| {
+    let is_within = |x: f32, y: f32| {
         let crossed = lines[0].windows(2).filter(|s| {
             let ([ax, ay], [bx, by]) = (s[0], s[1]);
             (ay > y) != (by > y) && x < ax + (y - ay) / (by - ay) * (bx - ax)
@@ -864,10 +907,12 @@ fn draw_icon(icon: Icon, side: usize, color: Color) -> Vec<u8> {
             let at = |v: usize| (v as f32 + 0.5) / scale;
             let (x, y) = (at(i % side), at(i / side));
             let y = if turned { ICON - y } else { y };
-            let inside = if full && is_in_hand(x, y) {
-                1.0
-            } else {
-                (HALF_WIDTH - away(x, y)) * scale + 0.5
+            let inside = match (icon, full && is_within(x, y)) {
+                // a shape without strokes
+                (Icon::Github, true) => away(x, y) * scale + 0.5,
+                (Icon::Github, false) => 0.5 - away(x, y) * scale,
+                (_, true) => 1.0,
+                (_, false) => (HALF_WIDTH - away(x, y)) * scale + 0.5,
             };
             [r, g, b, (inside.clamp(0.0, 1.0) * 255.0) as u8]
         })
@@ -953,6 +998,17 @@ mod tests {
         assert_eq!(alpha(14, 10), 255, "the arrow");
         assert_eq!(alpha(8, 24), 255, "the tray");
         assert_eq!(px[..3], [0x8f, 0xb3, 0x5a]);
+    }
+
+    #[test]
+    fn githubs_mark_is_a_disc_with_the_cat_cut_out() {
+        let side = 28;
+        let px = draw_icon(Icon::Github, side, Color::WHITE);
+        let alpha = |x: usize, y: usize| px[(y * side + x) * 4 + 3];
+        assert_eq!(alpha(0, 0), 0, "a corner");
+        assert_eq!(alpha(14, 3), 255, "the disc");
+        assert_eq!(alpha(14, 13), 0, "the face");
+        assert_eq!(alpha(14, 25), 0, "the body, down to the edge");
     }
 
     #[test]

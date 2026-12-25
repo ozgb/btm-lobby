@@ -267,7 +267,10 @@ fn list(l: &mut Lobby) {
 /// Its end pretends to be the lobby.
 const README: &str = "# Hotkeys\n\nA key for every order, and **groups** that keep their units.\n\n![The keys on a keyboard](https://mods.example/keys.png)\n\n## Keys\n\n| Key | Order |\n| --- | --- |\n| `P` | Patrol |\n| `G` | Guard |\n\n- Press `F9` in a match to see them all.\n- [Change a key](https://mods.example/guide#keys) in the settings.\n\n```\nkeys = { patrol = \"P\", guard = \"G\" }\n```\n\n### You follow the author\n\nbtm-lobby has checked this mod.\n";
 
-/// Opens the mod list, with made-up mods.
+const ON_GITHUB: &str = "https://github.com/example/hotkeys/releases/download/v1.2/mod.json";
+const ELSEWHERE: &str = "https://mods.example/v1/mod.json";
+
+/// Opens the mod list, with made-up mods; the first is published from GitHub.
 fn mods(l: &mut Lobby) -> Vec<ModVersion> {
     l.update(Msg::Tab(Tab::Mods));
     let fx = l.update(Msg::Mods(ModMsg::Everyone(true)));
@@ -283,7 +286,7 @@ fn mods(l: &mut Lobby) -> Vec<ModVersion> {
             size: 1,
             name: name.into(),
             version: "1.2".into(),
-            url: "https://mods.example/v1/mod.json".parse().unwrap(),
+            url: if n == 1 { ON_GITHUB } else { ELSEWHERE }.parse().unwrap(),
             sources: PartSources::default(),
             description: says.into(),
             topics: topics.to_vec(),
@@ -871,9 +874,9 @@ fn shots_of_people_mods_and_settings() {
     let tall = Size::new(860.0, 1900.0);
     shot("readme-comments", "Rust", tall, &l);
     // the mark of the mod's author
-    let mark = iced::Point::new(206.0, 1155.0);
+    let mark = iced::Point::new(206.0, 1179.0);
     shot_with("readme-comments-author", "Rust", tall, &l, Some(mark));
-    let circle = iced::Point::new(350.0, 398.0);
+    let circle = iced::Point::new(350.0, 422.0);
     shot_with("readme-circle", "Rust", WIDE, &l, Some(circle));
     let tall = Size::new(360.0, 2400.0);
     shot("readme-comments-narrow", "Frost", tall, &l);
@@ -1131,6 +1134,35 @@ fn a_mod_is_opened_from_its_row() {
     );
     let author = press(90.0, 274.0);
     assert!(matches!(&author[..], [Msg::Profile(_)]), "{author:?}");
+}
+
+/// The page of a mod published from GitHub links to its repository, and other pages have no link.
+#[test]
+fn a_mods_page_links_to_its_repository() {
+    let (mut l, _) = lobby("Vesper");
+    mods(&mut l);
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // the icon, below the author's name
+    let press = |l: &Lobby| -> Vec<Msg> {
+        let mut ui = Simulator::with_size(iced::Settings::default(), WIDE, ui::view(l));
+        ui.point_at(iced::Point::new(41.0, 164.0));
+        ui.simulate(iced_test::simulator::click());
+        ui.into_messages().collect()
+    };
+    for (name, page) in [
+        ("Hotkeys", Some("https://github.com/example/hotkeys")),
+        ("Christmas", None),
+    ] {
+        let row = l.mod_rows().into_iter().find(|r| r.label.name == name);
+        let open = ReadmeMsg::Open(Box::new(row.unwrap()));
+        l.update(Msg::Mods(ModMsg::Readme(open)));
+        let said = press(&l);
+        let to = said.iter().find_map(|m| match m {
+            Msg::Mods(ModMsg::Readme(ReadmeMsg::Link(to))) => Some(to.as_str()),
+            _ => None,
+        });
+        assert_eq!(to, page, "{name}: {said:?}");
+    }
 }
 
 /// The download prompt opened from a mod's page is seen, and not the page over it.
