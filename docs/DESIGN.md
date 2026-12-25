@@ -40,21 +40,22 @@ Every message between lobbies is a rumor of kind 7790 (not 14, so room traffic s
 
 | type | from | fields | meaning |
 | --- | --- | --- | --- |
-| `join` | guest | `name`, `btm` (the guest's build, as in 2.1) | ask for a seat. No address: an `addr` field from an older lobby is ignored |
+| `join` | guest | `name`, `btm` (the guest's build, as in 2.1), `can_ready` (0 or 1; missing means 0) | ask for a seat. `can_ready`: my lobby can send `ready` (2.4). No address: an `addr` field from an older lobby is ignored |
 | `waiting` | host | | the `join` is on the host's request list (2.5) |
 | `accept` | host | `slot`, `invite` (btm invite code) | seat given |
 | `refuse` | host | `reason`: `full`, `started`, `build` (reserved; never sent), `kicked`, `declined` (the host turned the request down) or `addr` (reserved; older hosts sent it) | not let in |
-| `room` | host | `seats`, `mods`, `mods_rev` (as in 2.1), `map`, `commander_death`, `seq`, `invite` | the room changed; sent to every seated guest. `seq` counts up per room; a guest ignores a `room` whose `seq` isn't above the last. `invite` is the btm invite code as it is now, which replaces the one from `accept` |
+| `room` | host | `seats`, `mods`, `mods_rev` (as in 2.1), `map`, `commander_death`, `seq`, `invite`, `ready_rev` | the room changed; sent to every seated guest. `seq` counts up per room; a guest ignores a `room` whose `seq` isn't above the last. `invite` is the btm invite code as it is now, which replaces the one from `accept` |
 | `seat` | guest | `side`?, `color`?, `team`? | change my own seat |
 | `addr` | guest | `addr` ("ip:port", the guest's outside UDP address), `lan`? ("ip:port") | my outside address, and my address on my own network when the invite has my outside IP: sent right after `accept` and again when it moves, never before `accept`; ignored from a key that isn't seated, and unless it is an IPv4 `ip:port` with a port that isn't 0 |
 | `mods_ready` | guest | `rev` | I have every file of the room's mods at that `mods_rev`, and my btm can play them (7.8). Sent for each `mods_rev`, and again every 20 s while seated, since a relay can lose it; not sent when the room has no mods; ignored from a key that isn't seated, and when `rev` isn't the room's current one |
+| `ready` | guest | `rev`, `on` (0 or 1) | I am ready to play the room as it is at that `ready_rev`, or no longer am (2.4). When `rev` isn't the room's current one, or nothing changes, only the sender gets a `room` back |
 | `leave` | guest | `why`? (at most 200 chars) | I left; `why` says why my btm never played, for the host to show |
 | `kick` | host | | you were removed |
 | `chat` | anyone | `text` (at most 500 chars) | room chat; the host relays a guest's chat to the other guests (`from` field: the original pubkey) |
 | `launch` | host | `lan`? ("ip:port") | start btm now (2.4); `lan` is the host's address on its own network, sent only to a guest whose `addr` has the host's outside IP |
 | `closed` | host | | the host closed the room |
 
-A message from a pubkey that isn't the host (for guests) or a seated guest (for the host) is dropped, except a `join`, and a `leave` from a requester (2.5). The host takes `join`, `seat`, `addr` and `chat` messages from one key at most 10 at once, then one a second (a token bucket per key), and drops the rest without an answer; `leave` is never dropped, nor is `mods_ready`, which is answered with nothing. One message in makes at most one `room` per guest.
+A message from a pubkey that isn't the host (for guests) or a seated guest (for the host) is dropped, except a `join`, and a `leave` from a requester (2.5). The host takes `join`, `seat`, `addr`, `ready` and `chat` messages from one key at most 10 at once, then one a second (a token bucket per key), and drops the rest without an answer; `leave` is never dropped, nor is `mods_ready`, which is answered with nothing. One message in makes at most one `room` per guest.
 
 ### 2.3 Profiles and friends
 
@@ -66,7 +67,7 @@ The games list shows friends' games first, then those of keys the player follows
 
 ### 2.4 Room and launch
 
-The host's room is a pure state machine (`lobby_core::room`): seats, joins, join requests (2.5), seat changes, kicks, start checks (at least two seats taken; not everyone on one team; every seated guest has sent a usable `addr`, and, in a room with mods, `mods_ready` for the current `mods_rev`), and the `LaunchPlan` it produces for lobby-net (map, commander_death, and per btm slot: kind host/guest/ai, name, pubkey, the guest's `addr`, side, color, team; and the mods). On start the host drops open seats, numbers the rest from 0 and sends a last `room`; a guest's btm `--slot` is its seat's `slot` in that `room`. Start sequence:
+The host's room is a pure state machine (`lobby_core::room`): seats, joins, join requests (2.5), seat changes, kicks, start checks (at least two seats taken; not everyone on one team; every seated guest has sent a usable `addr`, and, in a room with mods, `mods_ready` for the current `mods_rev`; every guest that is asked is ready), and the `LaunchPlan` it produces for lobby-net (map, commander_death, and per btm slot: kind host/guest/ai, name, pubkey, the guest's `addr`, side, color, team; and the mods). On start the host drops open seats, numbers the rest from 0 and sends a last `room`; a guest's btm `--slot` is its seat's `slot` in that `room`. Start sequence:
 
 1. Host lobby: punches from its port to every guest's `addr` (lobby-net), releases the port, starts btm as host (3), then sends `launch` to every guest. A guest picks its own `addr`, so the host punches only to public unicast addresses: not loopback, private, link-local, shared (100.64/10), documentation, benchmarking, multicast, reserved, broadcast or unspecified ones. In loopback mode (4) every address is punched to. It also punches to a guest's `lan` that passes the test in step 2, which opens the host's own firewall to it. The guest's lobby sends nothing to the host's address; its btm connects to the address in the invite.
 2. Guest lobby, on `launch`: decodes the host address from the invite code and refuses to start btm, with a notice and a `leave` to the host, unless it is a public unicast IPv4 address with a port that isn't 0 (the same test as the host's punch filter), or the lobby is in loopback mode. It refuses the same way when it hasn't sent `mods_ready` for the room's mods. Otherwise it releases its port and starts btm as guest (3).
@@ -77,7 +78,16 @@ The host's room is a pure state machine (`lobby_core::room`): seats, joins, join
 3. Each lobby waits for btm to exit and shows the outcome (exit code, 3.3). A guest whose btm never played (it didn't start, or exited with 1 or 2) tells the host with `leave` and a `why`: btm's `lockstep.txt` after exit code 2, else a fixed sentence, since other errors can name paths on the guest's machine. The host shows it when its own btm was stopped for that `leave`. A guest that played sends nothing.
 4. btm has no timeout while waiting for players, so the host lobby stops its btm when a seated guest sends `leave` while that btm runs, and when the host cancels. When the host's btm exits, the host sends `closed` and closes the listing.
 
-A guest sends `join` again every 5 s until the host answers, and gives up after 6 tries. `waiting` is an answer: the guest stops sending `join` and waits up to 10 minutes for `accept` or `refuse`, then gives up and sends `leave`. The host's start button stays off, saying whose address it is waiting for, until every seated guest has sent a usable `addr`, and then whose mods, until each has sent `mods_ready`.
+A guest sends `join` again every 5 s until the host answers, and gives up after 6 tries. `waiting` is an answer: the guest stops sending `join` and waits up to 10 minutes for `accept` or `refuse`, then gives up and sends `leave`. The host's start button stays off, saying whose address it is waiting for, until every seated guest has sent a usable `addr`, and then whose mods, until each has sent `mods_ready`, and last who isn't ready.
+
+**Ready.** Each guest says when it is ready to play, and the match can't start before all have. The host says it with the start button, so its seat has no `ready`.
+
+- A seat in `room` has `ready`, 0 or 1, when the host waits for that guest: when its `join` had `can_ready`. The host doesn't wait for a guest on a lobby from before this, which has no way to say it, and a guest whose own seat comes without `ready` is in the room of such a host and isn't asked. Listings leave `ready` out, or each click would publish the listing again.
+- `ready_rev` counts up when the host changes the map, the commander rule or the mods, and every guest is then asked again: it agreed to another match. A `ready` names the `ready_rev` it is about, so one that was on its way during the change doesn't count. The guest's room page says that the host changed the match.
+- Seats, sides, colours, teams and computer players can change without asking again. Otherwise each player who joins would undo what the others said.
+- A guest can say it is ready only once it has sent `mods_ready`, in a room with mods. A guest that sends `join` again starts over as not ready.
+- A relay can lose a `ready`, or pass on two in the wrong order. So a seated guest sends it again every 10 s while the last `room` has something else in its seat. The host answers each one with a `room`, so `ready` has the rate limit (2.2).
+- Nothing starts a match over a guest that never readies up; the host can kick it.
 
 btm's host seats any peer that presents the session secret, so when the host kicks a guest from an open room it makes a new secret, and the `room` that tells the guests left carries the new invite code; the kicked guest gets only `kick`. When the host's outside address moves, the new code goes out in a `room` too. A guest that leaves on its own was never denied a seat, so the secret stays.
 

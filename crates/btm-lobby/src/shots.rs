@@ -219,6 +219,7 @@ fn game(n: u64, host: PublicKey, title: &str, map: &str, seats: [usize; 2], btm:
         side: Side::Arm,
         color: i as u8,
         team: 0,
+        ready: None,
     });
     Msg::Listing(Listing {
         game: format!("{n:016x}"),
@@ -403,6 +404,7 @@ fn room(seats: usize) -> [(Lobby, PublicKey); 2] {
         pass(&mut pair, at, Msg::ChatInput(says.into()));
         pass(&mut pair, at, Msg::SendChat);
     }
+    pass(&mut pair, 1, Msg::Ready(true));
     pair
 }
 
@@ -519,6 +521,12 @@ fn shots_of_a_room_and_its_match() {
         &pair[0].0,
     );
     shot("room-guest", "Ember", WIDE, &pair[1].0);
+    pass(&mut pair, 1, Msg::Ready(false));
+    shot("room-host-waits", "Rust", WIDE, &pair[0].0);
+    shot("room-guest-asked", "Ember", WIDE, &pair[1].0);
+    let phone = Size::new(360.0, 640.0);
+    shot("room-guest-asked-narrow", "Frost", phone, &pair[1].0);
+    pass(&mut pair, 1, Msg::Ready(true));
     pass(&mut pair, 0, Msg::RoomRules(true));
     shot("room-rules", "Lagoon", WIDE, &pair[0].0);
     pass(&mut pair, 0, Msg::RoomRules(false));
@@ -625,6 +633,7 @@ fn shots_of_a_room_and_its_match() {
         let body = Body::Join {
             name: name.into(),
             btm: btm.clone(),
+            can_ready: false,
         };
         pair[0].0.update(Msg::Incoming(Incoming {
             sender: key(),
@@ -637,6 +646,7 @@ fn shots_of_a_room_and_its_match() {
     }
     shot("room-asked", "Rust", WIDE, &pair[0].0);
     pass(&mut pair, 0, Msg::Tab(Tab::Room));
+    pass(&mut pair, 1, Msg::Ready(true));
     pass(&mut pair, 0, Msg::Start);
     pass(&mut pair, 0, Msg::BtmStarted(Ok(())));
     shot("match", "Ember", WIDE, &pair[0].0);

@@ -46,6 +46,8 @@ pub const JOIN_RESEND: u64 = 5;
 pub const JOIN_TRIES: u32 = 6;
 /// Seconds a guest waits on the host's request list before it gives up and leaves.
 pub const WAIT_MAX: u64 = 600;
+/// Seconds between `ready`s while the host's `room` says otherwise.
+pub const READY_RESEND: u64 = 10;
 /// Ticks between relay status and outside address checks.
 pub const SLOW_TICKS: u64 = 5;
 pub const DEFAULT_MAP: &str = "Painted Desert";
@@ -314,6 +316,8 @@ pub enum Msg {
     UseMap,
     ReloadMaps,
     CommanderDeath(bool),
+    /// Tells the host that this guest is ready, or no longer is.
+    Ready(bool),
     Start,
     Leave,
     StopBtm,
@@ -618,6 +622,8 @@ pub struct GuestSession {
     pub build: RoomBuild,
     /// The room's `mods_rev` this lobby last looked at.
     mods_seen: Option<u64>,
+    /// When this lobby last sent `ready`.
+    ready_sent_at: u64,
     /// The launch with the invite as it came, while btm tries the host's LAN address.
     fallback: Option<GuestLaunch>,
 }
@@ -1309,12 +1315,57 @@ impl Lobby {
                             .collect();
                         format!("Waiting for the mods of {}.", names.join(", "))
                     }
+                    RoomError::NotReady => {
+                        let names: Vec<String> = r
+                            .guests_not_ready()
+                            .iter()
+                            .map(|pk| self.name_of(pk))
+                            .collect();
+                        format!("Waiting for {} to be ready.", names.join(", "))
+                    }
                     e => e.to_string(),
                 }),
                 _ => Err("The room isn't open.".into()),
             },
             _ => Err("Only the host starts.".into()),
         }
+    }
+
+    /// What a seated guest and its host wait for, in the guest's words.
+    pub fn guest_waits(&self) -> Option<String> {
+        let Session::Guest(g) = &self.session else {
+            return None;
+        };
+        if g.phase != GuestPhase::Seated {
+            return None;
+        }
+        let view = &g.view;
+        if !view.is_ready_asked() {
+            return Some("Waiting for the host to start.".into());
+        }
+        if view.is_ready() {
+            let names: Vec<String> = view
+                .seats()
+                .iter()
+                .filter(|s| s.ready == Some(false) && s.pubkey != Some(self.me))
+                .map(|s| s.name.clone().unwrap_or_else(|| "Player".into()))
+                .collect();
+            return Some(if names.is_empty() {
+                "You're ready. Waiting for the host to start.".into()
+            } else {
+                format!("You're ready. Waiting for {}.", names.join(", "))
+            });
+        }
+        Some(
+            if !view.is_mods_ready() {
+                "You can ready up once you have the room's mods."
+            } else if view.is_ready_undone() {
+                "The host changed the match, so ready up again."
+            } else {
+                "Ready up when you want to play."
+            }
+            .into(),
+        )
     }
 
     /// The hosted room's join requests, oldest first.
@@ -1394,8 +1445,13 @@ impl Lobby {
                     SeatKind::Ai => "Computer".to_string(),
                     SeatKind::Human => s.name.clone().unwrap_or_else(|| "Player".into()),
                 };
+                let mut seat = s.clone();
+                if mine && let Session::Guest(g) = &self.session {
+                    // what this player just clicked, before the host's answer is back
+                    seat.ready = seat.ready.map(|_| g.view.is_ready());
+                }
                 SeatRow {
-                    seat: s.clone(),
+                    seat,
                     label,
                     mine,
                     editable: if host {
@@ -1645,6 +1701,7 @@ impl Lobby {
             Msg::UseMap => return self.use_map(),
             Msg::ReloadMaps => return self.load_maps().into_iter().collect(),
             Msg::CommanderDeath(on) => return self.with_room(|r| r.set_commander_death(on)),
+            Msg::Ready(on) => return self.ready_up(on),
             Msg::Start => return self.start(),
             Msg::Leave => return self.leave(),
             Msg::StopBtm => {
@@ -2598,6 +2655,7 @@ impl Lobby {
             net: None,
             build,
             mods_seen: None,
+            ready_sent_at: 0,
             fallback: None,
         }));
         self.join_prompt = None;
@@ -2732,6 +2790,15 @@ impl Lobby {
             return send(g.view.change_seat(change).into_iter().collect());
         }
         self.with_room(|r| r.change_seat(slot, change))
+    }
+
+    fn ready_up(&mut self, on: bool) -> Vec<Effect> {
+        let now = self.now;
+        let Session::Guest(g) = &mut self.session else {
+            return Vec::new();
+        };
+        g.ready_sent_at = now;
+        send(g.view.set_ready(on).into_iter().collect())
     }
 
     /// Runs a change on the hosted room and publishes what it changed.
@@ -3050,6 +3117,12 @@ impl Lobby {
                 }
                 GuestPhase::Waiting { since } if now >= since + WAIT_MAX => {
                     gave_up = Some("The host didn't accept you in time.");
+                }
+                GuestPhase::Seated if now >= g.ready_sent_at + READY_RESEND => {
+                    if let Some(again) = g.view.ready_again() {
+                        g.ready_sent_at = now;
+                        fx.push(Effect::Send(vec![again]));
+                    }
                 }
                 _ => {}
             }

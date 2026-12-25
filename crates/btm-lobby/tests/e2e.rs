@@ -347,12 +347,17 @@ fn two_lobbies_host_join_chat_and_play_a_match() {
             })
             .await;
         }
+        until(&clock, &mut host, &mut guest, 30, "the guest can ready up", |_, g| {
+            matches!(g.session(), Session::Guest(g) if g.view.is_ready_asked() && g.view.is_mods_ready())
+        })
+        .await;
+        guest.send(Msg::Ready(true));
         until(
             &clock,
             &mut host,
             &mut guest,
             30,
-            "the host has the guest's address",
+            "the host has the guest's address and that it is ready",
             |h, _| h.check_start().is_ok(),
         )
         .await;

@@ -21,8 +21,8 @@ use btm_lobby::lobby::profile::{Loaded, PROFILE_MODS_MAX, ProfileEffect, Profile
 use btm_lobby::lobby::readme::{Body as ReadmeBody, Link, Readme, ReadmeMsg};
 use btm_lobby::lobby::{
     BtmChoice, BtmSettingsState, BtmState, Connection, Effect, GameSearch, GuestPhase, HostPhase,
-    JOIN_TRIES, JoinRule, Lobby, MapList, Msg, NetInfo, Page, ReleaseList, RoomBuild, Session, Sub,
-    Tab, Trust, WAIT_MAX, short_npub,
+    JOIN_TRIES, JoinRule, Lobby, MapList, Msg, NetInfo, Page, READY_RESEND, ReleaseList, RoomBuild,
+    Session, Sub, Tab, Trust, WAIT_MAX, short_npub,
 };
 use btm_lobby::maps::MapInfo;
 use btm_lobby::packs::Pack;
@@ -307,7 +307,16 @@ impl World {
     }
 }
 
-/// A host with an open room and a seated guest.
+/// The guest says it is ready, as the host's start button waits for.
+fn readies(w: &mut World, gk: PublicKey) {
+    w.send(gk, Msg::Ready(true));
+    match w.get(&gk).session() {
+        Session::Guest(g) => assert!(g.view.is_ready()),
+        s => panic!("{s:?}"),
+    }
+}
+
+/// A host with an open room and a seated guest that is ready.
 fn seated() -> (World, PublicKey, PublicKey) {
     seated_on(net(40000), net(50000))
 }
@@ -384,6 +393,7 @@ fn seated_on(host_net: NetInfo, guest_net: NetInfo) -> (World, PublicKey, Public
         s => panic!("{s:?}"),
     }
     assert!(w.get(&hk).request_rows().is_empty());
+    readies(&mut w, gk);
     w.take(&hk);
     w.take(&gk);
     (w, hk, gk)
@@ -515,16 +525,16 @@ fn the_host_drops_a_guest_past_its_burst_until_time_passes() {
     let heard = |w: &World| w.get(&hk).chat().len() as u32;
     assert_eq!(
         heard(&w),
-        lobby_core::room::SENDER_BURST - 2,
-        "the join and the addr took one each"
+        lobby_core::room::SENDER_BURST - 3,
+        "the join, the addr and the ready took one each"
     );
     say(&mut w, 20);
-    assert_eq!(heard(&w), lobby_core::room::SENDER_BURST - 2);
+    assert_eq!(heard(&w), lobby_core::room::SENDER_BURST - 3);
     w.send(hk, Msg::Tick(NOW + 3));
     for n in 21..30 {
         say(&mut w, n);
     }
-    assert_eq!(heard(&w), lobby_core::room::SENDER_BURST + 1);
+    assert_eq!(heard(&w), lobby_core::room::SENDER_BURST);
 }
 
 fn invite_of(w: &World, pk: &PublicKey) -> Option<String> {
@@ -564,6 +574,7 @@ fn a_kick_gives_the_guests_left_a_new_invite() {
     assert!(matches!(w.get(&gk).session(), Session::None));
     let new = invite_of(&w, &ok).unwrap();
     assert_ne!(new, old);
+    readies(&mut w, ok);
     w.take(&hk);
     w.take(&ok);
 
@@ -951,6 +962,7 @@ fn host_and_guest_chat_change_seats_and_launch_in_order() {
     assert!(!w.get(&gk).room_commander_death());
     let latest = w.get(&gk).games();
     assert_eq!(latest[0].content.map, "Lava Run");
+    readies(&mut w, gk);
     w.take(&hk);
     w.take(&gk);
 
@@ -1166,6 +1178,7 @@ fn a_guest_on_another_build_is_warned_about_not_refused() {
                 body: Body::Join {
                     name: "Old".into(),
                     btm: "0.1.0 (bbbbbbb)".into(),
+                    can_ready: false,
                 },
             },
         }),
@@ -1410,6 +1423,7 @@ fn friends_following_and_followers() {
         side: Side::Arm,
         color: 0,
         team: 0,
+        ready: None,
     }];
     assert_eq!(l.host_label(&posing), short_npub(&stranger));
     assert_eq!(l.host_label(&listing(friend, NOW)), "Buddy");
@@ -1756,6 +1770,7 @@ fn the_start_waits_for_the_guests_address() {
     let fx = host.update(from_guest(lobby_core::protocol::Body::Join {
         name: "Guest".into(),
         btm: "0.1.0 (aaaaaaa)".into(),
+        can_ready: false,
     }));
     assert_eq!(sent(&fx), [lobby_core::protocol::Body::Waiting]);
     let fx = host.update(Msg::AcceptRequest(gk));
@@ -1788,6 +1803,65 @@ fn the_start_waits_for_the_guests_address() {
     assert_eq!(host.check_start(), Ok(()));
     assert!(kinds(&host.update(Msg::Start)).contains(&"start-host"));
     let _ = hk;
+}
+
+#[test]
+fn the_start_waits_for_a_guest_to_ready_up() {
+    let (mut w, hk, gk) = seated();
+    let shown = |w: &World, at: &PublicKey| -> Vec<Option<bool>> {
+        let rows = w.get(at).seat_rows();
+        rows.iter().map(|r| r.seat.ready).collect()
+    };
+    let waits = |w: &World| w.get(&gk).guest_waits().unwrap();
+    assert_eq!(w.get(&hk).check_start(), Ok(()));
+    assert_eq!(waits(&w), "You're ready. Waiting for the host to start.");
+    w.send(gk, Msg::Ready(false));
+    assert_eq!(kinds(&w.take(&hk)), ["send"], "the listing stays as it is");
+    for at in [&hk, &gk] {
+        assert_eq!(shown(&w, at), [None, Some(false), None]);
+    }
+    let why = "Waiting for Guest to be ready.";
+    assert_eq!(w.get(&hk).check_start(), Err(why.into()));
+    w.send(hk, Msg::Start);
+    assert!(!kinds(&w.take(&hk)).contains(&"start-host"));
+    assert_eq!(w.get(&hk).notice(), Some(why));
+    assert_eq!(waits(&w), "Ready up when you want to play.");
+
+    readies(&mut w, gk);
+    w.send(hk, Msg::CommanderDeath(false));
+    assert_eq!(w.get(&hk).check_start(), Err(why.into()));
+    assert_eq!(waits(&w), "The host changed the match, so ready up again.");
+    readies(&mut w, gk);
+    w.send(hk, Msg::Ready(false));
+    assert_eq!(
+        w.get(&hk).check_start(),
+        Ok(()),
+        "the host has no say in it"
+    );
+    w.take(&hk);
+    w.send(hk, Msg::Start);
+    assert!(kinds(&w.take(&hk)).contains(&"start-host"));
+}
+
+#[test]
+fn a_ready_the_host_never_got_is_sent_again() {
+    let (mut w, hk, gk) = seated();
+    w.send(gk, Msg::Ready(false));
+    w.take(&gk);
+    let guest = w.lobbies.get_mut(&gk).unwrap();
+    let lost = guest.update(Msg::Ready(true));
+    assert_eq!(kinds(&lost), ["send"]);
+    let mine = |l: &Lobby| l.seat_rows()[1].seat.ready;
+    assert_eq!(mine(guest), Some(true), "shown before the host answers");
+    assert!(w.get(&hk).check_start().is_err());
+    w.send(gk, Msg::Tick(NOW + READY_RESEND - 1));
+    assert!(w.get(&hk).check_start().is_err());
+    w.send(gk, Msg::Tick(NOW + READY_RESEND));
+    assert_eq!(w.get(&hk).check_start(), Ok(()));
+    let resent = |fx: &[Effect]| kinds(fx).contains(&"send");
+    w.take(&gk);
+    w.send(gk, Msg::Tick(NOW + 2 * READY_RESEND));
+    assert!(!resent(&w.take(&gk)), "the host has it");
 }
 
 fn launch_from_host_at(host_net: NetInfo, guest_net: NetInfo) -> (World, PublicKey, PublicKey) {
@@ -2009,6 +2083,7 @@ fn a_guest_does_not_start_btm_with_an_invite_it_cannot_read() {
             invite: Some("not an invite".into()),
             mods: Some(Vec::new()),
             mods_rev: 0,
+            ready_rev: 0,
         }),
     );
     w.take(&gk);
@@ -2366,6 +2441,7 @@ fn a_listing_whose_build_cannot_be_read_cannot_be_joined() {
                     side: Side::Arm,
                     color: 0,
                     team: 0,
+                    ready: None,
                 },
                 lobby_core::protocol::Seat {
                     slot: 1,
@@ -2375,6 +2451,7 @@ fn a_listing_whose_build_cannot_be_read_cannot_be_joined() {
                     side: Side::Core,
                     color: 1,
                     team: 0,
+                    ready: None,
                 },
             ],
             state: ListingState::Open,
@@ -2668,6 +2745,11 @@ fn a_rooms_mods_are_set_downloaded_and_reach_both_btms() {
     assert!(w.get(&gk).mod_prompt().is_none(), "done");
     takes_mods(&mut w, gk);
     assert!(guest_ready(&w, &gk));
+    assert_eq!(
+        w.get(&hk).check_start(),
+        Err("Waiting for Guest to be ready.".into())
+    );
+    readies(&mut w, gk);
     assert_eq!(w.get(&hk).check_start(), Ok(()));
 
     w.take(&hk);
@@ -2703,6 +2785,7 @@ fn a_change_of_the_mods_asks_the_guests_again() {
         w.send(pk, scanned(&[&keys]));
         takes_mods(&mut w, pk);
     }
+    readies(&mut w, gk);
     assert_eq!(w.get(&hk).check_start(), Ok(()));
     w.take(&gk);
     w.send(hk, Msg::Mods(ModMsg::Set(0, "speed".into(), "9".into())));
@@ -2712,8 +2795,10 @@ fn a_change_of_the_mods_asks_the_guests_again() {
     assert!(kinds(&w.take(&gk)).contains(&"mods"));
     w.send(gk, scanned(&[&keys]));
     takes_mods(&mut w, gk);
+    readies(&mut w, gk);
     assert_eq!(w.get(&hk).check_start(), Ok(()));
     w.send(hk, Msg::Mods(ModMsg::Remove(0)));
+    readies(&mut w, gk);
     assert_eq!(w.get(&hk).check_start(), Ok(()), "no mods, nothing to have");
 }
 
@@ -2799,6 +2884,7 @@ fn banned_units_reach_the_guests_and_both_btms() {
         takes_mods(&mut w, pk);
     }
     assert!(guest_ready(&w, &gk));
+    readies(&mut w, gk);
     assert_eq!(w.get(&hk).check_start(), Ok(()));
     w.send(hk, Msg::Start);
     let launch = w.take(&hk).into_iter().find_map(|e| match e {
@@ -2822,6 +2908,7 @@ fn a_change_of_the_banned_units_asks_the_guests_again() {
         w.send(pk, scanned(&[&banning(&["ARMLLT"])]));
         takes_mods(&mut w, pk);
     }
+    readies(&mut w, gk);
     assert_eq!(w.get(&hk).check_start(), Ok(()));
     ban(&mut w, "ARMSOLAR", true);
     w.take(&hk);
@@ -2838,6 +2925,7 @@ fn a_change_of_the_banned_units_asks_the_guests_again() {
     ban(&mut w, "ARMSOLAR", false);
     ban(&mut w, "ARMLLT", false);
     assert!(w.get(&gk).room_mods().unwrap().is_empty());
+    readies(&mut w, gk);
     assert_eq!(w.get(&hk).check_start(), Ok(()));
 }
 

@@ -103,6 +103,10 @@ pub struct Seat {
     pub side: Side,
     pub color: u8,
     pub team: u8,
+    /// Whether this guest is ready to play, in `room` messages only. `None` for a seat nobody
+    /// waits for: the host's, a computer's, an open one, or a guest whose lobby can't say.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_bool01")]
+    pub ready: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -257,6 +261,9 @@ pub enum Body {
         name: String,
         /// The guest's build, as [`Build::wire`] writes it.
         btm: String,
+        /// The guest's lobby can send `ready`; one from before it can't, and isn't waited for.
+        #[serde(default, with = "bool01")]
+        can_ready: bool,
     },
     /// The host has the `join` on its request list and hasn't decided yet.
     Waiting,
@@ -286,6 +293,15 @@ pub enum Body {
         mods: Option<Vec<RoomMod>>,
         #[serde(default)]
         mods_rev: u64,
+        /// Counts up with every change of the room that takes back what guests said in `ready`.
+        #[serde(default)]
+        ready_rev: u64,
+    },
+    /// The guest is ready to play the room as it was at `rev`, or no longer is.
+    Ready {
+        rev: u64,
+        #[serde(with = "bool01")]
+        on: bool,
     },
     /// The guest has every file of the room's mods as they were at `rev`.
     #[serde(rename = "mods_ready")]
@@ -361,6 +377,7 @@ const TYPES: &[&str] = &[
     "launch",
     "closed",
     "mods_ready",
+    "ready",
 ];
 
 /// One message between lobbies.
@@ -721,6 +738,22 @@ mod bool01 {
     }
 }
 
+/// As [`bool01`], for a field that can be missing.
+mod opt_bool01 {
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &Option<bool>, s: S) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(value) => super::bool01::serialize(value, s),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+        super::bool01::deserialize(d).map(Some)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -737,6 +770,7 @@ mod tests {
             side: Side::Arm,
             color: slot,
             team: 0,
+            ready: None,
         }
     }
 
@@ -933,6 +967,7 @@ mod tests {
             Body::Join {
                 name: "bob".into(),
                 btm: "0.1.3 (a7e3c43+dirty)".into(),
+                can_ready: false,
             },
             Body::Waiting,
             Body::Accept {
@@ -953,6 +988,7 @@ mod tests {
                 invite: Some("INVITE-CODE".into()),
                 mods: Some(Vec::new()),
                 mods_rev: 0,
+                ready_rev: 0,
             },
             Body::Room {
                 seats: vec![],
@@ -962,7 +998,10 @@ mod tests {
                 invite: None,
                 mods: Some(Vec::new()),
                 mods_rev: 0,
+                ready_rev: 2,
             },
+            Body::Ready { rev: 2, on: true },
+            Body::Ready { rev: 2, on: false },
             Body::Seat {
                 side: Some(Side::Core),
                 color: None,
@@ -1044,6 +1083,7 @@ mod tests {
             Body::Join {
                 name: "bob".into(),
                 btm: "b".into(),
+                can_ready: false,
             },
         )
         .to_json();
@@ -1066,9 +1106,33 @@ mod tests {
             Body::Join {
                 name: "bob".into(),
                 btm: "b".into(),
+                can_ready: false,
             },
             "an older guest's addr is ignored"
         );
+    }
+
+    #[test]
+    fn ready_has_wire_names_and_older_lobbies_leave_it_out() {
+        assert_eq!(
+            Message::new(G, Body::Ready { rev: 3, on: true }).to_json(),
+            r#"{"v":1,"game":"0123456789abcdef","type":"ready","rev":3,"on":1}"#
+        );
+        let mut s = seat(1, SeatKind::Human);
+        assert!(!serde_json::to_string(&s).unwrap().contains("ready"));
+        for (ready, wire) in [(true, r#""ready":1"#), (false, r#""ready":0"#)] {
+            s.ready = Some(ready);
+            let json = serde_json::to_string(&s).unwrap();
+            assert!(json.contains(wire), "{json}");
+            assert_eq!(serde_json::from_str::<Seat>(&json).unwrap(), s);
+        }
+        let old = r#"{"v":1,"game":"0123456789abcdef","type":"room","seats":[{"slot":1,"kind":"human","side":"ARM","color":1,"team":0}],"map":"m","commander_death":0}"#;
+        match Message::from_json(old).unwrap().unwrap().body {
+            Body::Room {
+                seats, ready_rev, ..
+            } => assert_eq!((seats[0].ready, ready_rev), (None, 0)),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -1213,6 +1277,7 @@ mod tests {
                 Body::Join {
                     name: "bob".into(),
                     btm: btm.into(),
+                    can_ready: false,
                 },
             )
         };
@@ -1356,6 +1421,7 @@ mod tests {
         match parse(Body::Join {
             name: "\u{2067}bob\u{2069}".into(),
             btm: "b".into(),
+            can_ready: false,
         }) {
             Body::Join { name, .. } => assert_eq!(name, "bob"),
             other => panic!("{other:?}"),
@@ -1370,6 +1436,7 @@ mod tests {
             invite: None,
             mods: Some(Vec::new()),
             mods_rev: 0,
+            ready_rev: 0,
         }) {
             Body::Room { seats, map, .. } => {
                 assert_eq!(seats[1].name.as_deref(), Some("xy"));
@@ -1391,6 +1458,7 @@ mod tests {
             invite: None,
             mods: Some(Vec::new()),
             mods_rev: 0,
+            ready_rev: 0,
         };
         assert!(Message::from_json(&Message::new(G, body).to_json()).is_err());
         let mut c = content();

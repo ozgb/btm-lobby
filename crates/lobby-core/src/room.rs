@@ -89,6 +89,8 @@ pub enum RoomError {
     NoAddress,
     #[error("waiting for a guest to get the mods")]
     ModsNotReady,
+    #[error("waiting for a guest to be ready")]
+    NotReady,
     #[error("a room can't carry those mods and settings: too many, one twice, or too large")]
     BadMods,
 }
@@ -139,6 +141,8 @@ pub struct Request {
     pub name: String,
     /// The requester's btm version label.
     pub btm: String,
+    /// Whether the requester's lobby can say it is ready.
+    pub can_ready: bool,
     /// Times the host has declined this key in this room.
     pub declined: u8,
 }
@@ -232,6 +236,7 @@ pub struct Room {
     commander_death: bool,
     mods: Vec<RoomMod>,
     mods_rev: u64,
+    ready_rev: u64,
     btm: String,
     invite: String,
     seats: Vec<Seat>,
@@ -283,6 +288,7 @@ impl Room {
             commander_death: setup.commander_death,
             mods: setup.mods,
             mods_rev: 0,
+            ready_rev: 0,
             btm: setup.btm,
             invite: setup.invite,
             seats,
@@ -396,6 +402,15 @@ impl Room {
             .collect()
     }
 
+    /// Seated guests that can say they are ready and haven't, in slot order.
+    pub fn guests_not_ready(&self) -> Vec<PublicKey> {
+        self.seats
+            .iter()
+            .filter(|s| s.ready == Some(false))
+            .filter_map(|s| s.pubkey)
+            .collect()
+    }
+
     /// Seated guests whose btm version label differs from the host's, to warn about.
     pub fn btm_mismatches(&self) -> Vec<PublicKey> {
         self.guests()
@@ -409,8 +424,13 @@ impl Room {
         self.chat.iter()
     }
 
-    /// The listing content for this room.
+    /// The listing content for this room. It leaves out who is ready, which would have the
+    /// listing published again for each click.
     pub fn listing(&self) -> ListingContent {
+        let mut seats = self.seats.clone();
+        for seat in &mut seats {
+            seat.ready = None;
+        }
         ListingContent {
             title: self.title.clone(),
             map: self.map.clone(),
@@ -419,7 +439,7 @@ impl Room {
             btm: self.btm.clone(),
             mods: Some(self.mods.clone()),
             mods_rev: self.mods_rev,
-            seats: self.seats.clone(),
+            seats,
             state: match self.state {
                 RoomState::Open => ListingState::Open,
                 RoomState::Started => ListingState::Started,
@@ -448,18 +468,25 @@ impl Room {
 
     pub fn set_map(&mut self, map: &str) -> Result<Vec<Outgoing>, RoomError> {
         self.require_open()?;
-        self.map = clean_text(map, MAP_MAX);
+        let map = clean_text(map, MAP_MAX);
+        if map != self.map {
+            self.map = map;
+            self.ask_ready_again();
+        }
         Ok(self.room_to_all())
     }
 
     pub fn set_commander_death(&mut self, on: bool) -> Result<Vec<Outgoing>, RoomError> {
         self.require_open()?;
-        self.commander_death = on;
+        if on != self.commander_death {
+            self.commander_death = on;
+            self.ask_ready_again();
+        }
         Ok(self.room_to_all())
     }
 
     /// Replaces the mods, their order and their settings. Every guest must then say again that
-    /// it has them.
+    /// it has them, and that it is ready.
     pub fn set_mods(&mut self, mods: Vec<RoomMod>) -> Result<Vec<Outgoing>, RoomError> {
         self.require_open()?;
         check_room_mods(&mods).map_err(|_| RoomError::BadMods)?;
@@ -468,7 +495,17 @@ impl Room {
         }
         self.mods = mods;
         self.mods_rev += 1;
+        self.ask_ready_again();
         Ok(self.room_to_all())
+    }
+
+    /// The match is another one now, so nobody has agreed to it yet. A `ready` still on its way
+    /// names the old `ready_rev` and won't count.
+    fn ask_ready_again(&mut self) {
+        self.ready_rev += 1;
+        for seat in &mut self.seats {
+            seat.ready = seat.ready.map(|_| false);
+        }
     }
 
     /// Adds open seats or removes trailing open or computer seats.
@@ -587,6 +624,9 @@ impl Room {
         if !self.guests_without_mods().is_empty() {
             return Err(RoomError::ModsNotReady);
         }
+        if !self.guests_not_ready().is_empty() {
+            return Err(RoomError::NotReady);
+        }
         Ok(())
     }
 
@@ -602,7 +642,7 @@ impl Room {
         let Some(r) = self.requests.remove(at) else {
             return Err(RoomError::NoSuchRequest);
         };
-        Ok(self.seat_guest(r.pubkey, i, r.name, r.btm))
+        Ok(self.seat_guest(r.pubkey, i, r.name, r.btm, r.can_ready))
     }
 
     /// Refuses a requester with `declined`. It may ask again until it has been declined
@@ -727,11 +767,16 @@ impl Room {
         if message.game != self.game || from == self.host {
             return Vec::new();
         }
-        if let Body::Join { name, btm } = &message.body {
+        if let Body::Join {
+            name,
+            btm,
+            can_ready,
+        } = &message.body
+        {
             if !self.allow(from, now) {
                 return Vec::new();
             }
-            return self.join(from, name, btm);
+            return self.join(from, name, btm, *can_ready);
         }
         let Some(i) = self.seat_of(&from) else {
             if matches!(message.body, Body::Leave { .. }) {
@@ -741,7 +786,7 @@ impl Room {
         };
         let limited = matches!(
             message.body,
-            Body::Seat { .. } | Body::Addr { .. } | Body::Chat { .. }
+            Body::Seat { .. } | Body::Addr { .. } | Body::Chat { .. } | Body::Ready { .. }
         );
         if limited && !self.allow(from, now) {
             return Vec::new();
@@ -782,6 +827,17 @@ impl Room {
                 }
                 Vec::new()
             }
+            Body::Ready { rev, on } => {
+                if self.state != RoomState::Open {
+                    return Vec::new();
+                }
+                // also tells a guest that named an old `rev`, or asks again, how things stand
+                if *rev != self.ready_rev || self.seats[i].ready == Some(*on) {
+                    return self.room_to(vec![from]);
+                }
+                self.seats[i].ready = Some(*on);
+                self.room_to_all()
+            }
             Body::Leave { .. } => {
                 self.guests.remove(&from);
                 self.clear_seat(i);
@@ -812,7 +868,7 @@ impl Room {
         }
     }
 
-    fn join(&mut self, from: PublicKey, name: &str, btm: &str) -> Vec<Outgoing> {
+    fn join(&mut self, from: PublicKey, name: &str, btm: &str, can_ready: bool) -> Vec<Outgoing> {
         let refuse = |room: &Self, reason| vec![room.to(vec![from], Body::Refuse { reason })];
         if let Some(reason) = self.kicked.get(&from) {
             return refuse(self, *reason);
@@ -825,7 +881,7 @@ impl Room {
         let name = name_or_default(name);
         let btm = btm.to_string();
         if let Some(i) = self.seat_of(&from) {
-            return self.seat_guest(from, i, name, btm);
+            return self.seat_guest(from, i, name, btm, can_ready);
         }
         let Some(i) = self.open_seat() else {
             self.requests.retain(|r| r.pubkey != from);
@@ -834,11 +890,12 @@ impl Room {
         let declined = self.declines.get(&from).copied().unwrap_or(0);
         // The host said no to this key once, so a looser rule doesn't seat it unasked.
         if declined == 0 && self.admit.lets_in(&from) {
-            return self.seat_guest(from, i, name, btm);
+            return self.seat_guest(from, i, name, btm, can_ready);
         }
         if let Some(r) = self.requests.iter_mut().find(|r| r.pubkey == from) {
             r.name = name;
             r.btm = btm;
+            r.can_ready = can_ready;
         } else {
             if self.requests.len() == REQUESTS_MAX {
                 self.requests.pop_front();
@@ -847,6 +904,7 @@ impl Room {
                 pubkey: from,
                 name,
                 btm,
+                can_ready,
                 declined,
             });
         }
@@ -861,6 +919,7 @@ impl Room {
         i: usize,
         name: String,
         btm: String,
+        can_ready: bool,
     ) -> Vec<Outgoing> {
         if self.seats[i].kind == SeatKind::Open {
             self.seats[i].color = self.free_color(i, self.seats[i].color);
@@ -868,6 +927,8 @@ impl Room {
             self.seats[i].pubkey = Some(from);
         }
         self.seats[i].name = Some(name.clone());
+        // not ready even if it was: its lobby may have started anew
+        self.seats[i].ready = can_ready.then_some(false);
         let known = self.guests.get(&from);
         let addr = known.and_then(|g| g.addr.clone());
         let lan = known.and_then(|g| g.lan);
@@ -967,6 +1028,7 @@ impl Room {
         seat.kind = SeatKind::Open;
         seat.name = None;
         seat.pubkey = None;
+        seat.ready = None;
     }
 
     fn index(&self, slot: u8) -> Result<usize, RoomError> {
@@ -1036,6 +1098,7 @@ impl Room {
             invite: Some(self.invite.clone()),
             mods: Some(self.mods.clone()),
             mods_rev: self.mods_rev,
+            ready_rev: self.ready_rev,
         };
         vec![self.to(to, body)]
     }
@@ -1058,6 +1121,7 @@ fn open_seat(slot: usize) -> Seat {
         },
         color: slot as u8,
         team: 0,
+        ready: None,
     }
 }
 
@@ -1134,6 +1198,11 @@ pub struct GuestView {
     mods_rev: u64,
     /// The `mods_rev` this guest last said it has the mods of.
     mods_ready: Option<u64>,
+    /// What this guest last said in `ready` about the room at `ready_rev`.
+    ready: bool,
+    ready_rev: u64,
+    /// The host changed the room after this guest said it was ready.
+    ready_undone: bool,
     seq: u64,
     chat: VecDeque<ChatLine>,
 }
@@ -1153,6 +1222,9 @@ impl GuestView {
             mods: Some(Vec::new()),
             mods_rev: 0,
             mods_ready: None,
+            ready: false,
+            ready_rev: 0,
+            ready_undone: false,
             seq: 0,
             chat: VecDeque::new(),
         }
@@ -1223,6 +1295,48 @@ impl GuestView {
         Some(self.to_host(Body::ModsReady { rev: self.mods_rev }))
     }
 
+    /// Whether the host waits for this guest to say it is ready. A host's lobby from before
+    /// `ready` doesn't.
+    pub fn is_ready_asked(&self) -> bool {
+        self.status == GuestStatus::Seated && self.my_seat().is_some_and(|s| s.ready.is_some())
+    }
+
+    /// Whether this guest has said it is ready for the room as it is now.
+    pub fn is_ready(&self) -> bool {
+        self.ready
+    }
+
+    /// Whether the host changed the room after this guest said it was ready, which took it back.
+    pub fn is_ready_undone(&self) -> bool {
+        self.ready_undone
+    }
+
+    /// Tells the host that this guest is ready, for which it needs the room's mods, or isn't.
+    pub fn set_ready(&mut self, on: bool) -> Option<Outgoing> {
+        if !self.is_ready_asked() || on == self.ready || (on && !self.is_mods_ready()) {
+            return None;
+        }
+        self.ready = on;
+        self.ready_undone = false;
+        Some(self.to_host(Body::Ready {
+            rev: self.ready_rev,
+            on,
+        }))
+    }
+
+    /// What `set_ready` last sent, again, while the host's last `room` says otherwise: a relay
+    /// may have lost it, or passed on two in the wrong order.
+    pub fn ready_again(&self) -> Option<Outgoing> {
+        let differs =
+            self.is_ready_asked() && self.my_seat().is_some_and(|s| s.ready != Some(self.ready));
+        differs.then(|| {
+            self.to_host(Body::Ready {
+                rev: self.ready_rev,
+                on: self.ready,
+            })
+        })
+    }
+
     pub fn invite(&self) -> Option<&str> {
         self.invite.as_deref()
     }
@@ -1251,6 +1365,7 @@ impl GuestView {
         self.to_host(Body::Join {
             name: clean_name(name),
             btm: btm.to_string(),
+            can_ready: true,
         })
     }
 
@@ -1340,6 +1455,7 @@ impl GuestView {
                 invite,
                 mods,
                 mods_rev,
+                ready_rev,
             } => {
                 if *seq != 0 && *seq <= self.seq {
                     return None;
@@ -1350,6 +1466,11 @@ impl GuestView {
                 self.commander_death = *commander_death;
                 self.mods.clone_from(mods);
                 self.mods_rev = *mods_rev;
+                if self.ready_rev != *ready_rev {
+                    self.ready_rev = *ready_rev;
+                    self.ready_undone |= self.ready;
+                    self.ready = false;
+                }
                 if let Some(invite) = invite {
                     self.invite = Some(invite.clone());
                 }

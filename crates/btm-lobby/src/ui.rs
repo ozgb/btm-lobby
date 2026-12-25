@@ -398,16 +398,28 @@ fn room_header(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
         quiet("Settings").on_press(Msg::Tab(Tab::Settings)).into(),
         leave_button(lobby),
     ];
-    let mut why = None;
-    if host {
+    let why = if host {
         let check = lobby.check_start();
         let on = check.is_ok().then_some(Msg::Start);
         let label = if narrow { "Start" } else { "Start match" };
         actions.push(button(label).on_press_maybe(on).into());
-        why = check.err();
-    } else if lobby.room_status().is_none() {
-        why = Some("Waiting for the host to start.".to_string());
-    }
+        check.err()
+    } else {
+        if let Session::Guest(g) = lobby.session()
+            && g.view.is_ready_asked()
+        {
+            actions.push(if g.view.is_ready() {
+                quiet("Cancel ready").on_press(Msg::Ready(false)).into()
+            } else {
+                let on = g.view.is_mods_ready().then_some(Msg::Ready(true));
+                button("Ready up")
+                    .style(button::accept)
+                    .on_press_maybe(on)
+                    .into()
+            });
+        }
+        lobby.guest_waits()
+    };
     let map = lobby.room_map();
     let info = lobby.map_info(map);
     let mut about = row![text(map.to_string())]
@@ -1737,6 +1749,12 @@ fn seat_row(lobby: &Lobby, r: SeatRow, many: bool, narrow: bool) -> Element<'sta
     .align_y(Alignment::Center);
     if r.mine {
         name = name.push(small("you"));
+    }
+    // Its own widget, like trust_badge, so a player's chosen name can't pass for it.
+    match r.seat.ready {
+        Some(true) => name = name.push(badge("ready", Tone::Good)),
+        Some(false) => name = name.push(small("not ready")),
+        None => {}
     }
     if r.can_add_computer {
         name = name.push(quiet("Add computer").on_press(Msg::AddComputer(slot)));

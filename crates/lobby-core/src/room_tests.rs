@@ -39,6 +39,7 @@ fn join_body(name: &str) -> Message {
     msg(Body::Join {
         name: name.into(),
         btm: BTM.into(),
+        can_ready: false,
     })
 }
 
@@ -295,6 +296,7 @@ fn strangers_and_other_games_are_dropped() {
         Body::Join {
             name: "x".into(),
             btm: BTM.into(),
+            can_ready: false,
         },
     );
     assert!(r.handle(stranger, &other_join, 0).is_empty());
@@ -321,6 +323,7 @@ fn host_only_messages_from_guests_are_dropped() {
             invite: None,
             mods: Some(Vec::new()),
             mods_rev: 0,
+            ready_rev: 0,
         },
     ] {
         assert!(r.handle(a, &msg(body), 0).is_empty());
@@ -641,6 +644,7 @@ fn btm_mismatches_are_reported() {
         &msg(Body::Join {
             name: "bob".into(),
             btm: "0.1.3 (a7e3c43+dirty)".into(),
+            can_ready: false,
         }),
         0,
     );
@@ -955,6 +959,7 @@ fn guest_view_follows_the_host() {
     deliver(&mut r, b, &mut [&mut ga, &mut gb], vec![leave]);
     assert_eq!(gb.status(), GuestStatus::Left);
     r.add_ai(3).unwrap();
+    says(&mut r, &mut ga, true);
 
     let (plan, out) = r.start().unwrap();
     deliver(&mut r, host, &mut [&mut ga, &mut gb], out);
@@ -987,6 +992,7 @@ fn guest_slot_follows_compaction() {
     deliver(&mut r, a, &mut [&mut ga], vec![j]);
     assert_eq!(ga.my_slot(), Some(3));
     r.remove_ai(1).unwrap();
+    says(&mut r, &mut ga, true);
     let (_, out) = r.start().unwrap();
     deliver(&mut r, host, &mut [&mut ga], out);
     assert_eq!(ga.my_slot(), Some(2));
@@ -1023,6 +1029,7 @@ fn guest_ignores_strangers_and_stale_rooms() {
             invite: None,
             mods: Some(Vec::new()),
             mods_rev: 0,
+            ready_rev: 0,
         })
     };
     assert_eq!(
@@ -1086,6 +1093,7 @@ fn guest_messages_are_addressed_to_the_host() {
         msg(Body::Join {
             name: "a name that".into(),
             btm: "b".into(),
+            can_ready: true,
         })
     );
     assert!(
@@ -1267,6 +1275,7 @@ fn a_kick_gives_only_the_guests_left_the_new_invite() {
     let (c, out) = join(&mut r, "carol");
     assert!(matches!(&bodies_to(&out, &c)[0], Body::Accept { invite, .. } if invite == "NEW"));
 
+    says(&mut r, &mut ga, true);
     let (_, out) = r.start().unwrap();
     deliver(&mut r, host, &mut [&mut ga, &mut gb], out);
     let launch = r.launch(None).unwrap();
@@ -1320,6 +1329,7 @@ fn an_accept_that_a_room_overtook_keeps_the_newer_invite() {
         invite: Some("NEWER".into()),
         mods: Some(Vec::new()),
         mods_rev: 0,
+        ready_rev: 0,
     });
     assert_eq!(g.handle(host, &room), Some(GuestEvent::RoomChanged));
     let accept = msg(Body::Accept {
@@ -1755,4 +1765,204 @@ fn a_guest_says_once_per_change_that_it_has_the_mods() {
     assert_eq!(view.mods_ready_again(), Some(ready.clone()));
     r.handle(a, &ready.message, 0);
     assert!(r.guests_without_mods().is_empty());
+}
+
+/// A seated guest whose lobby can say it is ready, with its view.
+fn seat_view(r: &mut Room, name: &str) -> GuestView {
+    let host = r.host();
+    let mut view = GuestView::new(GAME, host, key());
+    let join = view.join(name, BTM);
+    deliver(r, view.me, &mut [&mut view], vec![join]);
+    assert_eq!(view.status(), GuestStatus::Seated);
+    view
+}
+
+fn says(r: &mut Room, view: &mut GuestView, on: bool) {
+    let out = view.set_ready(on).unwrap();
+    deliver(r, view.me, &mut [view], vec![out]);
+}
+
+#[test]
+fn the_start_waits_until_every_guest_is_ready() {
+    let (mut r, _) = room(4);
+    let mut a = seat_view(&mut r, "alice");
+    let mut b = seat_view(&mut r, "bob");
+    r.add_ai(3).unwrap();
+    assert_eq!(r.check_start().unwrap_err(), RoomError::NotReady);
+    assert_eq!(r.guests_not_ready(), [a.me, b.me]);
+    says(&mut r, &mut a, true);
+    assert_eq!(r.guests_not_ready(), [b.me]);
+    assert_eq!(r.start().unwrap_err(), RoomError::NotReady);
+    says(&mut r, &mut b, true);
+    assert_eq!(r.check_start(), Ok(()));
+    says(&mut r, &mut a, false);
+    assert_eq!(r.guests_not_ready(), [a.me]);
+    says(&mut r, &mut a, true);
+    let (plan, _) = r.start().unwrap();
+    assert_eq!(plan.players.len(), 4);
+}
+
+#[test]
+fn everyone_sees_who_is_ready_but_the_listing_does_not() {
+    let (mut r, _) = room(4);
+    let mut a = seat_view(&mut r, "alice");
+    let b = seat_view(&mut r, "bob");
+    let before = r.listing();
+    let ready = a.set_ready(true).unwrap();
+    let out = r.handle(a.me, &ready.message, 0);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].to, [a.me, b.me]);
+    match &out[0].message.body {
+        Body::Room { seats, .. } => {
+            let ready: Vec<_> = seats.iter().map(|s| s.ready).collect();
+            assert_eq!(ready, [None, Some(true), Some(false), None]);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(r.listing(), before);
+    assert!(before.seats.iter().all(|s| s.ready.is_none()));
+}
+
+#[test]
+fn a_changed_match_asks_everyone_to_be_ready_again() {
+    type Change = fn(&mut Room) -> Vec<Outgoing>;
+    let changes: [(&str, Change); 3] = [
+        ("map", |r| r.set_map("Two Rivers").unwrap()),
+        ("rules", |r| r.set_commander_death(false).unwrap()),
+        ("mods", |r| r.set_mods(vec![a_mod(1)]).unwrap()),
+    ];
+    for (what, change) in changes {
+        let (mut r, host) = room(3);
+        let mut a = seat_view(&mut r, "alice");
+        says(&mut r, &mut a, true);
+        assert!(!a.is_ready_undone());
+        // said about the room as it was, and still on its way when the host changes it
+        let late = msg(Body::Ready { rev: 0, on: true });
+        let out = change(&mut r);
+        assert_eq!(r.guests_not_ready(), [a.me], "{what}");
+        for o in r.handle(a.me, &late, 0) {
+            assert_eq!(o.to, [a.me], "{what}: only the one that asked");
+        }
+        assert_eq!(r.guests_not_ready(), [a.me], "{what}");
+        for o in out {
+            a.handle(host, &o.message);
+        }
+        assert!(!a.is_ready() && a.is_ready_undone(), "{what}");
+        if let Some(mods) = a.set_mods_ready() {
+            r.handle(a.me, &mods.message, 0);
+        }
+        says(&mut r, &mut a, true);
+        assert!(!a.is_ready_undone());
+        assert_eq!(r.check_start(), Ok(()), "{what}");
+        assert!(change(&mut r).len() <= 1);
+        assert_eq!(r.check_start(), Ok(()), "{what}: the same again");
+    }
+}
+
+#[test]
+fn seats_can_change_without_asking_again() {
+    let (mut r, _) = room(4);
+    let mut a = seat_view(&mut r, "alice");
+    says(&mut r, &mut a, true);
+    let b = seat_view(&mut r, "bob");
+    r.add_ai(3).unwrap();
+    let change = SeatChange {
+        team: Some(2),
+        ..SeatChange::default()
+    };
+    r.handle(a.me, &a.change_seat(change).unwrap().message, 0);
+    assert_eq!(r.guests_not_ready(), [b.me]);
+    r.handle(b.me, &msg(Body::Leave { why: None }), 0);
+    assert_eq!(r.seats()[2].ready, None);
+    assert_eq!(r.check_start(), Ok(()));
+}
+
+#[test]
+fn a_guest_whose_lobby_cannot_say_it_is_ready_is_not_waited_for() {
+    let (mut r, _) = room(3);
+    let (a, _) = join(&mut r, "old");
+    assert_eq!(r.seats()[1].ready, None);
+    assert_eq!(r.check_start(), Ok(()));
+    r.kick(&a, None).unwrap();
+    // and one that asked first keeps what its `join` said
+    let (mut r, _) = asking_room(3);
+    let mut view = GuestView::new(GAME, r.host(), key());
+    r.handle(view.me, &view.join("new", BTM).message, 0);
+    r.accept_request(&view.me).unwrap();
+    assert_eq!(r.seats()[1].ready, Some(false));
+}
+
+#[test]
+fn a_guest_is_not_asked_by_an_older_host() {
+    let host = key();
+    let mut view = GuestView::new(GAME, host, key());
+    view.join("me", BTM);
+    let accept = Body::Accept {
+        slot: 1,
+        invite: "INVITE".into(),
+    };
+    view.handle(host, &msg(accept));
+    let mut seats = vec![open_seat(0), open_seat(1)];
+    seats[1].kind = SeatKind::Human;
+    seats[1].pubkey = Some(view.me);
+    let room = msg(Body::Room {
+        seats,
+        map: "m".into(),
+        commander_death: false,
+        seq: 1,
+        invite: None,
+        mods: Some(Vec::new()),
+        mods_rev: 0,
+        ready_rev: 0,
+    });
+    view.handle(host, &room);
+    assert!(!view.is_ready_asked());
+    assert_eq!(view.set_ready(true), None);
+    assert_eq!(view.ready_again(), None);
+}
+
+#[test]
+fn a_guest_is_ready_only_with_the_mods() {
+    let (mut r, _) = room(2);
+    r.set_mods(vec![a_mod(1)]).unwrap();
+    let host = r.host();
+    let mut a = GuestView::new(GAME, host, key());
+    let join = a.join("alice", BTM);
+    for o in r.handle(a.me, &join.message, 0) {
+        a.handle(host, &o.message);
+    }
+    assert!(a.is_ready_asked());
+    assert_eq!(a.set_ready(true), None);
+    a.set_mods_ready().unwrap();
+    assert!(a.set_ready(true).is_some());
+    assert_eq!(a.set_ready(true), None, "said already");
+}
+
+#[test]
+fn a_lost_or_overtaken_ready_is_sent_again() {
+    let (mut r, _) = room(3);
+    let mut a = seat_view(&mut r, "alice");
+    assert_eq!(a.ready_again(), None, "nothing said");
+    let on = a.set_ready(true).unwrap();
+    assert_eq!(a.ready_again(), Some(on.clone()), "lost");
+    let off = a.set_ready(false).unwrap();
+    // the relays pass them on in the wrong order
+    let me = a.me;
+    deliver(&mut r, me, &mut [&mut a], vec![off.clone(), on]);
+    assert!(r.guests_not_ready().is_empty());
+    assert_eq!(a.ready_again(), Some(off.clone()));
+    deliver(&mut r, me, &mut [&mut a], vec![off]);
+    assert_eq!(r.guests_not_ready(), [me]);
+    assert_eq!(a.ready_again(), None);
+
+    // a `join` sent twice arrives late, and the host starts over with this guest
+    says(&mut r, &mut a, true);
+    let mut again = a.clone();
+    let join = again.join("alice", BTM);
+    deliver(&mut r, me, &mut [&mut a], vec![join]);
+    assert_eq!(r.guests_not_ready(), [me]);
+    assert!(a.is_ready());
+    let ready = a.ready_again().unwrap();
+    deliver(&mut r, me, &mut [&mut a], vec![ready]);
+    assert_eq!(r.check_start(), Ok(()));
 }
