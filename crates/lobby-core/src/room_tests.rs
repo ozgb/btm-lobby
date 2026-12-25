@@ -324,6 +324,7 @@ fn host_only_messages_from_guests_are_dropped() {
             mods: Some(Vec::new()),
             mods_rev: 0,
             ready_rev: 0,
+            started: false,
         },
     ] {
         assert!(r.handle(a, &msg(body), 0).is_empty());
@@ -1030,6 +1031,7 @@ fn guest_ignores_strangers_and_stale_rooms() {
             mods: Some(Vec::new()),
             mods_rev: 0,
             ready_rev: 0,
+            started: false,
         })
     };
     assert_eq!(
@@ -1330,6 +1332,7 @@ fn an_accept_that_a_room_overtook_keeps_the_newer_invite() {
         mods: Some(Vec::new()),
         mods_rev: 0,
         ready_rev: 0,
+        started: false,
     });
     assert_eq!(g.handle(host, &room), Some(GuestEvent::RoomChanged));
     let accept = msg(Body::Accept {
@@ -1837,7 +1840,11 @@ fn a_changed_match_asks_everyone_to_be_ready_again() {
         says(&mut r, &mut a, true);
         assert!(!a.is_ready_undone());
         // said about the room as it was, and still on its way when the host changes it
-        let late = msg(Body::Ready { rev: 0, on: true });
+        let late = msg(Body::Ready {
+            rev: 0,
+            on: true,
+            seq: 9,
+        });
         let out = change(&mut r);
         assert_eq!(r.guests_not_ready(), [a.me], "{what}");
         for o in r.handle(a.me, &late, 0) {
@@ -1914,6 +1921,7 @@ fn a_guest_is_not_asked_by_an_older_host() {
         mods: Some(Vec::new()),
         mods_rev: 0,
         ready_rev: 0,
+        started: false,
     });
     view.handle(host, &room);
     assert!(!view.is_ready_asked());
@@ -1939,6 +1947,36 @@ fn a_guest_is_ready_only_with_the_mods() {
 }
 
 #[test]
+fn a_ready_taken_back_during_the_start_does_not_count() {
+    let (mut r, host) = room(3);
+    let mut a = seat_view(&mut r, "alice");
+    says(&mut r, &mut a, true);
+    let (_, out) = r.start().unwrap();
+    // clicked before the last `room` is here
+    let off = a.set_ready(false).unwrap();
+    let answer = r.handle(a.me, &off.message, 0);
+    assert_eq!(answer.len(), 1, "it is told how things stand");
+    assert_eq!(r.seats()[1].ready, Some(true));
+    for o in &out {
+        a.handle(host, &o.message);
+    }
+    assert!(a.is_starting() && a.is_ready() && !a.is_ready_asked());
+    assert_eq!(a.set_ready(false), None);
+    assert_eq!(a.ready_again(), None);
+    for o in &answer {
+        a.handle(host, &o.message);
+    }
+    assert!(a.is_starting() && a.is_ready());
+    for o in r.launch(None).unwrap() {
+        assert!(matches!(
+            a.handle(host, &o.message),
+            Some(GuestEvent::Launch { .. })
+        ));
+    }
+    assert!(!a.is_starting());
+}
+
+#[test]
 fn a_lost_or_overtaken_ready_is_sent_again() {
     let (mut r, _) = room(3);
     let mut a = seat_view(&mut r, "alice");
@@ -1948,11 +1986,10 @@ fn a_lost_or_overtaken_ready_is_sent_again() {
     let off = a.set_ready(false).unwrap();
     // the relays pass them on in the wrong order
     let me = a.me;
-    deliver(&mut r, me, &mut [&mut a], vec![off.clone(), on]);
-    assert!(r.guests_not_ready().is_empty());
-    assert_eq!(a.ready_again(), Some(off.clone()));
-    deliver(&mut r, me, &mut [&mut a], vec![off]);
-    assert_eq!(r.guests_not_ready(), [me]);
+    for late in [off, on] {
+        deliver(&mut r, me, &mut [&mut a], vec![late]);
+        assert_eq!(r.guests_not_ready(), [me]);
+    }
     assert_eq!(a.ready_again(), None);
 
     // a `join` sent twice arrives late, and the host starts over with this guest

@@ -408,6 +408,41 @@ fn room(seats: usize) -> [(Lobby, PublicKey); 2] {
     pair
 }
 
+/// Kicking is the way past a guest that never readies up, also when its name is long and the
+/// window small.
+#[test]
+fn a_guest_can_be_kicked_at_any_width() {
+    let mut pair = room(4);
+    pass(&mut pair, 1, Msg::Ready(false));
+    let guest = pair[1].1;
+    let mut seats = pair[0].0.seat_rows();
+    assert_eq!(seats[1].seat.ready, Some(false));
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for name in ["Bo", "Commander", "WWWWWWWWWWWW"] {
+        seats[1].label = name.into();
+        for (width, many) in [
+            (360.0, false),
+            (700.0, false),
+            (700.0, true),
+            (860.0, false),
+        ] {
+            let settings = iced::Settings {
+                default_text_size: theme::TEXT.into(),
+                fonts: vec![theme::DISPLAY_FONT.into()],
+                ..iced::Settings::default()
+            };
+            let size = Size::new(width, 200.0);
+            let row = ui::seat_row(&pair[0].0, seats[1].clone(), many, width < ui::NARROW);
+            let mut ui = Simulator::with_size(settings, size, row);
+            ui.click("Kick").unwrap();
+            let kicked = ui
+                .into_messages()
+                .any(|m| matches!(m, Msg::Kick(pk) if pk == guest));
+            assert!(kicked, "{name} at {width}");
+        }
+    }
+}
+
 /// The swatch lies on the list, and must not take its clicks. Red and white, which other seats
 /// have, aren't offered.
 #[test]

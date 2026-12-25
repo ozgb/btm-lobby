@@ -296,12 +296,17 @@ pub enum Body {
         /// Counts up with every change of the room that takes back what guests said in `ready`.
         #[serde(default)]
         ready_rev: u64,
+        /// The host has started the match, so `launch` follows and `ready` no longer counts.
+        #[serde(default, with = "bool01")]
+        started: bool,
     },
     /// The guest is ready to play the room as it was at `rev`, or no longer is.
     Ready {
         rev: u64,
         #[serde(with = "bool01")]
         on: bool,
+        /// Counts up with each change of the guest's mind, so a late older one is ignored.
+        seq: u64,
     },
     /// The guest has every file of the room's mods as they were at `rev`.
     #[serde(rename = "mods_ready")]
@@ -989,6 +994,7 @@ mod tests {
                 mods: Some(Vec::new()),
                 mods_rev: 0,
                 ready_rev: 0,
+                started: false,
             },
             Body::Room {
                 seats: vec![],
@@ -999,9 +1005,13 @@ mod tests {
                 mods: Some(Vec::new()),
                 mods_rev: 0,
                 ready_rev: 2,
+                started: true,
             },
-            Body::Ready { rev: 2, on: true },
-            Body::Ready { rev: 2, on: false },
+            Body::Ready {
+                rev: 2,
+                on: true,
+                seq: 1,
+            },
             Body::Seat {
                 side: Some(Side::Core),
                 color: None,
@@ -1115,8 +1125,16 @@ mod tests {
     #[test]
     fn ready_has_wire_names_and_older_lobbies_leave_it_out() {
         assert_eq!(
-            Message::new(G, Body::Ready { rev: 3, on: true }).to_json(),
-            r#"{"v":1,"game":"0123456789abcdef","type":"ready","rev":3,"on":1}"#
+            Message::new(
+                G,
+                Body::Ready {
+                    rev: 3,
+                    on: true,
+                    seq: 1
+                }
+            )
+            .to_json(),
+            r#"{"v":1,"game":"0123456789abcdef","type":"ready","rev":3,"on":1,"seq":1}"#
         );
         let mut s = seat(1, SeatKind::Human);
         assert!(!serde_json::to_string(&s).unwrap().contains("ready"));
@@ -1129,8 +1147,11 @@ mod tests {
         let old = r#"{"v":1,"game":"0123456789abcdef","type":"room","seats":[{"slot":1,"kind":"human","side":"ARM","color":1,"team":0}],"map":"m","commander_death":0}"#;
         match Message::from_json(old).unwrap().unwrap().body {
             Body::Room {
-                seats, ready_rev, ..
-            } => assert_eq!((seats[0].ready, ready_rev), (None, 0)),
+                seats,
+                ready_rev,
+                started,
+                ..
+            } => assert_eq!((seats[0].ready, ready_rev, started), (None, 0, false)),
             other => panic!("{other:?}"),
         }
     }
@@ -1437,6 +1458,7 @@ mod tests {
             mods: Some(Vec::new()),
             mods_rev: 0,
             ready_rev: 0,
+            started: false,
         }) {
             Body::Room { seats, map, .. } => {
                 assert_eq!(seats[1].name.as_deref(), Some("xy"));
@@ -1459,6 +1481,7 @@ mod tests {
             mods: Some(Vec::new()),
             mods_rev: 0,
             ready_rev: 0,
+            started: false,
         };
         assert!(Message::from_json(&Message::new(G, body).to_json()).is_err());
         let mut c = content();

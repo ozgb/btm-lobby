@@ -1841,6 +1841,11 @@ fn the_start_waits_for_a_guest_to_ready_up() {
     w.take(&hk);
     w.send(hk, Msg::Start);
     assert!(kinds(&w.take(&hk)).contains(&"start-host"));
+    assert_eq!(waits(&w), "The match is starting…");
+    w.take(&gk);
+    w.send(gk, Msg::Ready(false));
+    assert!(w.take(&gk).is_empty(), "too late");
+    assert_eq!(shown(&w, &gk), [None, Some(true)]);
 }
 
 #[test]
@@ -2084,6 +2089,7 @@ fn a_guest_does_not_start_btm_with_an_invite_it_cannot_read() {
             mods: Some(Vec::new()),
             mods_rev: 0,
             ready_rev: 0,
+            started: false,
         }),
     );
     w.take(&gk);

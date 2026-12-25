@@ -1340,6 +1340,9 @@ impl Lobby {
             return None;
         }
         let view = &g.view;
+        if view.is_starting() {
+            return Some("The match is starting…".into());
+        }
         if !view.is_ready_asked() {
             return Some("Waiting for the host to start.".into());
         }

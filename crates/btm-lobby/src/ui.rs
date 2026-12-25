@@ -52,7 +52,7 @@ pub const PAGE: &str = "page";
 /// The first run's name field, which has the focus from the start.
 pub const SETUP_NAME: &str = "setup-name";
 /// A window less wide than this stacks its rows.
-const NARROW: f32 = 700.0;
+pub(crate) const NARROW: f32 = 700.0;
 /// A window less wide than this has shorter labels for the buttons beside the tabs.
 const FULL_HEADER: f32 = 860.0;
 /// Above and below the header's line.
@@ -1736,7 +1736,12 @@ fn color_picker(lobby: &Lobby, slot: u8, current: u8) -> Element<'static, Msg> {
     .into()
 }
 
-fn seat_row(lobby: &Lobby, r: SeatRow, many: bool, narrow: bool) -> Element<'static, Msg> {
+pub(crate) fn seat_row(
+    lobby: &Lobby,
+    r: SeatRow,
+    many: bool,
+    narrow: bool,
+) -> Element<'static, Msg> {
     let slot = r.seat.slot;
     let open = r.seat.kind == SeatKind::Open;
     let size = if many || narrow { 24.0 } else { theme::TITLE };
@@ -1808,12 +1813,20 @@ fn seat_row(lobby: &Lobby, r: SeatRow, many: bool, narrow: bool) -> Element<'sta
         .spacing(PAD)
         .into()
     };
+    let height = match (r.mine, many) {
+        (true, _) => Length::Shrink,
+        (_, true) => 36.into(),
+        (_, false) => 44.into(),
+    };
     let line: Element<'static, Msg> = if narrow {
         column![name.wrap(), what].spacing(4.0).into()
     } else {
         row![
-            small(format!("{}", slot + 1)).width(20),
-            container(name).width(Fill),
+            // this holds the row at its height, which grows when the name's line wraps
+            container(small(format!("{}", slot + 1)))
+                .width(20)
+                .center_y(height),
+            container(name.wrap()).width(Fill),
             container(what).width(SEAT_WIDTH),
         ]
         .spacing(PAD)
@@ -1823,14 +1836,7 @@ fn seat_row(lobby: &Lobby, r: SeatRow, many: bool, narrow: bool) -> Element<'sta
     if r.mine {
         return theme::light(line, narrow);
     }
-    let height = if narrow {
-        Length::Shrink
-    } else if many {
-        36.into()
-    } else {
-        44.into()
-    };
-    strip(container(line).center_y(height), narrow)
+    strip(line, narrow)
         .padding([if narrow { 6.0 } else { 0.0 }, 0.0])
         .into()
 }
