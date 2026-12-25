@@ -219,6 +219,7 @@ fn game(n: u64, host: PublicKey, title: &str, map: &str, seats: [usize; 2], btm:
         side: Side::Arm,
         color: i as u8,
         team: 0,
+        ready: None,
     });
     Msg::Listing(Listing {
         game: format!("{n:016x}"),
@@ -403,7 +404,43 @@ fn room(seats: usize) -> [(Lobby, PublicKey); 2] {
         pass(&mut pair, at, Msg::ChatInput(says.into()));
         pass(&mut pair, at, Msg::SendChat);
     }
+    pass(&mut pair, 1, Msg::Ready(true));
     pair
+}
+
+/// Kicking is the way past a guest that never readies up, also when its name is long and the
+/// window small.
+#[test]
+fn a_guest_can_be_kicked_at_any_width() {
+    let mut pair = room(4);
+    pass(&mut pair, 1, Msg::Ready(false));
+    let guest = pair[1].1;
+    let mut seats = pair[0].0.seat_rows();
+    assert_eq!(seats[1].seat.is_ready(), Some(false));
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for name in ["Bo", "Commander", "WWWWWWWWWWWW"] {
+        seats[1].label = name.into();
+        for (width, many) in [
+            (360.0, false),
+            (700.0, false),
+            (700.0, true),
+            (860.0, false),
+        ] {
+            let settings = iced::Settings {
+                default_text_size: theme::TEXT.into(),
+                fonts: vec![theme::DISPLAY_FONT.into()],
+                ..iced::Settings::default()
+            };
+            let size = Size::new(width, 200.0);
+            let row = ui::seat_row(&pair[0].0, seats[1].clone(), many, width < ui::NARROW);
+            let mut ui = Simulator::with_size(settings, size, row);
+            ui.click("Kick").unwrap();
+            let kicked = ui
+                .into_messages()
+                .any(|m| matches!(m, Msg::Kick(pk) if pk == guest));
+            assert!(kicked, "{name} at {width}");
+        }
+    }
 }
 
 /// The swatch lies on the list, and must not take its clicks. Red and white, which other seats
@@ -519,6 +556,12 @@ fn shots_of_a_room_and_its_match() {
         &pair[0].0,
     );
     shot("room-guest", "Ember", WIDE, &pair[1].0);
+    pass(&mut pair, 1, Msg::Ready(false));
+    shot("room-host-waits", "Rust", WIDE, &pair[0].0);
+    shot("room-guest-asked", "Ember", WIDE, &pair[1].0);
+    let phone = Size::new(360.0, 640.0);
+    shot("room-guest-asked-narrow", "Frost", phone, &pair[1].0);
+    pass(&mut pair, 1, Msg::Ready(true));
     pass(&mut pair, 0, Msg::RoomRules(true));
     shot("room-rules", "Lagoon", WIDE, &pair[0].0);
     pass(&mut pair, 0, Msg::RoomRules(false));
@@ -625,6 +668,7 @@ fn shots_of_a_room_and_its_match() {
         let body = Body::Join {
             name: name.into(),
             btm: btm.clone(),
+            can_ready: false,
         };
         pair[0].0.update(Msg::Incoming(Incoming {
             sender: key(),
@@ -637,6 +681,7 @@ fn shots_of_a_room_and_its_match() {
     }
     shot("room-asked", "Rust", WIDE, &pair[0].0);
     pass(&mut pair, 0, Msg::Tab(Tab::Room));
+    pass(&mut pair, 1, Msg::Ready(true));
     pass(&mut pair, 0, Msg::Start);
     pass(&mut pair, 0, Msg::BtmStarted(Ok(())));
     shot("match", "Ember", WIDE, &pair[0].0);

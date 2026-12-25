@@ -226,6 +226,7 @@ async fn join_accept_and_chat_as_gift_wraps_unreadable_by_a_third_key() {
         Body::Join {
             name: "eve".into(),
             btm: "b".into(),
+            can_ready: false,
         },
     );
     eve.client.send_to(&[hk], &late).await.unwrap();
