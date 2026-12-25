@@ -126,7 +126,7 @@ fn comment(
         .spacing(GAP)
         .align_y(Alignment::Center);
     if c.by == c.of.author {
-        who = who.push(theme::tag("MA"));
+        who = who.push(theme::hint(theme::tag("MA"), "Mod Author"));
     }
     if lobby.profile_name(&c.by).is_some() && !mine {
         who = who.push(small(short_npub(&c.by)));

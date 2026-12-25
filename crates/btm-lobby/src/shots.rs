@@ -75,8 +75,10 @@ fn shot_with(name: &str, world: &str, size: Size, lobby: &Lobby, pointer: Option
         ..iced::Settings::default()
     };
     let mut ui = Simulator::with_size(settings, size, ui::view(lobby));
-    if let Some(at) = pointer {
-        ui.point_at(at);
+    if let Some(position) = pointer {
+        ui.point_at(position);
+        let moved = iced::mouse::Event::CursorMoved { position };
+        ui.simulate([iced::Event::Mouse(moved)]);
     }
     let dir = PathBuf::from(std::env::var_os("BTM_LOBBY_SHOTS").expect("BTM_LOBBY_SHOTS"));
     let shot = ui.snapshot(&worlds::theme()).unwrap();
@@ -812,7 +814,11 @@ fn shots_of_people_mods_and_settings() {
     l.update(readme(ReadmeMsg::Open(Box::new(row))));
     comments(&mut l, &of);
     shot("readme", "Rust", WIDE, &l);
-    shot("readme-comments", "Rust", Size::new(860.0, 1900.0), &l);
+    let tall = Size::new(860.0, 1900.0);
+    shot("readme-comments", "Rust", tall, &l);
+    // the mark of the mod's author
+    let mark = iced::Point::new(193.0, 1337.0);
+    shot_with("readme-comments-author", "Rust", tall, &l, Some(mark));
     let tall = Size::new(360.0, 2400.0);
     shot("readme-comments-narrow", "Frost", tall, &l);
     shot("readme-large", "Eclipse", Size::new(1916.0, 1159.0), &l);

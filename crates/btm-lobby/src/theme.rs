@@ -689,8 +689,13 @@ pub fn vote<'a, M: Clone + 'a>(
     } else {
         container(content).style(text_muted).into()
     };
+    hint(thumb, says)
+}
+
+/// Says this while the pointer is on `of`.
+pub fn hint<'a, M: 'a>(of: impl Into<Element<'a, M>>, says: &'static str) -> Element<'a, M> {
     let says = container(small(says)).padding([4, 8]).style(note);
-    tooltip(thumb, says, tooltip::Position::Bottom).into()
+    tooltip(of, says, tooltip::Position::Bottom).into()
 }
 
 fn text_muted(theme: &Theme) -> container::Style {
