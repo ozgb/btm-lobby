@@ -29,7 +29,7 @@ use iced::widget::image::Handle;
 use iced::{Point, Size};
 use iced_test::Simulator;
 use lobby_core::client::Profile;
-use lobby_core::comments::{CommentList, CommentVote, ModComment};
+use lobby_core::comments::{CommentDetails, CommentList, CommentVote, ModComment};
 use lobby_core::marks::{ModKey, ModMark, Vote};
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, RoomMod, Topic};
 use lobby_core::protocol::{
@@ -384,11 +384,16 @@ fn comments(l: &mut Lobby, of: &ModKey) {
     let reply = question.id;
     let list = CommentList {
         comments: vec![top, builder, thanks, question],
-        votes,
         more: false,
+        complete: true,
+    };
+    let details = CommentDetails {
+        votes,
+        ..CommentDetails::default()
     };
     for msg in [
         CommentMsg::Read(Ok(list)),
+        CommentMsg::Details(details),
         CommentMsg::Reply(Some(reply)),
         CommentMsg::ReplyDraft("Yes, with F9".into()),
     ] {

@@ -94,9 +94,11 @@ impl Lobby {
         mods: Vec<ModKey>,
         known_to_friends: Option<HashSet<PublicKey>>,
         marks: Vec<ModMark>,
-    ) {
+    ) -> Vec<Effect> {
         // unanswered, what was known still holds
+        let mut circle_changed = false;
         if let Some(known) = known_to_friends {
+            circle_changed = known != self.marks.known_to_friends;
             self.marks.known_to_friends = known;
         }
         for m in mods {
@@ -109,6 +111,9 @@ impl Lobby {
                 of.insert(m.by, m);
             }
         }
+        // those of the circle are asked for by name
+        let open = circle_changed.then(|| self.open_mod()).flatten();
+        open.map(|of| self.ask_comments(of)).into_iter().collect()
     }
 
     /// A relay may not have passed on yet what the player said a moment ago.

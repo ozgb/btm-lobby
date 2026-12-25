@@ -4,7 +4,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use futures::{Stream, StreamExt};
-use lobby_core::client::{PEOPLE_MAX, Updates};
+use lobby_core::client::{COMMENTS_MAX, PEOPLE_MAX, Updates};
+use lobby_core::comments::ModComment;
 use lobby_core::marks::{MarkChange, ModKey, ModMark, Vote};
 use lobby_core::mods::{ModDraft, PartSources, README_MAX};
 use lobby_core::protocol::{
@@ -761,8 +762,12 @@ async fn comments_are_read_and_taken_back() {
 
     let read = async |first: &[PublicKey]| {
         let list = author.client.mod_comments(&of, first).await.unwrap();
-        assert!(!list.more);
-        list.comments
+        assert!(!list.more && list.complete);
+        let gone = author.client.comment_details(&of, &list.comments, first);
+        let gone = gone.await.removed;
+        let mut comments = list.comments;
+        comments.retain(|c| !gone.contains(&c.id));
+        comments
     };
     assert_eq!(read(&[]).await.len(), 2);
     let ann_first = read(&[ann.identity.public_key()]).await;
@@ -796,7 +801,9 @@ async fn replies_and_votes_on_comments_are_read() {
     assert_eq!(reply.parent, Some(top.id));
     let read = async || {
         let list = ann.client.mod_comments(&of, &[of.author]).await.unwrap();
-        let votes: Vec<_> = list.votes.iter().map(|v| (v.on, v.by, v.vote)).collect();
+        let details = ann.client.comment_details(&of, &list.comments, &[]);
+        let votes = details.await.votes;
+        let votes: Vec<_> = votes.iter().map(|v| (v.on, v.by, v.vote)).collect();
         (list.comments, votes)
     };
     assert_eq!(read().await, (vec![reply.clone(), top.clone()], vec![]));
@@ -814,4 +821,42 @@ async fn replies_and_votes_on_comments_are_read() {
     let (comments, votes) = read().await;
     assert_eq!(comments, [reply], "stays without what it replies to");
     assert_eq!(votes.len(), 1);
+}
+
+#[tokio::test]
+async fn a_reply_by_someone_known_brings_what_it_is_to() {
+    let Some(relay) = relay() else { return };
+    let author = player(&relay).await;
+    let friend = player(&relay).await;
+    let of = ModKey {
+        author: author.identity.public_key(),
+        id: "busy".into(),
+    };
+    let raw = nostr_sdk::client::Client::default();
+    raw.add_relay(relay.as_str()).await.unwrap();
+    raw.connect().and_wait(WAIT).await;
+    let stranger = nostr::prelude::Keys::generate();
+    let now = Timestamp::now();
+    let says = |text: &str, at| ModComment::to_event(&of, None, text, &stranger, at).unwrap();
+    let old = says("old", now - 100);
+    let mut events: Vec<Event> = (0..COMMENTS_MAX)
+        .map(|i| says(&format!("{i}"), now))
+        .collect();
+    events.push(old.clone());
+    futures::stream::iter(&events)
+        .for_each_concurrent(20, async |e| {
+            raw.send_event(e).await.unwrap();
+        })
+        .await;
+    let old = ModComment::from_event(&old).unwrap();
+    let reply = friend.client.comment_on_mod(&of, Some(&old), "reply");
+    let reply = reply.await.unwrap();
+
+    let first = [friend.identity.public_key()];
+    let list = author.client.mod_comments(&of, &first).await.unwrap();
+    assert!(list.more);
+    assert_eq!(list.comments[0], reply);
+    let details = author.client.comment_details(&of, &list.comments, &first);
+    let parents = details.await.parents;
+    assert!(list.comments.iter().chain(&parents).any(|c| *c == old));
 }

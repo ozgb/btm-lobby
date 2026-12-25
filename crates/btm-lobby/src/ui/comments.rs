@@ -70,7 +70,7 @@ pub(super) fn section(lobby: &Lobby, of: ModKey, narrow: bool) -> Element<'stati
     }
     if matches!(&thread.list, Loaded::Ready(l) if l.more) {
         list = list.push(small(format!(
-            "At most {COMMENTS_MAX} are asked for, so some may be missing."
+            "Some may be missing: at most {COMMENTS_MAX} are read, and a relay may not have sent all."
         )));
     }
     let gap = if narrow { PAD } else { PAD * 1.5 };

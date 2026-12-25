@@ -5,6 +5,7 @@ use std::fmt;
 use std::ops::Range;
 
 use iced::widget::markdown::Content;
+use lobby_core::marks::ModKey;
 use lobby_core::mods::{ModVersion, source_url};
 use lobby_core::text::{clean_lines, clean_text};
 use pulldown_cmark::{Event, Options, Parser, Tag};
@@ -233,6 +234,12 @@ impl Lobby {
             Page::Profile => self.last_profile().map(|p| &mut p.readme),
             _ => None,
         }
+    }
+
+    /// The mod whose page is on the screen.
+    pub(super) fn open_mod(&mut self) -> Option<ModKey> {
+        let readme = self.readme_place()?.as_ref()?;
+        readme.row.as_ref()?.key.clone()
     }
 
     pub(super) fn update_readme(&mut self, msg: ReadmeMsg) -> Vec<Effect> {

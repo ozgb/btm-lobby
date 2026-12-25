@@ -40,10 +40,21 @@ pub struct CommentVote {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommentList {
     pub comments: Vec<ModComment>,
-    /// The newest of each player on each of them.
-    pub votes: Vec<CommentVote>,
     /// Some were left out, or may have been.
     pub more: bool,
+    /// Every relay sent all it was asked for.
+    pub complete: bool,
+}
+
+/// What goes with the comments on a mod.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommentDetails {
+    /// What some of them reply to.
+    pub parents: Vec<ModComment>,
+    /// Those their author took back.
+    pub removed: Vec<EventId>,
+    /// The newest vote of each player on each of them.
+    pub votes: Vec<CommentVote>,
 }
 
 /// A comment as the lobby shows it: one paragraph, so that it can't pass for several.

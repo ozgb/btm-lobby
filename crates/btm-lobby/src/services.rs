@@ -549,6 +549,15 @@ impl Services {
                 let msg = CommentMsg::Read(read.await);
                 mods(ModMsg::Comment(of, msg))
             }),
+            ModEffect::CommentDetails {
+                of,
+                comments,
+                first,
+            } => Box::pin(async move {
+                let c = s.client()?;
+                let details = c.comment_details(&of, &comments, &first).await;
+                mods(ModMsg::Comment(of, CommentMsg::Details(details)))
+            }),
             ModEffect::Comment { of, parent, text } => Box::pin(async move {
                 let post = async {
                     let c = s.client().ok_or("not connected to a relay")?;

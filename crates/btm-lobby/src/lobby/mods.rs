@@ -113,6 +113,12 @@ pub enum ModEffect {
         of: ModKey,
         first: Vec<PublicKey>,
     },
+    /// Asks the relays for what goes with these comments; answered by `CommentMsg::Details`.
+    CommentDetails {
+        of: ModKey,
+        comments: Vec<ModComment>,
+        first: Vec<PublicKey>,
+    },
     /// Publishes a comment, or a reply to `parent`; answered by `CommentMsg::Posted`.
     Comment {
         of: ModKey,
@@ -2283,7 +2289,7 @@ impl Lobby {
                 mods,
                 known_to_friends,
                 marks,
-            } => self.got_marks(mods, known_to_friends, marks),
+            } => return self.got_marks(mods, known_to_friends, marks),
             ModMsg::Marked(_, Ok(mark)) => self.keep_own_mark(mark),
             ModMsg::Marked(MarkChange::Vote(_), Err(e)) => {
                 return self.fail(&format!("Could not save that: {e}"));

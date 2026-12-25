@@ -18,7 +18,7 @@ use nostr_sdk::authenticator::SignerAuthenticator;
 use nostr_sdk::client::{Client, ClientNotification, ReqTarget};
 use url::Url;
 
-use crate::comments::{CommentList, CommentVote, ModComment, removal, removes};
+use crate::comments::{CommentDetails, CommentList, CommentVote, ModComment, removal, removes};
 use crate::error::{Error, Result};
 use crate::identity::Identity;
 use crate::marks::{MarkChange, ModKey, ModMark, Vote, mod_mark_kind};
@@ -709,7 +709,7 @@ impl LobbyClient {
         Ok(new)
     }
 
-    /// The comments on a mod with their replies and votes, at most [`COMMENTS_MAX`] and what those
+    /// The comments on a mod and the replies to them, at most [`COMMENTS_MAX`] and what those
     /// reply to: those by `first`, then the rest, the newest
     /// first in each. Those by `first` are asked for on their own, so that a flood by strangers
     /// can't crowd them out. An error when no relay answered.
@@ -729,70 +729,84 @@ impl LobbyClient {
         if answers.iter().all(|a| !a.answered && a.events.is_empty()) {
             return Err(Error::NoAnswer);
         }
-        let mut more = answers.iter().any(|a| a.events.len() >= COMMENTS_MAX);
-        let latest = Timestamp::now().as_secs() + CLOCK_SKEW;
-        let mut seen = HashSet::new();
-        let mut comments: Vec<ModComment> = answers
-            .iter()
-            .flat_map(|a| &a.events)
-            .filter(|e| seen.insert(e.id) && e.verify().is_ok())
-            .filter_map(ModComment::from_event)
-            .filter(|c| c.of == *of && c.created_at <= latest)
-            .collect();
+        let complete = answers.iter().all(|a| a.complete);
+        let full = answers.iter().any(|a| a.most >= COMMENTS_MAX);
+        let events = answers.iter().flat_map(|a| &a.events);
+        let mut comments = comments_among(events, of);
         let known: HashSet<&PublicKey> = first.iter().collect();
         comments.sort_by_key(|c| {
             let newest = std::cmp::Reverse(c.created_at);
             (!known.contains(&c.by), newest, c.id)
         });
-        more |= comments.len() > COMMENTS_MAX;
-        comments.truncate(COMMENTS_MAX);
+        let more = !complete || full || comments.len() > COMMENTS_MAX;
+        let cut = comments.split_off(comments.len().min(COMMENTS_MAX));
         // someone in the circle may have replied to a stranger who was left out
-        let have: HashSet<EventId> = comments.iter().map(|c| c.id).collect();
-        let missing: HashSet<EventId> = comments.iter().filter_map(|c| c.parent).collect();
-        let missing: Vec<EventId> = missing
-            .difference(&have)
-            .copied()
-            .take(COMMENTS_ASKED)
-            .collect();
-        if !missing.is_empty() {
+        let missing = missing_parents(&comments);
+        comments.extend(cut.into_iter().filter(|c| missing.contains(&c.id)));
+        Ok(CommentList {
+            comments,
+            more,
+            complete,
+        })
+    }
+
+    /// What goes with these comments on a mod: the ones they reply to that aren't among them,
+    /// those taken back, and the votes. Only what the relays answer with is there.
+    pub async fn comment_details(
+        &self,
+        of: &ModKey,
+        comments: &[ModComment],
+        first: &[PublicKey],
+    ) -> CommentDetails {
+        let first = &first[..first.len().min(MARKERS_ASKED)];
+        let mut missing = missing_parents(comments);
+        missing.truncate(COMMENTS_ASKED);
+        let parents = if missing.is_empty() {
+            Vec::new()
+        } else {
             let asked = Filter::new()
                 .kind(Kind::Comment)
                 .ids(missing.iter().copied());
             let answer = self.query(asked, MODS_BYTES_MAX).await;
-            let found = answer
-                .events
-                .iter()
-                .filter(|e| missing.contains(&e.id) && seen.insert(e.id) && e.verify().is_ok());
-            let found = found.filter_map(ModComment::from_event);
-            comments.extend(found.filter(|c| c.of == *of && c.created_at <= latest));
+            let mut found = comments_among(&answer.events, of);
+            found.retain(|c| missing.contains(&c.id));
+            found
+        };
+        let all: Vec<&ModComment> = comments.iter().chain(&parents).collect();
+        let (removed, votes) =
+            futures::join!(self.removed_among(&all), self.comment_votes(&all, first));
+        CommentDetails {
+            parents,
+            removed,
+            votes,
         }
-        // a relay that missed the deletion still has the comment
-        let removals = comments.chunks(COMMENTS_ASKED).map(|some| {
+    }
+
+    /// Those of these comments that their own author took back: a relay that missed the deletion
+    /// still has the comment.
+    async fn removed_among(&self, comments: &[&ModComment]) -> Vec<EventId> {
+        let asked = comments.chunks(COMMENTS_ASKED).map(|some| {
             let f = Filter::new()
                 .kind(Kind::EventDeletion)
                 .authors(some.iter().map(|c| c.by))
                 .events(some.iter().map(|c| c.id));
             self.query(f, MODS_BYTES_MAX)
         });
-        let removals = futures::future::join_all(removals).await;
-        let removals: Vec<&Event> = removals
+        let answers = futures::future::join_all(asked).await;
+        let removals: Vec<&Event> = answers
             .iter()
             .flat_map(|a| &a.events)
             .filter(|e| e.verify().is_ok())
             .collect();
-        comments.retain(|c| !removals.iter().any(|e| removes(e, c)));
-        let votes = self.comment_votes(&comments, first).await;
-        Ok(CommentList {
-            comments,
-            votes,
-            more,
-        })
+        let gone = comments
+            .iter()
+            .filter(|c| removals.iter().any(|e| removes(e, c)));
+        gone.map(|c| c.id).collect()
     }
 
-    /// The votes on these comments that the relays answer with.
     async fn comment_votes(
         &self,
-        comments: &[ModComment],
+        comments: &[&ModComment],
         first: &[PublicKey],
     ) -> Vec<CommentVote> {
         let mut filters = Vec::new();
@@ -875,8 +889,10 @@ impl LobbyClient {
             events: Vec::new(),
             answered: false,
             complete: !waiting.is_empty(),
+            most: 0,
         };
-        let mut received: HashMap<RelayUrl, usize> = HashMap::new();
+        // bytes and events
+        let mut received: HashMap<RelayUrl, (usize, usize)> = HashMap::new();
         let _ = tokio::time::timeout(FETCH_TIMEOUT, async {
             while !waiting.is_empty() {
                 let Some(n) = notifications.next().await else {
@@ -891,9 +907,11 @@ impl LobbyClient {
                         event,
                     } if *subscription_id == id && waiting.contains(&relay_url) => {
                         let received = received.entry(relay_url.clone()).or_default();
-                        *received += text_size(&event);
+                        received.0 += text_size(&event);
+                        received.1 += 1;
+                        answer.most = answer.most.max(received.1);
                         answer.events.push(event.into_owned());
-                        if *received > max {
+                        if received.0 > max {
                             answer.answered = true;
                             answer.complete = false;
                             waiting.remove(&relay_url);
@@ -1037,6 +1055,27 @@ struct Answer {
     answered: bool,
     /// Every relay that was asked sent all it has.
     complete: bool,
+    /// The most events one relay sent.
+    most: usize,
+}
+
+/// The comments on `of` among `events`, each once.
+fn comments_among<'a>(events: impl IntoIterator<Item = &'a Event>, of: &ModKey) -> Vec<ModComment> {
+    let latest = Timestamp::now().as_secs() + CLOCK_SKEW;
+    let mut seen = HashSet::new();
+    events
+        .into_iter()
+        .filter(|e| seen.insert(e.id) && e.verify().is_ok())
+        .filter_map(ModComment::from_event)
+        .filter(|c| c.of == *of && c.created_at <= latest)
+        .collect()
+}
+
+/// What these comments reply to that isn't among them.
+fn missing_parents(comments: &[ModComment]) -> Vec<EventId> {
+    let mut seen: HashSet<EventId> = comments.iter().map(|c| c.id).collect();
+    let parents = comments.iter().filter_map(|c| c.parent);
+    parents.filter(|id| seen.insert(*id)).collect()
 }
 
 /// About how many bytes an event takes to send.

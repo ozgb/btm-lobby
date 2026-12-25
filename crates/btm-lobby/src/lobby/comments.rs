@@ -3,7 +3,9 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
-use lobby_core::comments::{COMMENT_MAX, CommentList, CommentVote, ModComment, clean_comment};
+use lobby_core::comments::{
+    COMMENT_MAX, CommentDetails, CommentList, CommentVote, ModComment, clean_comment,
+};
 use lobby_core::marks::{ModKey, Vote};
 use lobby_core::{EventId, PublicKey};
 
@@ -34,6 +36,7 @@ pub enum CommentMsg {
     Remove,
 
     Read(Result<CommentList, String>),
+    Details(CommentDetails),
     Posted(Result<ModComment, String>),
     Voted(Result<CommentVote, String>),
     Removed(EventId, Result<(), String>),
@@ -59,7 +62,7 @@ pub struct Thread {
     /// The comments with all their replies shown.
     open: HashSet<EventId>,
     /// The votes of others on each comment.
-    votes: HashMap<EventId, HashMap<PublicKey, Vote>>,
+    votes: HashMap<EventId, HashMap<PublicKey, CommentVote>>,
     own_votes: HashMap<EventId, CommentVote>,
     /// Those the player wrote and deleted since the start, which a relay may not have passed on
     /// yet.
@@ -87,6 +90,42 @@ impl Default for Thread {
 impl Thread {
     pub fn shows_all_replies(&self, to: &EventId) -> bool {
         self.open.contains(to)
+    }
+
+    /// Adds what the relays said to what is known; not all of them may have answered.
+    fn read(&mut self, mut list: CommentList) {
+        if let Loaded::Ready(old) = &mut self.list
+            && (list.more || !list.complete)
+        {
+            let have: HashSet<EventId> = list.comments.iter().map(|c| c.id).collect();
+            let old = old.comments.drain(..).filter(|c| !have.contains(&c.id));
+            list.comments.extend(old);
+        }
+        self.list = Loaded::Ready(list);
+    }
+
+    fn add_details(&mut self, d: CommentDetails, me: PublicKey) {
+        if let Loaded::Ready(list) = &mut self.list {
+            for c in d.parents {
+                if !list.comments.iter().any(|have| have.id == c.id) {
+                    list.comments.push(c);
+                }
+            }
+        }
+        self.removed.extend(d.removed);
+        for v in d.votes {
+            if v.by == me {
+                self.keep_own_vote(v);
+                continue;
+            }
+            let on = self.votes.entry(v.on).or_default();
+            if on
+                .get(&v.by)
+                .is_none_or(|old| old.created_at < v.created_at)
+            {
+                on.insert(v.by, v);
+            }
+        }
     }
 
     fn keep_own_vote(&mut self, v: CommentVote) {
@@ -177,7 +216,7 @@ impl Lobby {
         tally.vote = t.own_votes.get(&c.id).and_then(|v| v.vote);
         let own = tally.vote.map(|v| (&self.me, v));
         let others = t.votes.get(&c.id).into_iter().flatten();
-        let all = others.map(|(by, v)| (by, *v)).chain(own);
+        let all = others.filter_map(|(by, v)| Some((by, v.vote?))).chain(own);
         for (by, vote) in all.filter(|(by, _)| **by != c.by) {
             let count = match vote {
                 Vote::Up => &mut tally.up,
@@ -308,10 +347,9 @@ impl Lobby {
             | CommentMsg::Posted(Ok(_)) => {}
             CommentMsg::Draft(s) => t.draft = cut(&s),
             CommentMsg::Reply(to) => {
-                t.reply = to.map(|to| Reply {
-                    to,
-                    draft: String::new(),
-                });
+                // what is typed goes along to another comment
+                let draft = t.reply.take().map(|r| r.draft).unwrap_or_default();
+                t.reply = to.map(|to| Reply { to, draft });
             }
             CommentMsg::ReplyDraft(s) => {
                 if let Some(r) = &mut t.reply {
@@ -338,17 +376,24 @@ impl Lobby {
                     return vec![Effect::Mods(ModEffect::RemoveComment { of, id })];
                 }
             }
-            CommentMsg::Read(Ok(mut list)) => {
-                t.votes.clear();
-                for v in std::mem::take(&mut list.votes) {
-                    if v.by == me {
-                        t.keep_own_vote(v);
-                    } else if let Some(vote) = v.vote {
-                        t.votes.entry(v.on).or_default().insert(v.by, vote);
-                    }
+            CommentMsg::Read(Ok(list)) => {
+                t.read(list);
+                let comments: Vec<ModComment> = self.comments(&of).into_iter().cloned().collect();
+                let by = comments.iter().map(|c| c.by);
+                let mut fx: Vec<Effect> = self.fetch_unknown_profiles(by).into_iter().collect();
+                if !comments.is_empty() {
+                    let first = self.circle_first(&of);
+                    fx.push(Effect::Mods(ModEffect::CommentDetails {
+                        of,
+                        comments,
+                        first,
+                    }));
                 }
-                let by: Vec<PublicKey> = list.comments.iter().map(|c| c.by).collect();
-                t.list = Loaded::Ready(list);
+                return fx;
+            }
+            CommentMsg::Details(d) => {
+                let by: Vec<PublicKey> = d.parents.iter().map(|c| c.by).collect();
+                t.add_details(d, me);
                 return self.fetch_unknown_profiles(by).into_iter().collect();
             }
             CommentMsg::Read(Err(e)) => {

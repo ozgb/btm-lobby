@@ -424,7 +424,7 @@ Players comment on a mod, through all its versions, at the end of its page (7.5)
 - At most 300 are read, replies included, and up to 100 more that those reply to. Those by the player, the mod's author and the player's circle (7.10; at most 1000 keys, those the player follows first) are asked for by name, and a comment they wrote or replied to is shown first, so that a flood by strangers can't crowd them out; the newest come first in each group.
 - **A vote** on a comment is a kind 30779 event like the one of 7.10, one for each player and comment: `["d", <the comment's id>]`, `["e", <the same>]`, and `["mark", "liked"]` or `["mark", "disliked"]`, or neither once it is taken back. The author's own doesn't count. The number is of everyone, with that of the player's circle in brackets. Votes don't change the order.
 - A player can delete their own comments, after a question: a deletion request (NIP-09, kind 5). The lobby also asks for the requests about the comments it read, and leaves out those their own author took back, since a relay can have missed the request. Nobody else can delete a comment, the mod's author included.
-- They are asked for each time the page opens; there is no subscription.
+- They are asked for each time the page opens, and when it turns out whom the player's friends follow; there is no subscription. They show at once. What they reply to, the deletions and the votes are asked for after that, so that a slow relay doesn't hold them up. When not every relay answered in full, the answer is added to what the page had.
 
 Code: `lobby_core::comments` and `btm_lobby::lobby::comments`.
 
