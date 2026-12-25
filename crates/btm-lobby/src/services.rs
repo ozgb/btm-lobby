@@ -1034,6 +1034,15 @@ impl Services {
                     Some(Msg::Discovered { token, result })
                 })
             }
+            Effect::AskOwnColors { token, program } => Box::pin(async move {
+                let takes = blocking(move || {
+                    lobby_net::btm_takes_own_colors(&program).map_err(|e| e.to_string())
+                })
+                .await
+                // one that can't answer gets no flag it may not know
+                .unwrap_or(false);
+                Some(Msg::OwnColors { token, takes })
+            }),
             Effect::QueryOutside { token } => {
                 let outside = self
                     .inner

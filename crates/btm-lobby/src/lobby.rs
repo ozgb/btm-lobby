@@ -12,7 +12,7 @@ use lobby_core::marks::ModKey;
 use lobby_core::mods::RoomMod;
 use lobby_core::protocol::{
     Build, Incoming, Listing, ListingBoard, ListingContent, MAX_SEATS, MIN_SEATS, RefuseReason,
-    Seat, SeatKind, SeatReady, Side, new_game_id,
+    Rgb, Seat, SeatKind, SeatReady, Side, new_game_id,
 };
 use lobby_core::room::{
     Admit, ChatLine, GuestEvent, GuestStatus, GuestView, LaunchPlan, Near, Outgoing, PlayerKind,
@@ -196,6 +196,12 @@ pub enum Effect {
     QueryOutside {
         token: u64,
     },
+    /// Asks the room's btm whether it shows players in colours of their own; answered by
+    /// `Msg::OwnColors`.
+    AskOwnColors {
+        token: u64,
+        program: PathBuf,
+    },
     /// Drops the endpoint if it is still this token's.
     CloseEndpoint {
         token: u64,
@@ -302,6 +308,14 @@ pub enum Msg {
     SendChat,
     SeatSide(u8, Side),
     SeatColor(u8, u8),
+    /// Opens the picker of a colour of one's own, for the seat in this slot.
+    OpenColorPicker(u8),
+    CloseColorPicker,
+    PickColor(Rgb),
+    /// The text of the picker's field: a colour once it is six hex digits.
+    ColorHex(String),
+    /// Gives the picker's seat this colour.
+    UseColor(Rgb),
     SeatTeam(u8, u8),
     AddComputer(u8),
     RemoveComputer(u8),
@@ -362,6 +376,10 @@ pub enum Msg {
     Discovered {
         token: u64,
         result: Result<NetInfo, String>,
+    },
+    OwnColors {
+        token: u64,
+        takes: bool,
     },
     Outside {
         token: u64,
@@ -495,6 +513,29 @@ pub struct MapPicker {
     pub picked: Option<String>,
 }
 
+/// The picker of a player's own colour, open over the room.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColorPicker {
+    pub slot: u8,
+    pub color: Rgb,
+    pub hex: String,
+}
+
+impl ColorPicker {
+    fn new(slot: u8, color: Rgb) -> Self {
+        Self {
+            slot,
+            color,
+            hex: color.to_string(),
+        }
+    }
+
+    /// Whether the field holds a colour, which is then the picked one.
+    pub fn is_hex_read(&self) -> bool {
+        self.hex.trim().parse::<Rgb>().is_ok()
+    }
+}
+
 /// Which btm the host form runs the room on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BtmChoice {
@@ -600,6 +641,8 @@ pub struct HostSession {
     pub map_draft: String,
     pub join_rule: JoinRule,
     pub build: RoomBuild,
+    /// Whether `build` shows players in colours of their own, once it has said so.
+    own_colors: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -723,6 +766,7 @@ pub struct Lobby {
     rules_open: bool,
     colors: Option<PlayerColors>,
     map_picker: Option<MapPicker>,
+    color_picker: Option<ColorPicker>,
     releases: ReleaseList,
     installed: Vec<Installed>,
     download: Option<Download>,
@@ -787,6 +831,7 @@ impl Lobby {
             rules_open: false,
             colors: None,
             map_picker: None,
+            color_picker: None,
             releases: ReleaseList::NotFetched,
             installed: Vec::new(),
             download: None,
@@ -979,6 +1024,22 @@ impl Lobby {
             Session::Guest(_) => false,
         };
         self.map_picker.as_ref().filter(|_| open)
+    }
+
+    /// Whether seats can have a colour of the player's own.
+    pub fn takes_own_colors(&self) -> bool {
+        match &self.session {
+            Session::Host(h) => h.room.as_ref().is_some_and(Room::takes_own_colors),
+            Session::Guest(g) => g.view.takes_own_colors(),
+            Session::None => false,
+        }
+    }
+
+    /// The colour picker, while it is open and its seat can take what it picks.
+    pub fn color_picker(&self) -> Option<&ColorPicker> {
+        let p = self.color_picker.as_ref()?;
+        let editable = |r: &SeatRow| r.seat.slot == p.slot && r.editable;
+        (self.takes_own_colors() && self.seat_rows().iter().any(editable)).then_some(p)
     }
 
     pub fn releases(&self) -> &ReleaseList {
@@ -1414,6 +1475,7 @@ impl Lobby {
             && self.profile().is_none()
             && !self.is_rules_open()
             && self.map_picker().is_none()
+            && self.color_picker().is_none()
             && self.ban_picker().is_none()
             && self.mod_prompt().is_none();
         if h.phase != HostPhase::Open || listed {
@@ -1490,6 +1552,16 @@ impl Lobby {
         self.seat_rows()
             .into_iter()
             .find(|r| r.seat.slot != slot && r.seat.kind != SeatKind::Open && r.seat.color == color)
+            .map(|r| r.label)
+    }
+
+    /// Like `color_holder`, for a colour of a player's own.
+    pub fn rgb_holder(&self, slot: u8, rgb: Rgb) -> Option<String> {
+        self.seat_rows()
+            .into_iter()
+            .find(|r| {
+                r.seat.slot != slot && r.seat.kind != SeatKind::Open && r.seat.rgb == Some(rgb)
+            })
             .map(|r| r.label)
     }
 
@@ -1652,6 +1724,27 @@ impl Lobby {
                     },
                 );
             }
+            Msg::OpenColorPicker(slot) => {
+                let Some(seat) = self.seats().iter().find(|s| s.slot == slot) else {
+                    return Vec::new();
+                };
+                let of_game = self.player_colors().get(usize::from(seat.color));
+                let color = seat.rgb.or(of_game.map(|c| Rgb(*c)));
+                self.color_picker = Some(ColorPicker::new(slot, color.unwrap_or(Rgb([0; 3]))));
+            }
+            Msg::CloseColorPicker => self.color_picker = None,
+            Msg::PickColor(color) => {
+                if let Some(p) = &mut self.color_picker {
+                    *p = ColorPicker::new(p.slot, color);
+                }
+            }
+            Msg::ColorHex(v) => {
+                if let Some(p) = &mut self.color_picker {
+                    p.color = v.trim().parse().unwrap_or(p.color);
+                    p.hex = v;
+                }
+            }
+            Msg::UseColor(color) => return self.use_color(color),
             Msg::SeatTeam(slot, team) => {
                 return self.change_seat(
                     slot,
@@ -1849,6 +1942,15 @@ impl Lobby {
                 return fx;
             }
             Msg::Discovered { token, result } => return self.discovered(token, result),
+            Msg::OwnColors { token, takes } => {
+                if let Session::Host(h) = &mut self.session
+                    && h.token == token
+                    && h.phase != HostPhase::Started
+                {
+                    h.own_colors = takes;
+                    return self.with_room(|r| r.set_own_colors(takes));
+                }
+            }
             Msg::Outside {
                 token,
                 outside,
@@ -2444,6 +2546,7 @@ impl Lobby {
             Err(fx) => return fx,
         };
         let mut fx = self.remember_build(&build, false);
+        let program = build.program.clone();
         let token = self.next_token();
         self.finding_newest = false;
         self.session = Session::Host(Box::new(HostSession {
@@ -2456,6 +2559,7 @@ impl Lobby {
             secret: Secret::random(),
             room: None,
             build,
+            own_colors: false,
         }));
         self.host_form = None;
         self.close_loader();
@@ -2469,6 +2573,7 @@ impl Lobby {
             token,
             role: Role::Host,
         });
+        fx.push(Effect::AskOwnColors { token, program });
         fx
     }
 
@@ -2721,7 +2826,9 @@ impl Lobby {
                     admit,
                 };
                 match Room::new(me, &name, setup) {
-                    Ok(room) => {
+                    Ok(mut room) => {
+                        // nobody is seated to be told
+                        let _ = room.set_own_colors(h.own_colors);
                         let fx = vec![Effect::HostListing {
                             game: room.game().to_string(),
                             content: room.listing(),
@@ -2781,6 +2888,7 @@ impl Lobby {
         self.session = Session::None;
         self.rules_open = false;
         self.map_picker = None;
+        self.color_picker = None;
         self.bans.picker = None;
         self.close_loader();
         if !self.is_prompt_over_profile() {
@@ -2816,6 +2924,27 @@ impl Lobby {
             return send(g.view.change_seat(change).into_iter().collect());
         }
         self.with_room(|r| r.change_seat(slot, change))
+    }
+
+    /// Gives the picker's seat a colour, and keeps it to choose again.
+    fn use_color(&mut self, color: Rgb) -> Vec<Effect> {
+        let Some(slot) = self.color_picker().map(|p| p.slot) else {
+            return Vec::new();
+        };
+        if let Some(who) = self.rgb_holder(slot, color) {
+            return self.fail(&format!("{who} has that colour."));
+        }
+        self.color_picker = None;
+        self.settings.note_color(color);
+        let mut fx = vec![Effect::SaveSettings(self.settings.clone())];
+        fx.extend(self.change_seat(
+            slot,
+            SeatChange {
+                rgb: Some(color),
+                ..SeatChange::default()
+            },
+        ));
+        fx
     }
 
     fn ready_up(&mut self, on: bool) -> Vec<Effect> {
@@ -3461,6 +3590,7 @@ fn host_launch(
                 },
                 team: p.team,
                 color: p.color,
+                rgb: p.rgb.map(|c| c.0),
                 ai: p.kind == PlayerKind::Ai,
             })
             .collect(),

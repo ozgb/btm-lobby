@@ -40,6 +40,9 @@ pub struct Seat {
     pub team: u8,
     /// 0 to 9, different for every seat.
     pub color: u8,
+    /// The red, green and blue every player sees it in, in place of `color`; only for a btm that
+    /// [`btm_takes_own_colors`](crate::btm_takes_own_colors).
+    pub rgb: Option<[u8; 3]>,
     /// A computer player.
     pub ai: bool,
 }
@@ -211,6 +214,14 @@ impl HostLaunch {
             "--colors".into(),
             list(&self.seats, |s| s.color.to_string()),
         ];
+        // a btm from before the flag refuses it
+        if self.seats.iter().any(|s| s.rgb.is_some()) {
+            a.push("--player-colors".into());
+            a.push(list(&self.seats, |s| match s.rgb {
+                Some([r, g, b]) => format!("{r:02X}{g:02X}{b:02X}"),
+                None => "-".into(),
+            }));
+        }
         let ai: Vec<String> = self
             .seats
             .iter()
@@ -546,6 +557,7 @@ mod tests {
             side,
             team,
             color,
+            rgb: None,
             ai,
         }
     }
@@ -625,6 +637,25 @@ mod tests {
                 "0",
                 "--auto-start",
                 "--name"
+            ]
+        );
+    }
+
+    #[test]
+    fn own_colours_are_given_for_every_seat_once_one_has_one() {
+        let mut h = host();
+        assert!(!strs(h.args().unwrap()).contains(&"--player-colors".to_string()));
+        h.seats[1].rgb = Some([212, 255, 30]);
+        h.seats[3].rgb = Some([0, 0, 10]);
+        let a = strs(h.args().unwrap());
+        let at = a.iter().position(|w| w == "--player-colors").unwrap();
+        assert_eq!(
+            a[at - 2..at + 2],
+            [
+                "--colors",
+                "0,3,1,9",
+                "--player-colors",
+                "-,D4FF1E,-,00000A"
             ]
         );
     }

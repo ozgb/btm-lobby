@@ -279,6 +279,7 @@ fn strangers_and_other_games_are_dropped() {
         Body::Seat {
             side: None,
             color: Some(5),
+            rgb: None,
             team: None,
         },
         Body::Addr {
@@ -324,6 +325,7 @@ fn host_only_messages_from_guests_are_dropped() {
             mods: Some(Vec::new()),
             mods_rev: 0,
             started: false,
+            own_colors: false,
         },
     ] {
         assert!(r.handle(a, &msg(body), 0).is_empty());
@@ -342,6 +344,7 @@ fn guest_changes_its_own_seat() {
         &msg(Body::Seat {
             side: Some(Side::Core),
             color: Some(7),
+            rgb: None,
             team: Some(2),
         }),
         0,
@@ -368,6 +371,7 @@ fn bad_seat_change_resyncs_only_the_sender() {
             &msg(Body::Seat {
                 side: change.0,
                 color: change.1,
+                rgb: None,
                 team: change.2,
             }),
             0,
@@ -391,6 +395,7 @@ fn a_color_change_that_fails_changes_nothing() {
         &msg(Body::Seat {
             side: Some(Side::Core),
             color: Some(host_color),
+            rgb: None,
             team: Some(3),
         }),
         0,
@@ -444,6 +449,7 @@ fn host_changes_its_own_ai_and_open_seats_but_not_guests() {
     let change = SeatChange {
         side: Some(Side::Core),
         color: Some(9),
+        rgb: None,
         team: Some(1),
     };
     r.change_seat(0, change).unwrap();
@@ -674,6 +680,7 @@ fn start_refuses_one_team() {
         &msg(Body::Seat {
             side: None,
             color: None,
+            rgb: None,
             team: Some(1),
         }),
         0,
@@ -822,6 +829,7 @@ fn started_room_is_frozen() {
             &msg(Body::Seat {
                 side: Some(Side::Core),
                 color: None,
+                rgb: None,
                 team: None
             }),
             0
@@ -1030,6 +1038,7 @@ fn guest_ignores_strangers_and_stale_rooms() {
             mods: Some(Vec::new()),
             mods_rev: 0,
             started: false,
+            own_colors: false,
         })
     };
     assert_eq!(
@@ -1157,6 +1166,7 @@ fn a_guest_past_its_burst_is_dropped_until_its_bucket_refills() {
     let seat = msg(Body::Seat {
         side: None,
         color: Some(8),
+        rgb: None,
         team: None,
     });
     assert!(
@@ -1230,6 +1240,7 @@ fn one_message_makes_at_most_one_room_per_guest() {
     let seat = msg(Body::Seat {
         side: Some(Side::Core),
         color: Some(9),
+        rgb: None,
         team: Some(3),
     });
     let out = r.handle(b, &seat, 0);
@@ -1330,6 +1341,7 @@ fn an_accept_that_a_room_overtook_keeps_the_newer_invite() {
         mods: Some(Vec::new()),
         mods_rev: 0,
         started: false,
+        own_colors: false,
     });
     assert_eq!(g.handle(host, &room), Some(GuestEvent::RoomChanged));
     let accept = msg(Body::Accept {
@@ -1400,6 +1412,7 @@ fn a_key_the_room_does_not_let_in_waits_on_the_request_list() {
         Body::Seat {
             side: None,
             color: Some(5),
+            rgb: None,
             team: None,
         },
         Body::Addr {
@@ -1916,6 +1929,7 @@ fn a_guest_is_not_asked_by_an_older_host() {
         mods: Some(Vec::new()),
         mods_rev: 0,
         started: false,
+        own_colors: false,
     });
     view.handle(host, &room);
     assert!(!view.is_ready_asked());
@@ -2166,4 +2180,70 @@ fn host_and_guest_agree_on_ready_after_any_loss() {
         assert!(view.is_ready_asked(), "seed {seed}: no way to say it");
     }
     assert!(was_ready > 10_000, "the test reaches it: {was_ready}");
+}
+
+#[test]
+fn own_colours_need_a_btm_that_shows_them() {
+    let (mut r, _) = room(3);
+    let (a, _) = join(&mut r, "alice");
+    let own = |c| SeatChange {
+        rgb: Some(Rgb([c, 0, 0])),
+        ..SeatChange::default()
+    };
+    assert_eq!(r.change_seat(0, own(1)), Err(RoomError::NoOwnColors));
+    let out = r.set_own_colors(true).unwrap();
+    assert!(matches!(
+        bodies_to(&out, &a)[..],
+        [Body::Room {
+            own_colors: true,
+            ..
+        }]
+    ));
+    let game_color = r.seats()[0].color;
+    r.change_seat(0, own(1)).unwrap();
+    assert_eq!(r.seats()[0].rgb, Some(Rgb([1, 0, 0])));
+    assert_eq!(r.seats()[0].color, game_color, "the seat keeps it");
+    assert_eq!(r.change_seat(2, own(1)), Err(RoomError::ColorTaken));
+
+    let seat = |color, rgb| {
+        msg(Body::Seat {
+            side: None,
+            color,
+            rgb,
+            team: None,
+        })
+    };
+    r.handle(a, &seat(None, Some(Rgb([1, 0, 0]))), 0);
+    assert_eq!(r.seats()[1].rgb, None, "the host has it");
+    r.handle(a, &seat(None, Some(Rgb([2, 0, 0]))), 0);
+    assert_eq!(r.seats()[1].rgb, Some(Rgb([2, 0, 0])));
+    r.handle(a, &seat(Some(7), None), 0);
+    assert_eq!((r.seats()[1].color, r.seats()[1].rgb), (7, None));
+
+    r.set_own_colors(false).unwrap();
+    assert_eq!(r.seats()[0].rgb, None);
+}
+
+#[test]
+fn an_open_seats_own_colour_goes_when_another_has_it_and_with_its_player() {
+    let (mut r, _) = room(3);
+    r.set_own_colors(true).unwrap();
+    let own = SeatChange {
+        rgb: Some(Rgb([1, 2, 3])),
+        ..SeatChange::default()
+    };
+    r.change_seat(1, own).unwrap();
+    r.change_seat(0, own).unwrap();
+    r.add_ai(1).unwrap();
+    assert_eq!(r.seats()[1].rgb, None);
+    let other = SeatChange {
+        rgb: Some(Rgb([4, 5, 6])),
+        ..SeatChange::default()
+    };
+    r.change_seat(1, other).unwrap();
+    let (plan, _) = r.clone().start().unwrap();
+    let shown: Vec<_> = plan.players.iter().map(|p| p.rgb).collect();
+    assert_eq!(shown, [own.rgb, other.rgb]);
+    r.remove_ai(1).unwrap();
+    assert_eq!(r.seats()[1].rgb, None);
 }

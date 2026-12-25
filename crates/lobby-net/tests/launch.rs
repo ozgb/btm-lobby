@@ -2,7 +2,8 @@
 //! first line of its stdin in the `--net-out` directory and exits with the code in `<net-out>/fake-exit`.
 use lobby_net::{
     EXTRA_ARGS_ENV, Error, GuestLaunch, HostLaunch, LOCKSTEP_FILE, LOGS_KEPT, ModArg, ModSet,
-    Outcome, Seat, Secret, Side, btm_check_mods, btm_config_schema, btm_mods, btm_version,
+    Outcome, Seat, Secret, Side, btm_check_mods, btm_config_schema, btm_mods, btm_takes_own_colors,
+    btm_version,
 };
 use std::io::{BufRead, Read};
 use std::net::Ipv4Addr;
@@ -25,6 +26,10 @@ fn main() {
     if args == ["--mod-interfaces"] {
         println!("{{}}");
         return;
+    }
+    if args.first().is_some_and(|a| a == "--player-colors") {
+        eprintln!("btm-playtest: --teams, --colors, --ai and --player-colors are for --host --map");
+        std::process::exit(1);
     }
     if args.first().is_some_and(|a| a == "--check-mods") {
         assert_eq!((&args[1][..], &args[3][..]), ("--mod-set", "--mod-store"));
@@ -154,12 +159,14 @@ fn host(net_out: PathBuf) -> HostLaunch {
                 side: Side::Arm,
                 team: 1,
                 color: 0,
+                rgb: None,
                 ai: false,
             },
             Seat {
                 side: Side::Core,
                 team: 2,
                 color: 1,
+                rgb: None,
                 ai: true,
             },
         ],
@@ -401,6 +408,8 @@ fn the_version_is_read_from_btm() {
     assert_eq!(btm_config_schema(&me()).unwrap().len(), 100_001);
     assert_eq!(btm_mods(&me()).unwrap(), Some("{}\n".into()));
     assert!(btm_mods(Path::new("/nonexistent/btm-playtest")).is_err());
+    assert!(btm_takes_own_colors(&me()).unwrap());
+    assert!(btm_takes_own_colors(Path::new("/nonexistent/btm-playtest")).is_err());
     let check = |store: &str| {
         let mods = vec![ModArg {
             digest: "a".repeat(64),

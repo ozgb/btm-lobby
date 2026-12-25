@@ -18,7 +18,7 @@ use btm_lobby::lobby::mods::{ModMsg, PromptStage};
 use btm_lobby::lobby::{BtmChoice, Connection, GuestPhase, HostPhase, Lobby, Msg, Page, Session};
 use btm_lobby::services::{BtmFiles, Services, now};
 use btm_lobby::store::{Store, sha256};
-use lobby_core::protocol::SeatKind;
+use lobby_core::protocol::{Rgb, SeatKind};
 use lobby_core::{Identity, Settings};
 use lobby_net::{Mode, Outcome};
 
@@ -331,6 +331,17 @@ fn two_lobbies_host_join_chat_and_play_a_match() {
             },
         )
         .await;
+        // the host's btm has answered by now, as it was asked before the room opened
+        if host.lobby().takes_own_colors() {
+            let green = Rgb([212, 255, 30]);
+            guest.send(Msg::OpenColorPicker(1));
+            guest.send(Msg::UseColor(green));
+            until(&clock, &mut host, &mut guest, 30, "the guest's own colour", |h, g| {
+                [h, g].iter().all(|l| l.seats().get(1).is_some_and(|s| s.rgb == Some(green)))
+            })
+            .await;
+            eprintln!("the guest plays in {green}");
+        }
         if let Ok(m) = std::env::var("BTM_LOBBY_E2E_MOD") {
             play_with_mod(&clock, &mut host, &mut guest, Path::new(&m)).await;
         }

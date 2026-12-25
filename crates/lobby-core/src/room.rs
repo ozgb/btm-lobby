@@ -10,7 +10,7 @@ use nostr::prelude::PublicKey;
 use crate::mods::{RoomMod, check_room_mods};
 use crate::protocol::{
     Body, CHAT_MAX, ListingContent, ListingState, MAP_MAX, MAX_COLOR, MAX_SEATS, MAX_TEAM,
-    MIN_SEATS, Message, RefuseReason, Seat, SeatKind, SeatReady, Side, TITLE_MAX,
+    MIN_SEATS, Message, RefuseReason, Rgb, Seat, SeatKind, SeatReady, Side, TITLE_MAX,
 };
 use crate::settings::clean_name;
 use crate::text::clean_text;
@@ -43,11 +43,13 @@ pub struct ChatLine {
     pub text: String,
 }
 
-/// A change to one seat; `None` leaves that field as it is.
+/// A change to one seat; `None` leaves that field as it is, but a `color` alone takes the
+/// seat's `rgb` away.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SeatChange {
     pub side: Option<Side>,
     pub color: Option<u8>,
+    pub rgb: Option<Rgb>,
     pub team: Option<u8>,
 }
 
@@ -67,6 +69,8 @@ pub enum RoomError {
     BadColor,
     #[error("another seat has that colour")]
     ColorTaken,
+    #[error("this room's btm shows only the game's colours")]
+    NoOwnColors,
     #[error("team must be 0 to {MAX_TEAM}")]
     BadTeam,
     #[error("no such guest")]
@@ -185,6 +189,8 @@ pub struct PlanSlot {
     pub lan: Option<SocketAddrV4>,
     pub side: Side,
     pub color: u8,
+    /// What every player sees it in, in place of `color`.
+    pub rgb: Option<Rgb>,
     /// 0 = no team, 1 to 4.
     pub team: u8,
 }
@@ -238,6 +244,7 @@ pub struct Room {
     mods_rev: u64,
     /// The last `rev` that a seat's `ready` was given.
     ready_rev: u64,
+    own_colors: bool,
     btm: String,
     invite: String,
     seats: Vec<Seat>,
@@ -290,6 +297,7 @@ impl Room {
             mods: setup.mods,
             mods_rev: 0,
             ready_rev: 0,
+            own_colors: false,
             btm: setup.btm,
             invite: setup.invite,
             seats,
@@ -336,6 +344,26 @@ impl Room {
 
     pub fn btm(&self) -> &str {
         &self.btm
+    }
+
+    /// Whether seats can have an `rgb`.
+    pub fn takes_own_colors(&self) -> bool {
+        self.own_colors
+    }
+
+    /// Says whether the room's btm can show seats in an `rgb`; a new room's is taken not to.
+    pub fn set_own_colors(&mut self, on: bool) -> Result<Vec<Outgoing>, RoomError> {
+        self.require_open()?;
+        if on == self.own_colors {
+            return Ok(Vec::new());
+        }
+        self.own_colors = on;
+        if !on {
+            for seat in &mut self.seats {
+                seat.rgb = None;
+            }
+        }
+        Ok(self.room_to_all())
     }
 
     pub fn state(&self) -> RoomState {
@@ -544,7 +572,7 @@ impl Room {
         if self.seats[i].kind != SeatKind::Open {
             return Err(RoomError::SeatNotOpen);
         }
-        self.seats[i].color = self.free_color(i, self.seats[i].color);
+        self.keep_colors_apart(i);
         self.seats[i].kind = SeatKind::Ai;
         self.seats[i].name = Some(AI_NAME.to_string());
         Ok(self.room_to_all())
@@ -711,6 +739,7 @@ impl Room {
                         .and_then(|g| g.lan),
                     side: s.side,
                     color: s.color,
+                    rgb: s.rgb,
                     team: s.team,
                 }
             })
@@ -802,13 +831,19 @@ impl Room {
             return Vec::new();
         }
         match &message.body {
-            Body::Seat { side, color, team } => {
+            Body::Seat {
+                side,
+                color,
+                rgb,
+                team,
+            } => {
                 if self.state != RoomState::Open {
                     return Vec::new();
                 }
                 let change = SeatChange {
                     side: *side,
                     color: *color,
+                    rgb: *rgb,
                     team: *team,
                 };
                 let before = self.seats[i].clone();
@@ -940,7 +975,7 @@ impl Room {
         can_ready: bool,
     ) -> Vec<Outgoing> {
         if self.seats[i].kind == SeatKind::Open {
-            self.seats[i].color = self.free_color(i, self.seats[i].color);
+            self.keep_colors_apart(i);
             self.seats[i].kind = SeatKind::Human;
             self.seats[i].pubkey = Some(from);
         }
@@ -1009,6 +1044,14 @@ impl Room {
                 return Err(RoomError::ColorTaken);
             }
         }
+        if let Some(rgb) = change.rgb {
+            if !self.own_colors {
+                return Err(RoomError::NoOwnColors);
+            }
+            if self.rgb_used_elsewhere(i, rgb) {
+                return Err(RoomError::ColorTaken);
+            }
+        }
         if change.team.is_some_and(|t| t > MAX_TEAM) {
             return Err(RoomError::BadTeam);
         }
@@ -1018,6 +1061,10 @@ impl Room {
         }
         if let Some(color) = change.color {
             seat.color = color;
+            seat.rgb = None;
+        }
+        if change.rgb.is_some() {
+            seat.rgb = change.rgb;
         }
         if let Some(team) = change.team {
             seat.team = team;
@@ -1030,6 +1077,21 @@ impl Room {
             .iter()
             .enumerate()
             .any(|(j, s)| j != i && s.kind != SeatKind::Open && s.color == color)
+    }
+
+    fn rgb_used_elsewhere(&self, i: usize, rgb: Rgb) -> bool {
+        self.seats
+            .iter()
+            .enumerate()
+            .any(|(j, s)| j != i && s.kind != SeatKind::Open && s.rgb == Some(rgb))
+    }
+
+    /// Gives an open seat that is being taken colours no taken seat has.
+    fn keep_colors_apart(&mut self, i: usize) {
+        self.seats[i].color = self.free_color(i, self.seats[i].color);
+        self.seats[i].rgb = self.seats[i]
+            .rgb
+            .filter(|rgb| !self.rgb_used_elsewhere(i, *rgb));
     }
 
     fn free_color(&self, i: usize, wanted: u8) -> u8 {
@@ -1046,6 +1108,7 @@ impl Room {
         seat.kind = SeatKind::Open;
         seat.name = None;
         seat.pubkey = None;
+        seat.rgb = None;
         seat.ready = None;
     }
 
@@ -1117,6 +1180,7 @@ impl Room {
             mods: Some(self.mods.clone()),
             mods_rev: self.mods_rev,
             started: self.state == RoomState::Started,
+            own_colors: self.own_colors,
         };
         vec![self.to(to, body)]
     }
@@ -1138,6 +1202,7 @@ fn open_seat(slot: usize) -> Seat {
             Side::Core
         },
         color: slot as u8,
+        rgb: None,
         team: 0,
         ready: None,
     }
@@ -1220,6 +1285,7 @@ pub struct GuestView {
     ready: SeatReady,
     /// The host has started the match, and `launch` is on its way.
     started: bool,
+    own_colors: bool,
     /// The host asked again after this guest said it was ready.
     ready_undone: bool,
     seq: u64,
@@ -1247,6 +1313,7 @@ impl GuestView {
                 seq: 0,
             },
             started: false,
+            own_colors: false,
             ready_undone: false,
             seq: 0,
             chat: VecDeque::new(),
@@ -1331,6 +1398,11 @@ impl GuestView {
         self.status == GuestStatus::Seated && self.started
     }
 
+    /// Whether the host takes an `rgb` for a seat.
+    pub fn takes_own_colors(&self) -> bool {
+        self.own_colors
+    }
+
     /// Whether this guest has said it is ready for the room as it is now.
     pub fn is_ready(&self) -> bool {
         self.ready.on
@@ -1405,6 +1477,7 @@ impl GuestView {
             self.to_host(Body::Seat {
                 side: change.side,
                 color: change.color,
+                rgb: change.rgb,
                 team: change.team,
             })
         })
@@ -1487,6 +1560,7 @@ impl GuestView {
                 mods,
                 mods_rev,
                 started,
+                own_colors,
             } => {
                 if *seq != 0 && *seq <= self.seq {
                     return None;
@@ -1498,6 +1572,7 @@ impl GuestView {
                 self.mods.clone_from(mods);
                 self.mods_rev = *mods_rev;
                 self.started = *started;
+                self.own_colors = *own_colors;
                 if let Some(theirs) = self.my_seat().and_then(|s| s.ready) {
                     let anew = theirs.rev != self.ready.rev;
                     self.ready_undone |= anew && self.ready.on;

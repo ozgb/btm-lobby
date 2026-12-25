@@ -1,5 +1,6 @@
 //! The window: a view of the lobby's state that only turns input into messages.
 
+mod colors;
 mod comments;
 mod packs;
 mod profile;
@@ -155,16 +156,6 @@ impl fmt::Display for BtmOpt {
     }
 }
 
-/// The colours a seat can take: its own and those no other seat has.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ColorOpt(u8);
-
-impl fmt::Display for ColorOpt {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(color_name(self.0))
-    }
-}
-
 /// The world to show, by name; empty for another one each start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WorldOpt(&'static str);
@@ -204,6 +195,9 @@ fn window(lobby: &Lobby, size: Size) -> Element<'_, Msg> {
             (None, Some(p), _) => ban_picker(lobby, p, narrow),
             (None, None, Some(p)) => mod_prompt(lobby, p, narrow),
             (None, None, None) if lobby.loader().is_some() => packs::loader(lobby, narrow),
+            (None, None, None) if let Some(p) = lobby.color_picker() => {
+                colors::picker(lobby, p, narrow)
+            }
             (None, None, None) if lobby.is_rules_open() => rules(lobby, narrow),
             (None, None, None) => room(lobby, narrow),
         },
@@ -703,6 +697,9 @@ fn header(lobby: &Lobby, narrow: bool, short: bool) -> Element<'_, Msg> {
                         .into(),
                 ];
                 return top("Join on a local build".into(), actions, narrow);
+            }
+            Page::Room if let Some(p) = lobby.color_picker() => {
+                return colors::picker_header(lobby, p, narrow);
             }
             Page::Room => {
                 if lobby.is_rules_open() {
@@ -1716,52 +1713,6 @@ fn room(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
     .into()
 }
 
-fn color_name(color: u8) -> &'static str {
-    NAMES.get(usize::from(color)).copied().unwrap_or("?")
-}
-
-fn player_color(lobby: &Lobby, color: u8) -> Color {
-    let colors = lobby.player_colors();
-    let [r, g, b] = colors.get(usize::from(color)).copied().unwrap_or_default();
-    Color::from_rgb8(r, g, b)
-}
-
-fn swatch(lobby: &Lobby, color: u8) -> Element<'static, Msg> {
-    let color = player_color(lobby, color);
-    container(space().width(SWATCH).height(SWATCH))
-        .style(move |theme: &Theme| container::Style {
-            background: Some(color.into()),
-            border: Border {
-                color: theme.extended_palette().background.base.text,
-                width: 2.0,
-                radius: 0.into(),
-            },
-            ..container::Style::default()
-        })
-        .into()
-}
-
-/// The colours this seat can take, each with its swatch.
-fn color_picker(lobby: &Lobby, slot: u8, current: u8) -> Element<'static, Msg> {
-    let free: Vec<ColorOpt> = (0..COLORS as u8)
-        .filter(|c| *c == current || lobby.color_holder(slot, *c).is_none())
-        .map(ColorOpt)
-        .collect();
-    let colors = free.iter().map(|c| player_color(lobby, c.0)).collect();
-    let list = pick_list(free, Some(ColorOpt(current)), move |c| {
-        Msg::SeatColor(slot, c.0)
-    })
-    .padding(iced::Padding::from([7, 10]).left(34))
-    .width(Fill);
-    stack![
-        swatches::with_swatches(list, colors, SWATCH, SWATCH_LEFT),
-        container(swatch(lobby, current))
-            .padding(iced::Padding::ZERO.left(SWATCH_LEFT))
-            .center_y(Fill),
-    ]
-    .into()
-}
-
 pub(crate) fn seat_row(
     lobby: &Lobby,
     r: SeatRow,
@@ -1799,14 +1750,14 @@ pub(crate) fn seat_row(
         name = name.push(quiet("Kick").on_press(Msg::Kick(pk)));
     }
 
-    let (side, color, team) = (r.seat.side, r.seat.color, r.seat.team);
+    let (side, team) = (r.seat.side, r.seat.team);
     let what: Element<'static, Msg> = if r.editable {
         row![
             pick_list(&SIDES[..], Some(SideOpt(side)), move |s| Msg::SeatSide(
                 slot, s.0
             ))
             .width(Length::FillPortion(10)),
-            container(color_picker(lobby, slot, color)).width(Length::FillPortion(14)),
+            container(colors::choice(lobby, &r.seat)).width(Length::FillPortion(14)),
             pick_list(
                 (0..=MAX_TEAM).map(TeamOpt).collect::<Vec<_>>(),
                 Some(TeamOpt(team)),
@@ -1827,13 +1778,7 @@ pub(crate) fn seat_row(
         };
         row![
             inset(text(SideOpt(side).to_string()).into(), 10),
-            inset(
-                row![swatch(lobby, color), text(color_name(color))]
-                    .spacing(GAP)
-                    .align_y(Alignment::Center)
-                    .into(),
-                14
-            ),
+            inset(colors::shown(lobby, &r.seat), 14),
             inset(text(TeamOpt(team).to_string()).into(), 11),
         ]
         .spacing(PAD)

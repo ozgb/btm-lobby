@@ -127,6 +127,14 @@ pub fn btm_mods(btm: &Path) -> Result<Option<String>, Error> {
     )))
 }
 
+/// Whether btm knows `--player-colors` (docs/DESIGN.md 3.1). Blocks up to 10 s.
+pub fn btm_takes_own_colors(btm: &Path) -> Result<bool, Error> {
+    // Without --host every btm refuses the flag before it starts anything, and says which way.
+    let args = ["--player-colors", "-", "--game", ".", "--headless"].map(OsString::from);
+    let (err, _) = ask(btm, &args, Stream::Stderr, TIMEOUT)?;
+    Ok(err.contains("--player-colors") && !err.contains("unknown argument"))
+}
+
 /// Has btm resolve and load these mods as for a match, and returns the JSON it answers with.
 /// Blocks up to 60 s, or until `cancel` is set.
 pub fn btm_check_mods(btm: &Path, mods: &ModSet, cancel: &AtomicBool) -> Result<String, Error> {

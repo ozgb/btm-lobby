@@ -25,5 +25,6 @@ pub use launch::{
 };
 pub use portmap::{PortMapping, Router};
 pub use version::{
-    BtmVersion, btm_check_mods, btm_config_schema, btm_mods, btm_version, version_text,
+    BtmVersion, btm_check_mods, btm_config_schema, btm_mods, btm_takes_own_colors, btm_version,
+    version_text,
 };
