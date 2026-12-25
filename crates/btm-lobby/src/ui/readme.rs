@@ -139,23 +139,25 @@ fn facts(lobby: &Lobby, m: &ModRow, narrow: bool) -> Vec<Element<'static, Msg>> 
             .spacing(GAP * 2.0)
         };
         out.push(theme::field("Downloads", "", says(t.downloads), narrow));
-        let votes = |count: Count, vote| {
+        let all = |count: Count, vote| {
             let own = t.vote == Some(vote);
             let change = if own { None } else { Some(vote) };
             let press =
                 (key.author != lobby.me()).then(|| Msg::Mods(ModMsg::Vote(key.clone(), change)));
-            row![
-                theme::vote(vote, count.all.to_string(), own, press),
-                small(format!("{} in your circle", count.circle)).wrapping(Wrapping::None),
-            ]
-            .spacing(GAP)
-            .align_y(Alignment::Center)
+            theme::vote(vote, count.all.to_string(), own, press)
         };
         let read = matches!(lobby.thread(key).map(|t| &t.list), Some(Loaded::Ready(_)));
-        let line = row![votes(t.up, Vote::Up), votes(t.down, Vote::Down)]
-            .push(read.then(|| theme::comment_count(lobby.comments(key).len())))
-            .spacing(GAP * 3.0)
-            .align_y(Alignment::Center);
+        let pair = |up, down| row![up, down].spacing(GAP * 2.0).align_y(Alignment::Center);
+        let line = row![
+            pair(all(t.up, Vote::Up), all(t.down, Vote::Down)),
+            pair(
+                theme::circle_votes(Vote::Up, t.up.circle),
+                theme::circle_votes(Vote::Down, t.down.circle),
+            ),
+        ]
+        .push(read.then(|| theme::comment_count(lobby.comments(key).len())))
+        .spacing(GAP * 3.0)
+        .align_y(Alignment::Center);
         out.push(theme::field("Feedback", "", line.wrap(), narrow));
     }
     let installed = lobby.installed_mod(&m.label.digest);

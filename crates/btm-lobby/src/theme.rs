@@ -692,6 +692,28 @@ pub fn vote<'a, M: Clone + 'a>(
     hint(thumb, says)
 }
 
+/// A thumb and how many of the player's circle gave it, in the colour of the friend marker.
+pub fn circle_votes<'a, M: 'a>(vote: Vote, n: usize) -> Element<'a, M> {
+    let count = row![
+        icon(
+            Icon::Thumb { vote, full: false },
+            THUMB,
+            worlds::world().good
+        ),
+        text(n)
+            .size(TEXT)
+            .style(text::success)
+            .wrapping(text::Wrapping::None),
+    ]
+    .spacing(6.0)
+    .align_y(Alignment::Center);
+    let says = match vote {
+        Vote::Up => "Thumbs up in your circle",
+        Vote::Down => "Thumbs down in your circle",
+    };
+    hint(count, says)
+}
+
 /// How many comments there are: a speech bubble and the number.
 pub fn comment_count<'a, M: 'a>(n: usize) -> Element<'a, M> {
     let count = row![

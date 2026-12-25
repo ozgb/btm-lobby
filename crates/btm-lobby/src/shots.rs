@@ -819,6 +819,8 @@ fn shots_of_people_mods_and_settings() {
     // the mark of the mod's author
     let mark = iced::Point::new(206.0, 1230.0);
     shot_with("readme-comments-author", "Rust", tall, &l, Some(mark));
+    let circle = iced::Point::new(350.0, 398.0);
+    shot_with("readme-circle", "Rust", WIDE, &l, Some(circle));
     let tall = Size::new(360.0, 2400.0);
     shot("readme-comments-narrow", "Frost", tall, &l);
     shot("readme-large", "Eclipse", Size::new(1916.0, 1159.0), &l);
