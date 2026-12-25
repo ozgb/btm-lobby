@@ -7363,16 +7363,23 @@ fn a_dm_from_somebody_only_followed_or_following_is_a_request() {
     let [followed, follower] = [key(), key()];
     l.update(Msg::Follows(Ok(vec![ann, followed])));
     l.update(Msg::Followers(Ok(vec![ann, follower])));
-    for pk in [followed, follower] {
+    let asked = [
+        (followed, vec!["profiles", "followers"]),
+        (follower, vec!["profiles"]),
+    ];
+    for (pk, asks) in asked {
         let fx = arrives(&mut l, &dm(pk, me, "hi", NOW));
-        assert_eq!(kinds(&fx), ["profiles"]);
+        assert_eq!(kinds(&fx), asks);
         assert!(l.is_dm_request(&pk));
     }
     assert_eq!((l.dm_talks().1.len(), l.unread_dms()), (2, 0));
 
-    l.update(Msg::Followers(Ok(vec![ann, follower, followed])));
+    let more = arrives(&mut l, &dm(followed, me, "there?", NOW + 1));
+    assert!(more.is_empty(), "asked already");
+    let fx = l.update(Msg::Followers(Ok(vec![ann, follower, followed])));
+    assert!(kinds(&fx).contains(&"attention"), "{fx:?}");
     assert!(!l.is_dm_request(&followed), "a friend now");
-    assert_eq!(l.unread_dms(), 1);
+    assert_eq!(l.unread_dms(), 2);
 
     // writing first is no request
     l.update(Msg::Dms(DmMsg::ShowRequests(true)));
@@ -7412,11 +7419,7 @@ fn strangers_cannot_push_out_a_friends_conversation() {
     // the relays can send them before the follow list
     l.update(history(&all, true));
     l.update(Msg::Follows(Ok(vec![ann, followed])));
-    assert_eq!(
-        l.dm_talks().1.len(),
-        TALKS_MAX + 7,
-        "nobody is a friend yet"
-    );
+    assert_eq!(l.dm_talks().1.len(), TALKS_MAX + 5, "all are kept");
     l.update(Msg::Followers(Ok(vec![ann])));
     let (contacts, requests) = l.dm_talks();
     assert_eq!((contacts.len(), requests.len()), (1, TALKS_MAX - 1));
@@ -7455,6 +7458,63 @@ fn a_blocked_players_dms_are_dropped_until_they_are_unblocked() {
     assert_eq!(says(&l, &ann), ["hi", "hello?"]);
 
     assert!(l.update(Msg::Block(me)).is_empty(), "not oneself");
+}
+
+#[test]
+fn a_followed_player_counts_as_a_friend_until_the_followers_are_known() {
+    let (mut l, me) = ready("Me");
+    let [ann, eve] = [key(), key()];
+    arrives(&mut l, &dm(eve, me, "spam", NOW));
+    let fx = l.update(Msg::Follows(Ok(vec![ann])));
+    assert!(!kinds(&fx).contains(&"attention"), "{fx:?}");
+    arrives(&mut l, &dm(ann, me, "hi", NOW));
+    l.update(Msg::Followers(Err("no answer".into())));
+    assert_eq!(l.unread_dms(), 1);
+    assert!(!l.is_dm_request(&ann) && l.is_dm_request(&eve));
+
+    // a message can come before the follows
+    let (mut l, me) = ready("Me");
+    let fx = arrives(&mut l, &dm(ann, me, "hi", NOW));
+    assert!(!kinds(&fx).contains(&"attention"), "{fx:?}");
+    let fx = l.update(Msg::Follows(Ok(vec![ann])));
+    assert!(kinds(&fx).contains(&"attention"), "{fx:?}");
+}
+
+#[test]
+fn a_player_blocked_before_the_follows_came_is_unfollowed() {
+    let (mut l, _) = ready("Me");
+    let [ann, bob, eve] = [key(), key(), key()];
+    for pk in [bob, eve] {
+        assert_eq!(kinds(&l.update(Msg::Block(pk))), ["save"]);
+    }
+    let unfollowed = |fx: Vec<Effect>| {
+        let keys = fx.iter().filter_map(|e| match e {
+            Effect::Unfollow(pk) => Some(*pk),
+            _ => None,
+        });
+        keys.collect::<Vec<_>>()
+    };
+    let fx = l.update(Msg::Follows(Ok(vec![ann, bob, eve])));
+    assert_eq!(unfollowed(fx), [bob], "one at a time");
+    assert_eq!(
+        unfollowed(l.update(Msg::Follows(Ok(vec![ann, eve])))),
+        [eve]
+    );
+    assert!(unfollowed(l.update(Msg::Follows(Ok(vec![ann])))).is_empty());
+}
+
+#[test]
+fn an_unblock_during_a_history_question_asks_once_more() {
+    let (mut l, _) = ready("Me");
+    let bob = key();
+    l.update(Msg::Block(bob));
+    assert_eq!(
+        kinds(&l.update(Msg::Unblock(bob))),
+        ["save"],
+        "asking already"
+    );
+    assert_eq!(kinds(&l.update(history(&[], true))), ["dm-history"]);
+    assert!(l.update(history(&[], true)).is_empty());
 }
 
 #[test]

@@ -98,10 +98,14 @@ pub(super) struct Dms {
     named: HashSet<PublicKey>,
     pub(super) follows_known: bool,
     pub(super) followers_known: bool,
+    /// Those whose fresh message asked for no attention, but who may turn out to be friends.
+    unsure: HashSet<PublicKey>,
     /// The relays are being asked for older messages.
     asking: bool,
     /// A relay came back meanwhile.
     ask_again: bool,
+    /// The answer they are working on may lack what was dropped.
+    outdated: bool,
     /// They have answered, so what comes now is new.
     caught_up: bool,
     /// Why older messages may be missing.
@@ -205,7 +209,12 @@ impl Lobby {
     }
 
     fn is_dm_contact(&self, pk: &PublicKey) -> bool {
-        self.is_friend(pk) || self.dms.written.contains(pk)
+        let is_friend = if self.dms.followers_known {
+            self.is_friend(pk)
+        } else {
+            self.is_following(pk)
+        };
+        is_friend || self.dms.written.contains(pk)
     }
 
     pub(super) fn update_dms(&mut self, msg: DmMsg) -> Vec<Effect> {
@@ -257,13 +266,18 @@ impl Lobby {
                     // else they are all asked for at once after the history
                     fx.extend(self.name_dm_peers());
                 }
-                if theirs
-                    && is_new
-                    && self.dms.unread(&peer).next().is_some()
-                    && self.is_dm_contact(&peer)
-                    && self.btm == BtmState::Idle
-                {
-                    fx.push(Effect::AskAttention);
+                if theirs && is_new {
+                    if self.is_dm_contact(&peer) {
+                        fx.extend(self.point_at_dms(&[peer]));
+                    } else if self.is_following(&peer) {
+                        // they may have followed back since the followers were asked for
+                        if self.dms.unsure.is_empty() {
+                            fx.push(Effect::FetchFollowers);
+                        }
+                        self.dms.unsure.insert(peer);
+                    } else if !self.dms.follows_known {
+                        self.dms.unsure.insert(peer);
+                    }
                 }
                 return fx;
             }
@@ -288,7 +302,9 @@ impl Lobby {
                 self.drop_talks();
                 let mut fx = self.read_open_talk();
                 fx.extend(self.name_dm_peers());
-                if std::mem::take(&mut self.dms.ask_again) && self.dms.history_failed.is_some() {
+                let again = std::mem::take(&mut self.dms.ask_again);
+                let outdated = std::mem::take(&mut self.dms.outdated);
+                if outdated || again && self.dms.history_failed.is_some() {
                     fx.push(self.ask_dm_history(generation));
                 }
                 return fx;
@@ -330,6 +346,32 @@ impl Lobby {
         fx
     }
 
+    /// Asks for attention if one of these has written something unread.
+    fn point_at_dms(&self, peers: &[PublicKey]) -> Option<Effect> {
+        let has_new = peers.iter().any(|pk| self.dms.unread(pk).next().is_some());
+        (has_new && self.btm == BtmState::Idle).then_some(Effect::AskAttention)
+    }
+
+    /// Sorts the conversations by the follows and followers that just came.
+    pub(super) fn sort_talks(&mut self) -> Option<Effect> {
+        self.drop_talks();
+        let unsure = std::mem::take(&mut self.dms.unsure);
+        let mut friends: Vec<PublicKey> = unsure.into_iter().collect();
+        friends.retain(|pk| self.is_dm_contact(pk));
+        self.point_at_dms(&friends)
+    }
+
+    /// The followers couldn't be read, so the next message asks for them again.
+    pub(super) fn followers_failed(&mut self) {
+        self.dms.unsure.clear();
+    }
+
+    /// Asks for older messages again after some were dropped.
+    pub(super) fn restore_dms(&mut self) -> Vec<Effect> {
+        self.dms.outdated = self.dms.asking;
+        self.update_dms(DmMsg::Reload)
+    }
+
     /// Drops the conversation with a player who was blocked.
     pub(super) fn forget_talk(&mut self, pk: &PublicKey) {
         self.dms.talks.remove(pk);
@@ -342,6 +384,7 @@ impl Lobby {
         self.dms.named.clear();
         self.dms.caught_up = false;
         self.dms.ask_again = false;
+        self.dms.outdated = false;
         self.ask_dm_history(generation)
     }
 
@@ -410,7 +453,7 @@ impl Lobby {
     /// Forgets the conversations past [`TALKS_MAX`]: strangers' first, then those of players only
     /// followed, then the oldest. Before the follows and followers have come, everyone could be a
     /// stranger.
-    pub(super) fn drop_talks(&mut self) {
+    fn drop_talks(&mut self) {
         let max = if self.dms.follows_known && self.dms.followers_known {
             TALKS_MAX
         } else {

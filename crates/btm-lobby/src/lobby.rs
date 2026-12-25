@@ -2236,9 +2236,10 @@ impl Lobby {
             Msg::Follows(Ok(keys)) => {
                 self.follows = keys;
                 self.dms.follows_known = true;
-                self.drop_talks();
                 self.refresh_own_profile();
                 let mut fx = self.refresh_admit();
+                fx.extend(self.sort_talks());
+                fx.extend(self.unfollow_blocked());
                 if !self.follows.is_empty() {
                     fx.push(Effect::FetchProfiles(self.follows.clone()));
                 }
@@ -2254,8 +2255,8 @@ impl Lobby {
                 let before = self.friends();
                 self.followers = keys;
                 self.dms.followers_known = true;
-                self.drop_talks();
                 let mut fx = self.refresh_admit();
+                fx.extend(self.sort_talks());
                 if self.friends() != before {
                     // the circle has changed
                     fx.extend(self.ask_all_marks());
@@ -2272,6 +2273,7 @@ impl Lobby {
                 return fx;
             }
             Msg::Followers(Err(e)) => {
+                self.followers_failed();
                 return self.fail(&format!("Could not read your followers: {e}"));
             }
             Msg::Profiles(p) => self.profiles.extend(p),

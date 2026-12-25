@@ -2,7 +2,6 @@
 
 use lobby_core::PublicKey;
 
-use super::dms::DmMsg;
 use super::{Effect, HostPhase, Lobby, Session};
 
 impl Lobby {
@@ -44,8 +43,15 @@ impl Lobby {
         self.settings.blocked.retain(|k| *k != pk);
         let mut fx = vec![Effect::SaveSettings(self.settings.clone())];
         // what they wrote meanwhile was dropped
-        fx.extend(self.update_dms(DmMsg::Reload));
+        fx.extend(self.restore_dms());
         fx
+    }
+
+    /// Unfollows a blocked player who is still followed: the follows weren't known when they were
+    /// blocked, or saving them failed. One at a time, as each answer brings the follows again.
+    pub(super) fn unfollow_blocked(&self) -> Option<Effect> {
+        let pk = self.follows.iter().find(|pk| self.is_blocked(pk))?;
+        Some(Effect::Unfollow(*pk))
     }
 
     pub(super) fn follow(&mut self, pk: PublicKey) -> Vec<Effect> {
