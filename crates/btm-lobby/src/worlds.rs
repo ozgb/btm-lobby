@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use iced::widget::image::{self, FilterMethod, Handle};
-use iced::widget::{container, responsive, space};
-use iced::{Color, ContentFit, Element, Fill, Theme, color};
+use iced::widget::space;
+use iced::{Color, ContentFit, Element, Fill, Size, Theme, color};
 
 use crate::theme;
 
@@ -231,35 +231,55 @@ fn picture(columns: usize, rows: usize) -> Handle {
     })
 }
 
-/// The landscape, in whatever height the page leaves; nothing when that is too little.
+/// The most of the window's height the landscape takes.
+const SHARE: f32 = 0.24;
+
+/// The pixels of the window to one of the picture's, and the picture's rows, in a window of this size.
+fn measure(window: Size) -> (f32, usize) {
+    let scale = (window.width / WIDTH as f32).ceil().max(SCALE);
+    let rows = ((window.height * SHARE / scale) as usize).min(HEIGHT);
+    (scale, if rows < ROWS_MIN { 0 } else { rows })
+}
+
+/// How much of a window of this size the landscape takes at the bottom; 0 when it is too low for one.
+pub fn landscape_height(window: Size) -> f32 {
+    let (scale, rows) = measure(window);
+    rows as f32 * scale
+}
+
+/// The landscape along the bottom of the window. Its place and height follow from the window's
+/// size alone, so that it stays where it is from one page to the next.
 ///
 /// Each of its pixels is two of the window's across, and more only when the window is wider than
 /// that makes the picture.
-pub fn landscape<'a, M: 'a>() -> Element<'a, M> {
-    responsive(|size| {
-        let scale = (size.width / WIDTH as f32).ceil().max(SCALE);
-        let rows = ((size.height / scale) as usize).min(HEIGHT);
-        if rows < ROWS_MIN {
-            return space().into();
-        }
-        let columns = ((size.width / scale).ceil() as usize).min(WIDTH);
-        container(
-            image::Image::new(picture(columns, rows))
-                .content_fit(ContentFit::None)
-                .filter_method(FilterMethod::Nearest)
-                .scale(scale)
-                .width(Fill)
-                .height(rows as f32 * scale),
-        )
-        .align_bottom(Fill)
+pub fn landscape<'a, M: 'a>(window: Size) -> Element<'a, M> {
+    let (scale, rows) = measure(window);
+    if rows == 0 {
+        return space().into();
+    }
+    let columns = ((window.width / scale).ceil() as usize).min(WIDTH);
+    image::Image::new(picture(columns, rows))
+        .content_fit(ContentFit::None)
+        .filter_method(FilterMethod::Nearest)
+        .scale(scale)
+        .width(Fill)
+        .height(rows as f32 * scale)
         .into()
-    })
-    .into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_landscape_is_left_out_of_a_low_window_and_never_more_than_its_share() {
+        assert_eq!(landscape_height(Size::new(860.0, 640.0)), 152.0);
+        assert_eq!(landscape_height(Size::new(360.0, 320.0)), 0.0);
+        for height in 100..2000 {
+            let h = height as f32;
+            assert!(landscape_height(Size::new(860.0, h)) <= h * SHARE);
+        }
+    }
 
     #[test]
     fn every_picture_decodes_and_fades_from_nothing() {

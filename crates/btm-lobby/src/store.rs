@@ -250,6 +250,11 @@ impl Store {
         })
     }
 
+    /// A file for something whose digest isn't known yet.
+    pub fn scratch(&self) -> Result<Incoming<'_>, String> {
+        self.begin(&Digest([0; 32]))
+    }
+
     /// Keeps `bytes` under their digest.
     pub fn put(&self, bytes: &[u8]) -> Result<Digest, String> {
         let d = sha256(bytes);
@@ -282,6 +287,17 @@ impl Write for Incoming<'_> {
 }
 
 impl Incoming<'_> {
+    /// What was written, to read from its start.
+    pub fn reopen(&self) -> Result<File, String> {
+        File::open(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))
+    }
+
+    /// Moves the file into place as `d`, the digest of what was written.
+    pub fn keep_as(mut self, d: Digest) -> Result<(), String> {
+        self.want = d;
+        self.keep(d).map(|_| ())
+    }
+
     /// Moves the file into place if `got`, the digest of what was written, is the one wanted;
     /// `false` if it isn't.
     pub fn keep(mut self, got: Digest) -> Result<bool, String> {

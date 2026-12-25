@@ -62,8 +62,8 @@ impl MapInfo {
     }
 }
 
-/// A map's minimap, made once so the window uploads it once.
-#[derive(Debug, Clone)]
+/// A map's minimap or a unit's picture, made once so the window uploads it once.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Picture {
     pub width: u32,
     pub height: u32,

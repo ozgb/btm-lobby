@@ -109,7 +109,7 @@ struct GhTagged {
     release: GhRelease,
 }
 
-fn is_named(url: &Url, name: &str) -> bool {
+pub(super) fn is_named(url: &Url, name: &str) -> bool {
     file_of(url) == Some(name)
 }
 
@@ -133,7 +133,7 @@ fn pick_manifest(assets: &[Url], name: Option<&str>) -> Option<Url> {
 
 impl Fetcher<'_> {
     /// Reads GitHub's answer for `path` of its API.
-    pub(super) fn api<T: DeserializeOwned>(&mut self, path: &str) -> Result<T, Miss> {
+    pub(super) fn api<T: DeserializeOwned>(&self, path: &str) -> Result<T, Miss> {
         let url = Url::parse(&format!("{}/{path}", self.github.api))
             .map_err(|e| Miss::Source(e.to_string()))?;
         let hosts = self.github.hosts.clone();
@@ -144,7 +144,7 @@ impl Fetcher<'_> {
     }
 
     /// The manifest of a link to a file: its URL at the commit the link names now, and its bytes.
-    fn pinned(&mut self, repo: &str, ref_and_path: &[String]) -> Result<(Url, Vec<u8>), Miss> {
+    fn pinned(&self, repo: &str, ref_and_path: &[String]) -> Result<(Url, Vec<u8>), Miss> {
         let first = match ref_and_path {
             [refs, kind, ..] if refs == "refs" && (kind == "heads" || kind == "tags") => 3,
             _ => 1,
@@ -172,7 +172,7 @@ impl Fetcher<'_> {
     }
 
     /// The commit a branch, tag or commit is at.
-    fn commit(&mut self, repo: &str, name: &[String]) -> Result<String, Miss> {
+    fn commit(&self, repo: &str, name: &[String]) -> Result<String, Miss> {
         if let [commit] = name
             && is_commit(commit)
         {
@@ -186,26 +186,27 @@ impl Fetcher<'_> {
         sha.ok_or_else(none)
     }
 
-    fn file_at(
-        &mut self,
-        repo: &str,
-        commit: &str,
-        path: &[String],
-    ) -> Result<(Url, Vec<u8>), Miss> {
+    fn file_at(&self, repo: &str, commit: &str, path: &[String]) -> Result<(Url, Vec<u8>), Miss> {
         let url = format!("{}/{repo}/{commit}/{}", self.github.raw, path.join("/"));
         let url = source_url(&url).ok_or_else(|| Miss::Stop("the link is too long".into()))?;
         let bytes = self.manifest_at(&url)?;
         Ok((url, bytes))
     }
 
-    fn manifest_at(&mut self, url: &Url) -> Result<Vec<u8>, Miss> {
+    fn manifest_at(&self, url: &Url) -> Result<Vec<u8>, Miss> {
         let mut bytes = Vec::new();
         self.get(url, &hosts_for(url), MANIFEST_MAX, &mut bytes)?;
         Ok(bytes)
     }
 
-    /// The release of `repo` with the most of the mod's parts, the newest of those.
-    fn release_with(&mut self, repo: &str, m: &Manifest) -> Result<Option<GithubRelease>, Miss> {
+    /// The release of `repo` with the most of the mod's parts, the newest of those. One with this
+    /// manifest and an archive has them all.
+    pub(super) fn release_with(
+        &self,
+        repo: &str,
+        m: &Manifest,
+        digest: &Digest,
+    ) -> Result<Option<GithubRelease>, Miss> {
         let all: Vec<GhTagged> =
             self.api(&format!("repos/{repo}/releases?per_page={RELEASES_ASKED}"))?;
         // GitHub lists the newest first, and max_by_key takes the last of equals
@@ -215,7 +216,10 @@ impl Fetcher<'_> {
             .filter_map(|r| {
                 let assets = r.release.by_digest();
                 let has = m.parts.iter().filter(|p| assets.contains_key(&p.digest));
-                Some((has.count(), GithubRelease::new(repo, &r.tag_name)?))
+                let archived =
+                    assets.contains_key(digest) && r.release.assets().archive().is_some();
+                let has = if archived { usize::MAX } else { has.count() };
+                Some((has, GithubRelease::new(repo, &r.tag_name)?))
             })
             .filter(|(has, _)| *has > 0)
             .max_by_key(|(has, _)| *has)
@@ -223,18 +227,18 @@ impl Fetcher<'_> {
     }
 
     /// Reads the manifest a link names and finds where its parts are, without downloading them.
-    pub fn read_link(&mut self, link: &GithubLink) -> Result<LinkedMod, String> {
+    pub fn read_link(&self, link: &GithubLink) -> Result<LinkedMod, String> {
         self.linked(link).map_err(|e| e.to_string())
     }
 
-    fn linked(&mut self, link: &GithubLink) -> Result<LinkedMod, Miss> {
+    fn linked(&self, link: &GithubLink) -> Result<LinkedMod, Miss> {
         let mut missing = Vec::new();
         let mut unsearched = None;
         let (repo, url, bytes, m, sources) = match link {
             GithubLink::File { repo, ref_and_path } => {
                 let (url, bytes) = self.pinned(repo, ref_and_path)?;
                 let m = checked(&bytes)?;
-                let github = match self.release_with(repo, &m) {
+                let github = match self.release_with(repo, &m, &crate::store::sha256(&bytes)) {
                     Ok(r) => r,
                     // the files may all be in the repository
                     Err(Miss::Source(e)) => {
@@ -262,7 +266,9 @@ impl Fetcher<'_> {
                 })?;
                 let bytes = self.manifest_at(&url)?;
                 let m = checked(&bytes)?;
-                let lost = |p: &&Part| !assets.by_digest.contains_key(&p.digest);
+                // what the archive has shows when the mod is checked
+                let archived = assets.archive().is_some();
+                let lost = |p: &&Part| !archived && !assets.by_digest.contains_key(&p.digest);
                 missing.extend(
                     m.parts
                         .iter()
