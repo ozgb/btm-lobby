@@ -2492,6 +2492,7 @@ fn a_mod(name: &str, version: &str) -> InstalledMod {
 
 fn scanned(mods: &[&InstalledMod]) -> Msg {
     Msg::Mods(ModMsg::Scanned(Ok(ModScan {
+        number: 0,
         store: "/store".into(),
         mods: mods.iter().map(|m| (*m).clone()).collect(),
         commanders: HashMap::new(),
@@ -2853,6 +2854,7 @@ fn a_commander_of_one_of_the_mods_is_not_banned() {
     w.send(
         hk,
         Msg::Mods(ModMsg::Scanned(Ok(ModScan {
+            number: 0,
             downloaded: Default::default(),
             store: "/store".into(),
             commanders: [(sides.digest, ["ARMFARK".to_string()].into())].into(),
@@ -5442,4 +5444,117 @@ fn a_mod_moves_right_after_the_one_that_covers_it() {
     assert_eq!(digests(w.get(&hk)), [b, c, a, d]);
     w.send(hk, Msg::Mods(ModMsg::MoveAfter(2, 9)));
     assert_eq!(digests(w.get(&hk)), [b, c, a, d]);
+}
+
+/// A lobby with the form of a game open, and a pack of `mods` picked for it.
+fn picked_in_form(form: Msg, pack: &Pack, has: &[&InstalledMod]) -> (Lobby, Vec<Effect>) {
+    let (mut l, _) = ready("Me");
+    l.update(scanned(has));
+    l.update(Msg::Mods(ModMsg::Packs(vec![pack.clone()], None)));
+    l.update(form);
+    let fx = l.update(Msg::Mods(ModMsg::PickPack(pack.id.clone())));
+    (l, fx)
+}
+
+fn looking_up(fx: &[Effect]) -> u64 {
+    match fx {
+        [Effect::Mods(ModEffect::LookUp { token, .. })] => *token,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Finds and confirms the mod the prompt of `token` asks about.
+fn confirm(l: &mut Lobby, token: u64, m: &InstalledMod) {
+    let (_, v) = published(&Identity::generate(), m, NOW);
+    let result = Ok(vec![fetch_of(m.digest, vec![v])]);
+    l.update(Msg::Mods(ModMsg::LookedUp { token, result }));
+    l.update(Msg::Mods(ModMsg::Confirm));
+}
+
+fn got(token: u64, m: &InstalledMod) -> Msg {
+    Msg::Mods(ModMsg::Fetched {
+        token,
+        digest: m.digest,
+        result: Ok(m.clone()),
+    })
+}
+
+#[test]
+fn a_pack_picked_in_a_form_asks_there_and_goes_with_the_form() {
+    let keys = a_mod("Keys", "0.2");
+    let pack = Pack::named("One", vec![RoomMod::new(keys.digest)], &[]).unwrap();
+    for form in [Msg::OpenHostForm, Msg::OpenSinglePlayer] {
+        let (mut l, fx) = picked_in_form(form.clone(), &pack, &[]);
+        assert!(l.mod_prompt().is_some(), "on the page of the form");
+        let token = looking_up(&fx);
+        confirm(&mut l, token, &keys);
+        l.update(got(token, &keys));
+        assert!(l.mod_prompt().is_none());
+        assert_eq!(digests(&l), [keys.digest]);
+
+        let (mut l, fx) = picked_in_form(form, &pack, &[]);
+        let token = looking_up(&fx);
+        confirm(&mut l, token, &keys);
+        l.update(Msg::CloseHostForm);
+        l.update(Msg::OpenSinglePlayer);
+        l.update(got(token, &keys));
+        assert!(digests(&l).is_empty(), "another game");
+    }
+}
+
+#[test]
+fn a_pack_takes_the_place_of_a_prompt_left_on_another_page() {
+    let (keys, cobs) = (a_mod("Keys", "0.2"), a_mod("Cobs", "1"));
+    let pack = Pack::named("One", vec![RoomMod::new(keys.digest)], &[]).unwrap();
+    let (mut l, _) = ready("Me");
+    l.update(Msg::Mods(ModMsg::Packs(vec![pack.clone()], None)));
+    l.update(Msg::OpenHostForm);
+    l.update(Msg::Tab(Tab::Mods));
+    looking_up(&l.update(Msg::Mods(ModMsg::Install(cobs.digest, None))));
+    l.update(Msg::Tab(Tab::Games));
+    assert!(l.mod_prompt().is_none());
+    let token = looking_up(&l.update(Msg::Mods(ModMsg::PickPack(pack.id))));
+    confirm(&mut l, token, &keys);
+    l.update(got(token, &keys));
+    assert_eq!(digests(&l), [keys.digest]);
+}
+
+#[test]
+fn a_pack_says_what_it_leaves_out_whatever_was_said_before() {
+    let keys = a_mod("Keys", "0.2");
+    let mut m = RoomMod::new(keys.digest);
+    m.settings.insert("gone".into(), "1".into());
+    let bans = btm_lobby::units::ban_mod(["armcom".to_string()].into()).unwrap();
+    let pack = Pack::named("Old", vec![m, bans], &[]).unwrap();
+    let (mut l, _) = ready("Me");
+    l.update(scanned(&[&keys]));
+    l.update(Msg::Mods(ModMsg::Packs(vec![pack.clone()], None)));
+    l.update(Msg::OpenSinglePlayer);
+    l.update(Msg::Mods(ModMsg::Uninstalled(Err("before".into()))));
+    assert!(l.notice().unwrap().contains("before"));
+    l.update(Msg::Mods(ModMsg::PickPack(pack.id)));
+    let said = l.notice().unwrap();
+    assert!(
+        said.contains("gone of Keys") && said.contains("banned units"),
+        "{said}"
+    );
+    assert_eq!(digests(&l), [keys.digest], "no bans when playing alone");
+}
+
+#[test]
+fn an_older_scan_does_not_undo_a_newer_one() {
+    let numbered = |n, mods: &[&InstalledMod]| {
+        let Msg::Mods(ModMsg::Scanned(Ok(mut scan))) = scanned(mods) else {
+            unreachable!()
+        };
+        scan.number = n;
+        Msg::Mods(ModMsg::Scanned(Ok(scan)))
+    };
+    let (mut l, _) = ready("Me");
+    let (keys, cobs) = (a_mod("Keys", "0.2"), a_mod("Cobs", "1"));
+    l.update(numbered(2, &[&keys, &cobs]));
+    l.update(numbered(1, &[&keys]));
+    assert!(l.installed_mod(&cobs.digest).is_some());
+    l.update(numbered(3, &[&keys]));
+    assert!(l.installed_mod(&cobs.digest).is_none());
 }

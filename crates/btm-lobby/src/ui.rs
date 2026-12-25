@@ -178,10 +178,11 @@ fn window(lobby: &Lobby, size: Size) -> Element<'_, Msg> {
     let picking = is_picking(lobby);
     let body: Element<'_, Msg> = match below {
         Page::Setup => setup(lobby, narrow),
-        Page::Games => match (lobby.map_picker(), lobby.ban_picker()) {
-            (Some(p), _) => map_picker(lobby, p, narrow),
-            (None, Some(p)) => ban_picker(lobby, p, narrow),
-            (None, None) => games(lobby, narrow),
+        Page::Games => match (lobby.map_picker(), lobby.ban_picker(), lobby.mod_prompt()) {
+            (Some(p), _, _) => map_picker(lobby, p, narrow),
+            (None, Some(p), _) => ban_picker(lobby, p, narrow),
+            (None, None, Some(p)) => mod_prompt(lobby, p, narrow),
+            (None, None, None) => games(lobby, narrow),
         },
         Page::Mods => match lobby.mod_prompt() {
             Some(p) => mod_prompt(lobby, p, narrow),
@@ -242,9 +243,14 @@ fn window(lobby: &Lobby, size: Size) -> Element<'_, Msg> {
         let readme = p.readme.as_ref().filter(|_| !asked);
         layers = layers.push(readme::layer(lobby, readme, covered, narrow));
     }
-    layers = layers.push(join_popup(lobby, narrow));
     // iced keeps focus and scrolling by position in the tree, which a notice must not move.
-    column![page, layers.width(Fill).height(Fill), landscape(size)].into()
+    column![
+        page,
+        layers.width(Fill).height(Fill),
+        join_popup(lobby, narrow),
+        landscape(size)
+    ]
+    .into()
 }
 
 /// Whether a picker takes the whole page.
@@ -253,7 +259,8 @@ fn is_picking(lobby: &Lobby) -> bool {
         && (lobby.map_picker().is_some() || lobby.ban_picker().is_some())
 }
 
-/// Who asks to join, over whatever page the host is on; the room itself lists them.
+/// Who asks to join, below whatever page the host is on, so that nothing of it is covered; the
+/// room itself lists them.
 fn join_popup(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
     let Some((first, more)) = lobby.join_popup() else {
         return space().into();
@@ -262,9 +269,7 @@ fn join_popup(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
     if more > 0 {
         card = card.push(small(format!("and {more} more in the room")));
     }
-    container(opaque(theme::light(card, narrow)))
-        .align_bottom(Fill)
-        .into()
+    theme::light(card, narrow)
 }
 
 fn mod_prompt_header(p: &ModPrompt, narrow: bool) -> Element<'_, Msg> {

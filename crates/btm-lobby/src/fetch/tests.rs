@@ -1159,3 +1159,74 @@ fn the_release_with_the_manifest_and_an_archive_is_the_mods() {
     let found = c.run(|f| f.release_with("me/mods", &m, &d).ok().unwrap());
     assert_eq!(found, GithubRelease::new("me/mods", "v1"));
 }
+
+#[test]
+fn parts_only_an_archive_has_come_from_it_however_few_are_missing() {
+    let c = Case::new();
+    let want = archived(
+        &c,
+        zipped(&[("main.lua", SCRIPT), ("units/A+B#1.fbi", DATA)]),
+    );
+    c.server.files.lock().unwrap().remove("/m/main.lua");
+    c.store().put(DATA.as_bytes()).unwrap();
+    let progress = c.run(|f| {
+        f.fetch(&want).unwrap();
+        f.shared.lock().unwrap().progress
+    });
+    assert_eq!((progress.files, progress.files_total), (2, 3));
+    assert_eq!(c.server.asked().last().unwrap(), "/dl/parts.zip");
+
+    let c = Case::new();
+    let want = archived(&c, zipped(&[("units/A+B#1.fbi", DATA)]));
+    c.server.files.lock().unwrap().remove("/m/main.lua");
+    let e = c.fetch(&want).unwrap_err();
+    assert!(e.contains("no source has the part"), "{e}");
+    let archives = c
+        .server
+        .asked()
+        .into_iter()
+        .filter(|p| p == "/dl/parts.zip");
+    assert_eq!(archives.count(), 1, "read once");
+}
+
+#[test]
+fn an_archive_over_the_limit_leaves_the_mod_to_its_other_sources() {
+    let c = Case::new();
+    let want = archived(&c, zipped(&[("main.lua", SCRIPT)]));
+    let m = checked(manifest().as_bytes()).ok().unwrap();
+    let parts: Vec<&Part> = m.parts.iter().collect();
+    let sources = [&want.versions[0].sources];
+    c.run(|f| {
+        f.shared.lock().unwrap().kept = MOD_MAX - 10;
+        let got = f.archived(&parts, &sources, &mut BTreeSet::new());
+        assert!(got.ok().unwrap().is_empty());
+        let shared = f.shared.lock().unwrap();
+        assert_eq!((shared.kept, shared.progress.received), (MOD_MAX - 10, 0));
+    });
+}
+
+#[test]
+fn an_archives_junk_is_read_only_so_far() {
+    let read = |files: &[(&str, &str)], max: u64| {
+        let c = Case::new();
+        let want = archived(&c, zipped(files));
+        c.run(|f| {
+            f.unpacked_max = max;
+            f.fetch(&want).unwrap();
+            let kept = f.shared.lock().unwrap().kept;
+            assert_eq!(kept as usize, manifest().len() + SCRIPT.len() + DATA.len());
+        });
+        // whether the script came from the archive
+        !c.server.asked().contains(&"/m/main.lua".to_string())
+    };
+    let script = ("s/main.lua", SCRIPT);
+    let junk = ["a/main.lua", "b/main.lua", "c/main.lua", "d/main.lua"].map(|n| (n, "junk"));
+    assert!(read(&[junk[0], junk[1], junk[2], script], MOD_MAX));
+    assert!(!read(
+        &[junk[0], junk[1], junk[2], junk[3], script],
+        MOD_MAX
+    ));
+    assert!(!read(&[junk[0], script], 4 + SCRIPT.len() as u64 - 1));
+    // the same part again counts once
+    assert!(read(&[script, ("t/main.lua", SCRIPT)], MOD_MAX));
+}

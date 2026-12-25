@@ -1511,6 +1511,7 @@ impl Lobby {
             Msg::OpenSinglePlayer => return self.open_host_form(true),
             Msg::CloseHostForm => {
                 self.host_form = None;
+                self.forget_form_mods();
                 self.map_picker = None;
                 self.bans.picker = None;
                 if self

@@ -41,6 +41,8 @@ pub const NOT_FOLLOWED: &str = "Not from someone you follow";
 /// What the store holds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModScan {
+    /// Counts up with each scan started, as they can end in another order.
+    pub number: u64,
     pub store: PathBuf,
     pub mods: Vec<InstalledMod>,
     /// The commanders of the mods that change them: btm can't start without them.
@@ -577,6 +579,8 @@ pub(super) struct Mods {
     pack_name: String,
     /// The pack the player is asked about before it replaces the game's mods.
     pack_asked: Option<String>,
+    /// The number of the newest scan heard of.
+    scan: u64,
     support: Option<(PathBuf, Result<Option<Interfaces>, String>)>,
     /// What the room's btm says of these mods.
     checked: Option<(PathBuf, ModSet, SetAnswer)>,
@@ -852,7 +856,11 @@ impl Lobby {
     pub fn mod_prompt(&self) -> Option<&ModPrompt> {
         let shown = |p: &&ModPrompt| match p.over.filter(|t| self.has_profile(*t)) {
             Some(token) => self.profile().is_some_and(|p| p.token == token),
-            None => matches!(self.page, Page::Mods | Page::Room),
+            None => {
+                // a pack is also loaded in the form on the games page
+                matches!(self.page, Page::Mods | Page::Room)
+                    || self.page == Page::Games && p.load.is_some()
+            }
         };
         self.mods.prompt.as_ref().filter(shown)
     }
@@ -1500,6 +1508,16 @@ impl Lobby {
         self.mods.drafts.clear();
     }
 
+    /// The host form closes: what was to go into its game goes nowhere.
+    pub(super) fn forget_form_mods(&mut self) {
+        if let Some(p) = &mut self.mods.prompt {
+            p.add = None;
+            if p.load.is_some() {
+                self.close_mod_prompt();
+            }
+        }
+    }
+
     pub(super) fn scan_mods(&self) -> Effect {
         Effect::Mods(ModEffect::Scan(self.banned_units().to_vec()))
     }
@@ -1712,9 +1730,10 @@ impl Lobby {
         if missing.is_empty() {
             return self.put_pack(pack);
         }
-        let had_prompt = self.mods.prompt.is_some();
         let fx = self.open_prompt(missing, None);
-        if !had_prompt && let Some(p) = &mut self.mods.prompt {
+        if !fx.is_empty()
+            && let Some(p) = &mut self.mods.prompt
+        {
             p.load = Some(pack);
         }
         fx
@@ -1743,14 +1762,28 @@ impl Lobby {
             });
         }
         let bans = pack.mods.iter().flat_map(|m| m.bans.iter().cloned());
-        mods.extend(crate::units::ban_mod(bans.collect()));
-        let fx = self.edit_all_mods(|all| *all = mods);
-        if !left_out.is_empty() && self.notice.is_none() {
-            self.notice = Some(format!(
-                "{} was loaded. These settings are at their defaults, as the mod doesn't take the pack's: {}.",
-                pack.name,
+        let bans: BTreeSet<String> = bans.collect();
+        let mut says = String::new();
+        if !left_out.is_empty() {
+            says = format!(
+                " These settings are at their defaults, as the mod doesn't take the pack's: {}.",
                 left_out.join(", ")
-            ));
+            );
+        }
+        if !single {
+            mods.extend(crate::units::ban_mod(bans));
+        } else if !bans.is_empty() {
+            // its form can't show or change them
+            says += " Its banned units are left out, as only a room can ban units.";
+        }
+        let before = self.notice.take();
+        let fx = self.edit_all_mods(|all| *all = mods);
+        if self.notice.is_none() {
+            self.notice = if says.is_empty() {
+                before
+            } else {
+                Some(format!("{} was loaded.{says}", pack.name))
+            };
         }
         fx
     }
@@ -2237,7 +2270,19 @@ impl Lobby {
                 self.mods.fresh = false;
                 return vec![self.scan_mods()];
             }
-            ModMsg::Scanned(Ok(scan)) => {
+            ModMsg::Scanned(Ok(mut scan)) => {
+                if scan.number < self.mods.scan {
+                    return Vec::new();
+                }
+                self.mods.scan = scan.number;
+                // what came while the store was being read
+                let came = self.mods.prompt.iter().flat_map(|p| &p.mods);
+                for m in came.filter(|m| m.state == ModState::Downloaded) {
+                    let d = m.fetch.digest;
+                    if !scan.mods.iter().any(|i| i.digest == d) {
+                        scan.mods.extend(self.installed_mod(&d).cloned());
+                    }
+                }
                 self.mods.store = Some(scan.store);
                 self.mods.installed = scan.mods;
                 self.mods.commanders = scan.commanders;

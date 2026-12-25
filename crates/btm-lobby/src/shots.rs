@@ -519,6 +519,7 @@ fn shots_of_a_room_and_its_match() {
         &mut pair,
         0,
         Msg::Mods(ModMsg::Scanned(Ok(ModScan {
+            number: 0,
             store: "/store".into(),
             mods: store,
             commanders: HashMap::new(),
@@ -564,6 +565,7 @@ fn shots_of_a_room_and_its_match() {
     ];
     let list: Vec<RoomMod> = clash.iter().map(|m| RoomMod::new(m.digest)).collect();
     let scan = ModScan {
+        number: 0,
         store: "/store".into(),
         mods: clash,
         commanders: HashMap::new(),
@@ -691,6 +693,7 @@ fn shots_of_people_mods_and_settings() {
     let digest = store[0].digest;
     let all: Vec<_> = store.iter().map(|m| m.digest).collect();
     l.update(Msg::Mods(ModMsg::Scanned(Ok(ModScan {
+        number: 0,
         store: "/store".into(),
         mods: store,
         commanders: HashMap::new(),

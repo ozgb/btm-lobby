@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -84,6 +84,8 @@ struct Inner {
     downloads: Mutex<HashMap<u64, Release>>,
     /// Work on mods started by `ModEffect::Run`, until `Sub::Mods` takes it.
     mod_jobs: Mutex<HashMap<u64, ModJob>>,
+    /// How many scans of the mods were started.
+    scans: AtomicU64,
     /// Where the lobby itself is installed, on systems where it can be.
     layout: Option<Layout>,
     /// Updates of the lobby started by `InstallEffect::Update`, until `Sub::Update` takes them.
@@ -231,6 +233,7 @@ impl Services {
                 logs: data_dir.join(LOGS_DIR),
                 downloads: Mutex::new(HashMap::new()),
                 mod_jobs: Mutex::new(HashMap::new()),
+                scans: AtomicU64::new(0),
                 layout: Layout::locate(),
                 updates: Mutex::new(HashMap::new()),
                 btm_files,
@@ -452,30 +455,34 @@ impl Services {
                 let (all, problem) = done.await.unwrap_or_else(|e| (Vec::new(), Some(e)));
                 mods(ModMsg::Packs(all, problem))
             }),
-            ModEffect::Scan(bans) => Box::pin(async move {
-                let scan = async {
-                    let store = s.store()?;
-                    let config = s.inner.config_dir.clone();
-                    blocking(move || {
-                        crate::units::keep_ban_mod(&store, &bans)?;
-                        let mut mods = store.scan();
-                        crate::units::drop_old_ban_mods(&store, &mut mods, &bans);
-                        let commanders = mods
-                            .iter()
-                            .map(|m| (m.digest, crate::units::mod_commanders(&store, m)))
-                            .filter(|(_, c)| !c.is_empty())
-                            .collect();
-                        Ok(ModScan {
-                            mods,
-                            commanders,
-                            downloaded: crate::downloaded::read(&config),
-                            store: store.root().to_path_buf(),
+            ModEffect::Scan(bans) => {
+                let number = s.inner.scans.fetch_add(1, Ordering::Relaxed) + 1;
+                Box::pin(async move {
+                    let scan = async {
+                        let store = s.store()?;
+                        let config = s.inner.config_dir.clone();
+                        blocking(move || {
+                            crate::units::keep_ban_mod(&store, &bans)?;
+                            let mut mods = store.scan();
+                            crate::units::drop_old_ban_mods(&store, &mut mods, &bans);
+                            let commanders = mods
+                                .iter()
+                                .map(|m| (m.digest, crate::units::mod_commanders(&store, m)))
+                                .filter(|(_, c)| !c.is_empty())
+                                .collect();
+                            Ok(ModScan {
+                                number,
+                                mods,
+                                commanders,
+                                downloaded: crate::downloaded::read(&config),
+                                store: store.root().to_path_buf(),
+                            })
                         })
-                    })
-                    .await
-                };
-                mods(ModMsg::Scanned(scan.await))
-            }),
+                        .await
+                    };
+                    mods(ModMsg::Scanned(scan.await))
+                })
+            }
             ModEffect::Catalog {
                 token,
                 authors,
