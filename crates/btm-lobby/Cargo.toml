@@ -16,7 +16,7 @@ tar = "0.4"
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 dirs = "6"
-btm-files = { git = "https://github.com/ozgb/btm", tag = "v0.2.0" }
+btm-files = { git = "https://github.com/ozgb/btm", tag = "v0.2.0", features = ["mods"] }
 futures = "0.3"
 iced = { version = "0.14", features = ["advanced", "tokio", "image-without-codecs", "markdown"] }
 lobby-core = { path = "../lobby-core" }

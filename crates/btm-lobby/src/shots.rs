@@ -116,6 +116,7 @@ fn map(name: &str, size: &str, planet: &str, low: [u8; 3], high: [u8; 3]) -> Map
             height: SIDE as u32,
             handle: Handle::from_rgba(SIDE as u32, SIDE as u32, pixels.collect::<Vec<u8>>()),
         }),
+        from_mod: None,
     }
 }
 

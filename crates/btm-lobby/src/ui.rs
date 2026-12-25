@@ -378,7 +378,11 @@ fn map_line(lobby: &Lobby, name: &str) -> Element<'static, Msg> {
 fn map_missing(lobby: &Lobby) -> Option<Element<'static, Msg>> {
     let why = match lobby.maps() {
         MapList::Ready(_, list) if !list.is_empty() => {
-            "This map is not in your game data.".to_string()
+            match (lobby.is_reading_mod_maps(), lobby.mod_maps_error()) {
+                (true, _) => "Reading the maps of the mods…".to_string(),
+                (_, Some(e)) => format!("Could not read the maps of the mods: {e}"),
+                _ => "This map is in neither your game nor the mods you have.".to_string(),
+            }
         }
         _ => maps_status(lobby)?,
     };
@@ -1284,6 +1288,9 @@ fn map_details(m: &MapInfo) -> iced::widget::Column<'static, Msg> {
             col = col.push(small(facts));
         }
     }
+    if let Some(name) = &m.from_mod {
+        col = col.push(small(format!("From the mod {name}")));
+    }
     if !m.description.is_empty() {
         col = col.push(text(m.description.clone()));
     }
@@ -1389,6 +1396,13 @@ fn map_picker<'a>(lobby: &'a Lobby, p: &'a MapPicker, narrow: bool) -> Element<'
     }];
     if let Some(s) = maps_status(lobby) {
         col = col.push(strip(text(s), narrow).padding([PAD, 0.0]));
+    }
+    if lobby.is_reading_mod_maps() {
+        let reading = strip(text("Reading the maps of the mods…"), narrow);
+        col = col.push(reading.padding([PAD, 0.0]));
+    } else if let Some(e) = lobby.mod_maps_error() {
+        let failed = text(format!("Could not read the maps of the mods: {e}"));
+        col = col.push(strip(failed.style(text::warning), narrow).padding([PAD, 0.0]));
     }
     let shown: Vec<&MapInfo> = lobby
         .map_list()
