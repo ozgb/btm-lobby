@@ -23,8 +23,6 @@ use crate::worlds;
 
 /// The most settings and versions a page names.
 const NAMED_MAX: usize = 24;
-/// How wide the names of the two votes are, so that their counts line up.
-const VOTE_LABELS: f32 = 110.0;
 
 fn act(m: ReadmeMsg) -> Msg {
     Msg::Mods(ModMsg::Readme(m))
@@ -141,28 +139,21 @@ fn facts(lobby: &Lobby, m: &ModRow, narrow: bool) -> Vec<Element<'static, Msg>> 
             .spacing(GAP * 2.0)
         };
         out.push(theme::field("Downloads", "", says(t.downloads), narrow));
-        let line = |label, count, vote| {
+        let line = |count: Count, vote| {
             let own = t.vote == Some(vote);
-            let button = (key.author != lobby.me()).then(|| {
-                let change = if own { None } else { Some(vote) };
-                quiet(if own { "Take back" } else { "Vote" })
-                    .on_press(Msg::Mods(ModMsg::Vote(key.clone(), change)))
-            });
-            let label = text(label).width(VOTE_LABELS);
-            if narrow {
-                let first = row![label].push(button).align_y(Alignment::Center);
-                return column![first, says(count)];
-            }
-            column![
-                row![label, says(count)]
-                    .push(button)
-                    .spacing(GAP * 3.0)
-                    .align_y(Alignment::Center)
+            let change = if own { None } else { Some(vote) };
+            let press =
+                (key.author != lobby.me()).then(|| Msg::Mods(ModMsg::Vote(key.clone(), change)));
+            row![
+                theme::vote(vote, format!("{} in all", count.all), own, press),
+                small(format!("{} in your circle", count.circle)),
             ]
+            .spacing(GAP * 2.0)
+            .align_y(Alignment::Center)
         };
         let votes = column![
-            line("Thumbs up", t.up, Vote::Up),
-            line("Thumbs down", t.down, Vote::Down),
+            line(t.up, Vote::Up),
+            line(t.down, Vote::Down),
             small("Your circle is whom you follow and whom your friends follow. Votes are public."),
         ]
         .spacing(4.0);

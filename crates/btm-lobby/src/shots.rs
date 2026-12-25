@@ -30,7 +30,7 @@ use iced::{Point, Size};
 use iced_test::Simulator;
 use lobby_core::client::Profile;
 use lobby_core::comments::{CommentDetails, CommentList, CommentVote, ModComment};
-use lobby_core::marks::{ModKey, ModMark, Vote};
+use lobby_core::marks::{MarkChange, ModKey, ModMark, Vote};
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, RoomMod, Topic};
 use lobby_core::protocol::{
     Body, Incoming, Listing, ListingContent, ListingState, Message, Seat, SeatKind, Side,
@@ -875,6 +875,36 @@ fn shots_of_people_mods_and_settings() {
     l.update(Msg::Tab(Tab::Settings));
     shot("settings", "Frost", Size::new(860.0, 900.0), &l);
     shot("settings-narrow", "Rust", Size::new(360.0, 640.0), &l);
+}
+
+/// Each thumb votes, and the player's own takes the vote back.
+#[test]
+fn a_thumb_is_pressed_to_vote() {
+    let (mut l, me) = lobby("Vesper");
+    mods(&mut l);
+    let row = l.mod_rows().remove(0);
+    let of = row.key.clone().unwrap();
+    l.update(Msg::Mods(ModMsg::Readme(ReadmeMsg::Open(Box::new(row)))));
+    let own = ModMark {
+        created_at: NOW,
+        vote: Some(Vote::Down),
+        ..ModMark::none(me, of.clone())
+    };
+    l.update(Msg::Mods(ModMsg::Marked(
+        MarkChange::Vote(own.vote),
+        Ok(own),
+    )));
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let t = l.tally(&of).unwrap();
+    for (count, want) in [(t.up.all, Some(Vote::Up)), (t.down.all, None)] {
+        let mut ui = Simulator::with_size(iced::Settings::default(), WIDE, ui::view(&l));
+        ui.click(format!("{count} in all").as_str()).unwrap();
+        let said: Vec<Msg> = ui.into_messages().collect();
+        assert!(
+            matches!(&said[..], [Msg::Mods(ModMsg::Vote(on, vote))] if *on == of && *vote == want),
+            "{said:?}"
+        );
+    }
 }
 
 /// The whole row opens the mod's page, apart from its author's name, which lies in it.

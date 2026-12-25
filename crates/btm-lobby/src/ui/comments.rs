@@ -144,26 +144,19 @@ fn comment(
     who = who.push(small(days_ago(lobby.days_ago(c.created_at))));
 
     let tally = lobby.comment_tally(c);
-    let vote = |label: &str, n: Count, vote: Vote| -> Element<'static, Msg> {
-        let mut says = format!("{label} {}", n.all);
+    let vote = |n: Count, vote: Vote| {
+        let mut count = n.all.to_string();
         if n.circle > 0 {
-            says += &format!(" ({})", n.circle);
-        }
-        if mine {
-            return small(says).into();
+            count += &format!(" ({})", n.circle);
         }
         let own = tally.vote == Some(vote);
         let change = if own { None } else { Some(vote) };
-        let button = quiet(says).on_press(act(CommentMsg::Vote(c.id, change)));
-        if own {
-            button.style(button::tab(true)).into()
-        } else {
-            button.into()
-        }
+        let press = (!mine).then(|| act(CommentMsg::Vote(c.id, change)));
+        theme::vote(vote, count, own, press)
     };
     let mut actions = row![
-        vote("Thumbs up", tally.up, Vote::Up),
-        vote("Thumbs down", tally.down, Vote::Down),
+        vote(tally.up, Vote::Up),
+        vote(tally.down, Vote::Down),
         quiet("Reply").on_press(act(CommentMsg::Reply(Some(c.id)))),
     ]
     .spacing(GAP * 2.0)

@@ -18,9 +18,11 @@ use iced::theme::palette::{Background, Danger, Extended, Pair, Primary, Secondar
 use iced::theme::palette::{Warning, mix};
 use iced::widget::image::Handle;
 use iced::widget::{Button, Checkbox, Container, PickList, Row, Text, TextInput};
-use iced::widget::{column, container, image, row, space, text, themer};
+use iced::widget::{column, container, image, row, space, text, themer, tooltip};
 use iced::{Alignment, Border, Color, Element, Fill, Font, Gradient, Radians, Shadow, Theme};
 use iced::{Length, color};
+
+use lobby_core::marks::Vote;
 
 use crate::worlds::{self, World};
 
@@ -641,62 +643,164 @@ pub fn tag<'a, M: 'a>(label: &'static str) -> Element<'a, M> {
 pub fn download_count<'a, M: 'a>(n: usize) -> Element<'a, M> {
     row![
         text(n).style(text::success).wrapping(text::Wrapping::None),
-        image(download_icon(worlds::world().good))
-            .width(ICON)
-            .height(ICON),
+        icon(Icon::Download, ICON, worlds::world().good),
     ]
     .spacing(4.0)
     .align_y(Alignment::Center)
     .into()
 }
 
-/// The size of an icon beside text.
-const ICON: f32 = 14.0;
-
-/// The icon in this colour. The last one made is kept, as a new handle is a new upload.
-fn download_icon(color: Color) -> Handle {
-    thread_local! {
-        static LAST: RefCell<Option<(Color, Handle)>> = const { RefCell::new(None) };
-    }
-    LAST.with_borrow_mut(|last| match last {
-        Some((c, handle)) if *c == color => handle.clone(),
-        _ => {
-            // two pixels to one of the window's, for screens that show more of them
-            let side = ICON as usize * 2;
-            let handle = Handle::from_rgba(side as u32, side as u32, draw_download(side, color));
-            *last = Some((color, handle.clone()));
-            handle
+/// A thumb and what it counts, to press for a vote or, when it is the player's `own`, to take it
+/// back. Without `press` it only counts.
+pub fn vote<'a, M: Clone + 'a>(
+    vote: Vote,
+    count: String,
+    own: bool,
+    press: Option<M>,
+) -> Element<'a, M> {
+    let w = worlds::world();
+    let color = match (own, press.is_some()) {
+        (true, _) => w.mark,
+        (false, true) => w.text,
+        (false, false) => w.muted,
+    };
+    let content = row![
+        icon(Icon::Thumb { vote, full: own }, THUMB, color),
+        text(count).size(TEXT).wrapping(text::Wrapping::None),
+    ]
+    .spacing(6.0)
+    .align_y(Alignment::Center);
+    let says = match (vote, own) {
+        (Vote::Up, false) => "Thumbs up",
+        (Vote::Down, false) => "Thumbs down",
+        (Vote::Up, true) => "Take back your thumbs up",
+        (Vote::Down, true) => "Take back your thumbs down",
+    };
+    let thumb: Element<'a, M> = if press.is_some() {
+        let button = iced::widget::button(content)
+            .padding([4, 0])
+            .height(QUIET)
+            .on_press_maybe(press);
+        if own {
+            button.style(button::tab(true)).into()
+        } else {
+            button.style(button::secondary).into()
         }
+    } else {
+        container(content).style(text_muted).into()
+    };
+    let says = container(small(says)).padding([4, 8]).style(note);
+    tooltip(thumb, says, tooltip::Position::Bottom).into()
+}
+
+fn text_muted(theme: &Theme) -> container::Style {
+    container::Style {
+        text_color: Some(theme.extended_palette().secondary.base.color),
+        ..container::Style::default()
+    }
+}
+
+/// The size of an icon beside text, and the square its strokes are drawn on.
+const ICON: f32 = 14.0;
+/// The size of a thumb.
+const THUMB: f32 = 18.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Icon {
+    Download,
+    Thumb { vote: Vote, full: bool },
+}
+
+fn icon<'a, M: 'a>(icon: Icon, size: f32, color: Color) -> Element<'a, M> {
+    image(icon_handle(icon, size, color))
+        .width(size)
+        .height(size)
+        .into()
+}
+
+/// The icon in this colour. Those made last are kept, as a new handle is a new upload.
+fn icon_handle(icon: Icon, size: f32, color: Color) -> Handle {
+    /// More than the icons of one world.
+    const KEPT: usize = 16;
+    type Made = (Icon, Color, Handle);
+    thread_local! {
+        static LAST: RefCell<Vec<Made>> = const { RefCell::new(Vec::new()) };
+    }
+    LAST.with_borrow_mut(|last| {
+        if let Some((.., handle)) = last.iter().find(|(i, c, _)| *i == icon && *c == color) {
+            return handle.clone();
+        }
+        // two pixels to one of the window's, for screens that show more of them
+        let side = size as usize * 2;
+        let handle = Handle::from_rgba(side as u32, side as u32, draw_icon(icon, side, color));
+        if last.len() == KEPT {
+            last.remove(0);
+        }
+        last.push((icon, color, handle.clone()));
+        handle
     })
 }
 
 /// Red, green, blue and alpha of the icon, `side` pixels wide and high.
-fn draw_download(side: usize, color: Color) -> Vec<u8> {
-    /// Its strokes, from and to, on a square of [`ICON`].
-    const STROKES: [[f32; 4]; 6] = [
-        [7.0, 1.5, 7.0, 8.8],
-        [3.9, 5.7, 7.0, 8.8],
-        [10.1, 5.7, 7.0, 8.8],
-        [1.8, 10.0, 1.8, 12.4],
-        [1.8, 12.4, 12.2, 12.4],
-        [12.2, 12.4, 12.2, 10.0],
+fn draw_icon(icon: Icon, side: usize, color: Color) -> Vec<u8> {
+    /// Lines through these points, on a square of [`ICON`].
+    const DOWNLOAD: &[&[[f32; 2]]] = &[
+        &[[7.0, 1.5], [7.0, 8.8]],
+        &[[3.9, 5.7], [7.0, 8.8], [10.1, 5.7]],
+        &[[1.8, 10.0], [1.8, 12.4], [12.2, 12.4], [12.2, 10.0]],
+    ];
+    /// The hand, then its cuff.
+    const THUMB_UP: &[&[[f32; 2]]] = &[
+        &[
+            [4.4, 6.4],
+            [6.7, 1.3],
+            [7.9, 1.8],
+            [8.3, 2.9],
+            [8.0, 5.3],
+            [11.7, 5.3],
+            [12.6, 6.4],
+            [11.7, 11.6],
+            [10.7, 12.6],
+            [4.4, 12.6],
+            [4.4, 6.4],
+        ],
+        &[[4.4, 6.4], [1.6, 6.4], [1.6, 12.6], [4.4, 12.6]],
     ];
     const HALF_WIDTH: f32 = 0.75;
+    let (lines, full, turned) = match icon {
+        Icon::Download => (DOWNLOAD, false, false),
+        Icon::Thumb { vote, full } => (THUMB_UP, full, vote == Vote::Down),
+    };
     let [r, g, b, _] = color.into_rgba8();
     let scale = side as f32 / ICON;
     let away = |x: f32, y: f32| {
-        let from = |[ax, ay, bx, by]: [f32; 4]| {
+        let from = |[ax, ay]: [f32; 2], [bx, by]: [f32; 2]| {
             let (dx, dy) = (bx - ax, by - ay);
             let along = ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy);
             let t = along.clamp(0.0, 1.0);
             (x - ax - t * dx).hypot(y - ay - t * dy)
         };
-        STROKES.into_iter().map(from).fold(f32::MAX, f32::min)
+        let strokes = lines.iter().flat_map(|l| l.windows(2));
+        strokes.map(|s| from(s[0], s[1])).fold(f32::MAX, f32::min)
+    };
+    // a point is inside when a line from it to the right crosses the outline an odd number of times
+    let is_in_hand = |x: f32, y: f32| {
+        let crossed = lines[0].windows(2).filter(|s| {
+            let ([ax, ay], [bx, by]) = (s[0], s[1]);
+            (ay > y) != (by > y) && x < ax + (y - ay) / (by - ay) * (bx - ax)
+        });
+        crossed.count() % 2 == 1
     };
     (0..side * side)
         .flat_map(|i| {
             let at = |v: usize| (v as f32 + 0.5) / scale;
-            let inside = (HALF_WIDTH - away(at(i % side), at(i / side))) * scale + 0.5;
+            let (x, y) = (at(i % side), at(i / side));
+            let y = if turned { ICON - y } else { y };
+            let inside = if full && is_in_hand(x, y) {
+                1.0
+            } else {
+                (HALF_WIDTH - away(x, y)) * scale + 0.5
+            };
             [r, g, b, (inside.clamp(0.0, 1.0) * 255.0) as u8]
         })
         .collect()
@@ -753,9 +857,28 @@ mod tests {
     }
 
     #[test]
+    fn a_thumb_down_is_a_thumb_up_turned_over_and_an_own_one_is_full() {
+        let side = 36;
+        let alpha = |vote, full| -> Vec<Vec<u8>> {
+            let px = draw_icon(Icon::Thumb { vote, full }, side, Color::WHITE);
+            let rows = px.chunks(side * 4);
+            rows.map(|r| r.iter().skip(3).step_by(4).copied().collect())
+                .collect()
+        };
+        let mut down = alpha(Vote::Down, false);
+        down.reverse();
+        let up = alpha(Vote::Up, false);
+        let same = up.iter().flatten().zip(down.iter().flatten());
+        assert!(same.into_iter().all(|(a, b)| a.abs_diff(*b) <= 1));
+        let palm = |rows: &[Vec<u8>]| rows[23][21];
+        assert_eq!(palm(&up), 0);
+        assert_eq!(palm(&alpha(Vote::Up, true)), 255);
+    }
+
+    #[test]
     fn the_download_icon_is_drawn_in_its_colour_and_clear_around() {
         let side = 28;
-        let px = draw_download(side, color!(0x8fb35a));
+        let px = draw_icon(Icon::Download, side, color!(0x8fb35a));
         assert_eq!(px.len(), side * side * 4);
         let alpha = |x: usize, y: usize| px[(y * side + x) * 4 + 3];
         assert_eq!(alpha(0, 0), 0, "a corner");
