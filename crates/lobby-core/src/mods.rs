@@ -358,13 +358,13 @@ impl Topic {
     }
 
     /// Its `t` tag, such as `btm-mod:units`.
-    fn hashtag(self) -> String {
+    pub(crate) fn hashtag(self) -> String {
         format!("{MOD_TAG}:{}", self.name().to_lowercase())
     }
 
     /// The first [`TOPICS_MAX`] of an event, in the order of [`Topic::ALL`]; tags of no topic
     /// this lobby knows are passed over.
-    fn of(event: &Event) -> Vec<Self> {
+    pub(crate) fn of(event: &Event) -> Vec<Self> {
         let has = |t: &Self| event.tags.hashtags().any(|h| h == t.hashtag());
         Self::ALL.into_iter().filter(has).take(TOPICS_MAX).collect()
     }
