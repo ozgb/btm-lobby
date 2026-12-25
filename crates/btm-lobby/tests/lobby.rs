@@ -2727,6 +2727,7 @@ fn unit(id: &str, name: &str) -> UnitInfo {
         name: name.into(),
         description: String::new(),
         side: "ARM".into(),
+        picture: None,
     }
 }
 

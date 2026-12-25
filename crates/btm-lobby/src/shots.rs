@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use btm_lobby::builds::Installed;
 use btm_lobby::fetch::ModFetch;
+use btm_lobby::lobby::bans::BanMsg;
 use btm_lobby::lobby::mods::{ModEffect, ModFilter, ModMsg, ModScan};
 use btm_lobby::lobby::readme::ReadmeMsg;
 use btm_lobby::lobby::{JoinRule, NetInfo, Session, Tab};
@@ -19,6 +20,7 @@ use btm_lobby::manifest::read_checked;
 use btm_lobby::maps::{MapInfo, Picture};
 use btm_lobby::packs::Pack;
 use btm_lobby::store::{InstalledMod, sha256};
+use btm_lobby::units::UnitInfo;
 use btm_lobby::{Effect, Lobby, Msg};
 use iced::Size;
 use iced::widget::image::Handle;
@@ -803,5 +805,66 @@ fn the_download_prompt_says_whether_it_is_one_mod() {
         assert!(ui.find(title).is_ok() && ui.find(button).is_ok(), "{n}");
         drop(ui);
         l.update(Msg::Mods(ModMsg::ClosePrompt));
+    }
+}
+
+/// A lobby with the ban menu open, and the second unit banned.
+fn banning() -> Lobby {
+    let (mut l, _) = lobby("Vesper");
+    l.update(Msg::OpenHostForm);
+    l.update(Msg::Bans(BanMsg::Open));
+    let unit = |(i, (name, says)): (usize, (&str, &str))| UnitInfo {
+        id: format!("MADEUP{i}"),
+        name: name.into(),
+        description: says.into(),
+        side: if i < 6 { "EAST" } else { "WEST" }.into(),
+        picture: (i != 4).then(|| {
+            let c = 40 + 20 * i as u8;
+            map("", "", "", [c, 60, 40], [90, c, 160]).picture.unwrap()
+        }),
+    };
+    let units = [
+        ("Beacon", "Sees far"),
+        ("Digger", "Builds other units"),
+        ("Hopper", "Light scout that jumps over walls"),
+        ("Kiln", "Makes metal from energy"),
+        ("Lantern", "Lights the ground"),
+        ("Long Tom", "Slow gun of long range"),
+        ("Mill", "Energy from the wind"),
+        ("Raft", "Carries units over water"),
+        ("Sapper", "Lays mines"),
+    ];
+    let result = Ok(Arc::new(units.into_iter().enumerate().map(unit).collect()));
+    let dir = "/games/ta".into();
+    l.update(Msg::Bans(BanMsg::Loaded { dir, result }));
+    l.update(Msg::Bans(BanMsg::Ban("MADEUP1".into(), true)));
+    l
+}
+
+#[test]
+#[ignore = "draws pictures"]
+fn shots_of_banned_units() {
+    let l = banning();
+    shot("ban-picker", "Rust", WIDE, &l);
+    shot("ban-picker-narrow", "Frost", Size::new(360.0, 640.0), &l);
+}
+
+#[test]
+fn a_click_anywhere_on_a_unit_bans_it_or_allows_it_again() {
+    let l = banning();
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (at, unit, ban) in [
+        ("Beacon", "MADEUP0", true),
+        ("MADEUP0 · Sees far", "MADEUP0", true),
+        ("Digger", "MADEUP1", false),
+        ("MADEUP1 · Builds other units", "MADEUP1", false),
+    ] {
+        let mut ui = Simulator::with_size(iced::Settings::default(), WIDE, ui::view(&l));
+        ui.click(at).unwrap();
+        let said: Vec<Msg> = ui.into_messages().collect();
+        assert!(
+            matches!(&said[..], [Msg::Bans(BanMsg::Ban(id, on))] if id == unit && *on == ban),
+            "{at}: {said:?}"
+        );
     }
 }

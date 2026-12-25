@@ -61,6 +61,7 @@ const TILE: f32 = 112.0;
 const BIG_PICTURE: f32 = 160.0;
 const ROW_PICTURE: f32 = 56.0;
 const UNIT_WIDTH: f32 = 250.0;
+const UNIT_PICTURE: f32 = 64.0;
 const SWATCH: f32 = 14.0;
 /// From the edge of a list of colours to its swatches.
 const SWATCH_LEFT: f32 = 11.0;
@@ -1397,17 +1398,36 @@ fn banned_units(lobby: &Lobby) -> Element<'_, Msg> {
 }
 
 fn unit_tile(u: &UnitInfo, banned: bool) -> Element<'static, Msg> {
+    let ban = |id: &str, on| Msg::Bans(BanMsg::Ban(id.to_string(), on));
+    let picture: Element<'static, Msg> = match &u.picture {
+        Some(p) => image(p.handle.clone())
+            .width(UNIT_PICTURE)
+            .height(UNIT_PICTURE)
+            .content_fit(ContentFit::Contain)
+            .opacity(if banned { 0.35_f32 } else { 1.0 })
+            .into(),
+        None => container(space())
+            .width(UNIT_PICTURE)
+            .height(UNIT_PICTURE)
+            .style(container::bordered_box)
+            .into(),
+    };
     let id = u.id.clone();
-    column![
+    let about = column![
         checkbox(banned)
             .label(u.name.clone())
             .text_size(14)
-            .on_toggle(move |on| Msg::Bans(BanMsg::Ban(id.clone(), on))),
+            .on_toggle(move |on| ban(&id, on)),
         text(format!("{} · {}", u.id, u.description)).style(text::secondary),
     ]
     .spacing(2.0)
-    .width(UNIT_WIDTH)
-    .into()
+    .width(Fill);
+    button(row![picture, about].spacing(GAP))
+        .padding(0)
+        .style(button::bare)
+        .width(UNIT_WIDTH)
+        .on_press(ban(&u.id, !banned))
+        .into()
 }
 
 fn ban_picker<'a>(lobby: &'a Lobby, p: &'a BanPicker, narrow: bool) -> Element<'a, Msg> {
