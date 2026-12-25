@@ -2225,6 +2225,27 @@ fn own_colours_need_a_btm_that_shows_them() {
 }
 
 #[test]
+fn a_colour_hidden_by_an_own_one_can_be_taken() {
+    let (mut r, _) = room(3);
+    r.set_own_colors(true).unwrap();
+    r.add_ai(1).unwrap();
+    r.add_ai(2).unwrap();
+    let own = SeatChange {
+        rgb: Some(Rgb([1, 2, 3])),
+        ..SeatChange::default()
+    };
+    r.change_seat(1, own).unwrap();
+    let color = |c| SeatChange {
+        color: Some(c),
+        ..SeatChange::default()
+    };
+    assert_eq!(r.change_seat(0, color(2)), Err(RoomError::ColorTaken));
+    r.change_seat(0, color(1)).unwrap();
+    let colors: Vec<_> = r.seats().iter().map(|s| (s.color, s.rgb)).collect();
+    assert_eq!(colors, [(1, None), (0, own.rgb), (2, None)]);
+}
+
+#[test]
 fn an_open_seats_own_colour_goes_when_another_has_it_and_with_its_player() {
     let (mut r, _) = room(3);
     r.set_own_colors(true).unwrap();

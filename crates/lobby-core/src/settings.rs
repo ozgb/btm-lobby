@@ -96,8 +96,9 @@ pub struct Settings {
 
 /// Leaves out what isn't a colour, so that a slip in the file doesn't cost the other settings.
 fn readable_colors<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<Rgb>, D::Error> {
-    let list = Vec::<String>::deserialize(d)?;
-    let colors = list.iter().filter_map(|c| c.parse().ok());
+    let list = toml::Value::deserialize(d)?;
+    let colors = list.as_array().into_iter().flatten();
+    let colors = colors.filter_map(|c| c.as_str()?.parse().ok());
     Ok(colors.take(RECENT_COLORS_MAX).collect())
 }
 
@@ -278,9 +279,11 @@ mod tests {
         }
         let kept: Vec<u8> = s.recent_colors.iter().map(|c| c.0[0]).collect();
         assert_eq!(kept, [15, 19, 18, 17, 16, 14, 13, 12, 11, 10, 9, 8]);
-        let file = "name = \"x\"\nrecent_colors = [\"D4FF1E\", \"green\", \"#0000ff\"]\n";
+        let file = "name = \"x\"\nrecent_colors = [\"D4FF1E\", \"green\", 112233, \"#0000ff\"]\n";
         let s: Settings = toml::from_str(file).unwrap();
         assert_eq!(s.recent_colors, [Rgb([212, 255, 30]), Rgb([0, 0, 255])]);
+        let s: Settings = toml::from_str("name = \"x\"\nrecent_colors = \"D4FF1E\"\n").unwrap();
+        assert_eq!((s.name.as_str(), s.recent_colors), ("x", Vec::new()));
     }
 
     #[test]

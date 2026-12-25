@@ -1564,11 +1564,14 @@ impl Lobby {
             .collect()
     }
 
-    /// Who keeps the seat `slot` from taking `color`: another taken seat that has it.
+    /// Who keeps the seat `slot` from taking `color`: another taken seat that is seen in it.
     pub fn color_holder(&self, slot: u8, color: u8) -> Option<String> {
         self.seat_rows()
             .into_iter()
-            .find(|r| r.seat.slot != slot && r.seat.kind != SeatKind::Open && r.seat.color == color)
+            .find(|r| {
+                let s = &r.seat;
+                s.slot != slot && s.kind != SeatKind::Open && s.color == color && s.rgb.is_none()
+            })
             .map(|r| r.label)
     }
 

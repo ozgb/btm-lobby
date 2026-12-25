@@ -1640,18 +1640,18 @@ fn trust_badge(t: Trust) -> Element<'static, Msg> {
 }
 
 fn room(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
-    let mut col = column![];
+    let mut news = column![];
     if let Some(s) = lobby.room_status() {
-        col = col.push(theme::light(heading(s, theme::NAME), narrow));
+        news = news.push(theme::light(heading(s, theme::NAME), narrow));
     }
     for w in lobby.btm_warnings() {
-        col = col.push(strip(text(w).style(text::warning), narrow).padding([4.0, 0.0]));
+        news = news.push(strip(text(w).style(text::warning), narrow).padding([4.0, 0.0]));
     }
     for w in lobby.color_warnings() {
-        col = col.push(strip(text(w).style(text::warning), narrow).padding([4.0, 0.0]));
+        news = news.push(strip(text(w).style(text::warning), narrow).padding([4.0, 0.0]));
     }
     if let Some(why) = lobby.room_mods_problem() {
-        col = col.push(strip(text(why).style(text::warning), narrow).padding([4.0, 0.0]));
+        news = news.push(strip(text(why).style(text::warning), narrow).padding([4.0, 0.0]));
     }
     if matches!(lobby.session(), Session::Guest(_)) && lobby.can_download_mods() {
         let (says, label) = if lobby.missing_mods().len() == 1 {
@@ -1664,8 +1664,10 @@ fn room(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
             button(label).on_press(act(ModMsg::Download)),
         ]
         .align_y(Alignment::Center);
-        col = col.push(theme::news(line, narrow));
+        news = news.push(theme::news(line, narrow));
     }
+    // in a column of its own, so that an open list stays with its seat when a line comes or goes
+    let mut col = column![news];
     let rows = lobby.seat_rows();
     let many = rows.len() > 6;
     for r in rows {

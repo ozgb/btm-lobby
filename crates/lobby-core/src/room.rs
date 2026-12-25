@@ -1040,7 +1040,7 @@ impl Room {
             if color > MAX_COLOR {
                 return Err(RoomError::BadColor);
             }
-            if self.color_used_elsewhere(i, color) {
+            if self.color_shown_elsewhere(i, color) {
                 return Err(RoomError::ColorTaken);
             }
         }
@@ -1059,17 +1059,40 @@ impl Room {
         if let Some(side) = change.side {
             seat.side = side;
         }
-        if let Some(color) = change.color {
-            seat.color = color;
-            seat.rgb = None;
-        }
-        if change.rgb.is_some() {
+        if change.color.is_some() || change.rgb.is_some() {
             seat.rgb = change.rgb;
         }
         if let Some(team) = change.team {
             seat.team = team;
         }
+        if let Some(color) = change.color {
+            let before = std::mem::replace(&mut seat.color, color);
+            if self.seats[i].kind != SeatKind::Open {
+                self.move_hidden_color(i, before);
+            }
+        }
         Ok(())
+    }
+
+    /// Gives a seat that is seen in its `rgb` another `color` when seat `i` has taken it:
+    /// btm still needs them all different.
+    fn move_hidden_color(&mut self, i: usize, wanted: u8) {
+        let color = self.seats[i].color;
+        let hidden = (0..self.seats.len()).find(|&j| {
+            let s = &self.seats[j];
+            j != i && s.kind != SeatKind::Open && s.color == color
+        });
+        if let Some(j) = hidden {
+            self.seats[j].color = self.free_color(j, wanted);
+        }
+    }
+
+    /// Whether another taken seat is seen in this colour of the game.
+    fn color_shown_elsewhere(&self, i: usize, color: u8) -> bool {
+        self.seats
+            .iter()
+            .enumerate()
+            .any(|(j, s)| j != i && s.kind != SeatKind::Open && s.color == color && s.rgb.is_none())
     }
 
     fn color_used_elsewhere(&self, i: usize, color: u8) -> bool {
