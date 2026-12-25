@@ -590,6 +590,9 @@ fn shots_of_own_colours() {
     shot("own-colours-picker-narrow", "Frost", phone, &pair[0].0);
     pass(&mut pair, 0, Msg::UseColor(near.into()));
     shot("own-colours-close-room", "Rust", WIDE, &pair[0].0);
+    shot("own-colours-close-room-narrow", "Frost", phone, &pair[0].0);
+    pass(&mut pair, 0, Msg::FixColors(0, 1));
+    shot("own-colours-fixed-room", "Rust", WIDE, &pair[0].0);
 }
 
 #[test]

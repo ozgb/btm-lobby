@@ -604,6 +604,25 @@ impl Room {
         Ok(self.room_to_all())
     }
 
+    /// Changes several seats at once, guests' too, or none when one of them can't be.
+    pub fn change_seats(
+        &mut self,
+        changes: &[(u8, SeatChange)],
+    ) -> Result<Vec<Outgoing>, RoomError> {
+        self.require_open()?;
+        let before = self.seats.clone();
+        for (slot, change) in changes {
+            let changed = self
+                .index(*slot)
+                .and_then(|i| self.apply_change(i, *change));
+            if let Err(e) = changed {
+                self.seats = before;
+                return Err(e);
+            }
+        }
+        Ok(self.room_to_all())
+    }
+
     /// Removes a guest and refuses it from now on. `invite`, when given, replaces the invite
     /// code, and only the guests left get it.
     pub fn kick(

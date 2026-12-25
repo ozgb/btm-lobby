@@ -324,6 +324,8 @@ pub enum Msg {
     ColorHex(String),
     /// Gives the picker's seat this colour.
     UseColor(Rgb),
+    /// Moves the colours of the seats in these two slots apart.
+    FixColors(u8, u8),
     SeatTeam(u8, u8),
     AddComputer(u8),
     RemoveComputer(u8),
@@ -561,6 +563,15 @@ impl ColorPicker {
     pub fn is_hex_read(&self) -> bool {
         self.hex.trim().parse::<Rgb>().is_ok()
     }
+}
+
+/// Two taken seats whose colours are hard to tell apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColorWarning {
+    pub says: String,
+    pub slots: (u8, u8),
+    /// Whether this player may move one of the two colours.
+    pub can_fix: bool,
 }
 
 /// Which btm the host form runs the room on.
@@ -1615,25 +1626,73 @@ impl Lobby {
             .map(|(_, label)| label)
     }
 
-    /// The players whose colours are hard to tell apart, a line for each two.
-    pub fn color_warnings(&self) -> Vec<String> {
+    /// The players whose colours are hard to tell apart, a warning for each two.
+    pub fn color_warnings(&self) -> Vec<ColorWarning> {
         let mut rows = self.seat_rows();
         rows.retain(|r| r.seat.kind != SeatKind::Open);
-        let mut says = Vec::new();
+        let mut warnings = Vec::new();
         for (i, a) in rows.iter().enumerate() {
             for b in &rows[i + 1..] {
                 if colors::too_close(self.shown_color(&a.seat), self.shown_color(&b.seat)) {
-                    says.push(format!(
-                        "{} and {} (seats {} and {}) have colours that are hard to tell apart.",
-                        a.label,
-                        b.label,
-                        a.seat.slot + 1,
-                        b.seat.slot + 1
-                    ));
+                    let slots = (a.seat.slot, b.seat.slot);
+                    warnings.push(ColorWarning {
+                        says: format!(
+                            "{} and {} (seats {} and {}) have colours that are hard to tell apart.",
+                            a.label,
+                            b.label,
+                            slots.0 + 1,
+                            slots.1 + 1
+                        ),
+                        slots,
+                        can_fix: [a, b].into_iter().any(|r| self.can_recolor(r)),
+                    });
                 }
             }
         }
-        says
+        warnings
+    }
+
+    /// Whether "Fix colours" may move this seat's: the host's moves anyone's, a guest's its own.
+    fn can_recolor(&self, r: &SeatRow) -> bool {
+        let hosting = matches!(&self.session, Session::Host(h) if h.phase == HostPhase::Open);
+        self.takes_own_colors() && (hosting || r.editable)
+    }
+
+    fn fix_colors(&mut self, slots: (u8, u8)) -> Vec<Effect> {
+        let mut rows = self.seat_rows();
+        rows.retain(|r| r.seat.kind != SeatKind::Open);
+        let movable: Vec<usize> = (0..rows.len())
+            .filter(|&i| {
+                let slot = rows[i].seat.slot;
+                (slot == slots.0 || slot == slots.1) && self.can_recolor(&rows[i])
+            })
+            .collect();
+        let was: Vec<Rgb> = rows.iter().map(|r| self.shown_color(&r.seat)).collect();
+        let mut now = was.clone();
+        colors::move_apart(&mut now, &movable);
+        let changes: Vec<(u8, SeatChange)> = movable
+            .into_iter()
+            .filter(|&i| now[i] != was[i])
+            .map(|i| (rows[i].seat.slot, self.color_change(now[i])))
+            .collect();
+        if matches!(self.session, Session::Host(_)) {
+            return self.with_room(|r| r.change_seats(&changes));
+        }
+        changes
+            .into_iter()
+            .flat_map(|(slot, change)| self.change_seat(slot, change))
+            .collect()
+    }
+
+    /// The change that shows a seat in `rgb`. One of the game's goes by its number, which the
+    /// room gives to one seat only.
+    fn color_change(&self, rgb: Rgb) -> SeatChange {
+        let of_game = self.game_color(rgb);
+        SeatChange {
+            color: of_game,
+            rgb: of_game.is_none().then_some(rgb),
+            ..SeatChange::default()
+        }
     }
 
     /// The number of the game's own colour that is exactly `rgb`.
@@ -1843,6 +1902,7 @@ impl Lobby {
                 }
             }
             Msg::UseColor(color) => return self.use_color(color),
+            Msg::FixColors(a, b) => return self.fix_colors((a, b)),
             Msg::SeatTeam(slot, team) => {
                 return self.change_seat(
                     slot,
@@ -3056,16 +3116,7 @@ impl Lobby {
         self.color_picker = None;
         self.settings.note_color(color);
         let mut fx = vec![Effect::SaveSettings(self.settings.clone())];
-        // one of the game's goes by its number, which the room gives to one seat only
-        let of_game = self.game_color(color);
-        fx.extend(self.change_seat(
-            slot,
-            SeatChange {
-                color: of_game,
-                rgb: of_game.is_none().then_some(color),
-                ..SeatChange::default()
-            },
-        ));
+        fx.extend(self.change_seat(slot, self.color_change(color)));
         fx
     }
 

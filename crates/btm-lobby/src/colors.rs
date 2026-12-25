@@ -121,6 +121,94 @@ pub fn difference(a: Rgb, b: Rgb) -> f32 {
     (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
 }
 
+/// How far apart `move_apart` puts colours: the first of these there is room for. Just past
+/// `TOO_CLOSE`, two colours still look much alike.
+const APART: [f32; 3] = [50.0, 40.0, 30.0];
+
+/// Moves the colours at these places away from each other and from all the others.
+pub fn move_apart(colors: &mut [Rgb], movable: &[usize]) {
+    for apart in APART {
+        let mut moved = colors.to_vec();
+        if push_apart(&mut moved, movable, apart) {
+            colors.copy_from_slice(&moved);
+            return;
+        }
+    }
+    // hemmed in between others, or against the edge of what a screen shows
+    for &i in movable {
+        let is_free = |c: Rgb| (0..colors.len()).all(|j| j == i || !too_close(c, colors[j]));
+        if is_free(colors[i]) {
+            continue;
+        }
+        let steps = || (0..=255).step_by(17);
+        let nearest = steps()
+            .flat_map(|r| steps().flat_map(move |g| steps().map(move |b| Rgb([r, g, b]))))
+            .filter(|c| is_free(*c))
+            .min_by(|a, b| difference(*a, colors[i]).total_cmp(&difference(*b, colors[i])));
+        colors[i] = nearest.unwrap_or(colors[i]);
+    }
+}
+
+/// Pushes the movable colours along the lines between them and what is nearer than `apart`;
+/// false when they don't come to rest.
+fn push_apart(colors: &mut [Rgb], movable: &[usize], apart: f32) -> bool {
+    for _ in 0..50 {
+        let mut moved = false;
+        for &i in movable {
+            for j in 0..colors.len() {
+                let gap = difference(colors[i], colors[j]);
+                // whole numbers of red, green and blue can't give the exact distance
+                if j == i || gap > apart - 1.0 {
+                    continue;
+                }
+                let (a, b) = (cielab(colors[i]), cielab(colors[j]));
+                let away = if gap == 0.0 {
+                    [1.0, 0.0, 0.0]
+                } else {
+                    [0, 1, 2].map(|k| (a[k] - b[k]) / gap)
+                };
+                let both = movable.contains(&j);
+                let step = (apart - gap) / if both { 2.0 } else { 1.0 };
+                colors[i] = from_cielab([0, 1, 2].map(|k| a[k] + away[k] * step));
+                if both {
+                    colors[j] = from_cielab([0, 1, 2].map(|k| b[k] - away[k] * step));
+                }
+                moved = true;
+            }
+        }
+        if !moved {
+            return true;
+        }
+    }
+    false
+}
+
+/// The nearest sRGB colour, each part cut to what a screen shows.
+fn from_cielab([l, a, b]: [f32; 3]) -> Rgb {
+    let y = (l + 16.0) / 116.0;
+    let f = |t: f32| {
+        if t.powi(3) > 216.0 / 24389.0 {
+            t.powi(3)
+        } else {
+            (116.0 * t - 16.0) * 27.0 / 24389.0
+        }
+    };
+    let (x, y, z) = (f(y + a / 500.0) * 0.95047, f(y), f(y - b / 200.0) * 1.08883);
+    let linear = [
+        3.24045 * x - 1.53714 * y - 0.49853 * z,
+        -0.96927 * x + 1.87601 * y + 0.04156 * z,
+        0.05564 * x - 0.20403 * y + 1.05723 * z,
+    ];
+    Rgb(linear.map(|v| {
+        let v = if v <= 0.0031308 {
+            12.92 * v
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        };
+        (v.clamp(0.0, 1.0) * 255.0).round() as u8
+    }))
+}
+
 /// L*, a* and b* of an sRGB colour, for its white, D65.
 fn cielab(Rgb(c): Rgb) -> [f32; 3] {
     let [r, g, b] = c.map(|v| {
@@ -178,6 +266,40 @@ pub(crate) mod tests {
             let off = (0..3).map(|i| back.0[i].abs_diff(c[i])).max();
             assert!(off <= Some(4), "{c:?} became {back}");
         }
+    }
+
+    #[test]
+    fn close_colours_are_moved_apart() {
+        let is_apart = |c: &[Rgb], i: usize| (0..c.len()).all(|j| j == i || !too_close(c[i], c[j]));
+        for (a, b) in [
+            ([64, 224, 208], [62, 224, 224]),
+            ([255; 3], [255; 3]),
+            ([0; 3], [0; 3]),
+            ([0, 0, 0], [10, 0, 0]),
+            ([255, 255, 0], [250, 255, 10]),
+            ([0, 0, 255], [0, 0, 250]),
+        ] {
+            let was = [Rgb(a), Rgb(b)];
+            let mut c = was;
+            move_apart(&mut c, &[0, 1]);
+            assert!(is_apart(&c, 0), "{was:?} became {c:?}");
+            let mut c = was;
+            move_apart(&mut c, &[1]);
+            assert!(c[0] == was[0] && is_apart(&c, 1), "{was:?} became {c:?}");
+        }
+        let mut c = [Rgb([255, 128, 0]), Rgb([255, 140, 20]), Rgb([0, 0, 255])];
+        let was = c;
+        move_apart(&mut c, &[0, 1]);
+        assert!(c[0] != was[0] && c[1] != was[1] && c[2] == was[2], "{c:?}");
+        assert!(difference(c[0], c[1]) > APART[0] - 1.0, "{c:?}");
+        assert!((0..2).all(|i| difference(c[i], was[i]) < APART[0]), "{c:?}");
+
+        // a full room, with two in the middle of the others
+        let mut c = FALLBACK.map(Rgb);
+        c[0] = Rgb([150, 150, 150]);
+        c[1] = Rgb([152, 150, 150]);
+        move_apart(&mut c, &[0, 1]);
+        assert!(is_apart(&c, 0) && is_apart(&c, 1), "{c:?}");
     }
 
     #[test]

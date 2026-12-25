@@ -1074,8 +1074,27 @@ fn colours_that_are_too_close_are_warned_of() {
     for who in [hk, gk] {
         let says = w.get(&who).color_warnings();
         assert_eq!(says.len(), 1);
-        assert!(says[0].contains("(seats 1 and 2)"), "{says:?}");
+        assert!(says[0].says.contains("(seats 1 and 2)"), "{says:?}");
+        assert!(says[0].can_fix);
     }
+
+    let rgbs = |w: &World| [0, 1].map(|i: usize| w.get(&hk).seats()[i].rgb);
+    w.send(gk, Msg::FixColors(0, 1));
+    assert!(w.get(&hk).color_warnings().is_empty());
+    let [host, guest] = rgbs(&w);
+    assert!(host == Some(near) && guest != Some(orange), "only its own");
+    w.send(hk, Msg::OpenColorPicker(0));
+    w.send(hk, Msg::UseColor(Rgb([1, 2, 3])));
+    w.send(gk, Msg::OpenColorPicker(1));
+    w.send(gk, Msg::UseColor(Rgb([4, 5, 6])));
+    w.send(hk, Msg::FixColors(0, 1));
+    assert!(w.get(&gk).color_warnings().is_empty());
+    let [host, guest] = rgbs(&w);
+    assert!(
+        host != Some(Rgb([1, 2, 3])) && guest != Some(Rgb([4, 5, 6])),
+        "both"
+    );
+    assert_eq!(w.get(&hk).settings().recent_colors[0], Rgb([1, 2, 3]));
     w.send(hk, Msg::SeatColor(0, 0));
     assert!(w.get(&hk).color_warnings().is_empty());
 }

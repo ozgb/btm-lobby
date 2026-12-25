@@ -1686,7 +1686,13 @@ fn room(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
         news = news.push(strip(text(w).style(text::warning), narrow).padding([4.0, 0.0]));
     }
     for w in lobby.color_warnings() {
-        news = news.push(strip(text(w).style(text::warning), narrow).padding([4.0, 0.0]));
+        let fix = Msg::FixColors(w.slots.0, w.slots.1);
+        let line = row![text(w.says).style(text::warning)]
+            .push(w.can_fix.then(|| quiet("Fix colours").on_press(fix)))
+            .spacing(GAP * 2.0)
+            .align_y(Alignment::Center)
+            .wrap();
+        news = news.push(strip(line, narrow).padding([4.0, 0.0]));
     }
     if let Some(why) = lobby.room_mods_problem() {
         news = news.push(strip(text(why).style(text::warning), narrow).padding([4.0, 0.0]));
