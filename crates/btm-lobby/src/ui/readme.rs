@@ -181,15 +181,11 @@ fn some(mut names: Vec<String>) -> String {
     names.join(", ") + if more { "…" } else { "" }
 }
 
-/// A README, in a frame that says whose words it holds.
+/// A README, in its frame.
 fn framed(b: &Body) -> Element<'_, Msg> {
-    column![
-        theme::section("README"),
-        small("The author's own text. btm-lobby hasn't checked it."),
-        body(b),
-    ]
-    .spacing(GAP)
-    .into()
+    column![theme::section("README"), body(b),]
+        .spacing(GAP)
+        .into()
 }
 
 fn body(body: &Body) -> Element<'_, Msg> {
