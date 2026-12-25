@@ -63,10 +63,51 @@ fn the_path_line_is_only_for_a_folder_not_on_path() {
     assert!(path_line_for(&bin, None).is_some());
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod on_disk {
     use super::*;
     use crate::builds::Asset;
+
+    /// A program that says it is btm-lobby `version`, and otherwise runs until its input ends.
+    #[cfg(unix)]
+    fn program_bytes(version: &str) -> Vec<u8> {
+        format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo btm-lobby {version}; else read -r _; fi\n")
+            .into_bytes()
+    }
+
+    /// Windows starts no scripts as programs: one is compiled, once, that prints its own last line.
+    #[cfg(windows)]
+    fn program_bytes(version: &str) -> Vec<u8> {
+        use std::process::Command;
+        use std::sync::OnceLock;
+
+        const SOURCE: &str = r#"
+            fn main() {
+                if std::env::args().nth(1).as_deref() == Some("--version") {
+                    let me = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+                    let last = me.iter().rposition(|b| *b == b'\n').unwrap() + 1;
+                    println!("{}", String::from_utf8_lossy(&me[last..]));
+                } else {
+                    let _ = std::io::stdin().read_line(&mut String::new());
+                }
+            }
+        "#;
+        static COMPILED: OnceLock<Vec<u8>> = OnceLock::new();
+        let program = COMPILED.get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let (source, program) = (dir.path().join("fake.rs"), dir.path().join("fake.exe"));
+            fs::write(&source, SOURCE).unwrap();
+            let status = Command::new("rustc")
+                .arg("-o")
+                .args([&program, &source])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            fs::read(program).unwrap()
+        });
+        let line = format!("\nbtm-lobby {version}");
+        [program, line.as_bytes()].concat()
+    }
 
     fn release(id: &str) -> Release {
         Release {
@@ -92,14 +133,19 @@ mod on_disk {
     impl Home {
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let layout = Layout::at(&dir.path().join("share"), &dir.path().join("bin"));
+            let layout = if cfg!(windows) {
+                Layout::windows(&dir.path().join("Local"), &dir.path().join("Roaming"))
+            } else {
+                Layout::linux(&dir.path().join("share"), &dir.path().join("bin"))
+            };
             Self { dir, layout }
         }
 
         /// A program that says it is btm-lobby `version`.
         fn program(&self, version: &str) -> PathBuf {
-            let path = self.dir.path().join(format!("lobby-{version}"));
-            fs::write(&path, format!("#!/bin/sh\necho btm-lobby {version}\n")).unwrap();
+            let exe = std::env::consts::EXE_SUFFIX;
+            let path = self.dir.path().join(format!("lobby-{version}{exe}"));
+            fs::write(&path, program_bytes(version)).unwrap();
             builds::make_runnable(&path).unwrap();
             path
         }
@@ -112,6 +158,16 @@ mod on_disk {
             version_of(&self.layout.program).unwrap()
         }
 
+        #[cfg(unix)]
+        fn command(&self) -> &Path {
+            self.layout.command.as_deref().unwrap()
+        }
+
+        #[cfg(unix)]
+        fn icon(&self) -> &Path {
+            self.layout.icon.as_deref().unwrap()
+        }
+
         /// What is in the program's folder: nothing but the program, when nothing was left behind.
         fn files(&self) -> Vec<String> {
             fs::read_dir(self.layout.program.parent().unwrap())
@@ -121,6 +177,7 @@ mod on_disk {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_copy_is_installed_with_its_command_entry_and_icon() {
         let h = Home::new();
@@ -129,18 +186,18 @@ mod on_disk {
         let report = h.install("0.2.1").unwrap();
         assert!(report.in_menu && report.kept.is_empty() && report.failed.is_empty());
         assert!(report.path_line.unwrap().contains("/bin:$PATH"));
-        assert_eq!(version_of(&h.layout.command).unwrap(), "0.2.1");
-        assert_eq!(fs::read_to_string(&h.layout.icon).unwrap(), ICON);
+        assert_eq!(version_of(h.command()).unwrap(), "0.2.1");
+        assert_eq!(fs::read_to_string(h.icon()).unwrap(), ICON);
         assert!(h.layout.entry.is_file());
         assert_eq!(h.files(), [PROGRAM]);
 
         let this = look(&h.layout, &copy, "0.2.1");
         assert_eq!(this.place, Place::Other(Some("0.2.1".into())));
         assert!(!this.updates, "only the installed copy is updated");
-        let this = look(&h.layout, &h.layout.command, "0.2.1");
+        let this = look(&h.layout, h.command(), "0.2.1");
         assert_eq!(this.place, Place::Installed);
         assert_eq!(this.updates, builds::PLATFORM.is_some());
-        assert!(!look(&h.layout, &h.layout.command, "0.2.1-dev").updates);
+        assert!(!look(&h.layout, h.command(), "0.2.1-dev").updates);
 
         h.install("0.2.2").unwrap();
         assert_eq!(h.installed(), "0.2.2");
@@ -148,25 +205,134 @@ mod on_disk {
         assert_eq!(h.installed(), "0.2.2");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_is_installed_with_its_shortcut() {
+        let h = Home::new();
+        let copy = h.program("0.2.1");
+        assert_eq!(look(&h.layout, &copy, "0.2.1").place, Place::NotInstalled);
+        let in_menu = Report {
+            in_menu: true,
+            ..Report::default()
+        };
+        assert_eq!(h.install("0.2.1").unwrap(), in_menu);
+        let target = windows_shortcut::target(&h.layout.entry).unwrap();
+        assert!(windows_shortcut::is_same(&target, &h.layout.program));
+        assert_eq!(h.files(), [PROGRAM]);
+
+        let this = look(&h.layout, &copy, "0.2.1");
+        assert_eq!(this.place, Place::Other(Some("0.2.1".into())));
+        assert!(!this.updates, "only the installed copy is updated");
+        let this = look(&h.layout, &h.layout.program, "0.2.1");
+        assert_eq!(this.place, Place::Installed);
+        assert_eq!(this.updates, builds::PLATFORM.is_some());
+
+        // however its path is written
+        let program = h.layout.program.to_str().unwrap().to_uppercase();
+        assert_eq!(shortcut(&h.layout.entry, Path::new(&program)), Ok(true));
+        assert_eq!(h.install("0.2.2").unwrap(), in_menu, "its own is replaced");
+        assert_eq!(h.installed(), "0.2.2");
+        assert!(h.install("0.2.1").unwrap_err().contains("newer"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_shortcut_to_something_else_is_left_alone() {
+        let h = Home::new();
+        let other = h.program("0.1.0");
+        let entry = &h.layout.entry;
+        assert_eq!(shortcut(entry, &other), Ok(true));
+        let report = h.install("0.2.1").unwrap();
+        assert_eq!(
+            (report.in_menu, &report.kept),
+            (false, &vec![entry.clone()])
+        );
+        let target = windows_shortcut::target(entry).unwrap();
+        assert!(windows_shortcut::is_same(&target, &other));
+
+        fs::write(entry, "mine").unwrap();
+        assert_eq!(
+            &h.install("0.2.1").unwrap().kept,
+            std::slice::from_ref(entry)
+        );
+        assert_eq!(fs::read_to_string(entry).unwrap(), "mine");
+        assert_eq!(h.installed(), "0.2.1");
+    }
+
+    #[test]
+    fn an_update_replaces_a_program_that_is_running() {
+        let h = Home::new();
+        h.install("0.2.1").unwrap();
+        let mut running = std::process::Command::new(&h.layout.program)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let new = h.program("0.3.0");
+        let got = replace(&h.layout, &release("v0.3.0"), &new, || true);
+        assert_eq!(got.as_deref(), Ok("0.3.0"));
+        assert_eq!(h.installed(), "0.3.0");
+        assert!(running.try_wait().unwrap().is_none(), "it runs on");
+        clear_old(&h.layout);
+        assert_eq!(h.files().len(), if cfg!(windows) { 2 } else { 1 });
+
+        drop(running.stdin.take());
+        running.wait().unwrap();
+        clear_old(&h.layout);
+        assert_eq!(h.files(), [PROGRAM]);
+        assert_eq!(h.installed(), "0.3.0");
+    }
+
+    #[test]
+    fn an_update_that_was_cut_off_gives_the_old_program_its_place_back() {
+        let h = Home::new();
+        h.install("0.2.1").unwrap();
+        let old = |n: u32| h.layout.program.with_file_name(format!("{OLD}1-{n}"));
+        fs::rename(&h.layout.program, old(1)).unwrap();
+        fs::copy(h.program("0.1.0"), old(0)).unwrap();
+        let long_ago = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1 << 30);
+        let older = OpenOptions::new().write(true).open(old(0)).unwrap();
+        older.set_modified(long_ago).unwrap();
+        drop(older);
+        clear_old(&h.layout);
+        assert_eq!(h.installed(), "0.2.1");
+        assert_eq!(h.files(), [PROGRAM]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_old_program_comes_back_when_the_new_one_cannot_be_moved() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let h = Home::new();
+        h.install("0.2.1").unwrap();
+        let new = h.program("0.3.0");
+        // open for others to read and write (1 | 2), but not to move
+        let held = OpenOptions::new().read(true).share_mode(3).open(&new);
+        assert!(put_in_place(&new, &h.layout.program).is_err());
+        assert_eq!(h.installed(), "0.2.1");
+        assert_eq!(h.files(), [PROGRAM]);
+        drop(held);
+        put_in_place(&new, &h.layout.program).unwrap();
+        assert_eq!(h.installed(), "0.3.0");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn files_of_others_are_left_alone_and_named() {
         let h = Home::new();
-        for p in [&h.layout.command, &h.layout.entry, &h.layout.icon] {
+        for p in [h.command(), &h.layout.entry, h.icon()] {
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(p, "mine").unwrap();
         }
         let report = h.install("0.2.1").unwrap();
-        let l = &h.layout;
-        assert_eq!(
-            report.kept,
-            [l.icon.clone(), l.entry.clone(), l.command.clone()]
-        );
+        assert_eq!(report.kept, [h.icon(), &h.layout.entry, h.command()]);
         for p in &report.kept {
             assert_eq!(fs::read_to_string(p).unwrap(), "mine");
         }
         assert_eq!(h.installed(), "0.2.1");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_folder_that_cannot_be_written_stops_only_its_own_file() {
         let h = Home::new();
@@ -175,14 +341,15 @@ mod on_disk {
         let report = h.install("0.2.1").unwrap();
         assert_eq!(report.failed.len(), 1, "{report:?}");
         assert!(report.in_menu && report.kept.is_empty());
-        assert_eq!(version_of(&h.layout.command).unwrap(), "0.2.1");
+        assert_eq!(version_of(h.command()).unwrap(), "0.2.1");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_link_to_something_else_is_left_alone() {
         let h = Home::new();
         let other = h.program("0.1.0");
-        for p in [&h.layout.command, &h.layout.entry] {
+        for p in [h.command(), &h.layout.entry] {
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             symlink(&other, p).unwrap();
         }
@@ -199,7 +366,8 @@ mod on_disk {
         let got = replace(&h.layout, &release("v0.3.0"), &new, || true);
         assert_eq!(got.as_deref(), Ok("0.3.0"));
         assert_eq!(h.installed(), "0.3.0");
-        assert_eq!(version_of(&h.layout.command).unwrap(), "0.3.0");
+        #[cfg(unix)]
+        assert_eq!(version_of(h.command()).unwrap(), "0.3.0");
     }
 
     #[test]
@@ -212,7 +380,7 @@ mod on_disk {
             assert_eq!(h.installed(), "0.2.1");
             e
         };
-        let broken = h.dir.path().join("broken");
+        let broken = h.dir.path().join("broken.exe");
         fs::write(&broken, "not a program").unwrap();
         builds::make_runnable(&broken).unwrap();
         assert!(refused(&broken, true).contains("doesn't start"));

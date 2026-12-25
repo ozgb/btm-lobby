@@ -10,9 +10,11 @@ use std::net::SocketAddrV4;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use btm_lobby::builds::Installed;
+use btm_lobby::builds::{Asset, Installed, Release};
 use btm_lobby::fetch::ModFetch;
+use btm_lobby::install::{Place, Report, ThisCopy};
 use btm_lobby::lobby::bans::BanMsg;
+use btm_lobby::lobby::install::InstallMsg;
 use btm_lobby::lobby::mods::{ModEffect, ModFilter, ModMsg, ModScan};
 use btm_lobby::lobby::readme::ReadmeMsg;
 use btm_lobby::lobby::{JoinRule, NetInfo, Session, Tab};
@@ -839,6 +841,46 @@ fn banning() -> Lobby {
     l.update(Msg::Bans(BanMsg::Loaded { dir, result }));
     l.update(Msg::Bans(BanMsg::Ban("MADEUP1".into(), true)));
     l
+}
+
+#[test]
+#[ignore = "draws pictures"]
+fn shots_of_installing_and_updating() {
+    let copy = |place: Place| {
+        Msg::Install(InstallMsg::Looked(Some(ThisCopy {
+            version: "0.4.0".into(),
+            updates: place == Place::Installed,
+            place,
+            program: "/apps/btm-lobby".into(),
+        })))
+    };
+    let (mut l, _) = lobby("Wren");
+    list(&mut l);
+    l.update(copy(Place::NotInstalled));
+    shot("install-offer", "Lagoon", WIDE, &l);
+    l.update(Msg::Install(InstallMsg::Install));
+    l.update(Msg::Install(InstallMsg::Installed(Ok(Report {
+        in_menu: true,
+        ..Report::default()
+    }))));
+    shot("install-done", "Lagoon", WIDE, &l);
+
+    let (mut l, _) = lobby("Wren");
+    list(&mut l);
+    l.update(copy(Place::Installed));
+    l.update(Msg::Install(InstallMsg::Checked(Ok(Some(Release {
+        id: "v0.5.0".into(),
+        prerelease: false,
+        published: "2026-12-25T12:00:00Z".into(),
+        asset: Some(Asset {
+            name: "btm-lobby".into(),
+            url: "https://example.invalid".into(),
+            size: 10_200_000,
+            sha256: [0; 32],
+        }),
+        mods: None,
+    })))));
+    shot("update-offer", "Lagoon", WIDE, &l);
 }
 
 #[test]

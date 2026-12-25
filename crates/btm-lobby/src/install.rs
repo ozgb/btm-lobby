@@ -4,9 +4,10 @@
 //! Every call that touches the network or the disk blocks; the services run them on blocking threads.
 
 use std::ffi::OsStr;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use lobby_core::protocol::is_release_id;
 
@@ -15,7 +16,15 @@ use crate::builds::{self, Release};
 pub const RELEASES_URL: &str = "https://api.github.com/repos/ozgb/btm-lobby/releases?per_page=100";
 /// What `--version` shows.
 pub const VERSION: &str = env!("BTM_LOBBY_VERSION");
-const PROGRAM: &str = "btm-lobby";
+const PROGRAM: &str = if cfg!(windows) {
+    "btm-lobby.exe"
+} else {
+    "btm-lobby"
+};
+/// Where a developer has Windows install the lobby, in place of the player's own folders.
+const INSTALL_DIR_ENV: &str = "BTM_LOBBY_INSTALL_DIR";
+/// What starts the name of a program that was running when a newer one took its place.
+const OLD: &str = ".old-";
 /// In every text file the lobby installs, to know its own from another's.
 const MARK: &str = "Written by btm-lobby";
 const ICON: &str = include_str!("../assets/btm-lobby.svg");
@@ -26,11 +35,12 @@ type Version = (u64, u64, u64);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     pub program: PathBuf,
-    /// The command: a link to the program in a folder for programs.
-    pub command: PathBuf,
-    /// The entry in the applications menu.
+    /// The entry in the applications menu; on Windows a shortcut in the Start menu.
     pub entry: PathBuf,
-    pub icon: PathBuf,
+    /// The command: a link to the program in a folder for programs. Windows has none.
+    pub command: Option<PathBuf>,
+    /// The entry's icon. Windows has none.
+    pub icon: Option<PathBuf>,
 }
 
 /// The copy of the lobby that is running.
@@ -70,18 +80,36 @@ pub struct Report {
 impl Layout {
     /// The player's own folders; `None` where the lobby can't install itself.
     pub fn locate() -> Option<Self> {
+        if cfg!(windows) {
+            if let Some(dir) = std::env::var_os(INSTALL_DIR_ENV).filter(|d| !d.is_empty()) {
+                let dir = std::path::absolute(dir).ok()?;
+                return Some(Self::windows(&dir, &dir));
+            }
+            return Some(Self::windows(&dirs::data_local_dir()?, &dirs::data_dir()?));
+        }
         if !cfg!(target_os = "linux") {
             return None;
         }
-        Some(Self::at(&dirs::data_dir()?, &dirs::executable_dir()?))
+        Some(Self::linux(&dirs::data_dir()?, &dirs::executable_dir()?))
     }
 
-    pub fn at(data: &Path, bin: &Path) -> Self {
+    pub fn linux(data: &Path, bin: &Path) -> Self {
         Self {
             program: data.join("btm-lobby").join("app").join(PROGRAM),
-            command: bin.join(PROGRAM),
             entry: data.join("applications").join("btm-lobby.desktop"),
-            icon: data.join("icons/hicolor/scalable/apps/btm-lobby.svg"),
+            command: Some(bin.join(PROGRAM)),
+            icon: Some(data.join("icons/hicolor/scalable/apps/btm-lobby.svg")),
+        }
+    }
+
+    /// `local` and `roaming` are the player's two `AppData` folders.
+    pub fn windows(local: &Path, roaming: &Path) -> Self {
+        let menu = roaming.join(r"Microsoft\Windows\Start Menu\Programs");
+        Self {
+            program: local.join("Programs").join("btm-lobby").join(PROGRAM),
+            entry: menu.join("btm-lobby.lnk"),
+            command: None,
+            icon: None,
         }
     }
 }
@@ -171,13 +199,18 @@ pub fn install(
 
     // the program is installed by now, so the rest goes as far as it can
     let mut report = Report::default();
-    let icon = write_own(&layout.icon, ICON);
-    report.add(&layout.icon, icon);
-    let entry = menu_entry(&layout.program).and_then(|text| write_own(&layout.entry, &text));
+    if let Some(icon) = &layout.icon {
+        report.add(icon, write_own(icon, ICON));
+    }
+    let entry = if cfg!(windows) {
+        shortcut(&layout.entry, &layout.program)
+    } else {
+        menu_entry(&layout.program).and_then(|text| write_own(&layout.entry, &text))
+    };
     report.in_menu = report.add(&layout.entry, entry);
-    let linked = link(&layout.command, &layout.program);
-    if report.add(&layout.command, linked)
-        && let Some(bin) = layout.command.parent()
+    if let Some(command) = &layout.command
+        && report.add(command, link(command, &layout.program))
+        && let Some(bin) = command.parent()
     {
         report.path_line = path_line_for(bin, path);
     }
@@ -203,12 +236,62 @@ fn folder(file: &Path) -> Result<&Path, String> {
     Ok(dir)
 }
 
-/// Moves `new` over `to` in one step, once its bytes are on the disk.
+/// Moves `new` over `to` in one step, once its bytes are on the disk. Windows refuses that while `to`
+/// is a running program, but lets it be renamed: there it goes aside first, and comes back if `new`
+/// can't take its place.
 fn put_in_place(new: &Path, to: &Path) -> Result<(), String> {
-    File::open(new)
+    OpenOptions::new()
+        .read(true)
+        // Windows flushes only a file that is open for writing
+        .write(cfg!(windows))
+        .open(new)
         .and_then(|f| f.sync_all())
         .map_err(at(new))?;
-    fs::rename(new, to).map_err(at(to))
+    let moved = fs::rename(new, to);
+    if !cfg!(windows) || moved.is_ok() {
+        return moved.map_err(at(to));
+    }
+    static ASIDE: AtomicU64 = AtomicU64::new(0);
+    let n = ASIDE.fetch_add(1, Ordering::Relaxed);
+    let old = folder(to)?.join(format!("{OLD}{}-{n}", std::process::id()));
+    if fs::rename(to, &old).is_err() {
+        return moved.map_err(at(to));
+    }
+    if let Err(e) = fs::rename(new, to) {
+        // `clear_old` of a lobby that starts now may have put it back already
+        let back = fs::rename(&old, to).is_ok() || to.exists();
+        let e = at(to)(e);
+        return Err(if back {
+            e
+        } else {
+            format!("{e}; the old version is now {}", old.display())
+        });
+    }
+    // stays while it runs: `clear_old` deletes it at a later start
+    let _ = fs::remove_file(&old);
+    Ok(())
+}
+
+/// Deletes the programs that updates put aside and that no longer run. When an update was cut off
+/// before the new program was in place, the newest of them gets its place back first.
+pub fn clear_old(layout: &Layout) {
+    let files = layout.program.parent().and_then(|d| fs::read_dir(d).ok());
+    let mut old: Vec<_> = files
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|f| f.file_name().to_string_lossy().starts_with(OLD))
+        .collect();
+    if !old.is_empty() && !layout.program.exists() {
+        old.sort_by_key(|f| f.metadata().and_then(|m| m.modified()).ok());
+        let newest = old.pop().map(|f| fs::rename(f.path(), &layout.program));
+        if !matches!(newest, Some(Ok(()))) {
+            return;
+        }
+    }
+    for file in old {
+        let _ = fs::remove_file(file.path());
+    }
 }
 
 /// Writes a text file, unless another program's is there: then `false`.
@@ -256,6 +339,18 @@ fn symlink(program: &Path, command: &Path) -> io::Result<()> {
 #[cfg(not(unix))]
 fn symlink(_: &Path, _: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Puts a shortcut to `program` at `entry`, unless something else is there: then `false`.
+#[cfg(windows)]
+fn shortcut(entry: &Path, program: &Path) -> Result<bool, String> {
+    folder(entry)?;
+    windows_shortcut::write(entry, program).map_err(|e| format!("{}: {e}", entry.display()))
+}
+
+#[cfg(not(windows))]
+fn shortcut(entry: &Path, _: &Path) -> Result<bool, String> {
+    Err(at(entry)(io::ErrorKind::Unsupported.into()))
 }
 
 /// The line for `~/.profile` that puts `dir` on `PATH`, unless it is there.
@@ -379,6 +474,10 @@ fn replace(
     put_in_place(new, &layout.program)?;
     Ok(version)
 }
+
+#[cfg(windows)]
+#[path = "install/windows_shortcut.rs"]
+mod windows_shortcut;
 
 #[cfg(test)]
 #[path = "install/tests.rs"]

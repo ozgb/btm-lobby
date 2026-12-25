@@ -2227,17 +2227,23 @@ fn update_offer(lobby: &Lobby) -> Option<Element<'_, Msg>> {
     })
 }
 
+/// What the player's system calls the menu that installing adds the lobby to.
+const MENU: &str = if cfg!(windows) {
+    "Start menu"
+} else {
+    "applications menu"
+};
+
 fn install_offer(lobby: &Lobby) -> Option<Element<'_, Msg>> {
     let copy = lobby.this_copy()?;
     let small = |s: String| text(s).style(text::secondary);
     if let InstallState::Done(report) = lobby.install_state() {
         let on = lobby.can_restart().then_some(InstallMsg::Restart);
         let what = if report.in_menu {
-            "btm-lobby is installed: it is in your applications menu."
+            format!("btm-lobby is installed: it is in your {MENU}.")
         } else {
-            "btm-lobby is installed."
-        }
-        .to_string();
+            "btm-lobby is installed.".to_string()
+        };
         let mut col = column![own_row(what, "Start the installed one", on)].spacing(GAP);
         for path in &report.kept {
             col = col.push(
@@ -2288,10 +2294,10 @@ fn install_offer(lobby: &Lobby) -> Option<Element<'_, Msg>> {
     let ready = *lobby.install_state() != InstallState::Installing;
     let mut col = column![
         own_row(what, label, ready.then_some(InstallMsg::Install)),
-        small(
-            "Installing adds it to your applications menu and makes it a command, btm-lobby. An installed release asks GitHub for a newer one each time it starts, which shows GitHub your IP address. Settings turns that off."
-                .into()
-        ),
+        small(format!(
+            "Installing adds it to your {MENU}{}. An installed release asks GitHub for a newer one each time it starts, which shows GitHub your IP address. Settings turns that off.",
+            if cfg!(windows) { "" } else { " and makes it a command, btm-lobby" }
+        )),
     ]
     .spacing(4.0);
     if let InstallState::Failed(e) = lobby.install_state() {

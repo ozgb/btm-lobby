@@ -330,6 +330,9 @@ impl Services {
         match effect {
             InstallEffect::Look => Box::pin(async move {
                 let copy = blocking(move || {
+                    if let Some(l) = &layout {
+                        install::clear_old(l);
+                    }
                     let running = std::env::current_exe().map_err(|e| e.to_string())?;
                     Ok(layout.map(|l| install::look(&l, &running, install::VERSION)))
                 });
@@ -338,10 +341,14 @@ impl Services {
             InstallEffect::Install => Box::pin(async move {
                 let result = blocking(move || {
                     let layout = layout.ok_or("the lobby can't install itself on this system")?;
-                    // the running program itself, even when its file was replaced or deleted since
-                    let source = Path::new("/proc/self/exe");
+                    let source = if cfg!(target_os = "linux") {
+                        // the running program itself, even when its file was replaced or deleted since
+                        PathBuf::from("/proc/self/exe")
+                    } else {
+                        std::env::current_exe().map_err(|e| e.to_string())?
+                    };
                     let path = std::env::var_os("PATH");
-                    install::install(&layout, source, install::VERSION, path.as_deref())
+                    install::install(&layout, &source, install::VERSION, path.as_deref())
                 });
                 msg(InstallMsg::Installed(result.await))
             }),
@@ -1088,7 +1095,22 @@ fn become_program(program: &Path) -> std::io::Error {
     std::process::Command::new(program).exec()
 }
 
-#[cfg(not(unix))]
+/// Windows can't replace a process: this starts `program` and ends this one.
+#[cfg(windows)]
+fn become_program(program: &Path) -> std::io::Error {
+    let mut command = std::process::Command::new(program);
+    // Windows keeps a folder that a program runs in from being deleted, such as the one this copy
+    // was unpacked to
+    if let Some(dir) = program.parent() {
+        command.current_dir(dir);
+    }
+    match command.spawn() {
+        Ok(_) => std::process::exit(0),
+        Err(e) => e,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn become_program(_: &Path) -> std::io::Error {
     std::io::ErrorKind::Unsupported.into()
 }
