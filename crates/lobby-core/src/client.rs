@@ -25,7 +25,7 @@ use crate::mods::{
     Digest, MOD_TAG, ModDraft, ModListing, ModVersion, mod_listing_kind, mod_version_kind,
     source_url,
 };
-use crate::packs::{PACK_TAG, PackContent, PublishedPack, pack_kind, withdrawal};
+use crate::packs::{PACK_TAG, PackContent, PackKey, PublishedPack, pack_kind, withdrawal};
 use crate::protocol::{
     CLOCK_SKEW, Incoming, LISTING_REPUBLISH, LISTING_TAG, LISTING_TTL, Listing, ListingContent,
     ListingState, MESSAGE_TTL, Message, WRAP_BACKDATE_MAX, listing_kind,
@@ -644,6 +644,48 @@ impl LobbyClient {
         ))
     }
 
+    /// The packs by `authors`, or by anyone when it is `None`, that say they are forks of `of`:
+    /// the newest event of each, which may say so no more.
+    pub async fn forks(
+        &self,
+        of: &PackKey,
+        authors: Option<&[PublicKey]>,
+    ) -> Result<Vec<PublishedPack>> {
+        let any = Filter::new()
+            .kind(pack_kind())
+            .custom_tag(SingleLetterTag::LOWERCASE_A, of.to_string())
+            .limit(MODS_FETCH_MAX);
+        let filter = match authors {
+            Some(a) => any.authors(a.iter().copied()),
+            None => any,
+        };
+        let (events, _) = self.ask_some(filter, MODS_BYTES_MAX).await?;
+        let mut keys: Vec<PackKey> = Vec::new();
+        for p in events.iter().filter_map(PublishedPack::from_event) {
+            if authors.is_none_or(|a| a.contains(&p.author)) && !keys.contains(&p.key()) {
+                keys.push(p.key());
+            }
+        }
+        // a withdrawal has no such tag, so a relay without it would bring the fork back
+        self.packs_by_key(&keys).await
+    }
+
+    /// The newest event of each of these packs.
+    pub async fn packs_by_key(&self, keys: &[PackKey]) -> Result<Vec<PublishedPack>> {
+        let mut found = Vec::new();
+        for some in keys.chunks(PACKS_ASKED_AT_ONCE) {
+            let authors: HashSet<PublicKey> = some.iter().map(|k| k.author).collect();
+            let filter = Filter::new()
+                .kind(pack_kind())
+                .authors(authors)
+                .identifiers(some.iter().map(|k| k.id.clone()));
+            let (events, _) = self.ask_some(filter, MODS_BYTES_MAX).await?;
+            let packs = events.iter().filter_map(PublishedPack::from_event);
+            found.extend(packs.filter(|p| some.contains(&p.key())));
+        }
+        Ok(PublishedPack::newest(found))
+    }
+
     /// Publishes a pack over the one the player last published at `last`; as a new one, it fails
     /// when the relays have another by its id. Gives its `created_at`.
     pub async fn publish_pack(
@@ -999,6 +1041,8 @@ struct Answer {
 }
 
 /// About how many bytes an event takes to send.
+const PACKS_ASKED_AT_ONCE: usize = 100;
+
 /// When to date the next event of a pack: relays keep the one with the later `created_at`.
 fn after(there: Option<PublishedPack>, last: Option<u64>) -> Timestamp {
     let newest = there.map(|p| p.created_at).max(last);

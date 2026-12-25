@@ -1,6 +1,8 @@
 //! Mod packs on Nostr (DESIGN 7.11): a list of mods that its author published.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
 
 use nostr::prelude::{
     Event, EventBuilder, EventId, FinalizeEvent, Keys, Kind, PublicKey, Tag, Timestamp,
@@ -40,6 +42,51 @@ fn is_zero(n: &u8) -> bool {
     *n == 0
 }
 
+/// Which published pack, whatever its version.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PackKey {
+    pub author: PublicKey,
+    pub id: String,
+}
+
+/// Its address on Nostr (NIP-01).
+impl fmt::Display for PackKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{PACK_KIND}:{}:{}", self.author.to_hex(), self.id)
+    }
+}
+
+impl FromStr for PackKey {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let key = || {
+            let (author, id) = s
+                .strip_prefix(&format!("{PACK_KIND}:"))?
+                .split_once(':')
+                .filter(|(_, id)| is_mod_id(id))?;
+            Some(Self {
+                author: PublicKey::from_hex(author).ok()?,
+                id: id.to_string(),
+            })
+        };
+        key().ok_or_else(|| Error::Protocol("bad mod pack address".into()))
+    }
+}
+
+impl Serialize for PackKey {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for PackKey {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
 /// What a pack holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackContent {
@@ -50,6 +97,8 @@ pub struct PackContent {
     pub mods: Vec<RoomMod>,
     /// The version events its author took the mods from, in no order that says which is whose.
     pub versions: Vec<EventId>,
+    /// The pack its author says it was copied from.
+    pub forked_from: Option<PackKey>,
 }
 
 /// The state of a pack as one event has it.
@@ -89,6 +138,13 @@ impl PublishedPack {
                 .to_string(),
             body: body(event).unwrap_or(PackBody::Unreadable),
         })
+    }
+
+    pub fn key(&self) -> PackKey {
+        PackKey {
+            author: self.author,
+            id: self.id.clone(),
+        }
     }
 
     pub fn content(&self) -> Option<&PackContent> {
@@ -145,6 +201,7 @@ fn body(event: &Event) -> Option<PackBody> {
             .filter_map(|id| EventId::from_hex(id).ok())
             .take(MODS_MAX)
             .collect(),
+        forked_from: values("a").find_map(|a| a.parse().ok()),
     }))
 }
 
@@ -177,6 +234,11 @@ impl PackContent {
         tags.push(Tag::custom("name", [name]));
         tags.extend(self.topics.iter().map(|t| Tag::hashtag(t.hashtag())));
         tags.extend(self.versions.iter().map(|e| Tag::custom("e", [e.to_hex()])));
+        tags.extend(
+            self.forked_from
+                .iter()
+                .map(|k| Tag::custom("a", [k.to_string()])),
+        );
         sign(content, tags, keys, at)
     }
 }
@@ -217,17 +279,22 @@ mod tests {
             topics: vec![Topic::Units, Topic::Sound],
             mods: vec![keys, bans],
             versions: vec![EventId::from_byte_array([7; 32])],
+            forked_from: Some(PackKey {
+                author: Keys::generate().public_key(),
+                id: "thursday".into(),
+            }),
         }
     }
 
     #[test]
     fn a_published_pack_reads_back() {
         let keys = Keys::generate();
-        let event = content().to_event("friday", &keys, 5.into()).unwrap();
+        let content = content();
+        let event = content.to_event("friday", &keys, 5.into()).unwrap();
         let p = PublishedPack::from_event(&event).unwrap();
         assert_eq!((p.author, p.created_at), (keys.public_key(), 5));
         assert_eq!(p.id, "friday");
-        assert_eq!(p.body, PackBody::Listed(content()));
+        assert_eq!(p.body, PackBody::Listed(content));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use futures::{Stream, StreamExt};
 use lobby_core::client::{PEOPLE_MAX, Updates};
 use lobby_core::marks::{MarkChange, ModKey, ModMark};
 use lobby_core::mods::{ModDraft, PartSources, README_MAX, RoomMod};
-use lobby_core::packs::{PackBody, PackContent};
+use lobby_core::packs::{PackBody, PackContent, PackKey};
 use lobby_core::protocol::{
     Body, Incoming, ListingBoard, ListingState, Message, RefuseReason, new_game_id,
 };
@@ -563,6 +563,7 @@ async fn a_pack_is_published_updated_and_withdrawn() {
         topics: Vec::new(),
         mods: vec![RoomMod::new(digest)],
         versions: Vec::new(),
+        forked_from: None,
     };
     let packs = async || other.client.packs(Some(&[me])).await.unwrap();
     let first = author.client.publish_pack("friday", &content, None);
@@ -580,6 +581,41 @@ async fn a_pack_is_published_updated_and_withdrawn() {
     let left = packs().await;
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].body, PackBody::Withdrawn);
+}
+
+#[tokio::test]
+async fn the_forks_of_a_pack_are_found_until_they_are_withdrawn() {
+    let Some(relay) = relay() else { return };
+    let author = player(&relay).await;
+    let forker = player(&relay).await;
+    let of = PackKey {
+        author: author.identity.public_key(),
+        id: "friday".into(),
+    };
+    let mut content = PackContent {
+        name: "Friday".into(),
+        description: String::new(),
+        topics: Vec::new(),
+        mods: vec![RoomMod::new(of.author.to_hex().parse().unwrap())],
+        versions: Vec::new(),
+        forked_from: None,
+    };
+    let first = author.client.publish_pack("friday", &content, None);
+    first.await.unwrap();
+    content.forked_from = Some(of.clone());
+    let fork = forker.client.publish_pack("mine", &content, None);
+    fork.await.unwrap();
+    let by = [forker.identity.public_key()];
+    for authors in [None, Some(&by[..])] {
+        let forks = author.client.forks(&of, authors).await.unwrap();
+        assert_eq!(forks.len(), 1);
+        assert_eq!(forks[0].content(), Some(&content));
+    }
+    let others = author.client.forks(&of, Some(&[of.author])).await;
+    assert!(others.unwrap().is_empty());
+    forker.client.withdraw_pack("mine", None).await.unwrap();
+    let left = author.client.forks(&of, None).await.unwrap();
+    assert!(left.iter().all(|p| p.content().is_none()));
 }
 
 #[tokio::test]

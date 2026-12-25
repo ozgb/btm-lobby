@@ -34,7 +34,7 @@ use btm_lobby::units::{UnitInfo, keep_ban_mod};
 use lobby_core::client::{FollowList, KeyList, Profile};
 use lobby_core::marks::{MarkChange, ModKey, ModMark};
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, RoomMod, Topic};
-use lobby_core::packs::{PackBody, PublishedPack};
+use lobby_core::packs::{PackBody, PackKey, PublishedPack};
 use lobby_core::protocol::{
     Body, Build, Incoming, Listing, ListingContent, ListingState, Message, SeatKind, Side,
 };
@@ -155,6 +155,7 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
                 PackEffect::WriteRecent(_) => "keep-recent",
                 PackEffect::Catalog { .. } => "pack-catalog",
                 PackEffect::Versions { .. } => "pack-versions",
+                PackEffect::Forks { .. } => "pack-forks",
                 PackEffect::Install { .. } => "pack-install",
                 PackEffect::Publish(_) => "pack-publish",
                 PackEffect::Withdraw { .. } => "pack-withdraw",
@@ -5663,6 +5664,7 @@ fn holding(name: &str, mods: Vec<RoomMod>) -> PackBody {
         topics: Vec::new(),
         mods,
         versions: Vec::new(),
+        forked_from: None,
     })
 }
 
@@ -6109,5 +6111,116 @@ fn a_fork_of_someones_pack_is_a_private_one_of_the_players() {
     assert_eq!(names, ["Anns", "Anns 2"]);
     assert_eq!((mine[0].created_at, mine[0].published), (None, None));
     assert_eq!((&mine[0].topics, &mine[0].events), (&p.topics, &p.events));
+    let from = mine[0].forked_from.clone().unwrap();
+    assert_eq!((from.author, &from.id[..]), (ann, "anns"));
+    let private = mine[0].at();
+    does(&mut l, PackMsg::Fork(private));
+    let again = l.packs().iter().find(|p| p.name == "Anns 3").unwrap();
+    assert_eq!(
+        again.forked_from,
+        Some(from),
+        "the private one between isn't named"
+    );
     assert_eq!(l.open_pack().unwrap().state, PackState::Private);
+}
+
+#[test]
+fn a_packs_page_lists_its_forks_by_the_rule_of_the_list() {
+    let [ann, bob, eve] = [(); 3].map(|()| Identity::generate().public_key());
+    let mods = vec![RoomMod::new(Digest([1; 32]))];
+    let of = PackKey {
+        author: ann,
+        id: "anns".into(),
+    };
+    let fork = |by, id: &str| {
+        let mut body = holding(id, mods.clone());
+        if let PackBody::Listed(c) = &mut body {
+            c.forked_from = Some(of.clone());
+        }
+        on_relay(by, id, NOW, body)
+    };
+    let mut p = Pack::named("Anns", mods.clone(), &[]).unwrap();
+    p.by = Some(ann);
+    p.created_at = Some(NOW);
+    let mut l = with_pack(&p, &[], Vec::new());
+    l.update(Msg::Follows(Ok(vec![bob])));
+    let token_in = |fx: Vec<Effect>| {
+        fx.into_iter().find_map(|e| match e {
+            Effect::Packs(PackEffect::Forks { token, .. }) => Some(token),
+            _ => None,
+        })
+    };
+    let token = token_in(l.update(pack(PackMsg::Open(Some(p.at())))));
+    assert!(l.is_asking_forks());
+    let found = vec![fork(bob, "bobs"), fork(eve, "eves")];
+    l.update(pack(PackMsg::Forks {
+        token: token.unwrap(),
+        result: Ok(found),
+    }));
+    let names = |l: &Lobby| -> Vec<String> {
+        let row = l.open_pack().unwrap();
+        l.forks_of(&row).into_iter().map(|r| r.name).collect()
+    };
+    assert_eq!(names(&l), ["bobs"]);
+    l.update(Msg::Mods(ModMsg::Everyone(true)));
+    assert_eq!(names(&l), ["bobs", "eves"]);
+    let bobs = l.forks_of(&l.open_pack().unwrap()).remove(0);
+    assert_eq!(l.origin_of(&bobs).unwrap().name, "Anns");
+}
+
+#[test]
+fn a_packs_page_keeps_up_with_its_forks() {
+    let [ann, bob] = [(); 2].map(|()| Identity::generate().public_key());
+    let mods = vec![RoomMod::new(Digest([1; 32]))];
+    let of = PackKey {
+        author: ann,
+        id: "anns".into(),
+    };
+    let mut body = holding("bobs", mods.clone());
+    if let PackBody::Listed(c) = &mut body {
+        c.forked_from = Some(of.clone());
+    }
+    let fork = on_relay(bob, "bobs", NOW, body);
+    let anns = on_relay(ann, "anns", NOW, holding("Anns", mods));
+    let (mut l, _) = ready("Me");
+    l.update(Msg::Follows(Ok(vec![bob])));
+    l.update(Msg::Tab(Tab::Mods));
+    catalog_of_packs(&mut l, vec![fork.clone(), anns.clone()]);
+    let at = PackRef {
+        by: Some(ann),
+        id: "anns".into(),
+    };
+    let asked = |fx: Vec<Effect>| {
+        let found = fx.into_iter().find_map(|e| match e {
+            Effect::Packs(PackEffect::Forks { token, also, .. }) => Some((token, also)),
+            _ => None,
+        });
+        found.expect("a query for forks")
+    };
+    let (token, also) = asked(l.update(pack(PackMsg::Open(Some(at)))));
+    assert!(also.contains(&fork.key()), "one known may be gone");
+    let shown = |l: &Lobby| l.forks_of(&l.open_pack().unwrap()).len();
+    assert_eq!(shown(&l), 1);
+    let gone = on_relay(bob, "bobs", NOW + 1, PackBody::Withdrawn);
+    let result = Ok(vec![gone]);
+    l.update(pack(PackMsg::Forks { token, result }));
+    assert_eq!(shown(&l), 0);
+
+    let refresh = |l: &mut Lobby| {
+        let fx = l.update(pack(PackMsg::Refresh));
+        let [Effect::Packs(PackEffect::Catalog { token, .. })] = &fx[..] else {
+            panic!("{fx:?}")
+        };
+        l.update(pack(PackMsg::Catalog {
+            token: *token,
+            result: Ok(Vec::new()),
+        }))
+    };
+    let (token, _) = asked(refresh(&mut l));
+    assert_eq!(l.open_pack().unwrap().name, "Anns", "the page stays");
+    let result = Err("no answer".into());
+    l.update(pack(PackMsg::Forks { token, result }));
+    assert!(l.forks_failed().is_some());
+    refresh(&mut l);
+    assert!(l.is_asking_forks() && l.forks_failed().is_none());
 }

@@ -29,7 +29,7 @@ use iced_test::Simulator;
 use lobby_core::client::Profile;
 use lobby_core::marks::{ModKey, ModMark};
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, RoomMod, Topic};
-use lobby_core::packs::{PackBody, PackContent, PublishedPack};
+use lobby_core::packs::{PackBody, PackContent, PackKey, PublishedPack};
 use lobby_core::protocol::{
     Body, Incoming, Listing, ListingContent, ListingState, Message, Seat, SeatKind, Side,
 };
@@ -804,6 +804,7 @@ fn shots_of_mod_packs() {
             topics: vec![Topic::Graphics, Topic::Sound],
             mods,
             versions: Vec::new(),
+            forked_from: None,
         }),
     };
     l.update(Msg::Packs(PackMsg::Catalog {
@@ -817,6 +818,28 @@ fn shots_of_mod_packs() {
     shot("packs-narrow", "Frost", Size::new(360.0, 640.0), &l);
     l.update(Msg::Packs(PackMsg::Open(Some(friday.at()))));
     shot("pack", "Lagoon", WIDE, &l);
+    let tanks = l.packs().iter().find(|p| p.id == "only-tanks").unwrap();
+    let mut fork = Pack::new("Tanks and snow", of(&[1, 2, 5]), &[]).unwrap();
+    fork.forked_from = Some(PackKey {
+        author: l.me(),
+        id: tanks.id.clone(),
+    });
+    let all = vec![friday.clone(), tanks.clone(), fork.clone()];
+    let at = [tanks.at(), fork.at()];
+    l.update(Msg::Packs(PackMsg::Saved(all, None)));
+    for (at, name) in at.into_iter().zip(["pack-forks", "pack-fork"]) {
+        let fx = l.update(Msg::Packs(PackMsg::Open(Some(at))));
+        let token = fx.into_iter().find_map(|e| match e {
+            Effect::Packs(PackEffect::Forks { token, .. }) => Some(token),
+            _ => None,
+        });
+        l.update(Msg::Packs(PackMsg::Forks {
+            token: token.expect("a query"),
+            result: Ok(Vec::new()),
+        }));
+        shot(name, "Rust", Size::new(860.0, 900.0), &l);
+    }
+    l.update(Msg::Packs(PackMsg::Open(Some(friday.at()))));
     let ask = Question::Delete(friday.at());
     l.update(Msg::Packs(PackMsg::Ask(ask)));
     shot("pack-delete", "Lagoon", WIDE, &l);

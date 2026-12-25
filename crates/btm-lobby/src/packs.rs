@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use lobby_core::mods::{Digest, ModVersion, RoomMod, TOPICS_MAX, Topic, check_mods, is_mod_id};
-use lobby_core::packs::{PACK_NAME_MAX, PackContent};
+use lobby_core::packs::{PACK_NAME_MAX, PackContent, PackKey};
 use lobby_core::text::clean_text;
 use lobby_core::{EventId, PublicKey};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -68,6 +68,9 @@ pub struct Pack {
     /// `contents` as it was then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published: Option<Digest>,
+    /// The public pack it was copied from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<PackKey>,
     /// What else the file has, which saving over the pack keeps.
     #[serde(flatten)]
     rest: Map<String, Value>,
@@ -116,6 +119,7 @@ impl Pack {
             events: Events::new(),
             created_at: None,
             published: None,
+            forked_from: None,
             rest: Map::new(),
         })
     }
@@ -138,6 +142,7 @@ impl Pack {
             events: Events::new(),
             created_at: Some(created_at),
             published: None,
+            forked_from: content.forked_from.clone(),
             rest: Map::new(),
         };
         pack.published = Some(pack.contents());
@@ -521,6 +526,7 @@ mod tests {
             topics: vec![Topic::Units],
             mods: mods(1),
             versions: Vec::new(),
+            forked_from: None,
         };
         let mut pack = Pack::copy_of(PackRef::own("friday"), &content, 5);
         assert!(!pack.is_changed());

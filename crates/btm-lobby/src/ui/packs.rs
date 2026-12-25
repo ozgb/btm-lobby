@@ -596,6 +596,7 @@ fn page(lobby: &Lobby, r: PackRow, narrow: bool) -> Element<'static, Msg> {
     if !r.description.is_empty() {
         about = about.push(text(r.description.clone()));
     }
+    about = about.push(origin(lobby, &r));
     let mut actions = row![quiet("Back to mod packs").on_press(act(PackMsg::Open(None)))]
         .spacing(GAP * 3.0)
         .align_y(Alignment::Center)
@@ -655,7 +656,55 @@ fn page(lobby: &Lobby, r: PackRow, narrow: bool) -> Element<'static, Msg> {
         strip(asked.unwrap_or_else(|| actions.wrap().into()), narrow).padding([PAD, 0.0]),
         strip(mods, narrow).padding([PAD, 0.0]),
     ]
+    .push(forks(lobby, &r, narrow).map(|f| strip(f, narrow).padding([PAD, 0.0])))
     .into()
+}
+
+/// Which pack this one was copied from, by its author's word.
+fn origin(lobby: &Lobby, r: &PackRow) -> Option<Element<'static, Msg>> {
+    let from = r.forked_from.as_ref()?;
+    let by = person_link(lobby.person_label(&from.author), theme::TEXT, from.author);
+    let known = lobby.origin_of(r);
+    let name: Element<'static, Msg> = match known {
+        Some(o) => button(text(o.name))
+            .padding(0)
+            .style(button::text)
+            .on_press(act(PackMsg::Open(Some(o.at))))
+            .into(),
+        None => text(from.id.clone()).into(),
+    };
+    let line = row![small("Forked from"), name, small("by"), by]
+        .spacing(GAP)
+        .align_y(Alignment::Center);
+    Some(line.wrap().into())
+}
+
+/// The packs copied from this one. A private pack has none that anyone could name.
+fn forks(lobby: &Lobby, r: &PackRow, narrow: bool) -> Option<Element<'static, Msg>> {
+    if r.state == PackState::Private {
+        return None;
+    }
+    let all = lobby.forks_of(r);
+    let mut col = column![heading(format!("Forks ({})", all.len()), theme::SECTION)].spacing(GAP);
+    if let Some(why) = lobby.forks_failed() {
+        col = col.push(text(format!("Could not look for forks: {why}")).style(text::warning));
+    } else if lobby.is_asking_forks() {
+        col = col.push(small("Looking for forks…"));
+    } else if all.is_empty() {
+        col = col.push(small(if lobby.shows_everyones_mods() {
+            "Nobody has published one."
+        } else {
+            "None by you or people you follow."
+        }));
+    } else {
+        col = col.push(small("Their authors say they were copied from this pack."));
+    }
+    for f in all {
+        col = col
+            .push(pack_row(lobby, f, narrow))
+            .push(theme::faint_rule());
+    }
+    Some(col.into())
 }
 
 fn form<'a>(lobby: &Lobby, f: &'a PackForm, narrow: bool) -> Element<'a, Msg> {
@@ -685,6 +734,17 @@ fn form<'a>(lobby: &Lobby, f: &'a PackForm, narrow: bool) -> Element<'a, Msg> {
     } else {
         "Publishing makes this a new public mod pack: anyone can see its name, description, tags and mods.".to_string()
     };
+    let fork = lobby
+        .packs()
+        .iter()
+        .find(|p| p.by.is_none() && p.id == f.id);
+    let fork = fork.and_then(|p| p.forked_from.as_ref()).map(|from| {
+        small(format!(
+            "It is published as a fork of {} by {}.",
+            from.id,
+            lobby.person_label(&from.author)
+        ))
+    });
     let mut col = column![
         input("Name", &f.name, PackMsg::FormName),
         input(
@@ -697,7 +757,7 @@ fn form<'a>(lobby: &Lobby, f: &'a PackForm, narrow: bool) -> Element<'a, Msg> {
             row(topics).spacing(GAP * 2.0).wrap(),
         ]
         .spacing(4.0),
-        text(says),
+        column![text(says)].push(fork).spacing(4.0),
     ]
     .spacing(PAD);
     for (d, versions) in &f.picks {

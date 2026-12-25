@@ -8,7 +8,7 @@ use lobby_core::mods::{
     DESCRIPTION_MAX, Digest, ModListing, ModVersion, RoomMod, TOPICS_MAX, Topic, check_mods,
     check_room_mods,
 };
-use lobby_core::packs::{PackBody, PublishedPack};
+use lobby_core::packs::{PackBody, PackKey, PublishedPack};
 use lobby_core::text::clean_text;
 use lobby_core::{EventId, PublicKey};
 use lobby_net::{Ended, ModSet, Outcome};
@@ -46,6 +46,15 @@ pub enum PackEffect {
     Install {
         pack: Box<Pack>,
         versions: Vec<EventId>,
+    },
+    /// Asks for the forks of `of` by the same rule as `Catalog`, and for the newest events of `also`;
+    /// answered by `PackMsg::Forks`.
+    Forks {
+        token: u64,
+        of: Option<PackKey>,
+        also: Vec<PackKey>,
+        authors: Vec<PublicKey>,
+        everyone: bool,
     },
     /// Answered by `PackMsg::Published`.
     Publish(Box<ToPublish>),
@@ -142,6 +151,10 @@ pub enum PackMsg {
         token: u64,
         result: Result<(Vec<ModListing>, Vec<ModVersion>), String>,
     },
+    Forks {
+        token: u64,
+        result: Result<Vec<PublishedPack>, String>,
+    },
     Installed(Box<Pack>),
     Published(Result<PublishAnswer, String>),
     Withdrawn {
@@ -221,6 +234,7 @@ pub struct PackRow {
     pub state: PackState,
     /// The relays have a newer version than the copy here.
     pub newer: bool,
+    pub forked_from: Option<PackKey>,
 }
 
 impl PackRow {
@@ -306,6 +320,13 @@ pub(super) struct Packs {
     filter: PackFilter,
     search: String,
     open: Option<PackRef>,
+    /// The pack the forks were last asked for, and whether it was public then.
+    forks_for: Option<(PackRef, bool)>,
+    /// The query for the forks of the open pack.
+    forks_asked: Option<u64>,
+    forks_failed: Option<String>,
+    /// What it found, kept apart as a new list of packs may not have them.
+    related: Vec<PublishedPack>,
     form: Option<PackForm>,
     loader: Option<Loader>,
 }
@@ -950,6 +971,7 @@ impl Lobby {
             rows.push(PackRow {
                 newer,
                 outdated,
+                forked_from: p.forked_from.clone(),
                 ..row
             });
         }
@@ -960,7 +982,11 @@ impl Lobby {
                 && !self.packs.saved.iter().any(own_copy)
             {
                 let state = PackState::Install;
-                rows.push(self.pack_row(at, &c.name, &c.description, &c.topics, &c.mods, state));
+                let row = self.pack_row(at, &c.name, &c.description, &c.topics, &c.mods, state);
+                rows.push(PackRow {
+                    forked_from: c.forked_from.clone(),
+                    ..row
+                });
             }
         }
         rows.sort_by_cached_key(|r| {
@@ -972,6 +998,79 @@ impl Lobby {
             )
         });
         rows
+    }
+
+    fn pack_key(&self, at: &PackRef) -> PackKey {
+        PackKey {
+            author: at.by.unwrap_or(self.me),
+            id: at.id.clone(),
+        }
+    }
+
+    /// The pack that this one says it was copied from, when the lobby knows it.
+    pub fn origin_of(&self, r: &PackRow) -> Option<PackRow> {
+        let from = r.forked_from.as_ref()?;
+        let mut rows = self.all_pack_rows().into_iter();
+        rows.find(|o| self.pack_key(&o.at) == *from)
+    }
+
+    /// The packs that say they were copied from this one, by the rule of the list.
+    pub fn forks_of(&self, r: &PackRow) -> Vec<PackRow> {
+        let of = self.pack_key(&r.at);
+        let mut rows = self.all_pack_rows();
+        rows.retain(|o| {
+            o.forked_from.as_ref() == Some(&of)
+                && o.at != r.at
+                && (o.followed || o.at.by.is_none() || self.shows_everyones_mods())
+        });
+        rows
+    }
+
+    pub fn is_asking_forks(&self) -> bool {
+        self.packs.forks_asked.is_some()
+    }
+
+    pub fn forks_failed(&self) -> Option<&str> {
+        self.packs.forks_failed.as_deref()
+    }
+
+    fn ask_forks(&mut self) -> Option<Effect> {
+        self.packs.forks_asked = None;
+        self.packs.forks_failed = None;
+        self.packs.forks_for = None;
+        self.packs.related.clear();
+        let r = self.open_pack()?;
+        let key = self.pack_key(&r.at);
+        let public = r.state != PackState::Private;
+        self.packs.forks_for = Some((r.at.clone(), public));
+        // a new list of packs may not have the one whose page this is
+        let open = self.packs.published.iter().filter(|p| p.key() == key);
+        self.packs.related = open.cloned().collect();
+        let of = public.then(|| key.clone());
+        if of.is_none() && r.forked_from.is_none() {
+            return None;
+        }
+        if !matches!(self.connection, Connection::Online(_)) {
+            self.packs.forks_failed = Some("not connected to a relay".into());
+            return None;
+        }
+        let known = self
+            .packs
+            .published
+            .iter()
+            .filter(|p| of.is_some() && p.content().is_some_and(|c| c.forked_from == of));
+        let mut also: Vec<PackKey> = known.map(PublishedPack::key).collect();
+        also.extend(r.forked_from);
+        also.extend(of.clone());
+        let token = self.next_token();
+        self.packs.forks_asked = Some(token);
+        Some(Effect::Packs(PackEffect::Forks {
+            token,
+            of,
+            also,
+            authors: self.followed_authors(),
+            everyone: self.shows_everyones_mods(),
+        }))
     }
 
     fn pack_ref(&self, p: &PublishedPack) -> PackRef {
@@ -1006,6 +1105,7 @@ impl Lobby {
             mods: mods.to_vec(),
             state,
             newer: false,
+            forked_from: None,
         }
     }
 
@@ -1064,7 +1164,8 @@ impl Lobby {
     }
 
     fn got_catalog(&mut self, packs: Vec<PublishedPack>) -> Vec<Effect> {
-        self.packs.published = packs;
+        let related = self.packs.related.iter().cloned();
+        self.packs.published = PublishedPack::newest(packs.into_iter().chain(related));
         self.packs.own_known = true;
         let mut changes = Vec::new();
         for o in self.packs.published.iter().filter(|p| p.author == self.me) {
@@ -1097,7 +1198,17 @@ impl Lobby {
         }
         let rows = self.all_pack_rows();
         let authors: Vec<PublicKey> = rows.iter().map(|r| r.author).collect();
-        // the player's own packs and those of whom they follow come first
+        let mut fx = self.name_mods(&rows);
+        fx.extend(self.ask_forks());
+        fx.extend(self.fetch_unknown_profiles(authors));
+        if !changes.is_empty() {
+            fx.push(files(changes));
+        }
+        fx
+    }
+
+    /// Looks up the mods of these packs, those of the first ones first.
+    fn name_mods(&self, rows: &[PackRow]) -> Vec<Effect> {
         let listed = rows.iter().flat_map(|r| &r.mods);
         let listed = listed.filter(|m| m.bans.is_empty()).map(|m| m.digest);
         let mut seen = HashSet::new();
@@ -1106,14 +1217,9 @@ impl Lobby {
             .take(MODS_NAMED_MAX)
             .collect();
         let batches = digests.chunks(MODS_ASKED_AT_ONCE);
-        let mut fx: Vec<Effect> = batches
+        batches
             .filter_map(|b| self.find(b.iter().copied()))
-            .collect();
-        fx.extend(self.fetch_unknown_profiles(authors));
-        if !changes.is_empty() {
-            fx.push(files(changes));
-        }
-        fx
+            .collect()
     }
 
     fn install_pack(&mut self, at: &PackRef) -> Vec<Effect> {
@@ -1138,6 +1244,12 @@ impl Lobby {
         pack.description.clone_from(&from.description);
         pack.topics.clone_from(&from.topics);
         pack.events.clone_from(&from.events);
+        // a published fork would give a private pack away
+        pack.forked_from = if from.by.is_some() || from.created_at.is_some() {
+            Some(self.pack_key(at))
+        } else {
+            from.forked_from.clone()
+        };
         self.notice = Some(format!(
             "{} is a private pack of yours now. To change its mods, load it in a game and save them under its name.",
             pack.name
@@ -1447,7 +1559,9 @@ impl Lobby {
                 self.packs.open = at;
                 let mods = self.open_pack().map(|r| r.mods).unwrap_or_default();
                 let listed = mods.iter().filter(|m| m.bans.is_empty());
-                return self.find(listed.map(|m| m.digest)).into_iter().collect();
+                let mut fx: Vec<Effect> = self.ask_forks().into_iter().collect();
+                fx.extend(self.find(listed.map(|m| m.digest)));
+                return fx;
             }
             PackMsg::Install(at) => return self.install_pack(&at),
             PackMsg::Fork(at) => return self.fork(&at),
@@ -1477,6 +1591,11 @@ impl Lobby {
                 self.packs.saved = all;
                 if let Some(e) = problem {
                     return self.fail(&format!("Mod packs: {e}"));
+                }
+                let open = self.open_pack();
+                let open = open.map(|r| (r.at, r.state != PackState::Private));
+                if open.is_some() && open != self.packs.forks_for {
+                    return self.ask_forks().into_iter().collect();
                 }
             }
             PackMsg::Recent(all) => {
@@ -1511,6 +1630,28 @@ impl Lobby {
                     }
                 }
             }
+            PackMsg::Forks { token, result } => {
+                if self.packs.forks_asked != Some(token) {
+                    return Vec::new();
+                }
+                self.packs.forks_asked = None;
+                match result {
+                    Ok(found) => {
+                        let authors: Vec<PublicKey> = found.iter().map(|p| p.author).collect();
+                        self.packs.related.extend(found.iter().cloned());
+                        let keys: HashSet<PackKey> = found.iter().map(|p| p.key()).collect();
+                        let known = std::mem::take(&mut self.packs.published);
+                        self.packs.published =
+                            PublishedPack::newest(known.into_iter().chain(found));
+                        let mut rows = self.all_pack_rows();
+                        rows.retain(|r| keys.contains(&self.pack_key(&r.at)));
+                        let mut fx = self.name_mods(&rows);
+                        fx.extend(self.fetch_unknown_profiles(authors));
+                        return fx;
+                    }
+                    Err(e) => self.packs.forks_failed = Some(e),
+                }
+            }
             PackMsg::Installed(pack) => return self.pack_installed(*pack),
             PackMsg::Published(result) => return self.pack_published(result),
             PackMsg::Withdrawn { id, delete, result } => {
@@ -1518,9 +1659,9 @@ impl Lobby {
                     return self.fail(&format!("The mod pack is still public: {e}"));
                 }
                 let at = PackRef::own(id);
-                self.packs
-                    .published
-                    .retain(|p| p.author != self.me || p.id != at.id);
+                for known in [&mut self.packs.published, &mut self.packs.related] {
+                    known.retain(|p| p.author != self.me || p.id != at.id);
+                }
                 let mut changes = Vec::new();
                 if delete {
                     self.packs.open = None;

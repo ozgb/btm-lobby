@@ -519,6 +519,29 @@ impl Services {
                     result: look.await,
                 }
             }
+            PackEffect::Forks {
+                token,
+                of,
+                also,
+                authors,
+                everyone,
+            } => {
+                let look = async {
+                    let c = client?;
+                    let mut packs = c.packs_by_key(&also).await.map_err(says)?;
+                    if let Some(of) = of {
+                        packs.extend(c.forks(&of, Some(&authors)).await.map_err(says)?);
+                        if everyone {
+                            packs.extend(c.forks(&of, None).await.map_err(says)?);
+                        }
+                    }
+                    Ok(PublishedPack::newest(packs))
+                };
+                PackMsg::Forks {
+                    token,
+                    result: look.await,
+                }
+            }
             PackEffect::Install { mut pack, versions } => {
                 // the pack is as good without: its mods are then found by digest alone
                 let found = match client {
@@ -1253,6 +1276,7 @@ async fn publish_pack(
         topics: pack.topics.clone(),
         mods: what.mods,
         versions: events.values().copied().collect(),
+        forked_from: pack.forked_from.clone(),
     };
     let at = client.publish_pack(&pack.id, &content, pack.created_at);
     pack.created_at = Some(at.await.map_err(|e| e.to_string())?);
