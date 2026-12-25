@@ -280,7 +280,13 @@ fn mods(l: &mut Lobby) -> Vec<ModVersion> {
             size: 1,
             name: name.into(),
             version: "1.2".into(),
-            url: "https://mods.example/v1/mod.json".parse().unwrap(),
+            url: if n == 1 {
+                "https://github.com/vesper/hotkeys/releases/download/v1.2/mod.json"
+            } else {
+                "https://mods.example/v1/mod.json"
+            }
+            .parse()
+            .unwrap(),
             sources: PartSources::default(),
             description: says.into(),
             topics: topics.to_vec(),
@@ -820,6 +826,8 @@ fn shots_of_people_mods_and_settings() {
     l.update(readme(ReadmeMsg::Open(Box::new(row))));
     comments(&mut l, &of);
     shot("readme", "Rust", WIDE, &l);
+    let github = iced::Point::new(726.0, 119.0);
+    shot_with("readme-github", "Rust", WIDE, &l, Some(github));
     let tall = Size::new(860.0, 1900.0);
     shot("readme-comments", "Rust", tall, &l);
     // the mark of the mod's author

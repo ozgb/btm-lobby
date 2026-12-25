@@ -90,7 +90,11 @@ fn head(lobby: &Lobby, m: Option<&ModRow>, narrow: bool) -> Element<'static, Msg
     ]
     .spacing(4.0)
     .width(Fill);
-    let actions = row![mod_actions(lobby, m), back]
+    let github = lobby.github_page(&m.label);
+    let github = github.map(|url| theme::github(act(ReadmeMsg::Link(url.into()))));
+    let actions = row![mod_actions(lobby, m)]
+        .push(github)
+        .push(back)
         .spacing(GAP * 3.0)
         .align_y(Alignment::Center);
     if narrow {

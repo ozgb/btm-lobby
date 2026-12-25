@@ -35,7 +35,9 @@ use btm_lobby::units::{UnitInfo, keep_ban_mod};
 use lobby_core::client::{FollowList, KeyList, Profile};
 use lobby_core::comments::{COMMENT_MAX, CommentDetails, CommentList, CommentVote, ModComment};
 use lobby_core::marks::{MarkChange, ModKey, ModMark, Vote};
-use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, RoomMod, Topic};
+use lobby_core::mods::{
+    Digest, GithubRelease, ModDraft, ModListing, ModVersion, PartSources, RoomMod, Topic,
+};
 use lobby_core::packs::{PackBody, PackKey, PublishedPack};
 use lobby_core::protocol::{
     Body, Build, Incoming, Listing, ListingContent, ListingState, Message, SeatKind, Side,
@@ -3308,6 +3310,38 @@ fn a_link_of_a_readme_opens_only_after_its_address_is_shown() {
         assert_eq!(link(&l), Some(Link::Refused(bad.into())));
         assert!(l.update(readme(ReadmeMsg::OpenLink)).is_empty(), "{bad}");
     }
+}
+
+#[test]
+fn a_mod_published_from_github_links_to_its_repository() {
+    let (mut l, _) = ready("Me");
+    let ann = Identity::generate();
+    l.update(Msg::Follows(Ok(vec![ann.public_key()])));
+    l.update(Msg::Tab(Tab::Mods));
+    let m = a_mod("Keys", "1");
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let raw = format!("https://raw.githubusercontent.com/o/r/{commit}/keys/mod.json");
+    let release = GithubRelease::new("o/files", "v1");
+    let elsewhere = "https://mods.example/mod.json";
+    let mut shown = |url: &str, github: Option<GithubRelease>| {
+        let (listing, mut version) = published(&ann, &m, NOW);
+        version.urls = vec![url.parse().unwrap()];
+        version.sources.github = github;
+        let token = catalog_of(&l.update(Msg::Mods(ModMsg::Refresh)));
+        l.update(Msg::Mods(ModMsg::Catalog {
+            token,
+            result: Ok((vec![listing], vec![version])),
+        }));
+        let label = l.mod_rows().remove(0).label;
+        l.github_page(&label).map(String::from)
+    };
+    let page = |repo: &str| Some(format!("https://github.com/{repo}"));
+    assert_eq!(shown(&raw, None), page("o/r"));
+    assert_eq!(shown(&raw, release.clone()), page("o/r"));
+    let asset = "https://github.com/o/r/releases/download/v1/mod.json";
+    assert_eq!(shown(asset, None), page("o/r"));
+    assert_eq!(shown(elsewhere, release), page("o/files"));
+    assert_eq!(shown(elsewhere, None), None);
 }
 
 #[test]

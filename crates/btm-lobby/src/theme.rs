@@ -720,6 +720,17 @@ pub fn downloads<'a, M: 'a>(n: usize, circle: bool) -> Element<'a, M> {
     counted(Icon::Download, n, circle, says)
 }
 
+/// GitHub's mark, to press on a light strip for a mod's repository.
+pub fn github<'a, M: Clone + 'a>(press: M) -> Element<'a, M> {
+    let mark = container(icon(Icon::Github, THUMB, worlds::world().ground)).center_y(Fill);
+    let button = iced::widget::button(mark)
+        .padding([0, 5])
+        .height(QUIET)
+        .style(button::bare)
+        .on_press(press);
+    hint(button, "Open in GitHub")
+}
+
 /// How many comments there are.
 pub fn comment_count<'a, M: 'a>(n: usize) -> Element<'a, M> {
     counted(Icon::Comment, n, false, "Comments, at the end of this page")
@@ -765,6 +776,7 @@ enum Icon {
     Download,
     Comment,
     Thumb { vote: Vote, full: bool },
+    Github,
 }
 
 fn icon<'a, M: 'a>(icon: Icon, size: f32, color: Color) -> Element<'a, M> {
@@ -833,11 +845,43 @@ fn draw_icon(icon: Icon, side: usize, color: Color) -> Vec<u8> {
         ],
         &[[4.4, 6.4], [1.6, 6.4], [1.6, 12.6], [4.4, 12.6]],
     ];
+    /// GitHub's mark, a filled shape.
+    #[rustfmt::skip]
+    const GITHUB: &[&[[f32; 2]]] = &[&[
+        [7.0, 0.0], [8.14, 0.09], [9.21, 0.36], [10.22, 0.78], [11.13, 1.35], [11.95, 2.05],
+        [12.65, 2.87], [13.22, 3.78], [13.64, 4.79], [13.91, 5.86], [14.0, 7.0], [13.92, 8.09],
+        [13.66, 9.15], [13.25, 10.15], [12.68, 11.09], [11.98, 11.92], [11.16, 12.63], [10.23, 13.21],
+        [9.23, 13.64], [8.86, 13.56], [8.75, 13.3], [8.75, 13.03], [8.75, 12.6], [8.76, 12.04],
+        [8.76, 11.38], [8.69, 10.8], [8.52, 10.37], [8.28, 10.08], [8.75, 10.02], [9.21, 9.91],
+        [9.66, 9.77], [10.08, 9.56], [10.47, 9.3], [10.8, 8.95], [11.08, 8.52], [11.3, 8.0],
+        [11.43, 7.37], [11.48, 6.63], [11.43, 6.08], [11.29, 5.58], [11.06, 5.14], [10.76, 4.75],
+        [10.83, 4.52], [10.9, 4.11], [10.87, 3.56], [10.69, 2.89], [10.4, 2.88], [10.02, 2.96],
+        [9.48, 3.18], [8.77, 3.61], [8.34, 3.5], [7.9, 3.43], [7.46, 3.39], [7.02, 3.37],
+        [6.57, 3.39], [6.13, 3.43], [5.69, 3.5], [5.27, 3.61], [4.55, 3.19], [4.01, 2.97],
+        [3.63, 2.88], [3.41, 2.88], [3.16, 3.56], [3.13, 4.11], [3.2, 4.52], [3.27, 4.75],
+        [2.97, 5.14], [2.74, 5.58], [2.6, 6.08], [2.55, 6.63], [2.6, 7.37], [2.73, 8.0],
+        [2.95, 8.52], [3.23, 8.95], [3.56, 9.29], [3.94, 9.56], [4.36, 9.77], [4.81, 9.91],
+        [5.27, 10.02], [5.74, 10.08], [5.46, 10.45], [5.29, 11.02], [5.04, 11.11], [4.72, 11.19],
+        [4.36, 11.2], [3.97, 11.1], [3.59, 10.86], [3.25, 10.44], [3.04, 10.16], [2.67, 9.86],
+        [2.18, 9.72], [1.86, 9.82], [1.94, 10.01], [2.19, 10.19], [2.49, 10.47], [2.75, 10.87],
+        [2.9, 11.18], [3.0, 11.4], [3.18, 11.64], [3.47, 11.86], [3.9, 12.02], [4.48, 12.08],
+        [5.26, 12.0], [5.26, 12.56], [5.26, 13.02], [5.27, 13.3], [5.16, 13.56], [4.78, 13.64],
+        [3.78, 13.21], [2.85, 12.64], [2.03, 11.92], [1.32, 11.09], [0.75, 10.16], [0.34, 9.15],
+        [0.09, 8.09], [0.0, 7.0], [0.09, 5.86], [0.36, 4.79], [0.78, 3.78], [1.35, 2.87],
+        [2.05, 2.05], [2.87, 1.35], [3.78, 0.78], [4.79, 0.36], [5.86, 0.09], [7.0, 0.0],
+    ]];
     const HALF_WIDTH: f32 = 0.75;
     let (lines, full, turned) = match icon {
         Icon::Download => (DOWNLOAD, false, false),
         Icon::Comment => (BUBBLE, false, false),
         Icon::Thumb { vote, full } => (THUMB_UP, full, vote == Vote::Down),
+        Icon::Github => (GITHUB, true, false),
+    };
+    // a stroke around the mark would close its gaps
+    let half_width = if icon == Icon::Github {
+        0.0
+    } else {
+        HALF_WIDTH
     };
     let [r, g, b, _] = color.into_rgba8();
     let scale = side as f32 / ICON;
@@ -852,7 +896,7 @@ fn draw_icon(icon: Icon, side: usize, color: Color) -> Vec<u8> {
         strokes.map(|s| from(s[0], s[1])).fold(f32::MAX, f32::min)
     };
     // a point is inside when a line from it to the right crosses the outline an odd number of times
-    let is_in_hand = |x: f32, y: f32| {
+    let is_in_shape = |x: f32, y: f32| {
         let crossed = lines[0].windows(2).filter(|s| {
             let ([ax, ay], [bx, by]) = (s[0], s[1]);
             (ay > y) != (by > y) && x < ax + (y - ay) / (by - ay) * (bx - ax)
@@ -864,11 +908,12 @@ fn draw_icon(icon: Icon, side: usize, color: Color) -> Vec<u8> {
             let at = |v: usize| (v as f32 + 0.5) / scale;
             let (x, y) = (at(i % side), at(i / side));
             let y = if turned { ICON - y } else { y };
-            let inside = if full && is_in_hand(x, y) {
-                1.0
+            let from_edge = if full && is_in_shape(x, y) {
+                away(x, y)
             } else {
-                (HALF_WIDTH - away(x, y)) * scale + 0.5
+                -away(x, y)
             };
+            let inside = (half_width + from_edge) * scale + 0.5;
             [r, g, b, (inside.clamp(0.0, 1.0) * 255.0) as u8]
         })
         .collect()
@@ -953,6 +998,17 @@ mod tests {
         assert_eq!(alpha(14, 10), 255, "the arrow");
         assert_eq!(alpha(8, 24), 255, "the tray");
         assert_eq!(px[..3], [0x8f, 0xb3, 0x5a]);
+    }
+
+    #[test]
+    fn the_github_mark_is_a_disc_with_the_cat_cut_out() {
+        let side = 36;
+        let px = draw_icon(Icon::Github, side, Color::WHITE);
+        let alpha = |x: usize, y: usize| px[(y * side + x) * 4 + 3];
+        assert_eq!(alpha(0, 0), 0, "a corner");
+        assert_eq!(alpha(18, 4), 255, "the disc");
+        assert_eq!(alpha(18, 18), 0, "the cat's head");
+        assert_eq!(alpha(18, 32), 0, "its body");
     }
 
     #[test]

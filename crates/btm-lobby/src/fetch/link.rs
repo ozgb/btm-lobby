@@ -72,6 +72,16 @@ impl GithubLink {
     }
 }
 
+impl GithubLink {
+    /// `owner/repo`.
+    pub fn repo(&self) -> String {
+        match self {
+            Self::File { repo, .. } => repo.clone(),
+            Self::Release { release, .. } => release.repo(),
+        }
+    }
+}
+
 fn decode(s: &str) -> Option<String> {
     Some(percent_decode_str(s).decode_utf8().ok()?.into_owned())
 }

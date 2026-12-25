@@ -318,6 +318,7 @@ A mod in the list or on a profile opens its own page over that one when it is pr
 - What the lobby says of the mod, its author and the marker below stays above it and doesn't scroll away. The README is in a frame unlike anything else in the lobby.
 - An image is never loaded, since that would show its host who reads the README. Its alternative text and a link are there instead. HTML isn't shown.
 - Pressing a link shows the host and the whole address, and only a second button opens it in the browser. Only `http` and `https` addresses without a user name open.
+- A mod whose manifest is on GitHub, or that names a `github` release (7.4), has GitHub's mark next to its actions. It leads to the repository's page, and asks first in the same way: which repository that is, is the publisher's word.
 - Characters that Markdown spells out, such as `&#x202E;`, are removed too.
 - A README nested over 24 deep, with over 4000 blocks and table cells or with over 200 struck out pieces is shown as it is written, since laying it out could stop or crash the lobby.
 

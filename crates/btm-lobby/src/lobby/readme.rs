@@ -6,13 +6,14 @@ use std::ops::Range;
 
 use iced::widget::markdown::Content;
 use lobby_core::marks::ModKey;
-use lobby_core::mods::{ModVersion, source_url};
+use lobby_core::mods::{GithubRelease, ModVersion, source_url};
 use lobby_core::text::{clean_lines, clean_text};
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use url::Url;
 
 use super::mods::{ModEffect, ModLabel, ModRow, Offer};
 use super::{Effect, Lobby, Page};
+use crate::fetch::GithubLink;
 
 /// iced draws what is nested by recursion, so a README nested deeper could overflow the stack.
 const NESTING_MAX: usize = 24;
@@ -28,7 +29,7 @@ pub enum ReadmeMsg {
     /// Shows the README of the mod in the publish form.
     Preview,
     Close,
-    /// Asks before it opens a link of the README.
+    /// Asks before it opens a link of the page.
     Link(String),
     OpenLink,
     CopyLink,
@@ -51,7 +52,7 @@ impl fmt::Debug for Body {
     }
 }
 
-/// A link of a README that was pressed.
+/// A link of a mod's page that was pressed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Link {
     /// Waiting for the player to say yes.
@@ -191,6 +192,17 @@ impl Lobby {
 
     fn is_version_of(&self, v: &ModVersion, l: &ModLabel) -> bool {
         v.digest == l.digest && Some(v.author) == l.author
+    }
+
+    /// The GitHub repository a mod was published from, by its publisher's word.
+    pub fn github_page(&self, l: &ModLabel) -> Option<Url> {
+        let repo = |v: &ModVersion| {
+            let mut links = v.urls.iter().filter_map(|u| GithubLink::parse(u.as_str()));
+            let release = || v.sources.github.as_ref().map(GithubRelease::repo);
+            links.next().map(|g| g.repo()).or_else(release)
+        };
+        let mut versions = self.known_versions().filter(|v| self.is_version_of(v, l));
+        source_url(&format!("https://github.com/{}", versions.find_map(repo)?))
     }
 
     /// The other versions its author published, the newest first.
