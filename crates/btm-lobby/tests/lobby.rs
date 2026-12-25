@@ -6935,7 +6935,7 @@ fn a_strangers_dm_asks_for_nothing_until_it_is_answered() {
     // also once the answer is too old to be kept
     l.update(Msg::Dms(DmMsg::Close));
     for n in 0..TALK_MAX as u64 {
-        arrives(&mut l, &dm(eve, me, "but", NOW + 1 + n));
+        arrives(&mut l, &dm(eve, me, "but", NOW + 2 + n));
     }
     assert!(l.talk(&eve).iter().all(|m| m.dm.from == eve));
     assert_eq!(l.unread_dms(), TALK_MAX);
