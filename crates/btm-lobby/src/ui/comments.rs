@@ -12,18 +12,40 @@ use iced::{Alignment, Element, Fill, Padding};
 use lobby_core::PublicKey;
 use lobby_core::client::COMMENTS_MAX;
 use lobby_core::comments::{COMMENT_MAX, ModComment};
-use lobby_core::marks::{ModKey, Vote};
+use lobby_core::marks::{Subject, Vote, What};
 
 use super::profile::person_link;
 use super::readme::days_ago;
-use super::{REPLY_INPUT, trust_badge};
+use super::{reply_input, trust_badge};
 use crate::theme::{self, GAP, PAD, TEXT, Tone, badge, button, quiet, small, text_input};
 
 /// How many replies to a comment are shown at first, so that a flood of them doesn't push the
 /// other comments away.
 const REPLIES_SHOWN: usize = 3;
 
-pub(super) fn section(lobby: &Lobby, of: ModKey, narrow: bool) -> Element<'static, Msg> {
+/// The votes on a mod or a mod pack, with how many comments it has. `None` until the relays have
+/// been asked.
+pub(super) fn feedback(lobby: &Lobby, of: &Subject) -> Option<Element<'static, Msg>> {
+    let t = lobby.tally(of)?;
+    let all = |count: Count, vote| {
+        let own = t.vote == Some(vote);
+        let change = if own { None } else { Some(vote) };
+        let press = (of.author != lobby.me()).then(|| Msg::Mods(ModMsg::Vote(of.clone(), change)));
+        theme::vote(vote, count.all.to_string(), own, press)
+    };
+    let read = matches!(lobby.thread(of).map(|t| &t.list), Some(Loaded::Ready(_)));
+    let everyone = row![all(t.up, Vote::Up), all(t.down, Vote::Down)]
+        .spacing(GAP * 2.0)
+        .align_y(Alignment::Center);
+    let line = row![everyone]
+        .push(theme::circle_votes(t.up.circle, t.down.circle))
+        .push(read.then(|| theme::comment_count(lobby.comments(of).len())))
+        .spacing(GAP * 3.0)
+        .align_y(Alignment::Center);
+    Some(line.wrap().into())
+}
+
+pub(super) fn section(lobby: &Lobby, of: Subject, narrow: bool) -> Element<'static, Msg> {
     let Some(thread) = lobby.thread(&of) else {
         return column![].into();
     };
@@ -77,7 +99,7 @@ pub(super) fn section(lobby: &Lobby, of: ModKey, narrow: bool) -> Element<'stati
 fn talk(
     lobby: &Lobby,
     thread: &Thread,
-    of: &ModKey,
+    of: &Subject,
     t: Talk<'_>,
     narrow: bool,
 ) -> Element<'static, Msg> {
@@ -122,7 +144,11 @@ fn comment(
         .spacing(GAP)
         .align_y(Alignment::Center);
     if c.by == c.of.author {
-        who = who.push(theme::hint(theme::tag("MA"), "Mod Author"));
+        let (mark, says) = match c.of.what {
+            What::Mod => ("MA", "Mod Author"),
+            What::Pack => ("PA", "Pack Author"),
+        };
+        who = who.push(theme::hint(theme::tag(mark), says));
     }
     if lobby.profile_name(&c.by).is_some() && !mine {
         who = who.push(small(short_npub(&c.by)));
@@ -170,12 +196,12 @@ fn comment(
     .into()
 }
 
-fn reply_form(lobby: &Lobby, of: &ModKey, r: &Reply) -> Element<'static, Msg> {
+fn reply_form(lobby: &Lobby, of: &Subject, r: &Reply) -> Element<'static, Msg> {
     let act = |m| Msg::Mods(ModMsg::Comment(of.clone(), m));
     let can_post = lobby.can_reply(of);
     let to = of.clone();
     let input = text_input("Write a reply", &r.draft)
-        .id(REPLY_INPUT)
+        .id(reply_input(of))
         .on_input(move |s| Msg::Mods(ModMsg::Comment(to.clone(), CommentMsg::ReplyDraft(s))))
         .on_submit_maybe(can_post.then(|| act(CommentMsg::PostReply)));
     let limit = (r.draft.chars().count() >= COMMENT_MAX).then(|| small(too_long()));
