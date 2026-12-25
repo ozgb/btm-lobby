@@ -217,7 +217,7 @@ impl Fetcher<'_> {
                 let assets = r.release.by_digest();
                 let has = m.parts.iter().filter(|p| assets.contains_key(&p.digest));
                 let archived =
-                    assets.contains_key(digest) && r.release.assets().archives().next().is_some();
+                    assets.contains_key(digest) && r.release.assets().archive().is_some();
                 let has = if archived { usize::MAX } else { has.count() };
                 Some((has, GithubRelease::new(repo, &r.tag_name)?))
             })
@@ -267,8 +267,12 @@ impl Fetcher<'_> {
                 let bytes = self.manifest_at(&url)?;
                 let m = checked(&bytes)?;
                 // what the archive has shows when the mod is checked
-                let archived = assets.archives().next().is_some();
-                let lost = |p: &&Part| !archived && !assets.by_digest.contains_key(&p.digest);
+                let archived = assets.archive().is_some();
+                let originals = assets.originals().next().is_some();
+                let lost = |p: &&Part| {
+                    let inside = originals && matches!(p.kind, PartKind::Data { .. });
+                    !archived && !inside && !assets.by_digest.contains_key(&p.digest)
+                };
                 missing.extend(
                     m.parts
                         .iter()

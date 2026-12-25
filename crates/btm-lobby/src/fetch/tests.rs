@@ -1291,3 +1291,41 @@ fn a_mods_maps_come_out_of_the_originals_in_its_release() {
     );
     assert_eq!(c.store().scan().len(), 1);
 }
+
+#[test]
+fn originals_are_only_for_maps_nothing_else_has() {
+    let c = Case::new();
+    let want = archived(&c, b"no archive".to_vec());
+    let exe = c.server.url("/dl/helper.exe");
+    let list = format!(
+        r#"{{"assets": [{{"browser_download_url": "{exe}"}}, {{"browser_download_url": "{exe}"}}]}}"#
+    );
+    c.server
+        .put(RELEASE_ASKED, list)
+        .put("/dl/helper.exe", "MZ");
+    c.fetch(&want).unwrap();
+    let asked = |c: &Case| {
+        let all = c.server.asked().into_iter();
+        all.filter(|p| p == "/dl/helper.exe").count()
+    };
+    assert_eq!(asked(&c), 0, "every file is there by itself");
+
+    let c2 = Case::new();
+    let want = archived(&c2, b"no archive".to_vec());
+    let exe = c2.server.url("/dl/helper.exe");
+    let asset = format!(r#"{{"browser_download_url": "{exe}"}}"#);
+    c2.server
+        .put(
+            RELEASE_ASKED,
+            format!(r#"{{"assets": [{asset}, {asset}]}}"#),
+        )
+        .put("/dl/helper.exe", "MZ");
+    c2.server.files.lock().unwrap().remove("/m/main.lua");
+    c2.fetch(&want).unwrap_err();
+    assert_eq!(asked(&c2), 0, "a script is in no original");
+    c2.server.put("/m/main.lua", SCRIPT);
+    let data = "/m/units/A%2BB%231.fbi";
+    c2.server.files.lock().unwrap().remove(data);
+    c2.fetch(&want).unwrap_err();
+    assert_eq!(asked(&c2), 1, "read once");
+}

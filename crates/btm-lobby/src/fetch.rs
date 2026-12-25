@@ -38,6 +38,8 @@ const PARTS_AT_ONCE: usize = 6;
 const ARCHIVE: &str = "parts.zip";
 /// How many files of one name are read from an archive: only one of them can be the part.
 const TRIES_MAX: usize = 4;
+/// How many originals of a mod's releases are looked in, `MOD_MAX` of them in all.
+const ORIGINALS_MAX: usize = 64;
 const PROGRESS_STEP: u64 = 256 << 10;
 /// A body has to bring `SLOW_BYTES` in this time, or the next source is tried.
 const SLOW_AFTER: Duration = Duration::from_secs(30);
@@ -47,6 +49,9 @@ const TURN: Duration = Duration::from_millis(500);
 const RAW_HOST: &str = "raw.githubusercontent.com";
 /// Publishing keys whose sources are used for one mod: anyone can publish for any digest.
 const PUBLISHERS_MAX: usize = 8;
+
+/// The parts to be found at each folded path, and how many files there were read.
+type Wanted<'a> = HashMap<Vec<u8>, (Vec<&'a Part>, usize)>;
 
 /// Where GitHub's API and its repositories' files are, and the hosts a release asset may come from.
 #[derive(Debug, Clone)]
@@ -357,12 +362,13 @@ struct Assets {
 }
 
 impl Assets {
-    /// The files that can hold several parts: the mod's own archive, then the originals its maps
-    /// were first given out as.
-    fn archives(&self) -> impl Iterator<Item = &Url> {
-        let own = self.all.iter().filter(|u| link::is_named(u, ARCHIVE));
-        let originals = self.all.iter().filter(|u| is_original(u));
-        own.chain(originals)
+    fn archive(&self) -> Option<&Url> {
+        self.all.iter().find(|u| link::is_named(u, ARCHIVE))
+    }
+
+    /// The files the mod's maps may first have been given out as.
+    fn originals(&self) -> impl Iterator<Item = &Url> {
+        self.all.iter().filter(|u| is_original(u))
     }
 }
 
@@ -694,8 +700,7 @@ impl<'a> Fetcher<'a> {
     fn archives(&self, sources: &[&PartSources], tried: &BTreeSet<Url>) -> Vec<Url> {
         let releases = sources.iter().filter_map(|s| s.github.as_ref());
         let mut urls: Vec<Url> = releases
-            .filter_map(|g| self.release(g).ok())
-            .flat_map(|a| a.archives().cloned().collect::<Vec<_>>())
+            .filter_map(|g| self.release(g).ok()?.archive().cloned())
             .filter(|u| !tried.contains(u))
             .collect();
         urls.dedup();
@@ -714,12 +719,7 @@ impl<'a> Fetcher<'a> {
             self.reported()?;
             tried.insert(url.clone());
             let mut size = 0;
-            let unpacked = if is_original(&url) {
-                self.unpack_original(&url, parts, &mut size)
-            } else {
-                self.unpack(&url, parts, &mut size)
-            };
-            let got = match unpacked {
+            let got = match self.unpack(&url, parts, &mut size) {
                 Ok(got) => got,
                 Err(Miss::Source(_)) => BTreeSet::new(),
                 Err(stop) => return Err(stop),
@@ -781,46 +781,93 @@ impl<'a> Fetcher<'a> {
         Ok(got)
     }
 
-    /// As `unpack`, from a game archive or an installer that holds one.
+    /// The originals of these sources, each once.
+    fn originals(&self, sources: &[&PartSources]) -> Vec<Url> {
+        let mut seen = BTreeSet::new();
+        let releases = sources.iter().filter_map(|s| s.github.as_ref());
+        releases
+            .filter_map(|g| self.release(g).ok())
+            .flat_map(|a| a.originals().cloned().collect::<Vec<_>>())
+            .filter(|u| seen.insert(u.clone()))
+            .take(ORIGINALS_MAX)
+            .collect()
+    }
+
+    /// Gets what it can of `parts`, which nothing else has, from the originals, and says which.
+    fn take_from_originals(
+        &self,
+        parts: &[&Part],
+        sources: &[&PartSources],
+    ) -> Result<BTreeSet<Digest>, Miss> {
+        let mut wanted: Wanted<'_> = HashMap::new();
+        for p in parts {
+            if let PartKind::Data { path, .. } = &p.kind {
+                let at = manifest::fold(path.as_bytes());
+                wanted.entry(at).or_default().0.push(p);
+            }
+        }
+        let mut got = BTreeSet::new();
+        let (mut left, mut budget) = (MOD_MAX, self.unpacked_max);
+        for url in self.originals(sources) {
+            if left == 0 || budget == 0 || wanted.values().all(|(p, _)| p.is_empty()) {
+                break;
+            }
+            self.reported()?;
+            let (mut size, before) = (0, got.len());
+            match self.unpack_original(&url, left, &mut wanted, &mut budget, &mut got, &mut size) {
+                Ok(()) | Err(Miss::Source(_)) => {}
+                Err(stop) => return Err(stop),
+            }
+            left = left.saturating_sub(size);
+            if got.len() == before {
+                self.shared.lock().unwrap().progress.received -= size;
+            }
+        }
+        Ok(got)
+    }
+
     fn unpack_original(
         &self,
         url: &Url,
-        parts: &[&Part],
+        left: u64,
+        wanted: &mut Wanted<'_>,
+        budget: &mut u64,
+        got: &mut BTreeSet<Digest>,
         size: &mut u64,
-    ) -> Result<BTreeSet<Digest>, Miss> {
+    ) -> Result<(), Miss> {
         let mut file = self.store.scratch().map_err(Miss::Stop)?;
-        let limit = MOD_MAX.saturating_sub(self.shared.lock().unwrap().kept);
-        let limit = limit.min(originals::FILE_MAX);
+        let limit = left.min(originals::FILE_MAX);
         self.stream(url, &self.github.hosts, limit, &mut file, size)?;
         let mut bytes = Vec::new();
         file.reopen()
             .and_then(|mut f| f.read_to_end(&mut bytes).map_err(|e| e.to_string()))
             .map_err(Miss::Stop)?;
-        let mut wanted: HashMap<Vec<u8>, Vec<&Part>> = HashMap::new();
-        for p in parts {
-            if let PartKind::Data { path, .. } = &p.kind {
-                let at = manifest::fold(path.as_bytes());
-                wanted.entry(at).or_default().push(p);
-            }
-        }
-        let mut got = BTreeSet::new();
-        let mut budget = self.unpacked_max;
         let mut stopped = None;
-        originals::read(
-            bytes,
-            |path| wanted.contains_key(path),
-            |path, mut file| {
-                let one = self
-                    .reported()
-                    .and_then(|()| self.unpack_one(&mut file, &wanted[path], &mut budget));
-                match one {
-                    Ok(d) => got.extend(d),
-                    Err(e) => stopped = Some(e),
+        originals::read(&bytes, |found| {
+            let one = self.reported().and_then(|()| {
+                let Some((path, read)) = found else {
+                    return Ok(());
+                };
+                let Some((parts, tries)) = wanted.get_mut(path) else {
+                    return Ok(());
+                };
+                if parts.is_empty() || *tries == TRIES_MAX {
+                    return Ok(());
                 }
-                stopped.is_none() && budget > 0
-            },
-        );
-        stopped.map_or(Ok(got), Err)
+                *tries += 1;
+                let Some(file) = read() else {
+                    return Ok(());
+                };
+                if let Some(d) = self.unpack_one(&mut &file[..], parts, budget)? {
+                    parts.retain(|p| p.digest != d);
+                    got.insert(d);
+                }
+                Ok(())
+            });
+            stopped = one.err();
+            stopped.is_none() && *budget > 0
+        });
+        stopped.map_or(Ok(()), Err)
     }
 
     /// Keeps a file of an archive when it is one of `parts`, and says which. What it reads comes
@@ -883,22 +930,11 @@ impl<'a> Fetcher<'a> {
             .collect();
         let mut tried = BTreeSet::new();
         // for a few files of a large mod, such as an update's, the archive is the longer way
-        let mut unpacked = BTreeSet::new();
-        if lacking.len() > 1 && lacking.len() * 2 >= parts.len() {
-            // several originals can each have a few
-            loop {
-                let mut left = lacking.clone();
-                left.retain(|p| !unpacked.contains(&p.digest));
-                if left.is_empty() {
-                    break;
-                }
-                let got = self.archived(&left, sources, &mut tried)?;
-                if got.is_empty() {
-                    break;
-                }
-                unpacked.extend(got);
-            }
-        }
+        let unpacked = if lacking.len() > 1 && lacking.len() * 2 >= parts.len() {
+            self.archived(&lacking, sources, &mut tried)?
+        } else {
+            BTreeSet::new()
+        };
         let failure = Mutex::new(None);
         // parts no source has singly, and why, while there are archives to look in
         let unfound = Mutex::new(Vec::new());
@@ -907,7 +943,11 @@ impl<'a> Fetcher<'a> {
                 let here = unpacked.contains(&p.digest) || !again && self.store.has(&p.digest);
                 if !here {
                     match self.part(p, sources, blossom) {
-                        Err(Miss::Source(why)) if !self.archives(sources, &tried).is_empty() => {
+                        Err(Miss::Source(why))
+                            if !self.archives(sources, &tried).is_empty()
+                                || matches!(p.kind, PartKind::Data { .. })
+                                    && !self.originals(sources).is_empty() =>
+                        {
                             unfound.lock().unwrap().push((*p, why));
                             return Ok(());
                         }
@@ -929,9 +969,13 @@ impl<'a> Fetcher<'a> {
             return Err(e);
         }
         let mut unfound = unfound.into_inner().unwrap();
+        let mut opened = false;
         while let Some((_, why)) = unfound.first() {
             let left: Vec<&Part> = unfound.iter().map(|(p, _)| *p).collect();
-            let got = self.archived(&left, sources, &mut tried)?;
+            let mut got = self.archived(&left, sources, &mut tried)?;
+            if got.is_empty() && !std::mem::replace(&mut opened, true) {
+                got = self.take_from_originals(&left, sources)?;
+            }
             if got.is_empty() {
                 return Err(Miss::Stop(why.clone()));
             }
