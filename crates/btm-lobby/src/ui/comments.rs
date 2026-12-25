@@ -37,7 +37,7 @@ pub(super) fn section(lobby: &Lobby, of: ModKey, narrow: bool) -> Element<'stati
     let hint = if thread.draft.chars().count() >= COMMENT_MAX {
         too_long()
     } else {
-        "Comments and votes are public. MA marks the mod's author, whose comments come first with those of your circle. In brackets: votes by your circle.".into()
+        "Comments and votes are public. MA marks the mod's author, whose comments come first with those of your circle: whom you follow and whom your friends follow. In brackets: votes by your circle.".into()
     };
     let form = column![
         theme::section("Comments"),

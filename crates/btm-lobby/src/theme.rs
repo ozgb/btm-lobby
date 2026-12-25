@@ -671,8 +671,8 @@ pub fn vote<'a, M: Clone + 'a>(
     .spacing(6.0)
     .align_y(Alignment::Center);
     let says = match (vote, own) {
-        (Vote::Up, false) => "Thumbs up",
-        (Vote::Down, false) => "Thumbs down",
+        (Vote::Up, false) => "Thumbs up, which is public",
+        (Vote::Down, false) => "Thumbs down, which is public",
         (Vote::Up, true) => "Take back your thumbs up",
         (Vote::Down, true) => "Take back your thumbs down",
     };
@@ -692,6 +692,17 @@ pub fn vote<'a, M: Clone + 'a>(
     hint(thumb, says)
 }
 
+/// How many comments there are: a speech bubble and the number.
+pub fn comment_count<'a, M: 'a>(n: usize) -> Element<'a, M> {
+    let count = row![
+        icon(Icon::Comment, THUMB, worlds::world().text),
+        text(n).size(TEXT).wrapping(text::Wrapping::None),
+    ]
+    .spacing(6.0)
+    .align_y(Alignment::Center);
+    hint(count, "Comments, at the end of this page")
+}
+
 /// Says this while the pointer is on `of`.
 pub fn hint<'a, M: 'a>(of: impl Into<Element<'a, M>>, says: &'static str) -> Element<'a, M> {
     let says = container(small(says)).padding([4, 8]).style(note);
@@ -707,12 +718,13 @@ fn text_muted(theme: &Theme) -> container::Style {
 
 /// The size of an icon beside text, and the square its strokes are drawn on.
 const ICON: f32 = 14.0;
-/// The size of a thumb.
+/// The size of a thumb or a speech bubble.
 const THUMB: f32 = 18.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Icon {
     Download,
+    Comment,
     Thumb { vote: Vote, full: bool },
 }
 
@@ -754,6 +766,16 @@ fn draw_icon(icon: Icon, side: usize, color: Color) -> Vec<u8> {
         &[[3.9, 5.7], [7.0, 8.8], [10.1, 5.7]],
         &[[1.8, 10.0], [1.8, 12.4], [12.2, 12.4], [12.2, 10.0]],
     ];
+    const BUBBLE: &[&[[f32; 2]]] = &[&[
+        [1.5, 2.0],
+        [12.5, 2.0],
+        [12.5, 9.8],
+        [6.8, 9.8],
+        [3.9, 12.5],
+        [3.9, 9.8],
+        [1.5, 9.8],
+        [1.5, 2.0],
+    ]];
     /// The hand, then its cuff.
     const THUMB_UP: &[&[[f32; 2]]] = &[
         &[
@@ -774,6 +796,7 @@ fn draw_icon(icon: Icon, side: usize, color: Color) -> Vec<u8> {
     const HALF_WIDTH: f32 = 0.75;
     let (lines, full, turned) = match icon {
         Icon::Download => (DOWNLOAD, false, false),
+        Icon::Comment => (BUBBLE, false, false),
         Icon::Thumb { vote, full } => (THUMB_UP, full, vote == Vote::Down),
     };
     let [r, g, b, _] = color.into_rgba8();

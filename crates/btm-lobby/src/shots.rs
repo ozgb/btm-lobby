@@ -817,7 +817,7 @@ fn shots_of_people_mods_and_settings() {
     let tall = Size::new(860.0, 1900.0);
     shot("readme-comments", "Rust", tall, &l);
     // the mark of the mod's author
-    let mark = iced::Point::new(193.0, 1337.0);
+    let mark = iced::Point::new(206.0, 1230.0);
     shot_with("readme-comments-author", "Rust", tall, &l, Some(mark));
     let tall = Size::new(360.0, 2400.0);
     shot("readme-comments-narrow", "Frost", tall, &l);
@@ -904,7 +904,7 @@ fn a_thumb_is_pressed_to_vote() {
     let t = l.tally(&of).unwrap();
     for (count, want) in [(t.up.all, Some(Vote::Up)), (t.down.all, None)] {
         let mut ui = Simulator::with_size(iced::Settings::default(), WIDE, ui::view(&l));
-        ui.click(format!("{count} in all").as_str()).unwrap();
+        ui.click(count.to_string().as_str()).unwrap();
         let said: Vec<Msg> = ui.into_messages().collect();
         assert!(
             matches!(&said[..], [Msg::Mods(ModMsg::Vote(on, vote))] if *on == of && *vote == want),

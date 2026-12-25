@@ -139,37 +139,24 @@ fn facts(lobby: &Lobby, m: &ModRow, narrow: bool) -> Vec<Element<'static, Msg>> 
             .spacing(GAP * 2.0)
         };
         out.push(theme::field("Downloads", "", says(t.downloads), narrow));
-        let line = |count: Count, vote| {
+        let votes = |count: Count, vote| {
             let own = t.vote == Some(vote);
             let change = if own { None } else { Some(vote) };
             let press =
                 (key.author != lobby.me()).then(|| Msg::Mods(ModMsg::Vote(key.clone(), change)));
             row![
-                theme::vote(vote, format!("{} in all", count.all), own, press),
-                small(format!("{} in your circle", count.circle)),
+                theme::vote(vote, count.all.to_string(), own, press),
+                small(format!("{} in your circle", count.circle)).wrapping(Wrapping::None),
             ]
-            .spacing(GAP * 2.0)
+            .spacing(GAP)
             .align_y(Alignment::Center)
         };
-        let votes = column![
-            line(t.up, Vote::Up),
-            line(t.down, Vote::Down),
-            small("Your circle is whom you follow and whom your friends follow. Votes are public."),
-        ]
-        .spacing(4.0);
-        out.push(theme::field("Votes", "", votes, narrow));
-        if let Some(Loaded::Ready(_)) = lobby.thread(key).map(|t| &t.list) {
-            let n = lobby.comments(key).len();
-            out.push(theme::field(
-                "Comments",
-                "",
-                text(match n {
-                    0 => "None yet".to_string(),
-                    n => format!("{n}, at the end of this page"),
-                }),
-                narrow,
-            ));
-        }
+        let read = matches!(lobby.thread(key).map(|t| &t.list), Some(Loaded::Ready(_)));
+        let line = row![votes(t.up, Vote::Up), votes(t.down, Vote::Down)]
+            .push(read.then(|| theme::comment_count(lobby.comments(key).len())))
+            .spacing(GAP * 3.0)
+            .align_y(Alignment::Center);
+        out.push(theme::field("Feedback", "", line.wrap(), narrow));
     }
     let installed = lobby.installed_mod(&m.label.digest);
     if let Some(manifest) = installed.map(|i| &i.manifest) {
