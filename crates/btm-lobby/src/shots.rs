@@ -828,6 +828,11 @@ fn shots_of_people_mods_and_settings() {
     shot("readme", "Rust", WIDE, &l);
     let github = iced::Point::new(726.0, 119.0);
     shot_with("readme-github", "Rust", WIDE, &l, Some(github));
+    l.update(readme(ReadmeMsg::Link(
+        "https://github.com/vesper/hotkeys".into(),
+    )));
+    shot("readme-github-link", "Rust", WIDE, &l);
+    l.update(readme(ReadmeMsg::CloseLink));
     let tall = Size::new(860.0, 1900.0);
     shot("readme-comments", "Rust", tall, &l);
     // the mark of the mod's author

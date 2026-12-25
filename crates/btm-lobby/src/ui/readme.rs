@@ -70,7 +70,15 @@ pub(super) fn layer<'a>(
             .height(Fill),
         );
     if let Some(l) = &r.link {
-        page = page.push(theme::news(link(l), narrow));
+        let github = shown.as_ref().and_then(|m| lobby.github_page(&m.label));
+        let is_github = matches!(l, Link::Asking(url) if github.as_ref() == Some(url));
+        let claim = is_github.then(|| {
+            small("The mod's publisher says it comes from this repository. The lobby hasn't checked that.")
+        });
+        page = page.push(theme::news(
+            column![].push(claim).push(link(l)).spacing(GAP),
+            narrow,
+        ));
     }
     covering(page)
 }
@@ -98,7 +106,9 @@ fn head(lobby: &Lobby, m: Option<&ModRow>, narrow: bool) -> Element<'static, Msg
         .spacing(GAP * 3.0)
         .align_y(Alignment::Center);
     if narrow {
-        return column![words, actions].spacing(GAP).into();
+        return column![words, actions.wrap().vertical_spacing(GAP)]
+            .spacing(GAP)
+            .into();
     }
     row![words, actions]
         .spacing(GAP * 3.0)

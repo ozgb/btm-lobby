@@ -196,13 +196,15 @@ impl Lobby {
 
     /// The GitHub repository a mod was published from, by its publisher's word.
     pub fn github_page(&self, l: &ModLabel) -> Option<Url> {
-        let repo = |v: &ModVersion| {
-            let mut links = v.urls.iter().filter_map(|u| GithubLink::parse(u.as_str()));
-            let release = || v.sources.github.as_ref().map(GithubRelease::repo);
-            links.next().map(|g| g.repo()).or_else(release)
-        };
-        let mut versions = self.known_versions().filter(|v| self.is_version_of(v, l));
-        source_url(&format!("https://github.com/{}", versions.find_map(repo)?))
+        // publishing the same manifest again corrects where it is
+        let v = self
+            .known_versions()
+            .filter(|v| self.is_version_of(v, l))
+            .min_by_key(|v| (Reverse(v.created_at), v.id))?;
+        let mut links = v.urls.iter().filter_map(|u| GithubLink::parse(u.as_str()));
+        let release = || v.sources.github.as_ref().map(GithubRelease::repo);
+        let repo = links.next().map(|g| g.repo()).or_else(release)?;
+        source_url(&format!("https://github.com/{repo}"))
     }
 
     /// The other versions its author published, the newest first.
