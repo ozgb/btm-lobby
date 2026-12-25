@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use nostr::prelude::{
     Event, EventBuilder, EventId, FinalizeEvent, Keys, Kind, PublicKey, Tag, Timestamp,
@@ -11,7 +12,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use url::Url;
 
 use crate::error::{Error, Result};
-use crate::text::clean_text;
+use crate::text::{clean_lines, clean_text};
 
 /// Addressable listing of a mod, signed by its author.
 pub const MOD_LISTING_KIND: u16 = 30778;
@@ -25,6 +26,12 @@ pub const MODS_MAX: usize = 64;
 pub const MODS_JSON_MAX: usize = 16 << 10;
 /// The longest description, in characters.
 pub const DESCRIPTION_MAX: usize = 500;
+/// The longest README, in bytes of UTF-8.
+pub const README_MAX: usize = 32 << 10;
+/// The longest README as a JSON string, which leaves the rest of its event 4 KiB.
+const README_JSON_MAX: usize = 60 << 10;
+/// Many relays refuse an event whose JSON is longer, in bytes.
+const EVENT_JSON_MAX: usize = 65536;
 /// The longest mod id, setting name and setting value, in bytes.
 pub const MOD_WORD_MAX: usize = 64;
 /// The most units a room can ban: a guest's lobby writes a file that grows with them.
@@ -231,6 +238,25 @@ pub fn base_url(s: &str) -> Option<Url> {
         .filter(|u| u.path().ends_with('/') && u.query().is_none() && u.fragment().is_none())
 }
 
+/// Why a mod can't be published with this README, if it can't.
+pub fn readme_problem(text: &str) -> Option<String> {
+    if clean_lines(text).trim().is_empty() {
+        return Some("it is empty".into());
+    }
+    if text.len() > README_MAX {
+        return Some(format!(
+            "it is {} bytes long, and {README_MAX} is the most. Shorten it",
+            text.len()
+        ));
+    }
+    let json = serde_json::to_string(text).map_or(usize::MAX, |j| j.len());
+    (json > README_JSON_MAX).then(|| {
+        format!(
+            "it is {json} bytes long as relays store it, where a line end, a quote mark and a backslash take two bytes each, and {README_JSON_MAX} is the most. Shorten it"
+        )
+    })
+}
+
 /// A GitHub release that holds a mod's files.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GithubRelease {
@@ -424,6 +450,8 @@ pub struct ModListing {
     pub digest: Digest,
     /// The event of the latest version.
     pub version: EventId,
+    /// Markdown by the author, without hidden characters; Markdown can still spell them out.
+    pub readme: Option<Arc<str>>,
 }
 
 impl ModListing {
@@ -443,6 +471,12 @@ impl ModListing {
             name: first(event, "name").unwrap_or_default().to_string(),
             digest: first(event, "x")?.parse().ok()?,
             version: EventId::from_hex(first(event, "e")?).ok()?,
+            // without a summary the content is the description
+            readme: first(event, "summary")
+                .filter(|_| event.content.len() <= README_MAX)
+                .map(|_| clean_lines(&event.content))
+                .filter(|text| !text.trim().is_empty())
+                .map(Arc::from),
         })
     }
 
@@ -480,6 +514,8 @@ pub struct ModDraft {
     pub url: Url,
     pub sources: PartSources,
     pub description: String,
+    /// The whole README, in Markdown.
+    pub readme: Option<Arc<str>>,
     /// At most [`TOPICS_MAX`].
     pub topics: Vec<Topic>,
 }
@@ -530,15 +566,30 @@ impl ModDraft {
             .tags(tags)
             .custom_created_at(version_at)
             .finalize(keys)?;
-        let listing = EventBuilder::new(mod_listing_kind(), description)
+        let content = match &self.readme {
+            Some(text) => match readme_problem(text) {
+                Some(why) => return Err(Error::Protocol(format!("the README: {why}"))),
+                None => text.to_string(),
+            },
+            None => description.clone(),
+        };
+        let summary = self.readme.is_some();
+        let summary = summary.then(|| Tag::custom("summary", [description]));
+        let listing = EventBuilder::new(mod_listing_kind(), content)
             .tag(Tag::identifier(self.mod_id.as_str()))
             .tag(Tag::hashtag(MOD_TAG))
             .tag(Tag::custom("x", [digest]))
             .tag(Tag::custom("e", [version.id.to_hex()]))
             .tag(Tag::custom("name", [self.name.as_str()]))
+            .tags(summary)
             .tags(topics())
             .custom_created_at(listing_at)
             .finalize(keys)?;
+        if serde_json::to_string(&listing).map_or(true, |j| j.len() >= EVENT_JSON_MAX) {
+            return Err(Error::Protocol(
+                "the README and the description are too large for one event".into(),
+            ));
+        }
         Ok((version, listing))
     }
 }
@@ -565,6 +616,7 @@ mod tests {
                 parts: vec![(digest(2), source_url("https://example.com/p").unwrap())],
             },
             description: "Keys\u{202E} from TADR".into(),
+            readme: None,
             topics: vec![Topic::Units, Topic::Sound],
         }
     }
@@ -586,7 +638,80 @@ mod tests {
         let listing = ModListing::from_event(&l).unwrap();
         assert_eq!((listing.digest, listing.version), (d.digest, v.id));
         assert_eq!(listing.mod_id, "tadr-keys");
+        assert_eq!(
+            (l.content.as_str(), listing.readme),
+            ("Keys from TADR", None)
+        );
+        assert_eq!(first(&l, "summary"), None);
         assert!(ModVersion::from_event(&l).is_none() && ModListing::from_event(&v).is_none());
+    }
+
+    fn listing_with(readme: &str, description: &str) -> Result<Event> {
+        let d = ModDraft {
+            readme: Some(readme.into()),
+            description: description.into(),
+            ..draft()
+        };
+        let events = d.to_events(&Keys::generate(), 100.into(), 100.into())?;
+        assert_eq!(events.0.content, clean_text(description, DESCRIPTION_MAX));
+        Ok(events.1)
+    }
+
+    #[test]
+    fn a_listing_carries_the_whole_readme() {
+        let text = "# Keys\n\n\t- \"q\" \\ ü 日本\n";
+        let l = listing_with(text, "Keys").unwrap();
+        assert_eq!(l.content, text);
+        assert_eq!(first(&l, "summary"), Some("Keys"));
+        let read = ModListing::from_event(&l).unwrap();
+        assert_eq!(read.readme.as_deref(), Some(text));
+
+        let l = listing_with("a\r\nb\u{202E}c\u{7}", "").unwrap();
+        let read = ModListing::from_event(&l).unwrap();
+        assert_eq!(read.readme.as_deref(), Some("a\nbc"), "no description");
+    }
+
+    #[test]
+    fn a_readme_has_to_fit_in_an_event() {
+        for (text, why) in [
+            (" \n\u{200B}".to_string(), "empty"),
+            ("x".repeat(README_MAX + 1), "32769 bytes"),
+            ("\n".repeat(20_000) + &"\"".repeat(12_000), "64002 bytes"),
+        ] {
+            let e = listing_with(&text, "").unwrap_err().to_string();
+            assert!(e.contains(why), "{e}");
+        }
+        let most = "é".repeat(README_MAX / 2);
+        let description = "\"\u{1F980}".repeat(DESCRIPTION_MAX / 2);
+        let l = listing_with(&most, &description).unwrap();
+        assert_eq!(
+            ModListing::from_event(&l).unwrap().readme.as_deref(),
+            Some(&*most)
+        );
+        let longest = "\"".repeat((28 << 10) - 2) + &"x".repeat(4 << 10);
+        assert!(serde_json::to_string(&longest).unwrap().len() <= README_JSON_MAX);
+        let l = listing_with(&longest, &description).unwrap();
+        assert!(serde_json::to_string(&l).unwrap().len() < EVENT_JSON_MAX);
+    }
+
+    #[test]
+    fn a_readme_over_the_limit_is_not_read() {
+        let event = |content: &str| {
+            EventBuilder::new(mod_listing_kind(), content)
+                .tags([
+                    Tag::identifier("keys"),
+                    Tag::hashtag(MOD_TAG),
+                    Tag::custom("x", [digest(1).to_string()]),
+                    Tag::custom("e", [EventId::from_byte_array([1; 32]).to_hex()]),
+                    Tag::custom("summary", ["s"]),
+                ])
+                .finalize(&Keys::generate())
+                .unwrap()
+        };
+        let read = |content: &str| ModListing::from_event(&event(content)).unwrap().readme;
+        assert!(read(&"x".repeat(README_MAX)).is_some());
+        assert_eq!(read(&"x".repeat(README_MAX + 1)), None);
+        assert_eq!(read("\u{202E}\n"), None);
     }
 
     #[test]
@@ -624,6 +749,7 @@ mod tests {
             mod_id: id.into(),
             digest: digest(n),
             version: EventId::from_byte_array([n; 32]),
+            readme: None,
         };
         let got = ModListing::newest([l("a", 5, 1), l("a", 9, 2), l("b", 1, 3), l("a", 7, 4)]);
         let got: Vec<_> = got.iter().map(|l| (l.mod_id.as_str(), l.digest)).collect();

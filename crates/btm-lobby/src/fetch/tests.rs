@@ -1,6 +1,6 @@
 use std::io::{BufRead, BufReader};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Mutex;
+use std::sync::{Barrier, Mutex};
 
 use lobby_core::Identity;
 use lobby_core::mods::{base_url, source_url};
@@ -8,11 +8,16 @@ use lobby_core::mods::{base_url, source_url};
 use super::*;
 use crate::store::sha256;
 
+/// A status, and the body or where a redirect goes, by path.
+type Files = HashMap<String, (u16, Vec<u8>)>;
+
 /// Answers GETs of the paths it was given, on 127.0.0.1, and remembers what was asked.
 struct Server {
     addr: String,
-    files: Arc<Mutex<HashMap<String, (u16, String)>>>,
+    files: Arc<Mutex<Files>>,
     asked: Arc<Mutex<Vec<String>>>,
+    /// Lets requests under `/pair/` through two at a time.
+    pair: Arc<Barrier>,
 }
 
 impl Server {
@@ -22,18 +27,19 @@ impl Server {
             addr: listener.local_addr().unwrap().to_string(),
             files: Arc::default(),
             asked: Arc::default(),
+            pair: Arc::new(Barrier::new(2)),
         };
-        let (files, asked) = (s.files.clone(), s.asked.clone());
+        let (files, asked, pair) = (s.files.clone(), s.asked.clone(), s.pair.clone());
         std::thread::spawn(move || {
             for conn in listener.incoming().flatten() {
-                let (files, asked) = (files.clone(), asked.clone());
-                std::thread::spawn(move || answer(conn, &files, &asked));
+                let (files, asked, pair) = (files.clone(), asked.clone(), pair.clone());
+                std::thread::spawn(move || answer(conn, &files, &asked, &pair));
             }
         });
         s
     }
 
-    fn put(&self, path: &str, body: impl Into<String>) -> &Self {
+    fn put(&self, path: &str, body: impl Into<Vec<u8>>) -> &Self {
         self.files
             .lock()
             .unwrap()
@@ -42,7 +48,10 @@ impl Server {
     }
 
     fn redirect(&self, path: &str, to: String) {
-        self.files.lock().unwrap().insert(path.into(), (302, to));
+        self.files
+            .lock()
+            .unwrap()
+            .insert(path.into(), (302, to.into()));
     }
 
     fn url(&self, path: &str) -> Url {
@@ -54,11 +63,7 @@ impl Server {
     }
 }
 
-fn answer(
-    mut conn: TcpStream,
-    files: &Mutex<HashMap<String, (u16, String)>>,
-    asked: &Mutex<Vec<String>>,
-) {
+fn answer(mut conn: TcpStream, files: &Mutex<Files>, asked: &Mutex<Vec<String>>, pair: &Barrier) {
     let mut lines = BufReader::new(conn.try_clone().unwrap()).lines();
     let Some(Ok(first)) = lines.next() else {
         return;
@@ -70,18 +75,25 @@ fn answer(
         return;
     }
     let path = first.split(' ').nth(1).unwrap_or_default().to_string();
+    if path.starts_with("/pair/") {
+        pair.wait();
+    }
     let found = files.lock().unwrap().get(&path).cloned();
     asked.lock().unwrap().push(path);
     let (status, header, body) = match found {
         Some((200, body)) => ("200 OK", String::new(), body),
-        Some((_, to)) => ("302 Found", format!("Location: {to}\r\n"), String::new()),
-        None => ("404 Not Found", String::new(), String::new()),
+        Some((_, to)) => {
+            let to = String::from_utf8(to).unwrap();
+            ("302 Found", format!("Location: {to}\r\n"), Vec::new())
+        }
+        None => ("404 Not Found", String::new(), Vec::new()),
     };
     let _ = write!(
         conn,
-        "HTTP/1.1 {status}\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
+    let _ = conn.write_all(&body);
 }
 
 const SCRIPT: &str = "return 1";
@@ -110,6 +122,7 @@ fn version(url: Url, sources: PartSources) -> ModVersion {
         url,
         sources,
         description: String::new(),
+        readme: None,
         topics: Vec::new(),
     };
     let (v, _) = draft.to_events(keys, 100.into(), 100.into()).unwrap();
@@ -150,6 +163,8 @@ impl Case {
         let store = self.store();
         let mut report = |_| true;
         let mut fetcher = Fetcher::new(&store, true, &mut report);
+        // so that a test can tell what is asked for in which order
+        fetcher.parts_at_once = 1;
         fetcher.github = Github {
             api: format!("http://{}", self.server.addr),
             raw: format!("http://{}/raw", self.server.addr),
@@ -253,7 +268,7 @@ fn a_redirect_goes_only_to_a_host_of_that_source() {
     c.server.redirect("/loop", "/loop".into());
     let store = c.store();
     let mut report = |_| true;
-    let mut f = Fetcher::new(&store, true, &mut report);
+    let f = Fetcher::new(&store, true, &mut report);
     let url = c.server.url("/loop");
     let e = f.get(&url, &[host_of(&url)], 10, &mut Vec::new());
     assert!(matches!(e, Err(Miss::Source(w)) if w.contains("too many redirects")));
@@ -341,7 +356,7 @@ fn a_file_over_its_limit_or_a_cancelled_fetch_stops() {
     assert!(matches!(e, Err(Miss::Source(w)) if w.contains("larger than")));
     let store = c.store();
     let mut report = |_| false;
-    let mut f = Fetcher::new(&store, true, &mut report);
+    let f = Fetcher::new(&store, true, &mut report);
     c.server.asked();
     let v = version(url, c.base());
     assert_eq!(f.fetch(&want(vec![v], &[])).unwrap_err(), "cancelled");
@@ -365,7 +380,7 @@ fn plain_http_is_only_for_loopback() {
     assert!(w.sources().is_empty(), "{:?}", w.sources());
     let store = c.store();
     let mut report = |_| true;
-    let mut f = Fetcher::new(&store, false, &mut report);
+    let f = Fetcher::new(&store, false, &mut report);
     let url = c.server.url("/x");
     assert!(f.get(&url, &[host_of(&url)], 9, &mut Vec::new()).is_err());
     assert!(c.server.asked().is_empty());
@@ -435,8 +450,8 @@ fn publishing_checks_every_part_from_the_sources_alone() {
         url: c.server.url("/m/mod.json"),
         mod_id: "keys".into(),
         description: "d".into(),
-        topics: Vec::new(),
         sources: c.base(),
+        topics: Vec::new(),
     };
     c.server
         .put("/m/mod.json", manifest())
@@ -502,7 +517,7 @@ fn a_stalled_fetch_can_be_cancelled() {
         calls += 1;
         calls < 2
     };
-    let mut f = Fetcher::new(&store, true, &mut report);
+    let f = Fetcher::new(&store, true, &mut report);
     let e = f.get(&url, &hosts_for(&url), 10, &mut Vec::new());
     assert!(matches!(e, Err(Miss::Stop(w)) if w == "cancelled"));
 }
@@ -536,7 +551,7 @@ fn junk_does_not_count_towards_the_mods_size() {
     );
     let received = c.run(|f| {
         f.fetch(&want).unwrap();
-        f.progress.received
+        f.shared.lock().unwrap().progress.received
     });
     assert_eq!(
         received as usize,
@@ -763,8 +778,8 @@ fn a_release_is_searched_for_the_parts_by_digest() {
         url: got.url,
         mod_id: "keys".into(),
         description: String::new(),
-        topics: Vec::new(),
         sources: got.sources,
+        topics: Vec::new(),
     };
     assert!(c.run(|f| f.check(&request)).is_ok());
 
@@ -795,8 +810,8 @@ fn a_manifests_description_is_published_unless_another_is_given() {
         url: got.url,
         mod_id: "keys".into(),
         description: String::new(),
-        topics: Vec::new(),
         sources: got.sources,
+        topics: Vec::new(),
     };
     let draft = c.run(|f| f.check(&request)).unwrap();
     assert_eq!(draft.description, "Better keys");
@@ -808,4 +823,410 @@ fn a_manifests_description_is_published_unless_another_is_given() {
         let json = json.replace("Better keys", &bad);
         assert!(manifest::read_checked(json.as_bytes()).is_err(), "{bad}");
     }
+}
+
+/// The manifest, with a README at `path`.
+fn with_readme(path: &str) -> String {
+    manifest().replacen('{', &format!(r#"{{"readme": "{path}","#), 1)
+}
+
+#[test]
+fn a_readme_comes_from_the_commit_of_the_manifest() {
+    let c = Case::new();
+    let folder = format!("/raw/o/r/{COMMIT}/m");
+    c.server
+        .put(
+            "/repos/o/r/commits?per_page=1&sha=main",
+            format!(r#"[{{"sha": "{COMMIT}"}}]"#),
+        )
+        .put(
+            &format!("{folder}/mod.json"),
+            with_readme("docs/READ ME.md"),
+        )
+        .put(&format!("{folder}/docs/READ%20ME.md"), "\u{FEFF}# Keys\n")
+        .put(&format!("{folder}/main.lua"), SCRIPT)
+        .put(&format!("{folder}/units/A%2BB%231.fbi"), DATA)
+        .put("/repos/o/r/releases?per_page=30", "[]");
+    let got = linked(&c, "https://github.com/o/r/blob/main/m/mod.json").unwrap();
+    assert_eq!(got.readme.as_deref(), Some("# Keys\n"));
+    let request = PublishRequest {
+        url: got.url,
+        mod_id: "keys".into(),
+        description: String::new(),
+        sources: got.sources,
+        topics: Vec::new(),
+    };
+    let draft = c.run(|f| f.check(&request)).unwrap();
+    assert_eq!(draft.readme, got.readme);
+    let readme = sha256("\u{FEFF}# Keys\n".as_bytes());
+    assert!(!c.store().has(&readme), "the store holds only parts");
+}
+
+#[test]
+fn a_readme_of_a_release_is_its_file_of_that_name() {
+    let c = Case::new();
+    let files = [
+        ("mod.json", with_readme("README.md")),
+        ("main.lua", SCRIPT.into()),
+        ("unit.fbi", DATA.into()),
+    ];
+    let mut assets = Vec::new();
+    for (name, body) in &files {
+        let path = format!("/dl/{name}");
+        c.server.put(&path, body.clone());
+        assets.push(asset(&c.server.url(&path), body));
+    }
+    c.server.put(
+        "/repos/o/r/releases/tags/v1",
+        format!(r#"{{"assets": [{}]}}"#, assets.join(",")),
+    );
+    let link = "https://github.com/o/r/releases/download/v1/mod.json";
+    let e = linked(&c, link).unwrap_err();
+    assert!(e.contains("README.md") && e.contains("404"), "{e}");
+    c.server.put("/dl/README.md", "# Keys");
+    let got = linked(&c, link).unwrap();
+    assert_eq!(got.readme.as_deref(), Some("# Keys"));
+    let request = PublishRequest {
+        url: got.url,
+        mod_id: "keys".into(),
+        description: String::new(),
+        sources: got.sources,
+        topics: Vec::new(),
+    };
+    let draft = c.run(|f| f.check(&request)).unwrap();
+    assert_eq!(draft.readme.as_deref(), Some("# Keys"));
+}
+
+#[test]
+fn a_readmes_address_follows_the_manifests() {
+    let url = |s: &str| source_url(s).unwrap();
+    let at = |manifest: &str, base: Option<&str>| {
+        let base = base.map(url);
+        let at = readme_url(&url(manifest), base.as_ref(), "docs/a b.md");
+        at.unwrap().to_string()
+    };
+    for (name, kept) in [
+        ("docs/READ-ME_1.md", true),
+        ("a b.md", false),
+        ("ä.md", false),
+        (".md", false),
+        ("a b/README.md", true),
+    ] {
+        assert_eq!(is_release_name(name), kept, "{name}");
+    }
+    let release = "https://github.com/o/r/releases/download/m%2Fv1/mod.json";
+    let asset = "https://github.com/o/r/releases/download/m%2Fv1/a%20b.md";
+    assert_eq!(at(release, None), asset);
+    assert_eq!(at(release, Some("https://b.example/m/")), asset);
+    let hand = "https://a.example/m/mod.json";
+    assert_eq!(at(hand, None), "https://a.example/m/docs/a%20b.md");
+    assert_eq!(
+        at(hand, Some("https://b.example/x/")),
+        "https://b.example/x/docs/a%20b.md"
+    );
+}
+
+#[test]
+fn a_readme_that_cannot_be_published_stops_the_check_before_the_parts() {
+    let c = Case::new();
+    c.server.put("/m/mod.json", with_readme("README.md"));
+    let request = PublishRequest {
+        url: c.server.url("/m/mod.json"),
+        mod_id: "keys".into(),
+        description: String::new(),
+        sources: PartSources::default(),
+        topics: Vec::new(),
+    };
+    let refused = |why: &str| {
+        let e = c.run(|f| f.check(&request)).unwrap_err();
+        assert!(e.contains("README.md") && e.contains(why), "{e}");
+        assert_eq!(c.server.asked()[0], "/m/mod.json");
+    };
+    refused("404");
+    c.server.put("/m/README.md", "x".repeat(33_000));
+    refused("33000 bytes");
+    c.server.put("/m/README.md", "x".repeat((1 << 20) + 1));
+    refused("larger than 1 MB");
+    c.server.put("/m/README.md", " \n");
+    refused("empty");
+
+    let other = Server::new();
+    other.put("/README.md", "# Elsewhere");
+    c.server
+        .redirect("/m/README.md", other.url("/README.md").to_string());
+    refused("redirects");
+    assert!(other.asked().is_empty());
+}
+
+#[test]
+fn a_readme_that_is_not_utf_8_is_refused() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/mod.json", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        let mut lines = BufReader::new(conn.try_clone().unwrap()).lines();
+        while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
+        conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nGr\xFC\xDF")
+            .unwrap();
+    });
+    let m = manifest::read_checked(with_readme("README.md").as_bytes()).unwrap();
+    let e = Case::new().run(|f| f.readme(&m, &source_url(&url).unwrap(), None));
+    assert!(matches!(e, Err(Miss::Stop(w)) if w.contains("UTF-8")));
+}
+
+#[test]
+fn parts_are_fetched_at_the_same_time_and_their_release_is_asked_for_once() {
+    let c = Case::new();
+    let asset = |name: &str, text: &str| {
+        format!(
+            r#"{{"browser_download_url": "{}", "digest": "sha256:{}"}}"#,
+            c.server.url(&format!("/pair/{name}")),
+            sha256(text.as_bytes())
+        )
+    };
+    let list = format!(
+        r#"{{"assets": [{}, {}]}}"#,
+        asset("a", SCRIPT),
+        asset("b", DATA)
+    );
+    c.server
+        .put("/mod.json", manifest())
+        .put("/repos/me/mods/releases/tags/v1", list)
+        .put("/pair/a", SCRIPT)
+        .put("/pair/b", DATA);
+    let sources = PartSources {
+        github: GithubRelease::new("me/mods", "v1"),
+        ..PartSources::default()
+    };
+    let want = want(vec![version(c.server.url("/mod.json"), sources)], &[]);
+    let progress = c.run(|f| {
+        f.parts_at_once = PARTS_AT_ONCE;
+        f.fetch(&want).unwrap();
+        f.shared.lock().unwrap().progress
+    });
+    assert_eq!((progress.files, progress.files_total), (2, 3));
+    let mut asked = c.server.asked();
+    asked.sort();
+    assert_eq!(
+        asked,
+        [
+            "/mod.json",
+            "/pair/a",
+            "/pair/b",
+            "/repos/me/mods/releases/tags/v1"
+        ]
+    );
+}
+
+#[test]
+fn a_part_that_fails_stops_the_others_and_is_the_one_named() {
+    let c = Case::new();
+    c.server.put("/m/mod.json", manifest());
+    let sources = PartSources {
+        parts: vec![(sha256(SCRIPT.as_bytes()), c.server.url("/stall"))],
+        ..c.base()
+    };
+    let want = want(vec![version(c.server.url("/m/mod.json"), sources)], &[]);
+    let started = Instant::now();
+    let e = c
+        .run(|f| {
+            f.parts_at_once = PARTS_AT_ONCE;
+            f.fetch(&want)
+        })
+        .unwrap_err();
+    assert!(e.contains(&sha256(DATA.as_bytes()).short()), "{e}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(c.store().scan().is_empty());
+}
+
+#[test]
+fn work_is_shared_out_once_each_and_stops_when_told() {
+    let done = Mutex::new(Vec::new());
+    let items: Vec<usize> = (0..50).collect();
+    each_at_once(4, &items, |i| {
+        done.lock().unwrap().push(*i);
+        true
+    });
+    let mut all = std::mem::take(&mut *done.lock().unwrap());
+    all.sort();
+    assert_eq!(all, items);
+    each_at_once(1, &items, |i| {
+        done.lock().unwrap().push(*i);
+        *i < 2
+    });
+    assert_eq!(*done.lock().unwrap(), [0, 1, 2]);
+}
+
+fn zipped(files: &[(&str, &str)]) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for (name, text) in files {
+        zip.start_file(*name, opts).unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// A mod whose release has the archive `zip`, and whose single files are under `/m/`.
+fn archived(c: &Case, zip: Vec<u8>) -> ModFetch {
+    let url = c.server.url("/dl/parts.zip");
+    let list = format!(r#"{{"assets": [{{"browser_download_url": "{url}"}}]}}"#);
+    c.server
+        .put("/m/mod.json", manifest())
+        .put("/m/main.lua", SCRIPT)
+        .put("/m/units/A%2BB%231.fbi", DATA)
+        .put("/repos/me/mods/releases/tags/v1", list)
+        .put("/dl/parts.zip", zip);
+    let sources = PartSources {
+        github: GithubRelease::new("me/mods", "v1"),
+        ..c.base()
+    };
+    want(vec![version(c.server.url("/m/mod.json"), sources)], &[])
+}
+
+const RELEASE_ASKED: &str = "/repos/me/mods/releases/tags/v1";
+
+#[test]
+fn an_archive_brings_all_parts_at_once() {
+    for folder in ["", "./", "keys-1.0/"] {
+        let c = Case::new();
+        let names = ["main.lua", "units/A+B#1.fbi"].map(|n| format!("{folder}{n}"));
+        let zip = zipped(&[
+            ("../../escape", "x"),
+            (&names[0], SCRIPT),
+            (&names[1], DATA),
+            ("README.md", "not a part"),
+        ]);
+        let want = archived(&c, zip);
+        let progress = c.run(|f| {
+            f.fetch(&want).unwrap();
+            f.shared.lock().unwrap().progress
+        });
+        assert_eq!((progress.files, progress.files_total), (2, 3));
+        assert_eq!(
+            c.server.asked(),
+            ["/m/mod.json", RELEASE_ASKED, "/dl/parts.zip"]
+        );
+        assert_eq!(c.store().scan().len(), 1);
+        let left = std::fs::read_dir(c.dir.path().join("tmp")).unwrap().count();
+        assert_eq!(left, 0, "nothing half-done stays");
+    }
+}
+
+#[test]
+fn what_an_archive_lacks_or_has_wrong_comes_one_by_one() {
+    let data = "/m/units/A%2BB%231.fbi";
+    for (zip, then) in [
+        (zipped(&[("main.lua", SCRIPT)]), vec![data]),
+        (
+            zipped(&[("main.lua", SCRIPT), ("units/A+B#1.fbi", "other")]),
+            vec![data],
+        ),
+        (b"no archive".to_vec(), vec!["/m/main.lua", data]),
+    ] {
+        let c = Case::new();
+        let want = archived(&c, zip);
+        c.fetch(&want).unwrap();
+        assert_eq!(c.server.asked()[3..], then);
+    }
+}
+
+#[test]
+fn one_missing_file_does_not_bring_the_archive() {
+    let c = Case::new();
+    let want = archived(&c, zipped(&[("main.lua", SCRIPT)]));
+    c.store().put(SCRIPT.as_bytes()).unwrap();
+    c.fetch(&want).unwrap();
+    assert!(!c.server.asked().contains(&"/dl/parts.zip".to_string()));
+}
+
+#[test]
+fn the_release_with_the_manifest_and_an_archive_is_the_mods() {
+    let c = Case::new();
+    let release = |tag: &str, manifest: &str| {
+        let d = sha256(manifest.as_bytes());
+        format!(
+            r#"{{"tag_name": "{tag}", "assets": [
+                {{"browser_download_url": "https://x.example/{tag}/mod.json", "digest": "sha256:{d}"}},
+                {{"browser_download_url": "https://x.example/{tag}/parts.zip"}}]}}"#
+        )
+    };
+    let list = format!("[{}, {}]", release("v2", "{}"), release("v1", &manifest()));
+    c.server.put("/repos/me/mods/releases?per_page=30", list);
+    let m = checked(manifest().as_bytes()).ok().unwrap();
+    let d = sha256(manifest().as_bytes());
+    let found = c.run(|f| f.release_with("me/mods", &m, &d).ok().unwrap());
+    assert_eq!(found, GithubRelease::new("me/mods", "v1"));
+}
+
+#[test]
+fn parts_only_an_archive_has_come_from_it_however_few_are_missing() {
+    let c = Case::new();
+    let want = archived(
+        &c,
+        zipped(&[("main.lua", SCRIPT), ("units/A+B#1.fbi", DATA)]),
+    );
+    c.server.files.lock().unwrap().remove("/m/main.lua");
+    c.store().put(DATA.as_bytes()).unwrap();
+    let progress = c.run(|f| {
+        f.fetch(&want).unwrap();
+        f.shared.lock().unwrap().progress
+    });
+    assert_eq!((progress.files, progress.files_total), (2, 3));
+    assert_eq!(c.server.asked().last().unwrap(), "/dl/parts.zip");
+
+    let c = Case::new();
+    let want = archived(&c, zipped(&[("units/A+B#1.fbi", DATA)]));
+    c.server.files.lock().unwrap().remove("/m/main.lua");
+    let e = c.fetch(&want).unwrap_err();
+    assert!(e.contains("no source has the part"), "{e}");
+    let archives = c
+        .server
+        .asked()
+        .into_iter()
+        .filter(|p| p == "/dl/parts.zip");
+    assert_eq!(archives.count(), 1, "read once");
+}
+
+#[test]
+fn an_archive_over_the_limit_leaves_the_mod_to_its_other_sources() {
+    let c = Case::new();
+    let want = archived(&c, zipped(&[("main.lua", SCRIPT)]));
+    let m = checked(manifest().as_bytes()).ok().unwrap();
+    let parts: Vec<&Part> = m.parts.iter().collect();
+    let sources = [&want.versions[0].sources];
+    c.run(|f| {
+        f.shared.lock().unwrap().kept = MOD_MAX - 10;
+        let got = f.archived(&parts, &sources, &mut BTreeSet::new());
+        assert!(got.ok().unwrap().is_empty());
+        let shared = f.shared.lock().unwrap();
+        assert_eq!((shared.kept, shared.progress.received), (MOD_MAX - 10, 0));
+    });
+}
+
+#[test]
+fn an_archives_junk_is_read_only_so_far() {
+    let read = |files: &[(&str, &str)], max: u64| {
+        let c = Case::new();
+        let want = archived(&c, zipped(files));
+        c.run(|f| {
+            f.unpacked_max = max;
+            f.fetch(&want).unwrap();
+            let kept = f.shared.lock().unwrap().kept;
+            assert_eq!(kept as usize, manifest().len() + SCRIPT.len() + DATA.len());
+        });
+        // whether the script came from the archive
+        !c.server.asked().contains(&"/m/main.lua".to_string())
+    };
+    let script = ("s/main.lua", SCRIPT);
+    let junk = ["a/main.lua", "b/main.lua", "c/main.lua", "d/main.lua"].map(|n| (n, "junk"));
+    assert!(read(&[junk[0], junk[1], junk[2], script], MOD_MAX));
+    assert!(!read(
+        &[junk[0], junk[1], junk[2], junk[3], script],
+        MOD_MAX
+    ));
+    assert!(!read(&[junk[0], script], 4 + SCRIPT.len() as u64 - 1));
+    // the same part again counts once
+    assert!(read(&[script, ("t/main.lua", SCRIPT)], MOD_MAX));
 }

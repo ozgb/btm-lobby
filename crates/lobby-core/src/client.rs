@@ -16,11 +16,11 @@ use nostr::prelude::{
 };
 use nostr_sdk::authenticator::SignerAuthenticator;
 use nostr_sdk::client::{Client, ClientNotification, ReqTarget};
-use nostr_sdk::relay::{ReqExitPolicy, SubscribeAutoCloseOptions};
 use url::Url;
 
 use crate::error::{Error, Result};
 use crate::identity::Identity;
+use crate::marks::{MarkChange, ModKey, ModMark, mod_mark_kind};
 use crate::mods::{
     Digest, MOD_TAG, ModDraft, ModListing, ModVersion, mod_listing_kind, mod_version_kind,
     source_url,
@@ -44,7 +44,20 @@ pub const PEOPLE_MAX: usize = 100;
 /// The longest profile name shown, in characters.
 const PROFILE_NAME_MAX: usize = 32;
 const MODS_FETCH_MAX: usize = 500;
+/// What a relay may answer to one question about mods, in bytes: 500 listings with a README each could be 32 MB.
+const MODS_BYTES_MAX: usize = 8 << 20;
 const BLOSSOM_SERVERS_MAX: usize = 8;
+/// The most marks asked for at once, of at most so many mods.
+const MARKS_PAGE: usize = 500;
+const MARKED_MODS: usize = 100;
+/// The most questions about the marks of those mods.
+const MARK_PAGES: usize = 10;
+/// The most players whose marks are asked for by name, and the most questions at once: relays
+/// allow few.
+const MARKERS_ASKED: usize = 1000;
+const MARK_QUESTIONS: usize = 3;
+/// The most keys of one player's follow list that count as people a friend knows.
+const CIRCLE_FOLLOWS_MAX: usize = 1000;
 
 /// A kind 0 profile, the parts the lobby shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +96,9 @@ pub struct LobbyClient {
     client: Client,
     keys: Keys,
     contacts: Arc<Mutex<Option<Event>>>,
+    /// The player's own marks as last published. Held through a change, so that a like and a
+    /// download at once don't undo each other.
+    marks: Arc<tokio::sync::Mutex<HashMap<ModKey, ModMark>>>,
 }
 
 impl std::fmt::Debug for LobbyClient {
@@ -114,6 +130,7 @@ impl LobbyClient {
             client,
             keys: identity.keys().clone(),
             contacts: Arc::new(Mutex::new(None)),
+            marks: Arc::default(),
         })
     }
 
@@ -286,7 +303,7 @@ impl LobbyClient {
     /// Who `pubkey` follows, by its newest follow list (kind 3). An error when no relay answered.
     pub async fn follows_of(&self, pubkey: PublicKey) -> Result<FollowList> {
         let filter = Filter::new().kind(Kind::ContactList).author(pubkey);
-        let (events, _) = self.ask_some(filter).await?;
+        let (events, _) = self.ask_some(filter, usize::MAX).await?;
         Ok(follow_list(pubkey, self.public_key(), events))
     }
 
@@ -297,7 +314,7 @@ impl LobbyClient {
             .kind(Kind::ContactList)
             .pubkey(pubkey)
             .limit(PEOPLE_MAX);
-        let (mut events, all) = self.ask_some(tagged).await?;
+        let (mut events, all) = self.ask_some(tagged, usize::MAX).await?;
         let more = !all || events.len() >= PEOPLE_MAX;
         events.sort_by_key(|e| std::cmp::Reverse(e.created_at));
         events.truncate(PEOPLE_MAX);
@@ -393,7 +410,7 @@ impl LobbyClient {
     async fn contact_list(&self) -> Result<Option<Event>> {
         let me = self.public_key();
         let filter = Filter::new().kind(Kind::ContactList).author(me);
-        let answer = self.query(filter).await;
+        let answer = self.query(filter, usize::MAX).await;
         let fetched = answer
             .events
             .into_iter()
@@ -430,10 +447,13 @@ impl LobbyClient {
                 None => f,
             }
         };
-        let (listings, versions) = futures::try_join!(
-            self.ask(of(mod_listing_kind())),
-            self.ask(of(mod_version_kind()))
-        )?;
+        let ask = async |kind| match self.ask_some(of(kind), MODS_BYTES_MAX).await? {
+            // of everyone's mods, those that came in time are better than none
+            (events, answered) if answered || authors.is_none() => Ok(events),
+            _ => Err(Error::NoAnswer),
+        };
+        let (listings, versions) =
+            futures::try_join!(ask(mod_listing_kind()), ask(mod_version_kind()))?;
         let wanted = |pk: &PublicKey| authors.is_none_or(|a| a.contains(pk));
         let listings = ModListing::newest(
             listings
@@ -467,13 +487,15 @@ impl LobbyClient {
 
     /// Every version event with one of `digests`. Those by `first` are asked for on their own,
     /// so that a flood of events by others can't crowd them out.
+    /// The bool is whether every connected relay said all it knows, so that a digest without a
+    /// version is one they don't have.
     pub async fn mod_versions(
         &self,
         digests: &[Digest],
         first: &[PublicKey],
-    ) -> Result<Vec<ModVersion>> {
+    ) -> Result<(Vec<ModVersion>, bool)> {
         if digests.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), true));
         }
         let any = Filter::new()
             .kind(mod_version_kind())
@@ -483,17 +505,27 @@ impl LobbyClient {
                 digests.iter().map(Digest::to_string),
             )
             .limit(MODS_FETCH_MAX);
-        let mut events = self.fetch(any.clone()).await?;
+        let mut answer = self.query(any.clone(), MODS_BYTES_MAX).await;
+        let mut complete = answer.complete && answer.events.len() < MODS_FETCH_MAX;
         if !first.is_empty() {
-            events.extend(self.fetch(any.authors(first.iter().copied())).await?);
+            let theirs = any.authors(first.iter().copied());
+            let theirs = self.query(theirs, MODS_BYTES_MAX).await;
+            complete &= theirs.complete;
+            answer.answered |= theirs.answered;
+            answer.events.extend(theirs.events);
+        }
+        if !answer.answered && answer.events.is_empty() {
+            return Err(Error::NoAnswer);
         }
         let mut seen = HashSet::new();
-        Ok(events
+        let versions = answer
+            .events
             .iter()
-            .filter(|e| seen.insert(e.id))
+            .filter(|e| seen.insert(e.id) && e.verify().is_ok())
             .filter_map(ModVersion::from_event)
             .filter(|v| digests.contains(&v.digest))
-            .collect())
+            .collect();
+        Ok((versions, complete))
     }
 
     /// The Blossom servers (kind 10063, BUD-03) of each key that lists some.
@@ -541,28 +573,156 @@ impl LobbyClient {
         self.publish(&listing).await
     }
 
-    /// Asks every connected relay once, waiting for each one's EOSE up to [`FETCH_TIMEOUT`].
-    async fn query(&self, filter: Filter) -> Answer {
+    /// Everyone these players follow.
+    pub async fn followed_by(&self, players: &[PublicKey]) -> Result<HashSet<PublicKey>> {
+        if players.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let filter = Filter::new()
+            .kind(Kind::ContactList)
+            .authors(players.iter().copied());
+        let (events, _) = self.ask_some(filter, usize::MAX).await?;
+        let lists = newest_by_author(events.into_iter().filter(|e| players.contains(&e.pubkey)));
+        Ok(lists
+            .values()
+            .flat_map(|e| e.tags.public_keys().take(CIRCLE_FOLLOWS_MAX))
+            .collect())
+    }
+
+    /// What players say of these mods. The marks by `first` are asked for on their own, so that a
+    /// flood by strangers can't crowd them out.
+    pub async fn mod_marks(&self, mods: &[ModKey], first: &[PublicKey]) -> Result<Vec<ModMark>> {
+        let first = &first[..first.len().min(MARKERS_ASKED)];
+        let mut filters = Vec::new();
+        for some in mods.chunks(MARKED_MODS) {
+            let of = Filter::new().kind(mod_mark_kind()).custom_tags(
+                SingleLetterTag::LOWERCASE_A,
+                some.iter().map(ModKey::address),
+            );
+            filters.push(of.clone());
+            for authors in first.chunks(MARKS_PAGE) {
+                filters.push(of.clone().authors(authors.iter().copied()));
+            }
+        }
+        let answers: Vec<Option<Vec<Event>>> = futures::stream::iter(filters)
+            .map(|f| self.pages(f))
+            .buffer_unordered(MARK_QUESTIONS)
+            .collect()
+            .await;
+        // some of the counts are better than none
+        if !answers.is_empty() && answers.iter().all(Option::is_none) {
+            return Err(Error::NoAnswer);
+        }
+        let events = answers.into_iter().flatten().flatten();
+        let marks = events.filter_map(|e| ModMark::from_event(&e));
+        Ok(ModMark::newest(marks.filter(|m| mods.contains(&m.of))))
+    }
+
+    /// The events of `filter`, asking each relay for older ones until it has no more: how many it
+    /// sends at once is up to the relay. `None` when no relay answered.
+    async fn pages(&self, filter: Filter) -> Option<Vec<Event>> {
+        let relays = self.client.relays().await;
+        let connected = relays
+            .into_iter()
+            .filter(|(_, r)| r.status().is_connected());
+        let each = connected.map(|(url, _)| self.pages_of(url, filter.clone()));
+        let answers: Vec<_> = futures::future::join_all(each).await;
+        let answered = answers.iter().any(Option::is_some);
+        answered.then(|| answers.into_iter().flatten().flatten().collect())
+    }
+
+    async fn pages_of(&self, relay: RelayUrl, filter: Filter) -> Option<Vec<Event>> {
+        let mut out: HashMap<EventId, Event> = HashMap::new();
+        let mut until = None;
+        for page in 0..MARK_PAGES {
+            let mut ask = filter.clone().limit(MARKS_PAGE);
+            if let Some(t) = until {
+                ask = ask.until(t);
+            }
+            let target = ReqTarget::single(relay.clone(), [ask]);
+            let answer = self.query_at(target, MODS_BYTES_MAX).await;
+            if page == 0 && !answer.answered && answer.events.is_empty() {
+                return None;
+            }
+            until = answer.events.iter().map(|e| e.created_at).min();
+            let before = out.len();
+            let good = answer.events.into_iter().filter(|e| e.verify().is_ok());
+            out.extend(good.map(|e| (e.id, e)));
+            if out.len() == before || !answer.answered {
+                break;
+            }
+        }
+        Some(out.into_values().collect())
+    }
+
+    /// Changes what the player says of a mod, and gives how it stands then. `known` is what the
+    /// caller last heard. The new mark replaces the old one everywhere, so this fails when a relay
+    /// that didn't answer could have one that nobody here knows of.
+    pub async fn mark_mod(
+        &self,
+        of: &ModKey,
+        change: MarkChange,
+        known: Option<ModMark>,
+    ) -> Result<ModMark> {
+        let me = self.public_key();
+        let mut own = self.marks.lock().await;
+        let filter = Filter::new()
+            .kind(mod_mark_kind())
+            .author(me)
+            .identifier(of.address());
+        let answer = self.query(filter, usize::MAX).await;
+        let theirs = answer.events.iter().filter(|e| e.verify().is_ok());
+        let all: Vec<ModMark> = theirs
+            .filter_map(ModMark::from_event)
+            .chain(own.get(of).cloned())
+            .chain(known)
+            .filter(|m| m.by == me && m.of == *of)
+            .collect();
+        if all.is_empty() && !answer.complete {
+            return Err(Error::NoAnswer);
+        }
+        // a download is never taken back, so it holds whichever relay has it
+        let downloaded = all.iter().any(|m| m.downloaded);
+        let old = ModMark::newest(all).pop();
+        let old = old.unwrap_or_else(|| ModMark::none(me, of.clone()));
+        let mut new = old.clone();
+        new.downloaded = downloaded;
+        new = new.with(change);
+        if new != old {
+            // relays keep the one with the later created_at, as with the follow list
+            new.created_at = Timestamp::now().as_secs().max(old.created_at + 1);
+            self.publish(&new.to_event(&self.keys)?).await?;
+        }
+        own.insert(of.clone(), new.clone());
+        Ok(new)
+    }
+
+    /// Asks every connected relay once, waiting for each one's EOSE up to [`FETCH_TIMEOUT`], or
+    /// until it has sent over `max` bytes. Relays send the newest events first.
+    async fn query(&self, filter: Filter, max: usize) -> Answer {
+        self.query_at(filter.into(), max).await
+    }
+
+    async fn query_at(&self, target: ReqTarget<'_>, max: usize) -> Answer {
         let id = SubscriptionId::generate();
         // Listen before subscribing so nothing sent in between is missed.
         let mut notifications = self.client.notifications();
-        let close = SubscribeAutoCloseOptions::default()
-            .exit_policy(ReqExitPolicy::ExitOnEOSE)
-            .timeout(Some(FETCH_TIMEOUT));
-        let mut waiting: HashSet<RelayUrl> = match self
-            .client
-            .subscribe(filter)
-            .with_id(id.clone())
-            .close_on(close)
-            .await
-        {
-            Ok(output) => output.success.into_keys().collect(),
-            Err(_) => HashSet::new(),
+        // not the sdk's auto-close: `unsubscribe` leaves such a subscription running
+        let _guard = Unsubscribe {
+            client: self.client.clone(),
+            id: id.clone(),
         };
+        let mut waiting: HashSet<RelayUrl> =
+            match self.client.subscribe(target).with_id(id.clone()).await {
+                Ok(output) => output.success.into_keys().collect(),
+                Err(_) => HashSet::new(),
+            };
         let mut answer = Answer {
             events: Vec::new(),
             answered: false,
+            complete: !waiting.is_empty(),
         };
+        let mut received: HashMap<RelayUrl, usize> = HashMap::new();
         let _ = tokio::time::timeout(FETCH_TIMEOUT, async {
             while !waiting.is_empty() {
                 let Some(n) = notifications.next().await else {
@@ -575,7 +735,19 @@ impl LobbyClient {
                     RelayMessage::Event {
                         subscription_id,
                         event,
-                    } if *subscription_id == id => answer.events.push(event.into_owned()),
+                    } if *subscription_id == id && waiting.contains(&relay_url) => {
+                        let received = received.entry(relay_url.clone()).or_default();
+                        *received += text_size(&event);
+                        answer.events.push(event.into_owned());
+                        if *received > max {
+                            answer.answered = true;
+                            answer.complete = false;
+                            waiting.remove(&relay_url);
+                            if let Ok(Some(relay)) = self.client.relay(&relay_url).await {
+                                let _ = relay.unsubscribe(&id).await;
+                            }
+                        }
+                    }
                     RelayMessage::EndOfStoredEvents(subscription_id) if *subscription_id == id => {
                         answer.answered = true;
                         waiting.remove(&relay_url);
@@ -585,6 +757,7 @@ impl LobbyClient {
                         subscription_id,
                         message,
                     } if *subscription_id == id && !message.contains("auth-required") => {
+                        answer.complete = false;
                         waiting.remove(&relay_url);
                     }
                     _ => {}
@@ -592,21 +765,14 @@ impl LobbyClient {
             }
         })
         .await;
+        answer.complete &= waiting.is_empty();
         answer
     }
 
     /// `fetch`, but an error when no relay answered, so that an empty list means there are none.
-    async fn ask(&self, filter: Filter) -> Result<Vec<Event>> {
-        match self.ask_some(filter).await? {
-            (events, true) => Ok(events),
-            _ => Err(Error::NoAnswer),
-        }
-    }
-
-    /// `ask`, but events that came without any relay finishing its answer are kept; the bool is
-    /// whether one did.
-    async fn ask_some(&self, filter: Filter) -> Result<(Vec<Event>, bool)> {
-        let answer = self.query(filter).await;
+    /// The bool is whether a relay finished its answer. For `max` see [`Self::query`].
+    async fn ask_some(&self, filter: Filter, max: usize) -> Result<(Vec<Event>, bool)> {
+        let answer = self.query(filter, max).await;
         let mut seen = HashSet::new();
         let mut events = answer.events;
         events.retain(|e| seen.insert(e.id) && e.verify().is_ok());
@@ -715,6 +881,14 @@ struct Answer {
     events: Vec<Event>,
     /// At least one relay sent EOSE, so an empty `events` means there was nothing to find.
     answered: bool,
+    /// Every relay that was asked sent all it has.
+    complete: bool,
+}
+
+/// About how many bytes an event takes to send.
+fn text_size(event: &Event) -> usize {
+    let tags = event.tags.iter().flat_map(|t| t.as_slice());
+    event.content.len() + tags.map(String::len).sum::<usize>()
 }
 
 fn newest_by_author(events: impl IntoIterator<Item = Event>) -> HashMap<PublicKey, Event> {

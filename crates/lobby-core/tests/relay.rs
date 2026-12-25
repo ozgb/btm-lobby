@@ -5,13 +5,14 @@ use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use lobby_core::client::{PEOPLE_MAX, Updates};
-use lobby_core::mods::{ModDraft, PartSources};
+use lobby_core::marks::{MarkChange, ModKey, ModMark};
+use lobby_core::mods::{ModDraft, PartSources, README_MAX};
 use lobby_core::protocol::{
     Body, Incoming, ListingBoard, ListingState, Message, RefuseReason, new_game_id,
 };
 use lobby_core::room::{Admit, GuestEvent, GuestStatus, GuestView, Room, RoomSetup};
 use lobby_core::{Identity, LobbyClient, PublicKey, Settings, settings};
-use nostr::prelude::{Event, EventBuilder, Filter, FinalizeEvent, Kind, Tag};
+use nostr::prelude::{Event, EventBuilder, Filter, FinalizeEvent, Kind, Tag, Timestamp};
 
 const WAIT: Duration = Duration::from_secs(10);
 static ENV: Mutex<()> = Mutex::new(());
@@ -523,6 +524,7 @@ async fn a_published_mod_is_listed_and_found_by_digest() {
             .unwrap(),
         sources: PartSources::default(),
         description: "Keys for all".into(),
+        readme: None,
         topics: Vec::new(),
     };
     let (one, two) = (draft(1, "1"), draft(2, "2"));
@@ -536,14 +538,86 @@ async fn a_published_mod_is_listed_and_found_by_digest() {
     let (all, _) = other.client.mod_catalog(None).await.unwrap();
     assert!(all.iter().any(|l| l.author == me));
 
-    let found = other
+    let (found, complete) = other
         .client
         .mod_versions(&[one.digest], &[me])
         .await
         .unwrap();
+    assert!(complete);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].author, me);
     assert_eq!(found[0].urls, [one.url]);
+}
+
+#[tokio::test]
+async fn a_long_readme_goes_through_and_can_be_corrected() {
+    let Some(relay) = relay() else { return };
+    let author = player(&relay).await;
+    let other = player(&relay).await;
+    let me = author.identity.public_key();
+    // about 60 KB as JSON
+    let first = "\"\n".repeat(14_000) + &"x".repeat(README_MAX - 28_000);
+    let draft = |readme: Option<&str>| ModDraft {
+        mod_id: "keys".into(),
+        digest: me.to_hex().parse().unwrap(),
+        size: 10,
+        name: "Keys".into(),
+        version: "1".into(),
+        url: "https://mods.example/mod.json".parse().unwrap(),
+        sources: PartSources::default(),
+        description: "\u{1F980}".repeat(500),
+        readme: readme.map(Into::into),
+        topics: Vec::new(),
+    };
+    for readme in [Some(first.as_str()), Some("# Corrected"), None] {
+        author.client.publish_mod(&draft(readme)).await.unwrap();
+        let (listings, _) = other.client.mod_catalog(Some(&[me])).await.unwrap();
+        assert_eq!(listings.len(), 1);
+        assert_eq!(listings[0].readme.as_deref(), readme);
+        assert_eq!(listings[0].digest, draft(None).digest);
+    }
+    let too_long = "x".repeat(README_MAX + 1);
+    let e = author.client.publish_mod(&draft(Some(&too_long))).await;
+    assert!(e.unwrap_err().to_string().contains("Shorten it"));
+}
+
+#[tokio::test]
+async fn a_flood_of_readmes_is_cut_off() {
+    let Some(relay) = relay() else { return };
+    let author = player(&relay).await;
+    let other = player(&relay).await;
+    let me = author.identity.public_key();
+    let raw = nostr_sdk::client::Client::default();
+    raw.add_relay(&relay).await.unwrap();
+    raw.connect().and_wait(WAIT).await;
+    let readme = "x".repeat(README_MAX);
+    // 300 of 32 KiB are 9.4 MiB
+    let publish = (0..300).map(|n| {
+        let draft = ModDraft {
+            mod_id: format!("mod-{n}"),
+            digest: me.to_hex().parse().unwrap(),
+            size: 10,
+            name: "Flood".into(),
+            version: "1".into(),
+            url: "https://mods.example/mod.json".parse().unwrap(),
+            sources: PartSources::default(),
+            description: String::new(),
+            readme: Some(readme.as_str().into()),
+            topics: Vec::new(),
+        };
+        // old, so that they don't stand before what other tests publish
+        let at = Timestamp::now() - (86_400 - n);
+        let (_, listing) = draft.to_events(author.identity.keys(), at, at).unwrap();
+        let raw = raw.clone();
+        async move { raw.send_event(&listing).await.unwrap() }
+    });
+    futures::stream::iter(publish)
+        .buffer_unordered(20)
+        .collect::<Vec<_>>()
+        .await;
+    let (listings, _) = other.client.mod_catalog(Some(&[me])).await.unwrap();
+    assert!((250..300).contains(&listings.len()), "{}", listings.len());
+    assert!(listings.iter().any(|l| l.mod_id == "mod-299"), "the newest");
 }
 
 #[tokio::test]
@@ -564,4 +638,90 @@ async fn a_keys_blossom_servers_are_read() {
     let servers = other.client.blossom_servers(&[me]).await.unwrap();
     assert_eq!(servers[&me].len(), 1);
     assert_eq!(servers[&me][0].as_str(), "https://blossom.example/");
+}
+
+#[tokio::test]
+async fn downloads_and_likes_are_counted_and_taken_back() {
+    let Some(relay) = relay() else { return };
+    let author = player(&relay).await;
+    let (ann, bob) = (player(&relay).await, player(&relay).await);
+    let key = |id: &str| ModKey {
+        author: author.identity.public_key(),
+        id: id.into(),
+    };
+    let (keys, other) = (key("keys"), key("other"));
+    // at once, as a like pressed while a download ends
+    let (one, two) = tokio::join!(
+        ann.client.mark_mod(&keys, MarkChange::Downloaded, None),
+        ann.client.mark_mod(&keys, MarkChange::Like(true), None),
+    );
+    one.unwrap();
+    assert!(two.unwrap().liked);
+    bob.client
+        .mark_mod(&keys, MarkChange::Downloaded, None)
+        .await
+        .unwrap();
+    let marks = async |first: &[PublicKey]| {
+        let all = [keys.clone(), other.clone()];
+        author.client.mod_marks(&all, first).await.unwrap()
+    };
+    let got = marks(&[]).await;
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got.iter().all(|m| m.downloaded && m.of == keys));
+    assert_eq!(got.iter().filter(|m| m.liked).count(), 1);
+
+    let off = MarkChange::Like(false);
+    let m = ann.client.mark_mod(&keys, off, None).await.unwrap();
+    assert!(m.downloaded && !m.liked);
+    let got = marks(&[ann.identity.public_key()]).await;
+    assert_eq!(got.len(), 2);
+    assert!(got.iter().all(|m| !m.liked));
+}
+
+#[tokio::test]
+async fn the_people_a_friend_follows_are_found() {
+    let Some(relay) = relay() else { return };
+    let (me, ann, bob) = (
+        player(&relay).await,
+        player(&relay).await,
+        player(&relay).await,
+    );
+    let pk = |p: &Player| p.identity.public_key();
+    ann.client.follow(pk(&bob)).await.unwrap();
+    let got = me.client.followed_by(&[pk(&ann)]).await.unwrap();
+    assert_eq!(got, [pk(&bob)].into());
+    assert!(me.client.followed_by(&[]).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn marks_older_than_a_relay_sends_at_once_are_found() {
+    let Some(relay) = relay() else { return };
+    let author = player(&relay).await;
+    let of = ModKey {
+        author: author.identity.public_key(),
+        id: "popular".into(),
+    };
+    let ann = player(&relay).await;
+    let raw = nostr_sdk::client::Client::default();
+    raw.add_relay(relay.as_str()).await.unwrap();
+    raw.connect().and_wait(WAIT).await;
+    let now = Timestamp::now().as_secs();
+    let events: Vec<Event> = (0..620)
+        .map(|i| {
+            let keys = nostr::prelude::Keys::generate();
+            let mark = ModMark {
+                created_at: now - i / 3,
+                downloaded: true,
+                ..ModMark::none(keys.public_key(), of.clone())
+            };
+            mark.to_event(&keys).unwrap()
+        })
+        .collect();
+    futures::stream::iter(&events)
+        .for_each_concurrent(20, async |e| {
+            raw.send_event(e).await.unwrap();
+        })
+        .await;
+    let got = ann.client.mod_marks(std::slice::from_ref(&of), &[]).await;
+    assert_eq!(got.unwrap().len(), 620);
 }

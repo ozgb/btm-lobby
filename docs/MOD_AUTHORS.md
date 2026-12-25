@@ -11,6 +11,7 @@ Keep each mod in its own folder, with the manifest and every file it names:
 ```
 my-mod/
   mod.json
+  README.md             optional: its "readme"
   main.lua              a lua or module part: its "name"
   units/ARMCOM.FBI      a data part: its "path"
 ```
@@ -18,6 +19,7 @@ my-mod/
 - Give each file exactly the name or path in the manifest, with the same upper and lower case. Windows doesn't mind a difference, but web servers do.
 - Set `name` and `version` to what players should see. Change `version` for every release.
 - Say what the mod does in `description`, in one line of up to 500 characters. **btm 0.2.0 refuses a mod with this key**; later versions take it. To support 0.2.0, leave it out and type the description when you publish.
+- Explain the mod in a README, in Markdown, and name it in `mod.json`: `"readme": "README.md"`. The path is relative to `mod.json`. The lobby publishes the whole text, up to 32 KiB, and players read it in the lobby. It has no digest, so you can correct it later without a new version (step 6). The lobby shows no images and no HTML, and opens only full `https://` or `http://` links. **btm 0.2.0 refuses a mod with this key**, as with `description`. To support 0.2.0, leave it out; the mod then has no README in the lobby.
 - List in `requires` the btm interfaces you use, such as `{"hooks": 1, "lua": 1}`. A btm without them then says what is missing.
 - Include only files you may share. Don't include the game's own files.
 
@@ -75,7 +77,20 @@ Use this for modules and large files. Attach the parts to a release. The lobby f
 https://github.com/OWNER/REPO/releases/download/TAG/mod.json
 ```
 
+If `mod.json` is attached and names a README, attach that too, under the same file name. A release has no folders, so `docs/README.md` is attached as `README.md`. Use only `A-Z`, `a-z`, `0-9`, `-`, `_` and `.` in its name: GitHub changes other characters, such as spaces, and the lobby then can't find it.
+
 You can use both: the lobby looks for each part in the release first, then in the folder.
+
+### Faster downloads
+
+A mod with many files, or with large ones, downloads much faster from one compressed file. Zip the mod's folder as `parts.zip` and attach it to the release together with `mod.json`, then copy the link of either `mod.json`:
+
+```
+cd my-mod
+zip -r parts.zip . -x '.git/*' parts.zip
+```
+
+The name must be `parts.zip`. Keep the files in the repository or the release as well: lobbies up to 0.3.1 don't know about `parts.zip`, and a player who is missing only a few files gets those one by one.
 
 ### Limits
 
@@ -84,6 +99,7 @@ You can use both: the lobby looks for each part in the release first, then in th
 | The manifest | 1 MiB |
 | One part | 64 MiB |
 | The whole mod | 512 MiB |
+| The README | 32 KiB of UTF-8 text, and 60 KiB when every line end, `"` and `\` counts twice |
 
 ## 5. Publish
 
@@ -91,9 +107,10 @@ In btm-lobby, open **Mods** and press **Publish a mod**. Paste the link from ste
 
 - **Mod id**: made from the mod's name, or the one you published it under before. It stays the same for every version.
 - **Description**: the `description` in `mod.json`. Without one there, the last version's; you can also type one, or leave it empty.
+- **README**: the file that `readme` in `mod.json` names, from the same commit or release. **Preview** shows it as players will see it.
 - **Tags**: tick up to three of Units, Gameplay, Maps, Interface, Graphics, Sound and Conversion. Players can show only the mods with one of them. The last version's are ticked already.
 
-Change them if you like, then press **Check and publish**. If a file isn't in the release you linked, the form names it.
+Change the id or the description if you like, then press **Check and publish**. If a file isn't in the release you linked, the form names it.
 
 ### By hand
 
@@ -106,6 +123,8 @@ For a mod that isn't on GitHub, or whose files are somewhere else, press **Enter
 | Description | What the mod does, in up to 500 characters |
 | Folder of the mod's files | Filled in from the manifest's URL. Clear it when every part is in a release |
 | GitHub release, and its tag | `OWNER/REPO` and the tag, when parts are in a release. Otherwise leave both empty |
+
+A README that `mod.json` names is read from the folder of the mod's files, or without one from the folder of the manifest's URL.
 
 ### What happens then
 
@@ -120,9 +139,18 @@ The mod is published under your lobby identity. Players see mods by people they 
 3. Push a new commit, or make a new release with a new tag.
 4. Look up the new link and publish. The form says "This updates your mod"; if it doesn't, for example because you changed the mod's name, enter **the same mod id** as before. If it warns that the version is already published, you forgot to raise `version`.
 
-Players who have the mod then see "Update to" the new version. Nothing updates by itself, and a room keeps the exact version its host chose. So leave old versions where they are: don't delete the repository, rewrite its history or replace a release's files.
+Players who have the mod then see "Update to" the new version. Nothing updates by itself, and a room keeps the exact version its host chose. So leave old versions where they are: don't delete the repository, rewrite its history or replace a release's files, apart from the README.
 
 The lobby can't withdraw a published mod.
+
+### Correct the README
+
+You don't need a new version for this, as long as `mod.json` stays exactly as it is:
+
+1. Change the README and push it, or replace it in the release.
+2. Look up the link again and publish. The form says "Updates your mod". If your link names a commit instead of a branch, copy the new one.
+
+Players see the new text the next time their lobby lists mods. The mod keeps its digest, so nobody has to download it again.
 
 ## If publishing fails
 
@@ -131,4 +159,5 @@ The lobby can't withdraw a published mod.
 - **Can't find the link's branch, tag or commit**: check that the repository is public. GitHub also answers only 60 questions an hour from one address; the message then says HTTP 403 or 429, so try again later.
 - **The URL must name a commit by its 40 digits**: a URL entered by hand has a branch or a tag. Use the link instead, or the output of `git rev-parse HEAD`.
 - **A key or path in the manifest is refused**: the message names it. The rules are in [mods.md](https://github.com/ozgb/btm/blob/v0.2.0/specs/mods.md), section 2.
+- **Its README can't be published**: the message says why. Check that the file is where `readme` says, with the same upper and lower case, and pushed or attached; that it is saved as UTF-8; and that it is within the limits of step 4.
 - **Not connected to a relay**: check the relays in the lobby's settings.

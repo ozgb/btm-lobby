@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -21,15 +21,16 @@ use lobby_net::{Endpoint, ModSet, Mode, PortMapping, Running, SingleLaunch};
 
 use crate::btm_config;
 use crate::builds::{self, Release};
-use crate::fetch::{Fetcher, ModFetch};
+use crate::fetch::{Fetcher, MODS_AT_ONCE, ModFetch, each_at_once};
 use crate::find_game::{self, Places};
 use crate::install::{self, Layout};
 use crate::interfaces::{self, Interfaces};
 use crate::lobby::bans::BanMsg;
 use crate::lobby::install::{InstallEffect, InstallMsg};
-use crate::lobby::mods::{ModEffect, ModJob, ModMsg, ModScan};
+use crate::lobby::mods::{ModEffect, ModJob, ModMsg, ModScan, PackChange};
 use crate::lobby::profile::{ProfileEffect, ProfileMsg};
 use crate::lobby::{Effect, Msg, NetInfo, Sub};
+use crate::packs;
 use crate::store::Store;
 
 /// How long the host punches towards its guests before starting btm.
@@ -83,6 +84,8 @@ struct Inner {
     downloads: Mutex<HashMap<u64, Release>>,
     /// Work on mods started by `ModEffect::Run`, until `Sub::Mods` takes it.
     mod_jobs: Mutex<HashMap<u64, ModJob>>,
+    /// How many scans of the mods were started.
+    scans: AtomicU64,
     /// Where the lobby itself is installed, on systems where it can be.
     layout: Option<Layout>,
     /// Updates of the lobby started by `InstallEffect::Update`, until `Sub::Update` takes them.
@@ -230,6 +233,7 @@ impl Services {
                 logs: data_dir.join(LOGS_DIR),
                 downloads: Mutex::new(HashMap::new()),
                 mod_jobs: Mutex::new(HashMap::new()),
+                scans: AtomicU64::new(0),
                 layout: Layout::locate(),
                 updates: Mutex::new(HashMap::new()),
                 btm_files,
@@ -378,6 +382,7 @@ impl Services {
         };
         let store = self.store();
         let loopback = self.is_loopback();
+        let config = self.inner.config_dir.clone();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::task::spawn_blocking(move || {
             let report = |digest| {
@@ -392,22 +397,21 @@ impl Services {
                 }
             };
             match job {
-                ModJob::Fetch(list) => {
-                    for want in list {
-                        let digest = want.digest;
-                        let result = store.clone().and_then(|s| {
-                            Fetcher::new(&s, loopback, &mut report(Some(digest))).fetch(&want)
-                        });
-                        let fetched = ModMsg::Fetched {
-                            token,
-                            digest,
-                            result,
-                        };
-                        if tx.send(Msg::Mods(fetched)).is_err() {
-                            return;
-                        }
+                ModJob::Fetch(list) => each_at_once(MODS_AT_ONCE, &list, |want| {
+                    let digest = want.digest;
+                    let result = store.clone().and_then(|s| {
+                        Fetcher::new(&s, loopback, &mut report(Some(digest))).fetch(want)
+                    });
+                    if result.is_ok() {
+                        crate::downloaded::add(&config, digest);
                     }
-                }
+                    let fetched = ModMsg::Fetched {
+                        token,
+                        digest,
+                        result,
+                    };
+                    tx.send(Msg::Mods(fetched)).is_ok()
+                }),
                 ModJob::ReadLink(link) => {
                     let result = store.and_then(|s| {
                         Fetcher::new(&s, loopback, &mut report(None)).read_link(&link)
@@ -435,28 +439,50 @@ impl Services {
         let s = self.clone();
         let mods = |m| Some(Msg::Mods(m));
         match effect {
-            ModEffect::Scan(bans) => Box::pin(async move {
-                let scan = async {
-                    let store = s.store()?;
-                    blocking(move || {
-                        crate::units::keep_ban_mod(&store, &bans)?;
-                        let mut mods = store.scan();
-                        crate::units::drop_old_ban_mods(&store, &mut mods, &bans);
-                        let commanders = mods
-                            .iter()
-                            .map(|m| (m.digest, crate::units::mod_commanders(&store, m)))
-                            .filter(|(_, c)| !c.is_empty())
-                            .collect();
-                        Ok(ModScan {
-                            mods,
-                            commanders,
-                            store: store.root().to_path_buf(),
-                        })
-                    })
-                    .await
-                };
-                mods(ModMsg::Scanned(scan.await))
+            ModEffect::Packs(change) => Box::pin(async move {
+                let config = s.inner.config_dir.clone();
+                let me = s.inner.identity.public_key();
+                let done = blocking(move || {
+                    let changed = match change {
+                        PackChange::Nothing => Ok(()),
+                        PackChange::Save { pack, new } => packs::save(&config, &me, &pack, new),
+                        PackChange::Delete(id) => packs::delete(&config, &me, &id),
+                    };
+                    let read = packs::read(&config, &me);
+                    let problem = changed.err().or(read.as_ref().err().cloned());
+                    Ok((read.unwrap_or_default(), problem))
+                });
+                let (all, problem) = done.await.unwrap_or_else(|e| (Vec::new(), Some(e)));
+                mods(ModMsg::Packs(all, problem))
             }),
+            ModEffect::Scan(bans) => {
+                let number = s.inner.scans.fetch_add(1, Ordering::Relaxed) + 1;
+                Box::pin(async move {
+                    let scan = async {
+                        let store = s.store()?;
+                        let config = s.inner.config_dir.clone();
+                        blocking(move || {
+                            crate::units::keep_ban_mod(&store, &bans)?;
+                            let mut mods = store.scan();
+                            crate::units::drop_old_ban_mods(&store, &mut mods, &bans);
+                            let commanders = mods
+                                .iter()
+                                .map(|m| (m.digest, crate::units::mod_commanders(&store, m)))
+                                .filter(|(_, c)| !c.is_empty())
+                                .collect();
+                            Ok(ModScan {
+                                number,
+                                mods,
+                                commanders,
+                                downloaded: crate::downloaded::read(&config),
+                                store: store.root().to_path_buf(),
+                            })
+                        })
+                        .await
+                    };
+                    mods(ModMsg::Scanned(scan.await))
+                })
+            }
             ModEffect::Catalog {
                 token,
                 authors,
@@ -479,8 +505,42 @@ impl Services {
                 let result = list.await;
                 mods(ModMsg::Catalog { token, result })
             }),
+            ModEffect::Marks {
+                mods: of,
+                friends,
+                follows,
+            } => Box::pin(async move {
+                let c = s.client()?;
+                let known_to_friends = c.followed_by(&friends).await.ok();
+                // only so many are asked about by name: the player's own follows first
+                let others = known_to_friends.iter().flatten();
+                let others = others.filter(|pk| !follows.contains(pk)).copied();
+                let first: Vec<_> = follows.iter().copied().chain(others).collect();
+                let marks = c.mod_marks(&of, &first).await.ok()?;
+                mods(ModMsg::Marks {
+                    mods: of,
+                    known_to_friends,
+                    marks,
+                })
+            }),
+            ModEffect::Mark { of, change, known } => Box::pin(async move {
+                let mark = async {
+                    let c = s.client().ok_or("not connected to a relay")?;
+                    c.mark_mod(&of, change, known)
+                        .await
+                        .map_err(|e| e.to_string())
+                };
+                mods(ModMsg::Marked(change, mark.await))
+            }),
             ModEffect::Find { digests, followed } => Box::pin(async move {
-                let versions = s.client()?.mod_versions(&digests, &followed).await.ok()?;
+                let c = s.client()?;
+                let (versions, complete) = c.mod_versions(&digests, &followed).await.ok()?;
+                // of the others a relay that didn't answer may know more
+                let known = |d: &Digest| versions.iter().any(|v| v.digest == *d);
+                let digests = digests
+                    .into_iter()
+                    .filter(|d| complete || known(d))
+                    .collect();
                 mods(ModMsg::Found { digests, versions })
             }),
             ModEffect::LookUp {
@@ -532,6 +592,12 @@ impl Services {
                 let result = blocking(move || builds::fetch_mods(&release)).await;
                 mods(ModMsg::ReleaseMods { id, result })
             }),
+            ModEffect::OpenLink(url) => Box::pin(async move {
+                let failed = crate::browser::open(&url).err()?;
+                Some(Msg::Failed(format!(
+                    "Could not open your browser: {failed}"
+                )))
+            }),
         }
     }
 
@@ -575,7 +641,7 @@ impl Services {
     ) -> Result<Vec<ModFetch>, String> {
         let c = self.client().ok_or("not connected to a relay")?;
         let asked: Vec<PublicKey> = followed.iter().copied().chain(first).collect();
-        let versions = c
+        let (versions, _) = c
             .mod_versions(&digests, &asked)
             .await
             .map_err(|e| e.to_string())?;
@@ -611,7 +677,8 @@ impl Services {
     }
 
     /// Starts an effect. The synchronous part (queueing relay writes in order) happens now; the
-    /// returned future does the rest. `Effect::Copy` is the UI's and does nothing here.
+    /// returned future does the rest. `Effect::Copy` and
+    /// `Effect::AskAttention` are the UI's and do nothing here.
     pub fn run(&self, effect: Effect) -> Pending {
         let s = self.clone();
         match effect {
@@ -921,7 +988,7 @@ impl Services {
                 .err()
                 .map(|e| Msg::Failed(format!("Could not stop btm: {e}")))
             }),
-            Effect::Copy(_) => nothing(),
+            Effect::Copy(_) | Effect::AskAttention => nothing(),
             Effect::LoadMaps(dir) => Box::pin(async move {
                 let d = dir.clone();
                 let data = blocking(move || crate::maps::scan(&d)).await;

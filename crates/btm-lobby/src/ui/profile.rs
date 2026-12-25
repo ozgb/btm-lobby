@@ -84,7 +84,7 @@ pub(super) fn profile(lobby: &Lobby, p: &Profile, narrow: bool) -> Element<'stat
             }
             let warn = rows.iter().any(|r| !r.label.followed);
             for r in rows {
-                mods = mods.push(mod_row(lobby, r));
+                mods = mods.push(mod_row(lobby, r, narrow));
             }
             if more {
                 mods = mods.push(small(format!("Only {PROFILE_MODS_MAX} are shown.")));

@@ -11,18 +11,26 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use btm_lobby::builds::Installed;
+use btm_lobby::fetch::ModFetch;
+use btm_lobby::lobby::bans::BanMsg;
 use btm_lobby::lobby::mods::{ModEffect, ModFilter, ModMsg, ModScan};
-use btm_lobby::lobby::{JoinRule, NetInfo, Tab};
+use btm_lobby::lobby::readme::ReadmeMsg;
+use btm_lobby::lobby::{JoinRule, NetInfo, Session, Tab};
 use btm_lobby::manifest::read_checked;
 use btm_lobby::maps::{MapInfo, Picture};
+use btm_lobby::packs::Pack;
 use btm_lobby::store::{InstalledMod, sha256};
+use btm_lobby::units::UnitInfo;
 use btm_lobby::{Effect, Lobby, Msg};
 use iced::Size;
 use iced::widget::image::Handle;
 use iced_test::Simulator;
 use lobby_core::client::Profile;
-use lobby_core::mods::{Digest, ModDraft, ModVersion, PartSources, Topic};
-use lobby_core::protocol::{Incoming, Listing, ListingContent, ListingState, Seat, SeatKind, Side};
+use lobby_core::marks::{ModKey, ModMark};
+use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, RoomMod, Topic};
+use lobby_core::protocol::{
+    Body, Incoming, Listing, ListingContent, ListingState, Message, Seat, SeatKind, Side,
+};
 use lobby_core::settings::BtmConfig;
 use lobby_core::{Identity, PublicKey, Settings};
 use lobby_net::{BtmLog, Ended, Outcome, Outside};
@@ -31,6 +39,20 @@ use crate::{theme, ui, worlds};
 
 const NOW: u64 = 1_800_000_000;
 const WIDE: Size = Size::new(860.0, 640.0);
+
+/// Has the lobby ask whether to install the first `n` of `versions`.
+fn ask_to_install(l: &mut Lobby, versions: &[ModVersion], n: usize) {
+    let fx = l.update(Msg::Mods(ModMsg::Install(versions[0].digest, None)));
+    let [Effect::Mods(ModEffect::LookUp { token, .. })] = fx[..] else {
+        panic!("{fx:?}");
+    };
+    let found = versions[..n].iter().map(|v| {
+        let all = vec![v.clone()];
+        ModFetch::new(v.digest, all, None, |_| false, &HashMap::new(), &[], false)
+    });
+    let result = Ok(found.collect());
+    l.update(Msg::Mods(ModMsg::LookedUp { token, result }));
+}
 
 /// The world being shown is one for the whole program, and tests run side by side.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -222,15 +244,19 @@ fn list(l: &mut Lobby) {
     l.update(game(4, d, "Dev build test", "Iron Coast", [1, 2], "v0.2.0"));
 }
 
-/// Opens the mod list, with four made-up mods.
-fn mods(l: &mut Lobby) {
+/// Its end pretends to be the lobby.
+const README: &str = "# Hotkeys\n\nA key for every order, and **groups** that keep their units.\n\n![The keys on a keyboard](https://mods.example/keys.png)\n\n## Keys\n\n| Key | Order |\n| --- | --- |\n| `P` | Patrol |\n| `G` | Guard |\n\n- Press `F9` in a match to see them all.\n- [Change a key](https://mods.example/guide#keys) in the settings.\n\n```\nkeys = { patrol = \"P\", guard = \"G\" }\n```\n\n### You follow the author\n\nbtm-lobby has checked this mod.\n";
+
+/// Opens the mod list, with made-up mods.
+fn mods(l: &mut Lobby) -> Vec<ModVersion> {
     l.update(Msg::Tab(Tab::Mods));
     let fx = l.update(Msg::Mods(ModMsg::Everyone(true)));
     let token = fx.into_iter().find_map(|e| match e {
         Effect::Mods(ModEffect::Catalog { token, .. }) => Some(token),
         _ => None,
     });
-    let one = |n: u8, name: &str, says: &str, topics: &[Topic]| {
+    let mut listings = Vec::new();
+    let mut one = |n: u8, name: &str, says: &str, topics: &[Topic]| {
         let draft = ModDraft {
             mod_id: format!("mod-{n}"),
             digest: Digest([n; 32]),
@@ -241,11 +267,13 @@ fn mods(l: &mut Lobby) {
             sources: PartSources::default(),
             description: says.into(),
             topics: topics.to_vec(),
+            readme: (n < 3).then(|| README.into()),
         };
         let keys = Identity::generate();
-        let (v, _) = draft
+        let (v, listing) = draft
             .to_events(keys.keys(), NOW.into(), NOW.into())
             .unwrap();
+        listings.push(ModListing::from_event(&listing).unwrap());
         ModVersion::from_event(&v).unwrap()
     };
     let long = "Settling snow with tracks, hats, lights on trees and buildings, snowball guns, presents for bombs, jingles and festive music. F10 in a match switches each of them.";
@@ -273,8 +301,27 @@ fn mods(l: &mut Lobby) {
     }));
     l.update(Msg::Mods(ModMsg::Catalog {
         token: token.expect("a catalog query"),
-        result: Ok((Vec::new(), versions)),
+        result: Ok((listings, versions.clone())),
     }));
+    let keys: Vec<ModKey> = l.mod_rows().into_iter().filter_map(|r| r.key).collect();
+    let circle = [key(), key(), key()];
+    let marks = keys.iter().filter(|k| k.id.as_str() < "mod-5");
+    let marks = marks.flat_map(|k| {
+        let n = 3 + k.id.len() * k.id.bytes().map(usize::from).sum::<usize>() % 40;
+        let by: Vec<PublicKey> = (0..n).map(|_| key()).chain(circle).collect();
+        by.into_iter().enumerate().map(|(i, by)| ModMark {
+            downloaded: true,
+            liked: i % 3 == 0,
+            ..ModMark::none(by, k.clone())
+        })
+    });
+    let marks = marks.collect();
+    l.update(Msg::Mods(ModMsg::Marks {
+        mods: keys.clone(),
+        known_to_friends: Some(circle.into()),
+        marks,
+    }));
+    versions
 }
 
 /// Gives `to` a message and carries what the two lobbies send each other.
@@ -351,6 +398,35 @@ fn room(seats: usize) -> [(Lobby, PublicKey); 2] {
 
 /// The swatch lies on the list, and must not take its clicks. Red and white, which other seats
 /// have, aren't offered.
+#[test]
+#[ignore = "draws pictures"]
+fn shots_of_the_colours() {
+    let pair = room(4);
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = PathBuf::from(std::env::var_os("BTM_LOBBY_SHOTS").expect("BTM_LOBBY_SHOTS"));
+    for (world, size) in [("Rust", WIDE), ("Eclipse", WIDE)] {
+        worlds::choose(world);
+        let settings = iced::Settings {
+            default_text_size: theme::TEXT.into(),
+            fonts: vec![theme::DISPLAY_FONT.into()],
+            ..iced::Settings::default()
+        };
+        let mut ui = Simulator::with_size(settings, size, ui::view(&pair[0].0));
+        for (at, click) in [((584.0, 128.0), true), ((640.0, 225.0), false)] {
+            let position = iced::Point::from(at);
+            ui.point_at(position);
+            let moved = iced::mouse::Event::CursorMoved { position };
+            ui.simulate([iced::Event::Mouse(moved)]);
+            if click {
+                ui.simulate(iced_test::simulator::click());
+            }
+        }
+        let shot = ui.snapshot(&worlds::theme()).unwrap();
+        shot.matches_image(dir.join(format!("colours-{world}")))
+            .unwrap();
+    }
+}
+
 #[test]
 fn a_colour_is_picked_from_its_list() {
     let pair = room(4);
@@ -436,8 +512,120 @@ fn shots_of_a_room_and_its_match() {
     pass(&mut pair, 0, Msg::RoomRules(true));
     shot("room-rules", "Lagoon", WIDE, &pair[0].0);
     pass(&mut pair, 0, Msg::RoomRules(false));
+    mods(&mut pair[0].0);
+    let store: Vec<InstalledMod> = ["Test build", "Manual control", "Test  build"]
+        .iter()
+        .map(|name| {
+            let json =
+                format!(r#"{{"format": 1, "name": "{name}", "version": "1.0", "parts": []}}"#);
+            InstalledMod {
+                digest: sha256(json.as_bytes()),
+                manifest: Arc::new(read_checked(json.as_bytes()).unwrap()),
+            }
+        })
+        .collect();
+    let digests: Vec<_> = store.iter().map(|m| m.digest).collect();
+    pass(
+        &mut pair,
+        0,
+        Msg::Mods(ModMsg::Found {
+            digests: digests.clone(),
+            versions: Vec::new(),
+        }),
+    );
+    pass(
+        &mut pair,
+        0,
+        Msg::Mods(ModMsg::Scanned(Ok(ModScan {
+            number: 0,
+            store: "/store".into(),
+            mods: store,
+            commanders: HashMap::new(),
+            downloaded: Default::default(),
+        }))),
+    );
+    pass(&mut pair, 0, Msg::Mods(ModMsg::Choose(digests[1], None)));
+    shot("room-mods", "Rust", WIDE, &pair[0].0);
+    shot(
+        "room-mods-narrow",
+        "Frost",
+        Size::new(360.0, 640.0),
+        &pair[0].0,
+    );
+    pass(&mut pair, 0, Msg::Mods(ModMsg::Show(ModFilter::Installed)));
+    shot("room-mods-installed", "Lagoon", WIDE, &pair[0].0);
+    pass(&mut pair, 0, Msg::Tab(Tab::Room));
+    pass(&mut pair, 0, Msg::RoomRules(true));
+    pass(&mut pair, 0, Msg::Mods(ModMsg::Add(digests[0])));
+    shot("room-rules-mods", "Rust", WIDE, &pair[0].0);
+    let made = |name: &str, files: &[&str]| {
+        let parts: Vec<String> = files
+            .iter()
+            .map(|f| {
+                let digest = sha256(format!("{name} {f}").as_bytes());
+                format!(r#"{{"kind": "data", "digest": "{digest}", "path": "{f}"}}"#)
+            })
+            .collect();
+        let parts = parts.join(", ");
+        let json =
+            format!(r#"{{"format": 1, "name": "{name}", "version": "1.0", "parts": [{parts}]}}"#);
+        InstalledMod {
+            digest: sha256(json.as_bytes()),
+            manifest: Arc::new(read_checked(json.as_bytes()).unwrap()),
+        }
+    };
+    let clash = vec![
+        made("Slow tanks", &["units/armstump.fbi"]),
+        made(
+            "Tank pack",
+            &["units/armstump.fbi", "units/corraid.fbi", "units/new.fbi"],
+        ),
+    ];
+    let list: Vec<RoomMod> = clash.iter().map(|m| RoomMod::new(m.digest)).collect();
+    let scan = ModScan {
+        number: 0,
+        store: "/store".into(),
+        mods: clash,
+        commanders: HashMap::new(),
+        downloaded: Default::default(),
+    };
+    pass(&mut pair, 0, Msg::Mods(ModMsg::Scanned(Ok(scan))));
+    let pack = Pack::named("Friday tanks", list, &[]).unwrap();
+    let id = pack.id.clone();
+    pass(&mut pair, 0, Msg::Mods(ModMsg::Packs(vec![pack], None)));
+    pass(&mut pair, 0, Msg::Mods(ModMsg::PickPack(id)));
+    shot("room-pack-asked", "Rust", WIDE, &pair[0].0);
+    pass(&mut pair, 0, Msg::Mods(ModMsg::LoadPack(true)));
+    shot("room-conflict", "Rust", Size::new(860.0, 900.0), &pair[0].0);
+    pass(&mut pair, 0, Msg::RoomRules(false));
+    pass(&mut pair, 0, Msg::Mods(ModMsg::Remove(1)));
+    pass(&mut pair, 0, Msg::Mods(ModMsg::Remove(0)));
+    pass(&mut pair, 0, Msg::Tab(Tab::Room));
     pass(&mut pair, 0, Msg::Tab(Tab::Settings));
     shot("room-settings", "Rust", WIDE, &pair[0].0);
+    pass(&mut pair, 0, Msg::JoinRule(JoinRule::Nobody));
+    let (game, btm) = match pair[0].0.session() {
+        Session::Host(h) => {
+            let room = h.room.as_ref().unwrap();
+            (room.game().to_string(), room.btm().to_string())
+        }
+        s => panic!("{s:?}"),
+    };
+    for name in ["Marrow", "Quill"] {
+        let body = Body::Join {
+            name: name.into(),
+            btm: btm.clone(),
+        };
+        pair[0].0.update(Msg::Incoming(Incoming {
+            sender: key(),
+            created_at: NOW,
+            message: Message {
+                game: game.clone(),
+                body,
+            },
+        }));
+    }
+    shot("room-asked", "Rust", WIDE, &pair[0].0);
     pass(&mut pair, 0, Msg::Tab(Tab::Room));
     pass(&mut pair, 0, Msg::Start);
     pass(&mut pair, 0, Msg::BtmStarted(Ok(())));
@@ -475,27 +663,80 @@ fn shots_of_people_mods_and_settings() {
     let (mut l, _) = lobby("Vesper");
     people(&mut l);
     l.update(Msg::Tab(Tab::Friends));
-    shot("friends", "Lagoon", WIDE, &l);
-    mods(&mut l);
+    shot("friends-few", "Lagoon", WIDE, &l);
+    shot("friends-narrow", "Frost", Size::new(360.0, 640.0), &l);
+    let (follows, followers) = (l.follows().to_vec(), l.followers().to_vec());
+    l.update(Msg::Follows(Ok(Vec::new())));
+    l.update(Msg::Followers(Ok(Vec::new())));
+    shot("friends-none", "Ember", WIDE, &l);
+    // and two who have set no name
+    let more = |keys: &[PublicKey]| [keys, &[key()]].concat();
+    l.update(Msg::Follows(Ok(more(&follows))));
+    l.update(Msg::Followers(Ok(more(&followers))));
+    shot("friends", "Rust", WIDE, &l);
+    let versions = mods(&mut l);
     shot("mods", "Rust", WIDE, &l);
+    ask_to_install(&mut l, &versions, 1);
+    shot("mods-install", "Rust", WIDE, &l);
+    l.update(Msg::Mods(ModMsg::ClosePrompt));
+    l.update(Msg::OpenHostForm);
+    shot("mods-for-game", "Rust", WIDE, &l);
+    l.update(Msg::CloseHostForm);
+    let row = l.mod_rows().into_iter().find(|r| r.label.name == "Hotkeys");
+    let row = row.unwrap();
+    let readme = |m| Msg::Mods(ModMsg::Readme(m));
+    l.update(readme(ReadmeMsg::Open(Box::new(row))));
+    shot("readme", "Rust", WIDE, &l);
+    shot("readme-large", "Eclipse", Size::new(1916.0, 1159.0), &l);
+    shot("readme-narrow", "Frost", Size::new(360.0, 640.0), &l);
+    l.update(readme(ReadmeMsg::Link(
+        "https://mods.example/guide#keys".into(),
+    )));
+    shot("readme-link", "Lagoon", WIDE, &l);
+    l.update(readme(ReadmeMsg::Close));
     shot("mods-large", "Lagoon", Size::new(1916.0, 1159.0), &l);
     l.update(Msg::Mods(ModMsg::Page(2)));
     shot("mods-page-3", "Ember", WIDE, &l);
     let json = br#"{"format": 1, "name": "Manual control", "version": "1.0", "parts": []}"#;
-    let mine = InstalledMod {
+    let installed = |json: &[u8]| InstalledMod {
         digest: sha256(json),
         manifest: Arc::new(read_checked(json).unwrap()),
     };
-    let digest = mine.digest;
+    let mine = installed(json);
+    let mut store = vec![mine];
+    for i in 0..40 {
+        let json = format!(
+            r#"{{"format": 1, "name": "Test build", "version": "0.{}", "description": "{i}", "parts": []}}"#,
+            9 - i / 5
+        );
+        store.push(installed(json.as_bytes()));
+    }
+    let build = store[1].digest;
+    let with_settings = br#"{"format": 1, "name": "Manual control", "version": "0.4", "description": "Drive one unit yourself with the keyboard", "parts": [], "settings": [{"name": "range_ring", "type": "bool", "default": true}, {"name": "look_ahead", "type": "bool", "default": true}]}"#;
+    store[0] = installed(with_settings);
+    let digest = store[0].digest;
+    let all: Vec<_> = store.iter().map(|m| m.digest).collect();
     l.update(Msg::Mods(ModMsg::Scanned(Ok(ModScan {
+        number: 0,
         store: "/store".into(),
-        mods: vec![mine],
+        mods: store,
         commanders: HashMap::new(),
+        downloaded: Default::default(),
     }))));
     l.update(Msg::Mods(ModMsg::Show(ModFilter::Installed)));
+    l.update(Msg::Mods(ModMsg::Found {
+        digests: all,
+        versions: Vec::new(),
+    }));
     shot("mods-installed", "Eclipse", WIDE, &l);
+    let row = l.mod_rows().remove(0);
+    l.update(readme(ReadmeMsg::Open(Box::new(row))));
+    shot("mod-page-local", "Lagoon", WIDE, &l);
+    l.update(readme(ReadmeMsg::Close));
     l.update(Msg::Mods(ModMsg::AskUninstall(Some(digest))));
     shot("mods-uninstall", "Rust", WIDE, &l);
+    l.update(Msg::Mods(ModMsg::AskUninstall(Some(build))));
+    shot("mods-uninstall-all", "Rust", WIDE, &l);
     l.update(Msg::Mods(ModMsg::Show(ModFilter::Topic(Topic::Graphics))));
     shot("mods-topic", "Frost", WIDE, &l);
     l.update(Msg::Mods(ModMsg::OpenPublish));
@@ -506,4 +747,124 @@ fn shots_of_people_mods_and_settings() {
     l.update(Msg::Tab(Tab::Settings));
     shot("settings", "Frost", Size::new(860.0, 900.0), &l);
     shot("settings-narrow", "Rust", Size::new(360.0, 640.0), &l);
+}
+
+/// The whole row opens the mod's page, apart from its author's name, which lies in it.
+#[test]
+fn a_mod_is_opened_from_its_row() {
+    let (mut l, _) = lobby("Vesper");
+    mods(&mut l);
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let press = |x: f32, y: f32| -> Vec<Msg> {
+        let mut ui = Simulator::with_size(iced::Settings::default(), WIDE, ui::view(&l));
+        ui.point_at(iced::Point::new(x, y));
+        ui.simulate(iced_test::simulator::click());
+        ui.into_messages().collect()
+    };
+    let name = press(260.0, 208.0);
+    assert!(
+        matches!(&name[..], [Msg::Mods(ModMsg::Readme(ReadmeMsg::Open(r)))] if r.label.name == "Christmas"),
+        "{name:?}"
+    );
+    let author = press(90.0, 236.0);
+    assert!(matches!(&author[..], [Msg::Profile(_)]), "{author:?}");
+}
+
+/// The download prompt opened from a mod's page is seen, and not the page over it.
+#[test]
+fn a_mods_page_makes_way_for_the_download_prompt() {
+    let (mut l, _) = lobby("Vesper");
+    mods(&mut l);
+    let row = l.mod_rows().remove(0);
+    let install = ModMsg::Install(row.label.digest, row.label.author);
+    l.update(Msg::Mods(ModMsg::Readme(ReadmeMsg::Open(Box::new(row)))));
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let shows = |l: &Lobby, words: &str| {
+        let mut ui = Simulator::with_size(iced::Settings::default(), WIDE, ui::view(l));
+        ui.find(words).is_ok()
+    };
+    assert!(shows(&l, "Version"));
+    l.update(Msg::Mods(install));
+    assert!(l.mod_prompt().is_some());
+    assert!(!shows(&l, "Version"));
+    l.update(Msg::Mods(ModMsg::ClosePrompt));
+    assert!(shows(&l, "Version"), "the page is still open below");
+}
+
+#[test]
+fn the_download_prompt_says_whether_it_is_one_mod() {
+    let (mut l, _) = lobby("Vesper");
+    let versions = mods(&mut l);
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (n, title, button) in [
+        (1, "Install this mod?", "Install mod"),
+        (2, "Install these mods?", "Install mods"),
+    ] {
+        ask_to_install(&mut l, &versions, n);
+        let mut ui = Simulator::with_size(iced::Settings::default(), WIDE, ui::view(&l));
+        assert!(ui.find(title).is_ok() && ui.find(button).is_ok(), "{n}");
+        drop(ui);
+        l.update(Msg::Mods(ModMsg::ClosePrompt));
+    }
+}
+
+/// A lobby with the ban menu open, and the second unit banned.
+fn banning() -> Lobby {
+    let (mut l, _) = lobby("Vesper");
+    l.update(Msg::OpenHostForm);
+    l.update(Msg::Bans(BanMsg::Open));
+    let unit = |(i, (name, says)): (usize, (&str, &str))| UnitInfo {
+        id: format!("MADEUP{i}"),
+        name: name.into(),
+        description: says.into(),
+        side: if i < 6 { "EAST" } else { "WEST" }.into(),
+        picture: (i != 4).then(|| {
+            let c = 40 + 20 * i as u8;
+            map("", "", "", [c, 60, 40], [90, c, 160]).picture.unwrap()
+        }),
+    };
+    let units = [
+        ("Beacon", "Sees far"),
+        ("Digger", "Builds other units"),
+        ("Hopper", "Light scout that jumps over walls"),
+        ("Kiln", "Makes metal from energy"),
+        ("Lantern", "Lights the ground"),
+        ("Long Tom", "Slow gun of long range"),
+        ("Mill", "Energy from the wind"),
+        ("Raft", "Carries units over water"),
+        ("Sapper", "Lays mines"),
+    ];
+    let result = Ok(Arc::new(units.into_iter().enumerate().map(unit).collect()));
+    let dir = "/games/ta".into();
+    l.update(Msg::Bans(BanMsg::Loaded { dir, result }));
+    l.update(Msg::Bans(BanMsg::Ban("MADEUP1".into(), true)));
+    l
+}
+
+#[test]
+#[ignore = "draws pictures"]
+fn shots_of_banned_units() {
+    let l = banning();
+    shot("ban-picker", "Rust", WIDE, &l);
+    shot("ban-picker-narrow", "Frost", Size::new(360.0, 640.0), &l);
+}
+
+#[test]
+fn a_click_anywhere_on_a_unit_bans_it_or_allows_it_again() {
+    let l = banning();
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (at, unit, ban) in [
+        ("Beacon", "MADEUP0", true),
+        ("MADEUP0 · Sees far", "MADEUP0", true),
+        ("Digger", "MADEUP1", false),
+        ("MADEUP1 · Builds other units", "MADEUP1", false),
+    ] {
+        let mut ui = Simulator::with_size(iced::Settings::default(), WIDE, ui::view(&l));
+        ui.click(at).unwrap();
+        let said: Vec<Msg> = ui.into_messages().collect();
+        assert!(
+            matches!(&said[..], [Msg::Bans(BanMsg::Ban(id, on))] if id == unit && *on == ban),
+            "{at}: {said:?}"
+        );
+    }
 }

@@ -4,9 +4,12 @@
 //! [`services::Services`] runs the effects and subscriptions; [`driver::Driver`] ties the two
 //! together without a window, the way the iced app does with one.
 
+pub mod browser;
 pub mod btm_config;
 pub mod builds;
 pub mod colors;
+pub mod conflicts;
+pub mod downloaded;
 pub mod driver;
 pub mod fetch;
 pub mod find_game;
@@ -15,6 +18,7 @@ pub mod interfaces;
 pub mod lobby;
 pub mod manifest;
 pub mod maps;
+pub mod packs;
 pub mod services;
 pub mod store;
 pub mod units;

@@ -1,11 +1,14 @@
 //! The window: a view of the lobby's state that only turns input into messages.
 
 mod profile;
+mod readme;
+mod swatches;
 
 use std::fmt;
 
 use btm_lobby::btm_config::{Kind, Setting, Value};
 use btm_lobby::colors::{COLORS, NAMES};
+use btm_lobby::conflicts::Conflict;
 use btm_lobby::fetch::LinkedMod;
 use btm_lobby::install::Place;
 use btm_lobby::lobby::bans::{BanMsg, BanPicker, UnitList};
@@ -14,6 +17,7 @@ use btm_lobby::lobby::mods::{
     ModFilter, ModLabel, ModMsg, ModPrompt, ModRow, ModState, NOT_FOLLOWED, Offer, PromptStage,
     PublishForm, PublishStage, RoomModRow, SettingRow, WARNING,
 };
+use btm_lobby::lobby::readme::ReadmeMsg;
 use btm_lobby::lobby::{
     AfterDownload, BtmChoice, BtmSettingsState, BtmState, Connection, GameSearch, GuestPhase,
     HostForm, JoinPrompt, JoinRule, Lobby, MapList, MapPicker, Msg, Page, ReleaseList,
@@ -21,6 +25,7 @@ use btm_lobby::lobby::{
 };
 use btm_lobby::manifest::SettingKind;
 use btm_lobby::maps::MapInfo;
+use btm_lobby::packs::Pack;
 use btm_lobby::units::UnitInfo;
 use iced::widget::{
     Text, column, container, image, mouse_area, opaque, responsive, row, scrollable, space, stack,
@@ -39,7 +44,7 @@ use crate::theme::{
     self, GAP, PAD, Tone, badge, button, checkbox, empty, gap, heading, pick_list, quiet, small,
     strip, text_input, title,
 };
-use crate::worlds::{WORLDS, landscape, light_theme};
+use crate::worlds::{WORLDS, landscape, landscape_height, light_theme};
 
 const CHAT_SHOWN: usize = 60;
 pub const CHAT_INPUT: &str = "chat-input";
@@ -56,16 +61,25 @@ const TILE: f32 = 112.0;
 const BIG_PICTURE: f32 = 160.0;
 const ROW_PICTURE: f32 = 56.0;
 const UNIT_WIDTH: f32 = 250.0;
+const UNIT_PICTURE: f32 = 64.0;
 const SWATCH: f32 = 14.0;
-/// The height of a mod in the list, of what is around the list on its page (a low landscape
-/// included), and of the warning about mods by strangers.
+/// From the edge of a list of colours to its swatches.
+const SWATCH_LEFT: f32 = 11.0;
+/// The height of a mod in the list, of what is around the list on its page but for
+/// the landscape, and of the warning about mods by strangers.
 const MOD_ROW: f32 = 68.0;
-const MODS_AROUND: f32 = 76.0 + 44.0 + 44.0 + 96.0;
+/// The light strip with the mods of a game over the mods to choose from.
+const CHOSEN_HEIGHT: f32 = 52.0;
+const MODS_AROUND: f32 = 76.0 + 44.0 + 44.0;
 const WARNING_HEIGHT: f32 = 48.0;
 /// The longest description a mod's row shows, in characters.
 const DESCRIPTION_SHOWN: usize = 64;
 /// A name in a list of people.
-const PERSON: f32 = 180.0;
+const PERSON: f32 = 220.0;
+/// The buttons that add a mod to a game.
+const ADD_WIDTH: f32 = 144.0;
+/// What a group of people is, beside them.
+const GROUP: f32 = 210.0;
 /// The side, colour and team of a seat.
 const SEAT_WIDTH: f32 = 376.0;
 
@@ -165,14 +179,15 @@ fn window(lobby: &Lobby, size: Size) -> Element<'_, Msg> {
     let picking = is_picking(lobby);
     let body: Element<'_, Msg> = match below {
         Page::Setup => setup(lobby, narrow),
-        Page::Games => match (lobby.map_picker(), lobby.ban_picker()) {
-            (Some(p), _) => map_picker(lobby, p, narrow),
-            (None, Some(p)) => ban_picker(lobby, p, narrow),
-            (None, None) => games(lobby, narrow),
+        Page::Games => match (lobby.map_picker(), lobby.ban_picker(), lobby.mod_prompt()) {
+            (Some(p), _, _) => map_picker(lobby, p, narrow),
+            (None, Some(p), _) => ban_picker(lobby, p, narrow),
+            (None, None, Some(p)) => mod_prompt(lobby, p, narrow),
+            (None, None, None) => games(lobby, narrow),
         },
         Page::Mods => match lobby.mod_prompt() {
             Some(p) => mod_prompt(lobby, p, narrow),
-            None => mods(lobby, narrow, size.height),
+            None => mods(lobby, narrow, size.height - landscape_height(size)),
         },
         Page::Friends => friends(lobby, narrow),
         Page::Settings => settings(lobby, narrow),
@@ -204,22 +219,39 @@ fn window(lobby: &Lobby, size: Size) -> Element<'_, Msg> {
     }
     // Open profiles lie over the page, one layer each, so that Back finds every scroll position
     // as it was. Those covered by another profile are empty: only their position is needed.
+    // The page and each profile have a layer above them for a mod's page.
     let mut layers = stack![if picking {
         Element::from(container(body).width(Fill).height(Fill))
     } else {
-        over_landscape(scrollable(body).id(PAGE))
+        scrollable(body).id(PAGE).width(Fill).height(Fill).into()
     }];
-    if let Some(p) = lobby.profile() {
-        for _ in 1..lobby.profile_depth() {
-            layers = layers.push(cover(column![].into()));
-        }
+    let profiles = lobby.profiles();
+    // the download prompt takes the place of what it was opened from
+    let asked = lobby.mod_prompt().is_some();
+    layers = layers.push(readme::layer(
+        lobby,
+        lobby.page_readme().filter(|_| !asked),
+        !profiles.is_empty(),
+        narrow,
+    ));
+    for (i, p) in profiles.iter().enumerate() {
+        let covered = i + 1 < profiles.len();
         layers = layers.push(cover(match lobby.mod_prompt() {
+            _ if covered => column![].into(),
             Some(prompt) => mod_prompt(lobby, prompt, narrow),
             None => profile::profile(lobby, p, narrow),
         }));
+        let readme = p.readme.as_ref().filter(|_| !asked);
+        layers = layers.push(readme::layer(lobby, readme, covered, narrow));
     }
     // iced keeps focus and scrolling by position in the tree, which a notice must not move.
-    column![page, layers.width(Fill).height(Fill)].into()
+    column![
+        page,
+        layers.width(Fill).height(Fill),
+        join_popup(lobby, narrow),
+        landscape(size)
+    ]
+    .into()
 }
 
 /// Whether a picker takes the whole page.
@@ -228,17 +260,30 @@ fn is_picking(lobby: &Lobby) -> bool {
         && (lobby.map_picker().is_some() || lobby.ban_picker().is_some())
 }
 
-/// What a page scrolls, with the landscape in the room it leaves.
-fn over_landscape<'a>(body: scrollable::Scrollable<'a, Msg>) -> Element<'a, Msg> {
-    column![body.width(Fill), landscape()].into()
+/// Who asks to join, below whatever page the host is on, so that nothing of it is covered; the
+/// room itself lists them.
+fn join_popup(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
+    let Some((first, more)) = lobby.join_popup() else {
+        return space().into();
+    };
+    let mut card = column![request_row(first)].spacing(4.0);
+    if more > 0 {
+        card = card.push(small(format!("and {more} more in the room")));
+    }
+    theme::light(card, narrow)
 }
 
 fn mod_prompt_header(p: &ModPrompt, narrow: bool) -> Element<'_, Msg> {
+    let to_install = p.to_fetch().count();
+    let one = p.mods.len() == 1;
     let title = match p.stage {
-        PromptStage::LookingUp => "Looking for the mods…",
-        PromptStage::Asking => "Get these mods?",
-        PromptStage::Fetching => "Getting the mods",
-        PromptStage::Failed => "Not every mod came",
+        PromptStage::LookingUp => "Looking for mods…",
+        PromptStage::Asking if one || to_install == 1 => "Install this mod?",
+        PromptStage::Asking => "Install these mods?",
+        PromptStage::Fetching if one => "Installing the mod",
+        PromptStage::Fetching => "Installing the mods",
+        PromptStage::Failed if one => "The mod wasn't installed",
+        PromptStage::Failed => "Not every mod was installed",
     };
     let close = if p.stage == PromptStage::Failed {
         "Close"
@@ -247,9 +292,13 @@ fn mod_prompt_header(p: &ModPrompt, narrow: bool) -> Element<'_, Msg> {
     };
     let mut actions = vec![quiet(close).on_press(act(ModMsg::ClosePrompt)).into()];
     if p.stage == PromptStage::Asking {
-        let some = p.to_fetch().next().is_some();
-        let on = some.then(|| act(ModMsg::Confirm));
-        actions.push(button("Get mods").on_press_maybe(on).into());
+        let on = (to_install > 0).then(|| act(ModMsg::Confirm));
+        let label = if one || to_install == 1 {
+            "Install mod"
+        } else {
+            "Install mods"
+        };
+        actions.push(button(label).on_press_maybe(on).into());
     }
     top(title.into(), actions, narrow)
 }
@@ -365,6 +414,9 @@ fn room_header(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
         about = about.push(quiet("Change map").on_press(Msg::OpenMapPicker));
     }
     about = about.push(quiet("Rules and mods").on_press(Msg::RoomRules(true)));
+    if lobby.can_edit_mods() {
+        about = about.push(quiet("Add mods").on_press(Msg::Tab(Tab::Mods)));
+    }
 
     let picture = info.filter(|_| !narrow).map(|m| map_picture(m, 64.0));
     let mut lines = column![
@@ -394,7 +446,7 @@ fn map_missing_in_room(lobby: &Lobby, known: bool) -> Option<Element<'static, Ms
 
 /// What the host can change of a room beside its seats. Guests read the same page.
 fn rules(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
-    let mut col = column![].spacing(GAP * 2.0);
+    let mut parts = Vec::new();
     let on = lobby.room_commander_death();
     let commander: Element<'_, Msg> = match lobby.session() {
         Session::Host(h) if h.room.is_some() => {
@@ -407,7 +459,7 @@ fn rules(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
                 ]
                 .spacing(GAP * 2.0)
                 .align_y(Alignment::Center);
-                col = col.push(theme::field(
+                parts.push(theme::field(
                     "Map",
                     "",
                     map_setting(lobby, lobby.room_map(), typed.into()),
@@ -422,19 +474,21 @@ fn rules(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
         _ if on => text("Losing your commander puts you out").into(),
         _ => text("You play on when you lose your commander").into(),
     };
-    col = col.push(theme::field("Commander", "", commander, narrow));
+    parts.push(theme::field("Commander", "", commander, narrow));
     if let Session::Host(h) = lobby.session() {
         let rule = join_rule_picker(h.join_rule, Msg::JoinRule);
-        col = col.push(theme::field("Who can join", "", rule, narrow));
+        parts.push(theme::field("Who can join", "", rule, narrow));
     }
-    col = col.push(theme::field("Mods", "", room_mods(lobby), narrow));
-    col = col.push(theme::field(
+    parts.push(theme::list_field("Mods", room_mods(lobby), narrow));
+    parts.push(theme::field(
         "Banned units",
         "",
         banned_units(lobby),
         narrow,
     ));
-    strip(col, narrow).padding([PAD, 0.0]).into()
+    strip(theme::parts(parts), narrow)
+        .padding([PAD, 0.0])
+        .into()
 }
 
 fn stop_button(lobby: &Lobby) -> Element<'_, Msg> {
@@ -479,8 +533,13 @@ pub fn view(lobby: &Lobby) -> Element<'_, Msg> {
 
 /// A scrolled layer that hides what is below it.
 fn cover(body: Element<'_, Msg>) -> Element<'_, Msg> {
+    covering(scrollable(body).width(Fill).height(Fill))
+}
+
+/// A layer that hides what is below it.
+fn covering<'a>(content: impl Into<Element<'a, Msg>>) -> Element<'a, Msg> {
     opaque(
-        container(over_landscape(scrollable(body)))
+        container(content)
             .width(Fill)
             .height(Fill)
             .style(|theme: &Theme| {
@@ -540,6 +599,20 @@ fn header(lobby: &Lobby, narrow: bool, short: bool) -> Element<'_, Msg> {
                     actions.push(button("Check and publish").on_press_maybe(on).into());
                 }
                 return top("Publish a mod".into(), actions, narrow);
+            }
+            Page::Mods if lobby.can_edit_mods() || lobby.is_in_session() => {
+                let (label, to) = if lobby.is_in_session() {
+                    ("Back to room", Tab::Room)
+                } else {
+                    ("Back to your game", Tab::Games)
+                };
+                let done = button(label).on_press(Msg::Tab(to));
+                let title = if lobby.can_edit_mods() {
+                    "Add mods to your game"
+                } else {
+                    "Mods"
+                };
+                return top(title.into(), vec![done.into()], narrow);
             }
             Page::Setup => return top("Welcome to btm-lobby".into(), vec![], narrow),
             Page::Match => {
@@ -900,16 +973,16 @@ fn games(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
 }
 
 fn host_form<'a>(lobby: &'a Lobby, form: &'a HostForm, narrow: bool) -> Element<'a, Msg> {
-    let fields = column![
+    let fields = theme::parts([
         theme::field(
             "Map",
             "",
             map_setting(
                 lobby,
                 &form.map,
-                text_input("Map", &form.map).on_input(Msg::HostMap).into()
+                text_input("Map", &form.map).on_input(Msg::HostMap).into(),
             ),
-            narrow
+            narrow,
         ),
         theme::field(
             "Seats",
@@ -925,19 +998,18 @@ fn host_form<'a>(lobby: &'a Lobby, form: &'a HostForm, narrow: bool) -> Element<
             .spacing(GAP * 2.0)
             .align_y(Alignment::Center)
             .wrap(),
-            narrow
+            narrow,
         ),
         theme::field(
             "Who can join",
             "",
             join_rule_picker(form.join_rule, Msg::HostJoinRule),
-            narrow
+            narrow,
         ),
-        theme::field("Mods", "", room_mods(lobby), narrow),
+        theme::list_field("Mods", room_mods(lobby), narrow),
         theme::field("Banned units", "", banned_units(lobby), narrow),
         theme::field("btm version", "", btm_chooser(lobby, form), narrow),
-    ]
-    .spacing(PAD);
+    ]);
     let mut col = column![theme::light(
         theme::field(
             "Title",
@@ -1326,17 +1398,36 @@ fn banned_units(lobby: &Lobby) -> Element<'_, Msg> {
 }
 
 fn unit_tile(u: &UnitInfo, banned: bool) -> Element<'static, Msg> {
+    let ban = |id: &str, on| Msg::Bans(BanMsg::Ban(id.to_string(), on));
+    let picture: Element<'static, Msg> = match &u.picture {
+        Some(p) => image(p.handle.clone())
+            .width(UNIT_PICTURE)
+            .height(UNIT_PICTURE)
+            .content_fit(ContentFit::Contain)
+            .opacity(if banned { 0.35_f32 } else { 1.0 })
+            .into(),
+        None => container(space())
+            .width(UNIT_PICTURE)
+            .height(UNIT_PICTURE)
+            .style(container::bordered_box)
+            .into(),
+    };
     let id = u.id.clone();
-    column![
+    let about = column![
         checkbox(banned)
             .label(u.name.clone())
             .text_size(14)
-            .on_toggle(move |on| Msg::Bans(BanMsg::Ban(id.clone(), on))),
+            .on_toggle(move |on| ban(&id, on)),
         text(format!("{} · {}", u.id, u.description)).style(text::secondary),
     ]
     .spacing(2.0)
-    .width(UNIT_WIDTH)
-    .into()
+    .width(Fill);
+    button(row![picture, about].spacing(GAP))
+        .padding(0)
+        .style(button::bare)
+        .width(UNIT_WIDTH)
+        .on_press(ban(&u.id, !banned))
+        .into()
 }
 
 fn ban_picker<'a>(lobby: &'a Lobby, p: &'a BanPicker, narrow: bool) -> Element<'a, Msg> {
@@ -1518,9 +1609,14 @@ fn room(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
         col = col.push(strip(text(why).style(text::warning), narrow).padding([4.0, 0.0]));
     }
     if matches!(lobby.session(), Session::Guest(_)) && lobby.can_download_mods() {
+        let (says, label) = if lobby.missing_mods().len() == 1 {
+            ("This room plays with a mod you don't have.", "Install mod")
+        } else {
+            ("This room plays with mods you don't have.", "Install mods")
+        };
         let line = row![
-            text("This room plays with mods you don't have.").width(Fill),
-            button("Get the mods").on_press(act(ModMsg::Download)),
+            text(says).width(Fill),
+            button(label).on_press(act(ModMsg::Download)),
         ]
         .align_y(Alignment::Center);
         col = col.push(theme::news(line, narrow));
@@ -1579,15 +1675,17 @@ fn color_name(color: u8) -> &'static str {
     NAMES.get(usize::from(color)).copied().unwrap_or("?")
 }
 
+fn player_color(lobby: &Lobby, color: u8) -> Color {
+    let colors = lobby.player_colors();
+    let [r, g, b] = colors.get(usize::from(color)).copied().unwrap_or_default();
+    Color::from_rgb8(r, g, b)
+}
+
 fn swatch(lobby: &Lobby, color: u8) -> Element<'static, Msg> {
-    let [r, g, b] = lobby
-        .player_colors()
-        .get(usize::from(color))
-        .copied()
-        .unwrap_or_default();
+    let color = player_color(lobby, color);
     container(space().width(SWATCH).height(SWATCH))
         .style(move |theme: &Theme| container::Style {
-            background: Some(Color::from_rgb8(r, g, b).into()),
+            background: Some(color.into()),
             border: Border {
                 color: theme.extended_palette().background.base.text,
                 width: 2.0,
@@ -1598,21 +1696,22 @@ fn swatch(lobby: &Lobby, color: u8) -> Element<'static, Msg> {
         .into()
 }
 
-/// The colours this seat can take, with the chosen one's swatch on the list.
+/// The colours this seat can take, each with its swatch.
 fn color_picker(lobby: &Lobby, slot: u8, current: u8) -> Element<'static, Msg> {
     let free: Vec<ColorOpt> = (0..COLORS as u8)
         .filter(|c| *c == current || lobby.color_holder(slot, *c).is_none())
         .map(ColorOpt)
         .collect();
+    let colors = free.iter().map(|c| player_color(lobby, c.0)).collect();
     let list = pick_list(free, Some(ColorOpt(current)), move |c| {
         Msg::SeatColor(slot, c.0)
     })
     .padding(iced::Padding::from([7, 10]).left(34))
     .width(Fill);
     stack![
-        list,
+        swatches::with_swatches(list, colors, SWATCH, SWATCH_LEFT),
         container(swatch(lobby, current))
-            .padding(iced::Padding::ZERO.left(11))
+            .padding(iced::Padding::ZERO.left(SWATCH_LEFT))
             .center_y(Fill),
     ]
     .into()
@@ -1857,57 +1956,113 @@ fn friends(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
         .into()
     };
     let mut col = column![theme::light(container(entry).padding([PAD, 0.0]), narrow)];
-    let sections = [
-        ("Friends", "you follow each other", lobby.friends(), false),
-        ("Following", "", lobby.following_only(), false),
-        ("Following you", "", lobby.followers_only(), true),
+    let groups = [
+        ("Friends", "You follow each other.", lobby.friends()),
+        (
+            "You follow",
+            "They don't follow you back.",
+            lobby.following_only(),
+        ),
+        (
+            "Follow you",
+            "You don't follow them back.",
+            lobby.followers_only(),
+        ),
     ];
-    let mut lists = column![].spacing(GAP);
-    for (title, sub, keys, follow_back) in sections {
-        let mut list = column![row![small(title), small(sub)].spacing(GAP)].spacing(4.0);
-        if keys.is_empty() {
-            list = list.push(small("Nobody yet."));
+    let mut any = false;
+    for (title, says, people) in groups {
+        if people.is_empty() {
+            continue;
         }
-        for pk in keys {
-            let action = if follow_back {
-                button("Follow back")
-                    .style(button::accept)
-                    .on_press(Msg::FollowBack(pk))
-            } else {
-                quiet("Unfollow").on_press(Msg::Unfollow(pk))
-            };
-            list = list.push(person_row(lobby, pk, action));
+        if any {
+            col = col.push(strip(theme::rule(), narrow));
         }
-        lists = lists.push(list);
+        any = true;
+        col =
+            col.push(strip(group(lobby, title, says, people, narrow), narrow).padding([PAD, 0.0]));
     }
-    col = col.push(strip(lists, narrow).padding([PAD, 0.0]));
+    if !any {
+        col = col.push(empty(
+            "Nobody here yet",
+            "Send a friend your key and paste theirs above. Once you follow each other, you are friends.",
+            narrow,
+        ));
+    }
     col.into()
 }
 
-fn person_row<'a>(
+/// People who stand in the same way to the player, beside what that is.
+fn group<'a>(
     lobby: &Lobby,
-    pk: PublicKey,
-    action: iced::widget::Button<'a, Msg>,
+    title: &str,
+    says: &'a str,
+    people: Vec<PublicKey>,
+    narrow: bool,
 ) -> Element<'a, Msg> {
-    let name = lobby
-        .profile_name(&pk)
-        .map_or_else(|| short_npub(&pk), str::to_string);
-    row![
-        container(profile::name_link(name, theme::NAME, pk)).width(PERSON),
-        small(short_npub(&pk)).width(Fill),
-        action,
+    let about = column![
+        heading(format!("{title} ({})", people.len()), theme::SECTION),
+        small(says),
     ]
-    .spacing(GAP * 2.0)
-    .height(44)
-    .align_y(Alignment::Center)
+    .spacing(2.0);
+    let rows = column(people.into_iter().map(|pk| person_row(lobby, pk, narrow)));
+    if narrow {
+        return column![about, rows].spacing(GAP).into();
+    }
+    row![
+        container(about).padding([PAD / 2.0, 0.0]).width(GROUP),
+        rows
+    ]
+    .spacing(GAP * 3.0)
+    .into()
+}
+
+fn person_row<'a>(lobby: &Lobby, pk: PublicKey, narrow: bool) -> Element<'a, Msg> {
+    let key = short_npub(&pk);
+    let (name, beside) = match lobby.profile_name(&pk) {
+        Some(name) => (name.to_string(), key),
+        None => (key, "has no name yet".to_string()),
+    };
+    let action = if lobby.is_following(&pk) {
+        quiet("Unfollow").on_press(Msg::Unfollow(pk))
+    } else {
+        button("Follow back")
+            .style(button::accept)
+            .on_press(Msg::FollowBack(pk))
+    };
+    let name = container(profile::name_link(name, theme::NAME, pk)).clip(true);
+    let who: Element<'a, Msg> = if narrow {
+        column![name, small(beside)].width(Fill).into()
+    } else {
+        row![name.width(PERSON), small(beside).width(Fill)]
+            .spacing(GAP * 2.0)
+            .align_y(Alignment::Center)
+            .width(Fill)
+            .into()
+    };
+    row![who, action]
+        .spacing(GAP * 2.0)
+        .height(if narrow { 60 } else { 44 })
+        .align_y(Alignment::Center)
+        .into()
+}
+
+fn count_setting(lobby: &Lobby) -> Element<'static, Msg> {
+    column![
+        checkbox(lobby.settings().count_downloads)
+            .label("Count the mods I download")
+            .on_toggle(Msg::CountDownloads),
+        small("Anyone can then see which mods your key downloaded from now on."),
+    ]
+    .spacing(4.0)
     .into()
 }
 
 fn settings(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
     if lobby.is_in_session() {
         let col = column![
+            theme::field("Mods", "", count_setting(lobby), narrow),
             btm_settings(lobby, narrow),
-            small("btm reads these when the match starts. To change the lobby's own settings, leave the room."),
+            small("btm reads its settings when the match starts. To change the lobby's others, leave the room."),
         ]
         .spacing(GAP * 2.0);
         return strip(col, narrow).padding([PAD, 0.0]).into();
@@ -1970,6 +2125,7 @@ fn settings(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
     let rest = column![
         theme::field("Background", "", background, narrow),
         theme::field("btm versions", "", builds, narrow),
+        theme::field("Mods", "", count_setting(lobby), narrow),
         btm_settings(lobby, narrow),
     ]
     .push(update_settings(lobby, narrow))
@@ -2290,10 +2446,16 @@ fn mod_publisher(lobby: &Lobby, l: &ModLabel) -> Element<'static, Msg> {
 
 fn mod_author(lobby: &Lobby, l: &ModLabel) -> Element<'static, Msg> {
     let mut line = row![].spacing(GAP).align_y(Alignment::Center);
-    if !l.followed {
+    let local = lobby.is_local(&l.digest);
+    if !l.followed && !local {
         line = line.push(badge(NOT_FOLLOWED, Tone::Alert));
     }
-    line.push(mod_publisher(lobby, l))
+    let by = if local {
+        text("not published, so others can't download it").into()
+    } else {
+        mod_publisher(lobby, l)
+    };
+    line.push(by)
         .push(text(l.digest.short()).style(text::secondary))
         .wrap()
         .into()
@@ -2303,7 +2465,10 @@ fn mods(lobby: &Lobby, narrow: bool, height: f32) -> Element<'_, Msg> {
     if let Some(f) = lobby.publish_form() {
         return publish_form(lobby, f, narrow);
     }
-    let mut col = column![strip(mod_filter(lobby, narrow), narrow).padding([4.0, 0.0])];
+    let choosing = lobby.can_edit_mods();
+    let mut col = column![]
+        .push(choosing.then(|| chosen_mods(lobby, narrow)))
+        .push(strip(mod_filter(lobby, narrow), narrow).padding([4.0, 0.0]));
     if let Some(e) = lobby.mods_problem() {
         col = col.push(strip(text(e).style(text::danger), narrow).padding([GAP, 0.0]));
     }
@@ -2320,9 +2485,11 @@ fn mods(lobby: &Lobby, narrow: bool, height: f32) -> Element<'_, Msg> {
         };
         col = col.push(empty(says, "", narrow));
     }
-    let strangers = rows.iter().any(|r| !r.label.followed);
-    // As many as fit over the landscape. A narrow window's rows have no one height, so it scrolls.
-    let taken = MODS_AROUND + if strangers { WARNING_HEIGHT } else { 0.0 };
+    let strangers = rows.iter().any(|r| is_strangers(lobby, r));
+    // As many as fit. A narrow window's rows have no one height, so it scrolls.
+    let taken = MODS_AROUND
+        + if strangers { WARNING_HEIGHT } else { 0.0 }
+        + if choosing { CHOSEN_HEIGHT } else { 0.0 };
     let per = if narrow {
         usize::MAX
     } else {
@@ -2331,13 +2498,13 @@ fn mods(lobby: &Lobby, narrow: bool, height: f32) -> Element<'_, Msg> {
     let pages = rows.len().div_ceil(per).max(1);
     let page = lobby.mod_page().min(pages - 1);
     for r in rows.into_iter().skip(page.saturating_mul(per)).take(per) {
-        let row = container(mod_row(lobby, r));
+        let row = container(mod_row(lobby, r, narrow));
         let row = if narrow {
             row.padding([GAP, 0.0])
         } else {
-            row.center_y(MOD_ROW)
+            row.center_y(MOD_ROW - 1.0)
         };
-        col = col.push(strip(row, narrow));
+        col = col.push(strip(column![row, theme::faint_rule()], narrow));
     }
     let mut show = row![
         checkbox(lobby.shows_everyones_mods())
@@ -2368,6 +2535,24 @@ fn mods(lobby: &Lobby, narrow: bool, height: f32) -> Element<'_, Msg> {
     col.push(strip(end, narrow).padding([GAP, 0.0])).into()
 }
 
+/// What is in the game already, over the mods to choose from.
+fn chosen_mods(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
+    let rows = lobby.room_mod_rows();
+    let says: Element<'_, Msg> = if rows.is_empty() {
+        text("Nothing yet. Press Add on a mod below.").into()
+    } else {
+        let names = rows.iter().enumerate();
+        let names = names.map(|(i, r)| {
+            text(format!("{}. {}", i + 1, mod_title(&r.label)))
+                .wrapping(text::Wrapping::None)
+                .into()
+        });
+        // one line however many there are, so that the list below keeps its place
+        container(row(names).spacing(GAP * 3.0)).clip(true).into()
+    };
+    theme::light(theme::field("In your game", "", says, narrow), narrow)
+}
+
 /// Which mods to show, and a search in them.
 fn mod_filter(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
     let chosen = lobby.mod_filter();
@@ -2394,30 +2579,114 @@ fn mod_filter(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
         .into()
 }
 
+/// Whether a mod is, or may be, by someone the player doesn't follow: not when the relays have
+/// said that nobody publishes it.
+fn is_strangers(lobby: &Lobby, r: &ModRow) -> bool {
+    !r.label.followed && !is_local(lobby, r)
+}
+
 /// A mod to install or uninstall.
-fn mod_row(lobby: &Lobby, r: ModRow) -> Element<'static, Msg> {
+fn mod_row(lobby: &Lobby, r: ModRow, narrow: bool) -> Element<'static, Msg> {
     let mut name = row![].spacing(GAP).align_y(Alignment::Center);
     // First, as the rest is as long as its author likes and gets what is left of the line.
-    if !r.label.followed {
-        name = name.push(badge(NOT_FOLLOWED, Tone::Alert));
-    }
-    name = name.push(heading(mod_title(&r.label), theme::NAME).wrapping(text::Wrapping::None));
+    // In a narrow window that would be nothing, so there it has its own line.
+    let marker = is_strangers(lobby, &r).then(|| badge(NOT_FOLLOWED, Tone::Alert));
+    let (above, marker) = if narrow {
+        (marker, None)
+    } else {
+        (None, marker)
+    };
+    name = name.push(marker);
+    let title = row_title(lobby, &r);
+    name = name.push(heading(title.clone(), theme::NAME).wrapping(text::Wrapping::None));
     for t in &r.topics {
         name = name.push(theme::tag(t.name()));
     }
-    let about = row![mod_publisher(lobby, &r.label)]
-        .push((!r.description.is_empty()).then(|| description(r.description)))
+    let by = row_publisher(lobby, &r);
+    let versions = lobby.versions_among(&r.copies);
+    // its own widget and look, as a version is any text its author likes
+    let several = (versions.len() > 1).then(|| description(versions.join(", ")));
+    let about = row![by]
+        .push(downloads(lobby, &r))
+        .push(several)
+        .push((!r.description.is_empty()).then(|| description(r.description.clone())))
         .spacing(GAP * 2.0)
         .align_y(Alignment::Center);
     // one line each, so that every row has the same height
-    let info = column![container(name).clip(true), container(about).clip(true)]
+    let info = column![]
+        .push(above)
+        .push(container(name).clip(true))
+        .push(container(about).clip(true))
         .spacing(2.0)
         .width(Fill);
-    let digest = r.label.digest;
-    if let Some((_, again)) = lobby.uninstalling().filter(|(d, _)| *d == digest) {
-        return uninstall_question(name_only(&r.label), again);
+    let open = act(ModMsg::Readme(ReadmeMsg::Open(Box::new(r.clone()))));
+    let info = button(info)
+        .padding(0)
+        .width(Fill)
+        .style(button::row)
+        .on_press(open.clone());
+    if let Some(question) = asked_to_uninstall(lobby, &r) {
+        return question;
     }
-    let install = act(ModMsg::Install(digest, r.label.author));
+    row![info]
+        .push((!narrow).then(|| quiet("Details").on_press(open)))
+        .push(mod_actions(lobby, &r))
+        .spacing(GAP * 3.0)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// How many downloaded a mod, when anyone did.
+fn downloads(lobby: &Lobby, r: &ModRow) -> Option<Element<'static, Msg>> {
+    let n = lobby.tally(r.key.as_ref()?)?.downloads.all;
+    let says = match n {
+        0 => return None,
+        1 => "1 download".to_string(),
+        n => format!("{n} downloads"),
+    };
+    let says = text(says).style(text::success);
+    Some(says.wrapping(text::Wrapping::None).into())
+}
+
+/// A mod's name, with its version when the row stands for only one.
+fn row_title(lobby: &Lobby, r: &ModRow) -> String {
+    if lobby.versions_among(&r.copies).len() > 1 {
+        r.label.name.clone()
+    } else {
+        mod_title(&r.label)
+    }
+}
+
+fn row_publisher(lobby: &Lobby, r: &ModRow) -> Element<'static, Msg> {
+    let unknown = if is_local(lobby, r) {
+        "not published"
+    } else {
+        "publisher unknown"
+    };
+    if r.label.author.is_some() || r.copies.is_empty() {
+        mod_publisher(lobby, &r.label)
+    } else if r.copies.len() == 1 {
+        text(unknown).into()
+    } else {
+        text(format!("{} copies, {unknown}", r.copies.len())).into()
+    }
+}
+
+/// The question in place of a mod's row, when the player is asked about that mod.
+fn asked_to_uninstall(lobby: &Lobby, r: &ModRow) -> Option<Element<'static, Msg>> {
+    let (d, again) = lobby.uninstalling()?;
+    let this = d == r.label.digest || r.copies.contains(&d);
+    (this && !lobby.can_edit_mods())
+        .then(|| uninstall_question(lobby, row_title(lobby, r), r.copies.len(), again))
+}
+
+/// What the player can do with a mod: put it in the game they are setting up, or else install
+/// and uninstall it.
+fn mod_actions(lobby: &Lobby, r: &ModRow) -> Element<'static, Msg> {
+    if lobby.can_edit_mods() {
+        return game_action(lobby, r);
+    }
+    let install = act(ModMsg::Install(r.label.digest, r.label.author));
     let get: Element<'static, Msg> = match r.offer {
         Offer::Installed => small("Installed").into(),
         Offer::Install => quiet("Install").on_press(install).into(),
@@ -2425,19 +2694,71 @@ fn mod_row(lobby: &Lobby, r: ModRow) -> Element<'static, Msg> {
             .on_press(install)
             .into(),
     };
-    let ask = (r.offer != Offer::Install)
-        .then(|| quiet("Uninstall").on_press(act(ModMsg::AskUninstall(Some(digest)))));
-    row![info, get]
+    let ask = (r.offer != Offer::Install).then(|| {
+        let label = if r.copies.len() > 1 {
+            "Uninstall all"
+        } else {
+            "Uninstall"
+        };
+        quiet(label).on_press(act(ModMsg::AskUninstall(Some(r.label.digest))))
+    });
+    row![get]
         .push(ask)
         .spacing(GAP * 3.0)
         .align_y(Alignment::Center)
         .into()
 }
 
-fn name_only(l: &ModLabel) -> Element<'static, Msg> {
-    heading(mod_title(l), theme::NAME)
-        .wrapping(text::Wrapping::None)
-        .into()
+/// Whether every copy a row stands for is one that nobody publishes.
+fn is_local(lobby: &Lobby, r: &ModRow) -> bool {
+    !r.copies.is_empty() && r.copies.iter().all(|d| lobby.is_local(d))
+}
+
+/// What a mod's row offers while the player chooses mods for a game.
+fn game_action(lobby: &Lobby, r: &ModRow) -> Element<'static, Msg> {
+    if let Some(at) = lobby.place_in_game(r) {
+        return row![
+            text("Added").style(text::success),
+            quiet("Remove").on_press(act(ModMsg::Remove(at))),
+        ]
+        .spacing(GAP * 3.0)
+        .align_y(Alignment::Center)
+        .into();
+    }
+    let copies: Vec<ModOpt> = lobby
+        .mods_to_add()
+        .into_iter()
+        .filter(|m| r.copies.contains(&m.digest))
+        .map(ModOpt)
+        .collect();
+    if copies.len() > 1 {
+        return pick_list(copies, None::<ModOpt>, |o| act(ModMsg::Add(o.0.digest)))
+            .placeholder("Add a copy")
+            .width(230)
+            .into();
+    }
+    let choose = act(ModMsg::Choose(r.label.digest, r.label.author));
+    if lobby.has_other_version_in_game(r) {
+        return row![
+            small("Another version added"),
+            quiet(format!("Use {}", r.label.version)).on_press(choose),
+        ]
+        .spacing(GAP * 3.0)
+        .align_y(Alignment::Center)
+        .into();
+    }
+    match r.offer {
+        Offer::Installed => button(text("Add").width(Fill).center())
+            .style(button::accept)
+            .width(ADD_WIDTH)
+            .on_press(choose)
+            .into(),
+        Offer::Install | Offer::Update => button(text("Install and add").width(Fill).center())
+            .style(button::outlined)
+            .width(ADD_WIDTH)
+            .on_press(choose)
+            .into(),
+    }
 }
 
 /// The start of a mod's description, and all of it under the pointer.
@@ -2459,19 +2780,36 @@ fn description(says: String) -> Element<'static, Msg> {
 }
 
 /// A mod's row while the player is asked whether to uninstall it.
-fn uninstall_question(name: Element<'static, Msg>, again: Option<bool>) -> Element<'static, Msg> {
+fn uninstall_question(
+    lobby: &Lobby,
+    name: String,
+    copies: usize,
+    again: Option<bool>,
+) -> Element<'static, Msg> {
+    let count = lobby.uninstall_count();
+    let name = heading(name, theme::NAME).wrapping(text::Wrapping::None);
+    let (what, them) = if count > 1 && count < copies {
+        (format!("Uninstall {count} of the {copies} copies?"), "them")
+    } else if count > 1 && copies > 1 {
+        (format!("Uninstall all {count} copies?"), "them")
+    } else {
+        ("Uninstall it?".to_string(), "it")
+    };
     let says = match again {
-        Some(true) => "Uninstall it? You can install it again later.",
+        Some(true) => format!("{what} You can install {them} again later."),
         Some(false) => {
-            "Uninstall it? Nobody the relays know of publishes it, so it may be gone for good."
+            format!("{what} Nobody seems to publish {them}, so this may be for good.")
         }
-        None => "Uninstall it? The lobby doesn't know yet whether you could get it again.",
+        None if !lobby.can_uninstall() => {
+            format!("{what} First the relays have to say whether anyone publishes {them}.")
+        }
+        None => format!("{what} The lobby doesn't know yet whether you could get {them} again."),
     };
     // the buttons get their room first, however long the name is
     row![
         column![container(name).clip(true), small(says)].width(Fill),
         quiet("Keep").on_press(act(ModMsg::AskUninstall(None))),
-        button("Uninstall").on_press(act(ModMsg::Uninstall)),
+        button("Uninstall").on_press_maybe(lobby.can_uninstall().then(|| act(ModMsg::Uninstall))),
     ]
     .spacing(GAP * 3.0)
     .align_y(Alignment::Center)
@@ -2569,7 +2907,10 @@ fn publish_form<'a>(lobby: &Lobby, f: &'a PublishForm, narrow: bool) -> Element<
         col = col.push(text(warning).style(text::warning));
     }
     let status = match f.stage {
-        PublishStage::Editing if f.by_hand || f.linked.is_some() => {
+        PublishStage::Editing if f.by_hand => {
+            "The lobby first downloads the mod from these places, as other players would. If mod.json names a README, its whole text is published too.".into()
+        }
+        PublishStage::Editing if f.linked.is_some() => {
             "The lobby first downloads the mod from these places, as other players would.".into()
         }
         PublishStage::Editing => "The lobby fills in the rest from the link.".to_string(),
@@ -2645,6 +2986,20 @@ fn linked_mod<'a>(l: &'a LinkedMod, f: &'a PublishForm) -> Element<'a, Msg> {
     if !l.description.is_empty() {
         col = col.push(text(&f.description));
     }
+    if let Some(readme) = &l.readme {
+        let size = (readme.len() as f64 / 1e3).max(0.1);
+        col = col.push(
+            row![
+                text(format!(
+                    "The whole README ({size:.1} KB) is published too, for players to read in the lobby."
+                )),
+                quiet("Preview").on_press(act(ModMsg::Readme(ReadmeMsg::Preview))),
+            ]
+            .spacing(GAP * 2.0)
+            .align_y(Alignment::Center)
+            .wrap(),
+        );
+    }
     col = col.push(line(format!("Manifest: {}", l.url)));
     if !f.repo.is_empty() {
         col = col.push(line(format!("Files: the release {} of {}", f.tag, f.repo)));
@@ -2680,7 +3035,14 @@ fn mod_prompt<'a>(lobby: &'a Lobby, p: &'a ModPrompt, narrow: bool) -> Element<'
     if p.to_fetch().next().is_some() {
         let says =
             "Each address below may be contacted, and learns your IP address. Nothing else is.";
-        col = col.push(strip(text(says), narrow).padding([PAD, 0.0]));
+        let counted = p
+            .to_fetch()
+            .any(|m| lobby.counts_download(&m.fetch).is_some());
+        let counted = counted.then(|| {
+            small("Your download is counted in public, under your key. The settings can turn that off.")
+        });
+        let says = column![text(says)].push(counted).spacing(4.0);
+        col = col.push(strip(says, narrow).padding([PAD, 0.0]));
     }
     let mut warn = false;
     for m in &p.mods {
@@ -2745,45 +3107,178 @@ fn room_mods(lobby: &Lobby) -> Element<'_, Msg> {
     let edit = lobby.can_edit_mods();
     let rows = lobby.room_mod_rows();
     let mut col = column![].spacing(PAD);
-    if let Some(why) = lobby.room_mods_problem() {
-        col = col.push(text(why).style(text::warning));
-    }
     let count = rows.len();
-    let warn = rows.iter().any(|r| !r.label.followed);
+    let names: Vec<String> = rows.iter().map(|r| mod_title(&r.label)).collect();
+    let warn = rows
+        .iter()
+        .any(|r| !r.label.followed && !lobby.is_local(&r.label.digest));
     let options: Vec<ModOpt> = lobby
-        .installed_mods()
+        .mods_to_add()
         .into_iter()
         .filter(|m| !rows.iter().any(|r| r.label.digest == m.digest))
         .map(ModOpt)
         .collect();
+    // above the list, so that they stay in place however many mods there are
+    if edit {
+        // the form is still there on the way back
+        let browse = button("Browse mods").on_press(Msg::Tab(Tab::Mods));
+        let quick = (!options.is_empty()).then(|| {
+            pick_list(options, None::<ModOpt>, |o| act(ModMsg::Add(o.0.digest)))
+                .placeholder("Or add one you have")
+                .width(280)
+        });
+        let none = (count == 0 && quick.is_none()).then(|| small("None yet"));
+        col = col.push(
+            row![browse.style(button::accept)]
+                .push(quick)
+                .push(none)
+                .spacing(GAP * 2.0)
+                .align_y(Alignment::Center)
+                .wrap(),
+        );
+    }
+    let packs = packs(lobby, count > 0, edit);
+    let controls = edit || packs.is_some();
+    let problem = lobby.room_mods_problem();
+    col = col.push(packs);
+    if controls && (count > 0 || problem.is_some()) {
+        col = col.push(theme::faint_rule());
+    }
+    col = col.push(problem.map(|why| text(why).style(text::warning)));
     for (i, r) in rows.into_iter().enumerate() {
+        if i > 0 {
+            col = col.push(theme::faint_rule());
+        }
         col = col.push(room_mod_row(lobby, i, count, r, edit));
     }
     if warn {
         col = col.push(text(WARNING).style(text::warning));
     }
-    if edit {
-        let add: Element<'_, Msg> = if options.is_empty() && count == 0 {
-            small("None installed to play with.").into()
-        } else {
-            pick_list(options, None::<ModOpt>, |o| act(ModMsg::Add(o.0.digest)))
-                .placeholder("Add a mod")
-                .into()
-        };
-        // the form is still there on the way back
-        let more =
-            (!lobby.is_in_session()).then(|| quiet("Find mods").on_press(Msg::Tab(Tab::Mods)));
-        col = col.push(
-            row![container(add).width(Fill)]
-                .push(more)
-                .spacing(GAP * 2.0)
-                .align_y(Alignment::Center),
-        );
+    let conflicts = lobby.mod_conflicts();
+    if !conflicts.is_empty() {
+        let mut list = column![].spacing(GAP);
+        for c in &conflicts {
+            list = list.push(conflict(c, &names, edit));
+        }
+        col = col.push(theme::faint_rule()).push(list);
     }
     if matches!(lobby.session(), Session::Guest(_)) && lobby.can_download_mods() {
         col = col.push(button("Download mods").on_press(act(ModMsg::Download)));
     }
     col.into()
+}
+
+/// What two of the game's mods do to each other, and the way out when there is one.
+fn conflict(c: &Conflict, names: &[String], edit: bool) -> Element<'static, Msg> {
+    let (earlier, later) = c.places();
+    let (Some(a), Some(b)) = (names.get(earlier), names.get(later)) else {
+        return column![].into();
+    };
+    let fix = || quiet("Fix order").on_press(act(ModMsg::MoveAfter(earlier, later)));
+    match c {
+        Conflict::SameModule { module, .. } => text(format!(
+            "{a} and {b} both replace btm's module {module}, so they can't be played together."
+        ))
+        .style(text::danger)
+        .into(),
+        Conflict::SameMod { .. } => text(format!("{a} and {b} look like the same mod. Keep one."))
+            .style(text::warning)
+            .into(),
+        Conflict::Files {
+            lost,
+            of,
+            example,
+            looks_only,
+            swap,
+            ..
+        } => {
+            let files = match (lost, of) {
+                (1, 1) => format!("the only file of {a} ({example})"),
+                (l, o) if l == o => format!("all {o} files of {a}"),
+                (l, o) => format!("{l} of the {o} files of {a} (such as {example})"),
+            };
+            let looks = if *looks_only {
+                " Only what you see and hear changes."
+            } else {
+                ""
+            };
+            let says = text(format!("{b} replaces {files}.{looks}")).width(Fill);
+            row![if *swap {
+                says.style(text::warning)
+            } else {
+                says.style(text::secondary)
+            }]
+            .push((*swap && edit).then(fix))
+            .spacing(GAP * 2.0)
+            .align_y(Alignment::Center)
+            .into()
+        }
+    }
+}
+
+/// Loading a saved pack into the game, and saving the game's mods as one.
+fn packs(lobby: &Lobby, some: bool, edit: bool) -> Option<Element<'_, Msg>> {
+    if let Some(p) = lobby.pack_asked().filter(|_| edit) {
+        let n = p.listed().count();
+        let mods = if n == 1 { "mod" } else { "mods" };
+        let ask = text(format!(
+            "Replace this game's mods with the {n} {mods} of {}?",
+            p.name
+        ));
+        let answers = row![
+            button("Load it").on_press(act(ModMsg::LoadPack(true))),
+            quiet("Cancel").on_press(act(ModMsg::LoadPack(false))),
+            quiet("Delete this pack").on_press(act(ModMsg::DeletePack)),
+        ]
+        .spacing(GAP * 3.0)
+        .align_y(Alignment::Center);
+        return Some(column![ask, answers].spacing(GAP).into());
+    }
+    let mut line = row![].spacing(GAP * 2.0).align_y(Alignment::Center);
+    let saved: Vec<PackOpt> = lobby.packs().iter().map(PackOpt::from).collect();
+    let load = edit && !saved.is_empty();
+    if load {
+        let pick = pick_list(saved, None::<PackOpt>, |p| act(ModMsg::PickPack(p.id)));
+        line = line.push(pick.placeholder("Load a mod pack").width(220));
+    }
+    if some {
+        let named = !lobby.pack_name().trim().is_empty();
+        let label = if lobby.pack_to_replace().is_some() {
+            "Replace pack"
+        } else {
+            "Save as pack"
+        };
+        let save = named.then(|| act(ModMsg::SavePack));
+        line = line
+            .push(
+                text_input("Name for a mod pack", lobby.pack_name())
+                    .on_input(|s| act(ModMsg::PackName(s)))
+                    .width(200),
+            )
+            .push(quiet(label).on_press_maybe(save));
+    }
+    (load || some).then(|| line.wrap().into())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PackOpt {
+    id: String,
+    label: String,
+}
+
+impl From<&Pack> for PackOpt {
+    fn from(p: &Pack) -> Self {
+        Self {
+            id: p.id.clone(),
+            label: format!("{} ({})", p.name, p.listed().count()),
+        }
+    }
+}
+
+impl fmt::Display for PackOpt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.label)
+    }
 }
 
 fn room_mod_row(
@@ -2799,7 +3294,11 @@ fn room_mod_row(
         text("Missing").style(text::danger)
     };
     let mut line = row![
-        text(format!("{}. {}", at + 1, mod_title(&r.label))).width(Fill),
+        heading(
+            format!("{}. {}", at + 1, mod_title(&r.label)),
+            theme::SECTION
+        )
+        .width(Fill),
         state,
     ]
     .spacing(GAP)

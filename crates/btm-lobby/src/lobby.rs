@@ -30,12 +30,14 @@ use crate::maps::{self, MapInfo};
 
 pub mod bans;
 pub mod install;
+pub mod marks;
 pub mod mods;
 pub mod profile;
+pub mod readme;
 
 use bans::{BanMsg, Bans};
 use install::{InstallEffect, InstallMsg, Own};
-use mods::{ModEffect, ModMsg, Mods};
+use mods::{ModEffect, ModMsg, Mods, PackChange};
 use profile::{ProfileEffect, ProfileMsg, Trail};
 
 /// Seconds between `join`s while the host hasn't answered.
@@ -133,6 +135,8 @@ pub enum Sub {
 /// Work for the outside world; its result, if any, comes back as a `Msg`.
 #[derive(Debug)]
 pub enum Effect {
+    /// Has the desktop point at the window, when the player is in another one: somebody asks to join.
+    AskAttention,
     SaveSettings(Settings),
     /// Reads btm's own settings for first-run defaults; answered by `Msg::BtmDefaults`.
     ReadBtmConfig,
@@ -244,6 +248,8 @@ pub enum Msg {
     Install(InstallMsg),
     ShowPrereleases(bool),
     /// The world the window shows, by name; empty for another one each start.
+    /// Whether to say in public which mods the player downloads.
+    CountDownloads(bool),
     World(String),
     /// The pointer is over this game in the list.
     PointGame(String),
@@ -713,6 +719,7 @@ pub struct Lobby {
     local_path: String,
     join_prompt: Option<JoinPrompt>,
     mods: Mods,
+    marks: marks::Marks,
     trail: Trail,
     bans: Bans,
     btm_settings: BtmSettingsState,
@@ -772,6 +779,7 @@ impl Lobby {
             local_path: String::new(),
             join_prompt: None,
             mods: Mods::default(),
+            marks: marks::Marks::default(),
             trail: Trail::default(),
             bans: Bans::default(),
             btm_settings: BtmSettingsState::NoBtm,
@@ -779,7 +787,10 @@ impl Lobby {
             btm_saving: Vec::new(),
             own: Own::default(),
         };
-        let mut fx = vec![Effect::ScanBuilds];
+        let mut fx = vec![
+            Effect::ScanBuilds,
+            Effect::Mods(ModEffect::Packs(PackChange::Nothing)),
+        ];
         if complete {
             fx.extend(lobby.connect());
         } else {
@@ -1319,6 +1330,25 @@ impl Lobby {
             .collect()
     }
 
+    /// The oldest join request and how many more there are, while the host is on a page that
+    /// doesn't list them.
+    pub fn join_popup(&self) -> Option<(RequestRow, usize)> {
+        let Session::Host(h) = &self.session else {
+            return None;
+        };
+        let listed = self.page_below() == Page::Room
+            && self.profile().is_none()
+            && !self.is_rules_open()
+            && self.map_picker().is_none()
+            && self.ban_picker().is_none()
+            && self.mod_prompt().is_none();
+        if h.phase != HostPhase::Open || listed {
+            return None;
+        }
+        let mut rows = self.request_rows().into_iter();
+        Some((rows.next()?, rows.len()))
+    }
+
     /// The join rule of the hosted room, or of the host form.
     pub fn join_rule(&self) -> Option<JoinRule> {
         match &self.session {
@@ -1422,6 +1452,10 @@ impl Lobby {
             Msg::Profile(m) => return self.update_profile(m),
             Msg::Bans(m) => return self.update_bans(m),
             Msg::Install(m) => return self.update_install(m),
+            Msg::CountDownloads(on) => {
+                self.settings.count_downloads = on;
+                return vec![Effect::SaveSettings(self.settings.clone())];
+            }
             Msg::World(name) => {
                 self.settings.world = name;
                 return vec![Effect::SaveSettings(self.settings.clone())];
@@ -1477,6 +1511,7 @@ impl Lobby {
             Msg::OpenSinglePlayer => return self.open_host_form(true),
             Msg::CloseHostForm => {
                 self.host_form = None;
+                self.forget_form_mods();
                 self.map_picker = None;
                 self.bans.picker = None;
                 if self
@@ -1751,8 +1786,13 @@ impl Lobby {
             Msg::Follows(Err(e)) => return self.fail(&format!("Could not read your follows: {e}")),
             Msg::Followers(Ok(mut keys)) => {
                 keys.retain(|pk| *pk != self.me);
+                let before = self.friends();
                 self.followers = keys;
                 let mut fx = self.refresh_admit();
+                if self.friends() != before {
+                    // the circle has changed
+                    fx.extend(self.ask_all_marks());
+                }
                 let unknown: Vec<PublicKey> = self
                     .followers
                     .iter()
@@ -1895,7 +1935,9 @@ impl Lobby {
     /// The pages the player can switch between now.
     pub fn tabs(&self) -> &'static [Tab] {
         match (self.page, self.is_in_session()) {
-            (Page::Room | Page::Settings | Page::Profile, true) => &[Tab::Room, Tab::Settings],
+            (Page::Room | Page::Mods | Page::Settings | Page::Profile, true) => {
+                &[Tab::Room, Tab::Mods, Tab::Settings]
+            }
             (Page::Games | Page::Mods | Page::Friends | Page::Settings | Page::Profile, false) => {
                 &[Tab::Games, Tab::Mods, Tab::Friends, Tab::Settings]
             }
@@ -1923,6 +1965,7 @@ impl Lobby {
             Tab::Settings => Page::Settings,
             Tab::Room => Page::Room,
         };
+        self.mods.readme = None;
         match tab {
             // A subscription would miss unfollows: the new list no longer carries our p tag.
             Tab::Friends if matches!(self.connection, Connection::Online(_)) => {
@@ -2835,8 +2878,11 @@ impl Lobby {
                     self.kill_requested = true;
                     fx.push(Effect::KillBtm);
                 }
-                if new_request && !self.profiles.contains_key(&m.sender) {
-                    fx.push(Effect::FetchProfiles(vec![m.sender]));
+                if new_request {
+                    fx.push(Effect::AskAttention);
+                    if !self.profiles.contains_key(&m.sender) {
+                        fx.push(Effect::FetchProfiles(vec![m.sender]));
+                    }
                 }
                 fx
             }
