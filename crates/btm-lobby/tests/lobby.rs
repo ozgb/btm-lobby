@@ -14,8 +14,11 @@ use btm_lobby::interfaces::Interfaces;
 use btm_lobby::lobby::bans::BanMsg;
 use btm_lobby::lobby::install::{InstallEffect, InstallMsg, InstallState, UpdateState};
 use btm_lobby::lobby::mods::{
-    ModEffect, ModFilter, ModJob, ModMsg, ModRow, ModScan, ModState, Offer, PackChange,
-    PromptStage, PublishStage, SetAnswer,
+    ModEffect, ModFilter, ModJob, ModMsg, ModRow, ModScan, ModState, Offer, PromptStage,
+    PublishStage, SetAnswer,
+};
+use btm_lobby::lobby::packs::{
+    ModsOf, PackEffect, PackMsg, PackState, PublishAnswer, Question, Source,
 };
 use btm_lobby::lobby::profile::{Loaded, PROFILE_MODS_MAX, ProfileEffect, ProfileMsg};
 use btm_lobby::lobby::readme::{Body as ReadmeBody, Link, Readme, ReadmeMsg};
@@ -25,18 +28,19 @@ use btm_lobby::lobby::{
     Tab, Trust, WAIT_MAX, short_npub,
 };
 use btm_lobby::maps::MapInfo;
-use btm_lobby::packs::Pack;
+use btm_lobby::packs::{Pack, PackChange, PackRef, Recent};
 use btm_lobby::store::{InstalledMod, Store, sha256};
 use btm_lobby::units::{UnitInfo, keep_ban_mod};
 use lobby_core::client::{FollowList, KeyList, Profile};
 use lobby_core::marks::{MarkChange, ModKey, ModMark};
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, RoomMod, Topic};
+use lobby_core::packs::{PackBody, PublishedPack};
 use lobby_core::protocol::{
     Body, Build, Incoming, Listing, ListingContent, ListingState, Message, SeatKind, Side,
 };
 use lobby_core::room::DECLINES_MAX;
 use lobby_core::settings::BtmConfig;
-use lobby_core::{Identity, PublicKey, Settings};
+use lobby_core::{EventId, Identity, PublicKey, Settings};
 use lobby_net::{BtmLog, BtmVersion, Ended, ModSet, Outcome, Outside, Role};
 
 /// The program of [`RELEASE`], as [`kept`] has it.
@@ -106,7 +110,7 @@ fn bare(name: &str) -> (Lobby, PublicKey) {
     let (mut l, fx) = Lobby::new(PathBuf::from("/cfg").join(name), settings(name), pk, NOW);
     assert_eq!(
         kinds(&fx),
-        ["builds", "mod-packs", "connect", "maps", "look"]
+        ["builds", "mod-packs", "recent", "connect", "maps", "look"]
     );
     l.update(Msg::Builds(Vec::new()));
     l.update(Msg::Connected(Ok(1)));
@@ -131,7 +135,6 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
             Effect::ReadBtmSettings(_) => "btm-settings",
             Effect::SaveBtmSettings(_) => "save-btm-settings",
             Effect::Mods(m) => match m {
-                ModEffect::Packs(_) => "mod-packs",
                 ModEffect::Scan(_) => "mods",
                 ModEffect::Catalog { .. } => "mod-catalog",
                 ModEffect::Find { .. } => "mod-find",
@@ -145,6 +148,16 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
                 ModEffect::CheckSet(..) => "mod-check",
                 ModEffect::ReleaseMods(_) => "release-mods",
                 ModEffect::OpenLink(_) => "open-link",
+            },
+            Effect::Packs(p) => match p {
+                PackEffect::Files(_) => "mod-packs",
+                PackEffect::ReadRecent => "recent",
+                PackEffect::WriteRecent(_) => "keep-recent",
+                PackEffect::Catalog { .. } => "pack-catalog",
+                PackEffect::Versions { .. } => "pack-versions",
+                PackEffect::Install { .. } => "pack-install",
+                PackEffect::Publish(_) => "pack-publish",
+                PackEffect::Withdraw { .. } => "pack-withdraw",
             },
             Effect::Profile(p) => match p {
                 ProfileEffect::Follows { .. } => "person-follows",
@@ -393,7 +406,10 @@ fn seated_on(host_net: NetInfo, guest_net: NetInfo) -> (World, PublicKey, Public
 fn first_run_needs_a_name_and_a_game_directory_and_reads_btms_defaults() {
     let pk = Identity::generate().public_key();
     let (mut l, fx) = Lobby::new("/cfg".into(), Settings::default(), pk, NOW);
-    assert_eq!(kinds(&fx), ["builds", "mod-packs", "btm-config", "look"]);
+    assert_eq!(
+        kinds(&fx),
+        ["builds", "mod-packs", "recent", "btm-config", "look"]
+    );
     assert_eq!(l.page(), Page::Setup);
     assert!(l.npub().starts_with("npub1"));
     assert_eq!(kinds(&l.update(Msg::CopyNpub)), ["copy"]);
@@ -629,9 +645,9 @@ fn a_complete_install_lists_its_builds_and_connects_at_once() {
     assert_eq!(l.page(), Page::Games);
     assert_eq!(
         kinds(&fx),
-        ["builds", "mod-packs", "connect", "maps", "look"]
+        ["builds", "mod-packs", "recent", "connect", "maps", "look"]
     );
-    assert!(matches!(&fx[3], Effect::LoadMaps(d) if d == &PathBuf::from("/games/ta")));
+    assert!(matches!(&fx[4], Effect::LoadMaps(d) if d == &PathBuf::from("/games/ta")));
 }
 
 fn map(name: &str) -> MapInfo {
@@ -4457,7 +4473,11 @@ fn single_player_needs_no_relay_and_goes_back_to_its_form() {
     assert!(l.update(Msg::PlaySingle).is_empty(), "one btm at a time");
 
     assert_eq!(kinds(&l.update(Msg::BtmStarted(Ok(())))), ["wait"]);
-    assert!(l.update(ended(Outcome::Finished, Some(0))).is_empty());
+    let fx = l.update(ended(Outcome::Finished, Some(0)));
+    assert_eq!(kinds(&fx), ["keep-recent"]);
+    let played = &l.recent_mods()[0];
+    assert_eq!((&played.title[..], &played.map[..]), ("", ""));
+    assert_eq!(played.mods, l.host_form().unwrap().mods, "tracks included");
     assert_eq!(l.page(), Page::Games);
     assert_eq!(l.outcome(), None);
     assert!(!l.is_playing_alone());
@@ -5317,6 +5337,10 @@ fn a_download_is_counted_unless_the_player_turns_that_off() {
     }
 }
 
+fn own(id: String) -> Source {
+    Source::Pack(PackRef::own(id))
+}
+
 fn digests(l: &Lobby) -> Vec<Digest> {
     let mods = l.room_mods().unwrap_or_default().iter();
     mods.map(|m| m.digest).collect()
@@ -5325,7 +5349,13 @@ fn digests(l: &Lobby) -> Vec<Digest> {
 /// What the services would answer to the one change of the packs in `fx`.
 fn packs_after(fx: &[Effect]) -> Vec<Pack> {
     match fx {
-        [Effect::Mods(ModEffect::Packs(PackChange::Save { pack, .. }))] => vec![pack.clone()],
+        [Effect::Packs(PackEffect::Files(changes))] => {
+            let saved = changes.iter().map(|c| match c {
+                PackChange::Save { pack, .. } => (**pack).clone(),
+                other => panic!("{other:?}"),
+            });
+            saved.collect()
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -5339,36 +5369,36 @@ fn a_pack_is_saved_from_a_room_and_loaded_into_it() {
         ModMsg::Add(cobs.digest),
         ModMsg::Add(keys.digest),
         ModMsg::Set(1, "speed".into(), "7".into()),
-        ModMsg::SavePack,
     ] {
         w.send(hk, Msg::Mods(m));
     }
+    w.send(hk, Msg::Packs(PackMsg::Save));
     w.take(&hk);
-    w.send(hk, Msg::Mods(ModMsg::PackName("Friday".into())));
-    w.send(hk, Msg::Mods(ModMsg::SavePack));
+    w.send(hk, Msg::Packs(PackMsg::Name("Friday".into())));
+    w.send(hk, Msg::Packs(PackMsg::Save));
     let packs = packs_after(&w.take(&hk));
     let saved = w.get(&hk).room_mods().unwrap().to_vec();
     assert_eq!(packs[0].mods, saved);
     let id = packs[0].id.clone();
-    w.send(hk, Msg::Mods(ModMsg::Packs(packs, None)));
+    w.send(hk, Msg::Packs(PackMsg::Saved(packs, None)));
     assert_eq!(w.get(&hk).pack_name(), "");
-    w.send(hk, Msg::Mods(ModMsg::PackName("friday".into())));
+    w.send(hk, Msg::Packs(PackMsg::Name("friday".into())));
     assert!(w.get(&hk).pack_to_replace().is_some());
 
     w.send(hk, Msg::Mods(ModMsg::Remove(1)));
-    w.send(hk, Msg::Mods(ModMsg::PickPack(id.clone())));
+    w.send(hk, Msg::Packs(PackMsg::Pick(own(id.clone()))));
     assert_eq!(digests(w.get(&hk)), [cobs.digest], "asks first");
-    w.send(hk, Msg::Mods(ModMsg::LoadPack(false)));
-    assert!(w.get(&hk).pack_asked().is_none());
+    w.send(hk, Msg::Packs(PackMsg::Answer(false)));
+    assert!(w.get(&hk).pack_question().is_none());
     assert_eq!(digests(w.get(&hk)), [cobs.digest]);
-    w.send(hk, Msg::Mods(ModMsg::PickPack(id.clone())));
-    w.send(hk, Msg::Mods(ModMsg::LoadPack(true)));
+    w.send(hk, Msg::Packs(PackMsg::Pick(own(id.clone()))));
+    w.send(hk, Msg::Packs(PackMsg::Answer(true)));
     assert_eq!(w.get(&hk).room_mods().unwrap(), saved);
     assert_eq!(w.get(&gk).room_mods().unwrap(), saved, "the guest hears");
 
     w.send(hk, Msg::Mods(ModMsg::Remove(0)));
     w.send(hk, Msg::Mods(ModMsg::Remove(0)));
-    w.send(hk, Msg::Mods(ModMsg::PickPack(id)));
+    w.send(hk, Msg::Packs(PackMsg::Pick(own(id))));
     assert_eq!(
         w.get(&hk).room_mods().unwrap(),
         saved,
@@ -5384,10 +5414,10 @@ fn a_packs_missing_mods_are_downloaded_before_it_changes_the_game() {
     let list = vec![RoomMod::new(keys.digest), RoomMod::new(cobs.digest)];
     let pack = Pack::named("Both", list, &[]).unwrap();
     let id = pack.id.clone();
-    w.send(hk, Msg::Mods(ModMsg::Packs(vec![pack], None)));
+    w.send(hk, Msg::Packs(PackMsg::Saved(vec![pack], None)));
     for closed in [true, false] {
         w.take(&hk);
-        w.send(hk, Msg::Mods(ModMsg::PickPack(id.clone())));
+        w.send(hk, Msg::Packs(PackMsg::Pick(own(id.clone()))));
         let fx = w.take(&hk);
         let token = match &fx[..] {
             [Effect::Mods(ModEffect::LookUp { token, digests, .. })] => {
@@ -5425,8 +5455,8 @@ fn a_setting_the_mod_does_not_take_is_named_and_left_out() {
     m.settings.insert("gone".into(), "1".into());
     let pack = Pack::named("Old", vec![m], &[]).unwrap();
     let id = pack.id.clone();
-    w.send(hk, Msg::Mods(ModMsg::Packs(vec![pack], None)));
-    w.send(hk, Msg::Mods(ModMsg::PickPack(id)));
+    w.send(hk, Msg::Packs(PackMsg::Saved(vec![pack], None)));
+    w.send(hk, Msg::Packs(PackMsg::Pick(own(id))));
     let set = &w.get(&hk).room_mods().unwrap()[0].settings;
     assert_eq!(set.keys().collect::<Vec<_>>(), ["speed"]);
     assert!(w.get(&hk).notice().unwrap().contains("gone of Keys"));
@@ -5451,9 +5481,9 @@ fn a_mod_moves_right_after_the_one_that_covers_it() {
 fn picked_in_form(form: Msg, pack: &Pack, has: &[&InstalledMod]) -> (Lobby, Vec<Effect>) {
     let (mut l, _) = ready("Me");
     l.update(scanned(has));
-    l.update(Msg::Mods(ModMsg::Packs(vec![pack.clone()], None)));
+    l.update(Msg::Packs(PackMsg::Saved(vec![pack.clone()], None)));
     l.update(form);
-    let fx = l.update(Msg::Mods(ModMsg::PickPack(pack.id.clone())));
+    let fx = l.update(Msg::Packs(PackMsg::Pick(own(pack.id.clone()))));
     (l, fx)
 }
 
@@ -5508,13 +5538,13 @@ fn a_pack_takes_the_place_of_a_prompt_left_on_another_page() {
     let (keys, cobs) = (a_mod("Keys", "0.2"), a_mod("Cobs", "1"));
     let pack = Pack::named("One", vec![RoomMod::new(keys.digest)], &[]).unwrap();
     let (mut l, _) = ready("Me");
-    l.update(Msg::Mods(ModMsg::Packs(vec![pack.clone()], None)));
+    l.update(Msg::Packs(PackMsg::Saved(vec![pack.clone()], None)));
     l.update(Msg::OpenHostForm);
     l.update(Msg::Tab(Tab::Mods));
     looking_up(&l.update(Msg::Mods(ModMsg::Install(cobs.digest, None))));
     l.update(Msg::Tab(Tab::Games));
     assert!(l.mod_prompt().is_none());
-    let token = looking_up(&l.update(Msg::Mods(ModMsg::PickPack(pack.id))));
+    let token = looking_up(&l.update(Msg::Packs(PackMsg::Pick(own(pack.id)))));
     confirm(&mut l, token, &keys);
     l.update(got(token, &keys));
     assert_eq!(digests(&l), [keys.digest]);
@@ -5529,11 +5559,11 @@ fn a_pack_says_what_it_leaves_out_whatever_was_said_before() {
     let pack = Pack::named("Old", vec![m, bans], &[]).unwrap();
     let (mut l, _) = ready("Me");
     l.update(scanned(&[&keys]));
-    l.update(Msg::Mods(ModMsg::Packs(vec![pack.clone()], None)));
+    l.update(Msg::Packs(PackMsg::Saved(vec![pack.clone()], None)));
     l.update(Msg::OpenSinglePlayer);
     l.update(Msg::Mods(ModMsg::Uninstalled(Err("before".into()))));
     assert!(l.notice().unwrap().contains("before"));
-    l.update(Msg::Mods(ModMsg::PickPack(pack.id)));
+    l.update(Msg::Packs(PackMsg::Pick(own(pack.id))));
     let said = l.notice().unwrap();
     assert!(
         said.contains("gone of Keys") && said.contains("banned units"),
@@ -5558,4 +5588,485 @@ fn an_older_scan_does_not_undo_a_newer_one() {
     assert!(l.installed_mod(&cobs.digest).is_some());
     l.update(numbered(3, &[&keys]));
     assert!(l.installed_mod(&cobs.digest).is_none());
+}
+
+fn pack(m: PackMsg) -> Msg {
+    Msg::Packs(m)
+}
+
+/// Does what the services would to the files, and tells the lobby.
+fn write_packs(l: &mut Lobby, fx: &[Effect]) {
+    for e in fx {
+        let Effect::Packs(PackEffect::Files(changes)) = e else {
+            continue;
+        };
+        let mut all = l.packs().to_vec();
+        for c in changes {
+            let at = match c {
+                PackChange::Save { pack, .. } => pack.at(),
+                PackChange::Delete(at) => at.clone(),
+            };
+            all.retain(|p| p.at() != at);
+            if let PackChange::Save { pack, .. } = c {
+                all.push((**pack).clone());
+            }
+        }
+        l.update(pack(PackMsg::Saved(all, None)));
+    }
+}
+
+fn does(l: &mut Lobby, m: PackMsg) -> Vec<Effect> {
+    let fx = l.update(pack(m));
+    write_packs(l, &fx);
+    fx
+}
+
+fn played(mods: Vec<RoomMod>) -> Recent {
+    Recent {
+        played_at: NOW,
+        title: "Old game".into(),
+        map: "Iron Coast".into(),
+        host: None,
+        mods,
+        events: Default::default(),
+    }
+}
+
+fn catalog_of_packs(l: &mut Lobby, packs: Vec<PublishedPack>) -> Vec<Effect> {
+    let fx = l.update(pack(PackMsg::Show(true)));
+    let token = fx.iter().find_map(|e| match e {
+        Effect::Packs(PackEffect::Catalog { token, .. }) => Some(*token),
+        _ => None,
+    });
+    let fx = l.update(pack(PackMsg::Catalog {
+        token: token.expect("a query"),
+        result: Ok(packs),
+    }));
+    write_packs(l, &fx);
+    fx
+}
+
+fn on_relay(author: PublicKey, id: &str, at: u64, body: PackBody) -> PublishedPack {
+    PublishedPack {
+        author,
+        created_at: at,
+        event: EventId::from_byte_array([9; 32]),
+        id: id.into(),
+        body,
+    }
+}
+
+fn holding(name: &str, mods: Vec<RoomMod>) -> PackBody {
+    PackBody::Listed(lobby_core::packs::PackContent {
+        name: name.into(),
+        description: String::new(),
+        topics: Vec::new(),
+        mods,
+        versions: Vec::new(),
+    })
+}
+
+#[test]
+fn the_mods_of_a_match_are_kept_and_played_again_by_a_guest() {
+    let (mut w, hk, gk) = seated();
+    let keys = a_mod("Keys", "0.2");
+    w.send(hk, scanned(&[&keys]));
+    w.send(hk, Msg::Mods(ModMsg::Add(keys.digest)));
+    for pk in [hk, gk] {
+        w.send(pk, plays_mods());
+        w.send(pk, scanned(&[&keys]));
+    }
+    let title = w.get(&hk).room_title().to_string();
+    let mods = w.get(&hk).room_mods().unwrap().to_vec();
+    takes_mods(&mut w, hk);
+    w.send(hk, Msg::Start);
+    w.send(hk, Msg::BtmStarted(Ok(())));
+    w.send(gk, Msg::BtmStarted(Ok(())));
+    w.take(&gk);
+    // the host's room is gone before the guest's btm is
+    w.send(hk, ended(Outcome::Finished, Some(0)));
+    w.send(gk, ended(Outcome::Finished, Some(0)));
+    assert!(kinds(&w.take(&gk)).contains(&"keep-recent"));
+    let guest = w.lobbies.get_mut(&gk).unwrap();
+    let r = guest.recent_mods()[0].clone();
+    assert_eq!((r.title, r.host, &r.mods), (title.clone(), Some(hk), &mods));
+    assert_eq!(guest.last_match_mods(), Some(&mods[..]));
+
+    does(guest, PackMsg::Bookmark(ModsOf::LastMatch));
+    assert_eq!(guest.packs()[0].name, title);
+    assert!(guest.bookmarked(&mods).is_some());
+    let again = guest.update(pack(PackMsg::Bookmark(ModsOf::LastMatch)));
+    assert!(again.is_empty(), "it is there already");
+
+    guest.update(pack(PackMsg::PlayAgain));
+    assert_eq!(guest.page(), Page::Games);
+    assert!(!guest.host_form().unwrap().single);
+    assert_eq!(guest.room_mods(), Some(&mods[..]));
+}
+
+#[test]
+fn a_match_that_was_not_played_is_not_kept() {
+    let keys = a_mod("Keys", "0.2");
+    let ends: [(bool, Outcome); 4] = [
+        (true, Outcome::Stopped),
+        (false, Outcome::Error),
+        (false, Outcome::NeverStarted),
+        (false, Outcome::Stopped),
+    ];
+    for (stop, outcome) in ends {
+        let (mut l, _) = ready("Solo");
+        l.update(scanned(&[&keys]));
+        l.update(Msg::OpenSinglePlayer);
+        l.update(Msg::Mods(ModMsg::Add(keys.digest)));
+        l.update(Msg::PlaySingle);
+        l.update(Msg::BtmStarted(Ok(())));
+        if stop {
+            l.update(Msg::StopBtm);
+        }
+        l.update(ended(outcome, None));
+        // a btm that a signal ended had been playing
+        let kept = !stop && outcome == Outcome::Stopped;
+        assert_eq!(
+            l.recent_mods().len(),
+            usize::from(kept),
+            "{stop} {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn several_packs_load_as_one_list_with_each_mod_once() {
+    let (mut l, _) = ready("Me");
+    let (a, b, c) = (a_mod("A", "1"), a_mod("B", "1"), a_mod("C", "1"));
+    l.update(scanned(&[&a, &b, &c]));
+    let set = |m: &InstalledMod, v: &str| {
+        let mut m = RoomMod::new(m.digest);
+        m.settings.insert("speed".into(), v.into());
+        m
+    };
+    let ban = |unit: &str| btm_lobby::units::ban_mod([unit.to_string()].into()).unwrap();
+    let one = vec![set(&a, "2"), set(&b, "3"), ban("ARMFLASH")];
+    let two = vec![set(&b, "9"), set(&c, "4"), ban("CORAK")];
+    let one = Pack::named("One", one, &[]).unwrap();
+    let two = Pack::named("Two", two, std::slice::from_ref(&one)).unwrap();
+    let (first, second) = (own(one.id.clone()), own(two.id.clone()));
+    l.update(pack(PackMsg::Saved(vec![one, two], None)));
+    l.update(Msg::OpenHostForm);
+    l.update(pack(PackMsg::OpenLoader));
+    l.update(pack(PackMsg::Tick(first)));
+    l.update(pack(PackMsg::Tick(second.clone())));
+
+    let (mods, differences) = l.combined(true).unwrap();
+    assert_eq!(mods[..3], [set(&a, "2"), set(&b, "3"), set(&c, "4")]);
+    assert_eq!(mods[3].bans, ["ARMFLASH", "CORAK"]);
+    assert_eq!(differences.len(), 1);
+    assert_eq!(differences[0].theirs, set(&b, "9"));
+    l.update(pack(PackMsg::Theirs(second, b.digest, true)));
+    l.update(pack(PackMsg::Load { add: true }));
+    assert!(l.loader().is_none());
+    assert_eq!(l.room_mods().unwrap()[1], set(&b, "9"));
+    assert_eq!(l.room_mods().unwrap().len(), 4);
+
+    l.update(pack(PackMsg::Recent(vec![played(vec![set(&c, "1")])])));
+    l.update(pack(PackMsg::Pick(Source::Recent(0))));
+    assert_eq!(
+        l.pack_question(),
+        Some(&Question::Load(Source::Recent(0))),
+        "asks before it replaces"
+    );
+    l.update(pack(PackMsg::Answer(true)));
+    assert_eq!(l.room_mods(), Some(&[set(&c, "1")][..]));
+}
+
+#[test]
+fn the_latest_version_comes_only_from_the_packs_publisher() {
+    let (mut l, _) = ready("Me");
+    let (ann, bob) = (Identity::generate(), Identity::generate());
+    let (old, new) = (a_mod("Keys", "1"), a_mod("Keys", "2"));
+    let other = a_mod("Keys", "3");
+    l.update(scanned(&[&old, &new]));
+    let (_, v1) = published(&ann, &old, NOW);
+    let (listing, v2) = published(&ann, &new, NOW + 1);
+    let (bobs, v3) = published(&bob, &other, NOW + 2);
+    let mut p = Pack::named("P", vec![RoomMod::new(old.digest)], &[]).unwrap();
+    p.events.insert(old.digest, v1.id);
+    let s = own(p.id.clone());
+    l.update(pack(PackMsg::Saved(vec![p], None)));
+    l.update(Msg::OpenHostForm);
+    l.update(pack(PackMsg::OpenLoader));
+    let fx = l.update(pack(PackMsg::Tick(s.clone())));
+    let [Effect::Packs(PackEffect::Versions { token, events })] = &fx[..] else {
+        panic!("{fx:?}")
+    };
+    assert_eq!(events, &[v1.id]);
+    let answer = (vec![listing, bobs], vec![v1, v2, v3]);
+    l.update(pack(PackMsg::Versions {
+        token: *token,
+        result: Ok(answer),
+    }));
+    let choices = l.version_choices(&s, &old.digest);
+    let offered: Vec<Digest> = choices.iter().map(|c| c.digest).collect();
+    assert_eq!(offered, [old.digest, new.digest]);
+    assert!(choices[1].latest && choices[0].packs);
+    assert_eq!(l.combined(true).unwrap().0[0].digest, old.digest);
+    l.update(pack(PackMsg::Latest(true)));
+    l.update(pack(PackMsg::Load { add: true }));
+    assert_eq!(digests(&l), [new.digest]);
+}
+
+#[test]
+fn a_pack_goes_public_and_private_again() {
+    let (mut l, me) = ready("Me");
+    let keys = a_mod("Keys", "0.2");
+    l.update(scanned(&[&keys]));
+    let mods = vec![RoomMod::new(keys.digest)];
+    let p = Pack::named("Friday", mods.clone(), &[]).unwrap();
+    let at = p.at();
+    l.update(pack(PackMsg::Saved(vec![p], None)));
+    l.update(Msg::Tab(Tab::Mods));
+    does(&mut l, PackMsg::Edit("friday".into()));
+    let fx = l.update(pack(PackMsg::Publish));
+    assert!(fx.is_empty(), "the relays haven't said what is published");
+    catalog_of_packs(&mut l, Vec::new());
+    assert_eq!(l.pack_rows()[0].state, PackState::Private);
+
+    let fx = l.update(pack(PackMsg::Publish));
+    let [Effect::Packs(PackEffect::Publish(what))] = &fx[..] else {
+        panic!("{fx:?}")
+    };
+    let mut sent = what.pack.clone();
+    sent.created_at = Some(NOW);
+    sent.published = Some(sent.contents());
+    does(
+        &mut l,
+        PackMsg::Published(Ok(PublishAnswer::Done(Box::new(sent)))),
+    );
+    assert!(l.pack_form().is_none());
+    assert_eq!(l.pack_rows()[0].state, PackState::Public);
+
+    does(&mut l, PackMsg::Edit("friday".into()));
+    does(&mut l, PackMsg::FormDescription("Ours".into()));
+    does(&mut l, PackMsg::FormSave);
+    assert_eq!(l.pack_rows()[0].state, PackState::Changed);
+
+    does(&mut l, PackMsg::Ask(Question::Delete(at.clone())));
+    let fx = does(&mut l, PackMsg::Answer(true));
+    assert_eq!(kinds(&fx), ["pack-withdraw"], "deleted once it is private");
+    let withdrawn = |result| PackMsg::Withdrawn {
+        id: "friday".into(),
+        delete: true,
+        result,
+    };
+    does(&mut l, withdrawn(Err("no relay".into())));
+    assert_eq!(l.packs().len(), 1);
+    assert!(l.packs()[0].created_at.is_some());
+
+    let gone = on_relay(me, "friday", NOW + 5, PackBody::Withdrawn);
+    catalog_of_packs(&mut l, vec![gone]);
+    assert_eq!(l.pack_rows()[0].state, PackState::Private);
+    does(&mut l, PackMsg::Ask(Question::Delete(at)));
+    does(&mut l, PackMsg::Answer(true));
+    assert!(l.packs().is_empty());
+}
+
+#[test]
+fn installing_ones_own_published_pack_moves_a_private_one_out_of_its_id() {
+    let (mut l, me) = ready("Me");
+    let (keys, cobs) = (a_mod("Keys", "0.2"), a_mod("Cobs", "1"));
+    l.update(scanned(&[&keys, &cobs]));
+    let here = Pack::named("Friday", vec![RoomMod::new(keys.digest)], &[]).unwrap();
+    l.update(pack(PackMsg::Saved(vec![here], None)));
+    l.update(Msg::Tab(Tab::Mods));
+    let theirs = holding("Friday", vec![RoomMod::new(cobs.digest)]);
+    catalog_of_packs(&mut l, vec![on_relay(me, "friday", NOW, theirs)]);
+    let fx = l.update(pack(PackMsg::Install(PackRef::own("friday"))));
+    let [Effect::Packs(PackEffect::Install { pack: p, .. })] = &fx[..] else {
+        panic!("{fx:?}")
+    };
+    does(&mut l, PackMsg::Installed(p.clone()));
+    let mut all: Vec<(&str, Digest)> = l
+        .packs()
+        .iter()
+        .map(|p| (&p.id[..], p.mods[0].digest))
+        .collect();
+    all.sort();
+    assert_eq!(all, [("friday", cobs.digest), ("friday-2", keys.digest)]);
+}
+
+#[test]
+fn a_strangers_pack_is_listed_on_request_and_installed_with_its_mods() {
+    let (mut l, _) = ready("Me");
+    let ann = Identity::generate().public_key();
+    let keys = a_mod("Keys", "0.2");
+    l.update(Msg::Tab(Tab::Mods));
+    let body = holding("Anns", vec![RoomMod::new(keys.digest)]);
+    let listed = on_relay(ann, "anns", NOW, body);
+    catalog_of_packs(&mut l, vec![listed.clone()]);
+    assert!(l.pack_rows().is_empty());
+    l.update(Msg::Mods(ModMsg::Everyone(true)));
+    catalog_of_packs(&mut l, vec![listed]);
+    let row = l.pack_rows().remove(0);
+    assert_eq!((row.state, row.strangers), (PackState::Install, 1));
+    let fx = l.update(pack(PackMsg::Install(row.at)));
+    let [Effect::Packs(PackEffect::Install { pack: p, .. })] = &fx[..] else {
+        panic!("{fx:?}")
+    };
+    let fx = does(&mut l, PackMsg::Installed(p.clone()));
+    assert_eq!(kinds(&fx), ["mod-packs", "mod-look-up"]);
+    assert_eq!(l.packs()[0].by, Some(ann));
+    assert_eq!(l.pack_rows()[0].state, PackState::Installed);
+    assert_eq!(l.lists_with(&[keys.digest]), (vec!["Anns"], 0));
+}
+
+/// A lobby on the packs of the mods page, with this pack saved and these published.
+fn with_pack(p: &Pack, has: &[&InstalledMod], published: Vec<PublishedPack>) -> Lobby {
+    let (mut l, _) = ready("Me");
+    l.update(scanned(has));
+    l.update(pack(PackMsg::Saved(vec![p.clone()], None)));
+    l.update(Msg::Tab(Tab::Mods));
+    catalog_of_packs(&mut l, published);
+    l
+}
+
+#[test]
+fn mods_saved_while_a_pack_is_published_stay() {
+    let (keys, cobs) = (a_mod("Keys", "0.2"), a_mod("Cobs", "1"));
+    let p = Pack::named("Friday", vec![RoomMod::new(keys.digest)], &[]).unwrap();
+    let mut l = with_pack(&p, &[&keys, &cobs], Vec::new());
+    does(&mut l, PackMsg::Edit("friday".into()));
+    assert_eq!(kinds(&l.update(pack(PackMsg::Publish))), ["pack-publish"]);
+    let mut now = p.clone();
+    now.mods = vec![RoomMod::new(cobs.digest)];
+    l.update(pack(PackMsg::Saved(vec![now.clone()], None)));
+    let mut sent = p;
+    sent.created_at = Some(NOW);
+    sent.published = Some(sent.contents());
+    let done = PublishAnswer::Done(Box::new(sent));
+    does(&mut l, PackMsg::Published(Ok(done)));
+    assert_eq!(l.packs()[0].mods, now.mods);
+    assert_eq!(l.pack_rows()[0].state, PackState::Changed);
+}
+
+#[test]
+fn an_answer_from_before_a_withdrawal_does_not_make_the_pack_public() {
+    let keys = a_mod("Keys", "0.2");
+    let mods = vec![RoomMod::new(keys.digest)];
+    let mut p = Pack::named("Friday", mods.clone(), &[]).unwrap();
+    p.created_at = Some(NOW);
+    p.published = Some(p.contents());
+    let mut l = with_pack(&p, &[&keys], Vec::new());
+    let listed = on_relay(l.me(), "friday", NOW, holding("Friday", mods));
+    let fx = l.update(pack(PackMsg::Refresh));
+    let [Effect::Packs(PackEffect::Catalog { token, .. })] = &fx[..] else {
+        panic!("{fx:?}")
+    };
+    let gone = PackMsg::Withdrawn {
+        id: "friday".into(),
+        delete: false,
+        result: Ok(()),
+    };
+    does(&mut l, gone);
+    let late = PackMsg::Catalog {
+        token: *token,
+        result: Ok(vec![listed]),
+    };
+    assert!(does(&mut l, late).is_empty());
+    assert_eq!(l.packs()[0].created_at, None);
+}
+
+#[test]
+fn a_newer_version_from_another_computer_shows_beside_changes_and_keeps_them() {
+    let (keys, cobs) = (a_mod("Keys", "0.2"), a_mod("Cobs", "1"));
+    let mut p = Pack::named("Friday", vec![RoomMod::new(keys.digest)], &[]).unwrap();
+    p.created_at = Some(NOW);
+    let mut l = with_pack(&p, &[&keys, &cobs], Vec::new());
+    let theirs = holding("Friday", vec![RoomMod::new(cobs.digest)]);
+    let newer = on_relay(l.me(), "friday", NOW + 1, theirs);
+    catalog_of_packs(&mut l, vec![newer]);
+    let row = l.pack_rows().remove(0);
+    assert_eq!((row.state, row.newer), (PackState::Changed, true));
+    let fx = l.update(pack(PackMsg::Install(row.at)));
+    let [Effect::Packs(PackEffect::Install { pack: new, .. })] = &fx[..] else {
+        panic!("{fx:?}")
+    };
+    does(&mut l, PackMsg::Installed(new.clone()));
+    let kept = l.packs().iter().find(|p| p.id == "friday-2").unwrap();
+    assert_eq!((&kept.mods, kept.created_at), (&p.mods, None));
+}
+
+#[test]
+fn a_question_about_a_recent_match_goes_with_its_form() {
+    let (keys, cobs) = (a_mod("Keys", "0.2"), a_mod("Cobs", "1"));
+    let (mut l, _) = ready("Me");
+    l.update(scanned(&[&keys, &cobs]));
+    let recent = vec![played(vec![RoomMod::new(cobs.digest)])];
+    l.update(pack(PackMsg::Recent(recent)));
+    let ask = |l: &mut Lobby| {
+        l.update(Msg::OpenSinglePlayer);
+        l.update(Msg::Mods(ModMsg::Add(keys.digest)));
+        l.update(pack(PackMsg::Pick(Source::Recent(0))));
+        assert!(l.pack_question().is_some());
+    };
+    ask(&mut l);
+    l.update(Msg::CloseHostForm);
+    assert_eq!(l.pack_question(), None);
+    ask(&mut l);
+    l.update(Msg::PlaySingle);
+    l.update(Msg::BtmStarted(Ok(())));
+    l.update(ended(Outcome::Finished, Some(0)));
+    assert_eq!(l.recent_mods().len(), 2);
+    assert_eq!(l.pack_question(), None, "0 is another match now");
+}
+
+#[test]
+fn a_mod_installed_for_a_pack_keeps_the_publisher_the_pack_names() {
+    let (ann, bob) = (Identity::generate(), Identity::generate());
+    let keys = a_mod("Keys", "0.2");
+    let (_, bobs) = published(&bob, &keys, NOW);
+    let (_, mirror) = published(&ann, &keys, NOW);
+    let mut p = Pack::named("P", vec![RoomMod::new(keys.digest)], &[]).unwrap();
+    p.by = Some(bob.public_key());
+    p.events.insert(keys.digest, bobs.id);
+    let (mut l, _) = ready("Me");
+    let fx = does(&mut l, PackMsg::Installed(Box::new(p)));
+    let token = looking_up(&fx[1..]);
+    let found = Ok(vec![fetch_of(keys.digest, vec![mirror])]);
+    l.update(Msg::Mods(ModMsg::LookedUp {
+        token,
+        result: found,
+    }));
+    l.update(Msg::Mods(ModMsg::Confirm));
+    l.update(got(token, &keys));
+    l.update(Msg::OpenHostForm);
+    l.update(Msg::Mods(ModMsg::Add(keys.digest)));
+    does(&mut l, PackMsg::Bookmark(ModsOf::Game));
+    let mine = l.packs().iter().find(|p| p.by.is_none()).unwrap();
+    assert_eq!(mine.events.get(&keys.digest), Some(&bobs.id));
+}
+
+#[test]
+fn a_failed_lookup_of_versions_is_tried_again() {
+    let keys = a_mod("Keys", "0.2");
+    let (_, v) = published(&Identity::generate(), &keys, NOW);
+    let mut p = Pack::named("P", vec![RoomMod::new(keys.digest)], &[]).unwrap();
+    p.events.insert(keys.digest, v.id);
+    let (mut l, _) = ready("Me");
+    l.update(scanned(&[&keys]));
+    let s = own(p.id.clone());
+    l.update(pack(PackMsg::Saved(vec![p], None)));
+    l.update(Msg::OpenHostForm);
+    l.update(pack(PackMsg::OpenLoader));
+    let fx = l.update(pack(PackMsg::Tick(s.clone())));
+    let [Effect::Packs(PackEffect::Versions { token, .. })] = &fx[..] else {
+        panic!("{fx:?}")
+    };
+    l.update(pack(PackMsg::Versions {
+        token: *token,
+        result: Err("no answer".into()),
+    }));
+    assert!(l.loader().unwrap().failed.is_some());
+    l.update(pack(PackMsg::Tick(s.clone())));
+    let fx = l.update(pack(PackMsg::Tick(s)));
+    assert_eq!(kinds(&fx), ["pack-versions"]);
+    assert!(l.loader().unwrap().failed.is_none());
 }

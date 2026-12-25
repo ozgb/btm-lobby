@@ -12,11 +12,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::stream::{self, BoxStream, StreamExt};
 use lobby_core::client::HostedListing;
-use lobby_core::mods::{Digest, source_url};
+use lobby_core::marks::ModKey;
+use lobby_core::mods::{Digest, ModVersion, source_url};
+use lobby_core::packs::{PackContent, PublishedPack};
 use lobby_core::protocol::ListingContent;
 use lobby_core::room::Outgoing;
 use lobby_core::settings::{BtmConfig, LOGS_DIR, VERSIONS_DIR};
-use lobby_core::{Identity, LobbyClient, PublicKey};
+use lobby_core::{EventId, Identity, LobbyClient, PublicKey};
 use lobby_net::{Endpoint, ModSet, Mode, PortMapping, Running, SingleLaunch};
 
 use crate::btm_config;
@@ -27,10 +29,11 @@ use crate::install::{self, Layout};
 use crate::interfaces::{self, Interfaces};
 use crate::lobby::bans::BanMsg;
 use crate::lobby::install::{InstallEffect, InstallMsg};
-use crate::lobby::mods::{ModEffect, ModJob, ModMsg, ModScan, PackChange};
+use crate::lobby::mods::{ModEffect, ModJob, ModMsg, ModScan};
+use crate::lobby::packs::{PackEffect, PackMsg, PublishAnswer, ToPublish};
 use crate::lobby::profile::{ProfileEffect, ProfileMsg};
 use crate::lobby::{Effect, Msg, NetInfo, Sub};
-use crate::packs;
+use crate::packs::{self, Credit};
 use crate::store::Store;
 
 /// How long the host punches towards its guests before starting btm.
@@ -86,6 +89,10 @@ struct Inner {
     mod_jobs: Mutex<HashMap<u64, ModJob>>,
     /// How many scans of the mods were started.
     scans: AtomicU64,
+    /// How many effects about packs were started.
+    recent_asked: AtomicU64,
+    /// Which of them last wrote the mods of the last matches.
+    recent_written: Mutex<u64>,
     /// Where the lobby itself is installed, on systems where it can be.
     layout: Option<Layout>,
     /// Updates of the lobby started by `InstallEffect::Update`, until `Sub::Update` takes them.
@@ -234,6 +241,8 @@ impl Services {
                 downloads: Mutex::new(HashMap::new()),
                 mod_jobs: Mutex::new(HashMap::new()),
                 scans: AtomicU64::new(0),
+                recent_asked: AtomicU64::new(0),
+                recent_written: Mutex::new(0),
                 layout: Layout::locate(),
                 updates: Mutex::new(HashMap::new()),
                 btm_files,
@@ -435,26 +444,113 @@ impl Services {
         stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|m| (m, rx)) }).boxed()
     }
 
+    /// `number` counts up in the order the effects were made.
+    async fn run_packs(&self, effect: PackEffect, number: u64) -> Option<Msg> {
+        let config = self.inner.config_dir.clone();
+        let me = self.inner.identity.public_key();
+        let client = self
+            .client()
+            .ok_or_else(|| "not connected to a relay".to_string());
+        let says = |e: lobby_core::Error| e.to_string();
+        Some(Msg::Packs(match effect {
+            PackEffect::Files(changes) => {
+                let done = blocking(move || Ok(packs::change(&config, &me, &changes))).await;
+                let (all, problem) = done.unwrap_or_else(|e| (Vec::new(), Some(e)));
+                PackMsg::Saved(all, problem)
+            }
+            PackEffect::ReadRecent => {
+                let read = blocking(move || Ok(packs::read_recent(&config))).await;
+                PackMsg::Recent(read.unwrap_or_default())
+            }
+            PackEffect::WriteRecent(all) => {
+                let inner = self.inner.clone();
+                let write = blocking(move || {
+                    let mut last = inner.recent_written.lock().unwrap();
+                    // a list made after this one is in the file already
+                    if number < *last {
+                        return Ok(());
+                    }
+                    *last = number;
+                    packs::write_recent(&config, &all)
+                });
+                let failed = write.await;
+                return failed
+                    .err()
+                    .map(|e| Msg::Failed(format!("Could not keep the mods you played: {e}")));
+            }
+            PackEffect::Catalog {
+                token,
+                authors,
+                everyone,
+            } => {
+                let list = async {
+                    let c = client?;
+                    let mut packs = c.packs(Some(&authors)).await.map_err(says)?;
+                    if everyone {
+                        packs.extend(c.packs(None).await.map_err(says)?);
+                    }
+                    Ok(PublishedPack::newest(packs))
+                };
+                PackMsg::Catalog {
+                    token,
+                    result: list.await,
+                }
+            }
+            PackEffect::Versions { token, events } => {
+                let look = async {
+                    let c = client?;
+                    let named = c.versions_by_id(&events).await.map_err(says)?;
+                    let mods: Vec<ModKey> = named
+                        .iter()
+                        .filter_map(|v| {
+                            let id = v.mod_id.clone()?;
+                            Some(ModKey {
+                                author: v.author,
+                                id,
+                            })
+                        })
+                        .collect();
+                    let (listings, mut versions) = c.mod_history(&mods).await.map_err(says)?;
+                    versions.extend(named);
+                    Ok((listings, versions))
+                };
+                PackMsg::Versions {
+                    token,
+                    result: look.await,
+                }
+            }
+            PackEffect::Install { mut pack, versions } => {
+                // the pack is as good without: its mods are then found by digest alone
+                let found = match client {
+                    Ok(c) => c.versions_by_id(&versions).await.unwrap_or_default(),
+                    Err(_) => Vec::new(),
+                };
+                let has = |v: &ModVersion| pack.listed().any(|m| m.digest == v.digest);
+                pack.events = found
+                    .iter()
+                    .filter(|v| has(v))
+                    .map(|v| (v.digest, v.id))
+                    .collect();
+                PackMsg::Installed(pack)
+            }
+            PackEffect::Publish(what) => {
+                let publish = async { publish_pack(&client?, self.store()?, &me, *what).await };
+                PackMsg::Published(publish.await)
+            }
+            PackEffect::Withdraw { id, last, delete } => {
+                let result = match client {
+                    Ok(c) => c.withdraw_pack(&id, last).await.map_err(says),
+                    Err(e) => Err(e),
+                };
+                PackMsg::Withdrawn { id, delete, result }
+            }
+        }))
+    }
+
     fn run_mods(&self, effect: ModEffect) -> Pending {
         let s = self.clone();
         let mods = |m| Some(Msg::Mods(m));
         match effect {
-            ModEffect::Packs(change) => Box::pin(async move {
-                let config = s.inner.config_dir.clone();
-                let me = s.inner.identity.public_key();
-                let done = blocking(move || {
-                    let changed = match change {
-                        PackChange::Nothing => Ok(()),
-                        PackChange::Save { pack, new } => packs::save(&config, &me, &pack, new),
-                        PackChange::Delete(id) => packs::delete(&config, &me, &id),
-                    };
-                    let read = packs::read(&config, &me);
-                    let problem = changed.err().or(read.as_ref().err().cloned());
-                    Ok((read.unwrap_or_default(), problem))
-                });
-                let (all, problem) = done.await.unwrap_or_else(|e| (Vec::new(), Some(e)));
-                mods(ModMsg::Packs(all, problem))
-            }),
             ModEffect::Scan(bans) => {
                 let number = s.inner.scans.fetch_add(1, Ordering::Relaxed) + 1;
                 Box::pin(async move {
@@ -735,6 +831,10 @@ impl Services {
                 Some(Msg::BtmSettingsSaved(result))
             }),
             Effect::Mods(e) => self.run_mods(e),
+            Effect::Packs(e) => {
+                let number = s.inner.recent_asked.fetch_add(1, Ordering::Relaxed) + 1;
+                Box::pin(async move { s.run_packs(e, number).await })
+            }
             Effect::Install(e) => self.run_install(e),
             Effect::FetchReleases => Box::pin(async move {
                 let result = blocking(builds::fetch_releases).await.map(Arc::new);
@@ -1099,6 +1199,66 @@ fn mod_support(program: &Path) -> Result<Option<Interfaces>, String> {
         .map_err(|e| e.to_string())?
         .map(|json| Interfaces::parse(&json))
         .transpose()
+}
+
+/// Finds whose version of each mod the pack names, has btm check the mods, and publishes.
+async fn publish_pack(
+    client: &LobbyClient,
+    store: Store,
+    me: &PublicKey,
+    what: ToPublish,
+) -> Result<PublishAnswer, String> {
+    let ToPublish { mut pack, .. } = what;
+    let digests: Vec<Digest> = pack.listed().map(|m| m.digest).collect();
+    let (mut versions, _) = client
+        .mod_versions(&digests, &what.followed)
+        .await
+        .map_err(|e| e.to_string())?;
+    let named: Vec<EventId> = pack.events.values().copied().collect();
+    let named = client.versions_by_id(&named).await;
+    versions.extend(named.map_err(|e| e.to_string())?);
+    let (mut events, mut picks, mut unpublished) = (packs::Events::new(), Vec::new(), Vec::new());
+    for d in digests {
+        let known = what.picks.get(&d).or_else(|| pack.events.get(&d));
+        let follows = |pk: &PublicKey| what.followed.contains(pk);
+        match packs::credit(&d, known, &versions, me, follows) {
+            Credit::One(id) => {
+                events.insert(d, id);
+            }
+            Credit::Several(all) => picks.push((d, all)),
+            Credit::Nobody => unpublished.push(what.names[&d].clone()),
+        }
+    }
+    if !unpublished.is_empty() {
+        return Err(format!(
+            "nobody has published {}. Publish your own mods first.",
+            unpublished.join(", ")
+        ));
+    }
+    let quit = CancelOnDrop::default();
+    let cancel = quit.0.clone();
+    let bans: Vec<String> = pack.mods.iter().flat_map(|m| m.bans.clone()).collect();
+    let check = blocking(move || {
+        crate::units::keep_ban_mod(&store, &bans)?;
+        check_set(&what.program, &what.set, false, &cancel)
+    });
+    let checked = check.await?;
+    checked.map_err(|e| format!("btm refuses these mods: {e}"))?;
+    if !picks.is_empty() {
+        return Ok(PublishAnswer::Pick(picks));
+    }
+    let content = PackContent {
+        name: pack.name.clone(),
+        description: pack.description.clone(),
+        topics: pack.topics.clone(),
+        mods: what.mods,
+        versions: events.values().copied().collect(),
+    };
+    let at = client.publish_pack(&pack.id, &content, pack.created_at);
+    pack.created_at = Some(at.await.map_err(|e| e.to_string())?);
+    pack.published = Some(pack.contents());
+    pack.events = events;
+    Ok(PublishAnswer::Done(Box::new(pack)))
 }
 
 fn check_set(

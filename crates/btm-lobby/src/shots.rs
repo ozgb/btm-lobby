@@ -14,11 +14,12 @@ use btm_lobby::builds::Installed;
 use btm_lobby::fetch::ModFetch;
 use btm_lobby::lobby::bans::BanMsg;
 use btm_lobby::lobby::mods::{ModEffect, ModFilter, ModMsg, ModScan};
+use btm_lobby::lobby::packs::{PackEffect, PackMsg, Question, Source};
 use btm_lobby::lobby::readme::ReadmeMsg;
 use btm_lobby::lobby::{JoinRule, NetInfo, Session, Tab};
 use btm_lobby::manifest::read_checked;
 use btm_lobby::maps::{MapInfo, Picture};
-use btm_lobby::packs::Pack;
+use btm_lobby::packs::{Pack, PackRef, Recent};
 use btm_lobby::store::{InstalledMod, sha256};
 use btm_lobby::units::UnitInfo;
 use btm_lobby::{Effect, Lobby, Msg};
@@ -28,11 +29,12 @@ use iced_test::Simulator;
 use lobby_core::client::Profile;
 use lobby_core::marks::{ModKey, ModMark};
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, RoomMod, Topic};
+use lobby_core::packs::{PackBody, PackContent, PublishedPack};
 use lobby_core::protocol::{
     Body, Incoming, Listing, ListingContent, ListingState, Message, Seat, SeatKind, Side,
 };
 use lobby_core::settings::BtmConfig;
-use lobby_core::{Identity, PublicKey, Settings};
+use lobby_core::{EventId, Identity, PublicKey, Settings};
 use lobby_net::{BtmLog, Ended, Outcome, Outside};
 
 use crate::{theme, ui, worlds};
@@ -592,10 +594,14 @@ fn shots_of_a_room_and_its_match() {
     pass(&mut pair, 0, Msg::Mods(ModMsg::Scanned(Ok(scan))));
     let pack = Pack::named("Friday tanks", list, &[]).unwrap();
     let id = pack.id.clone();
-    pass(&mut pair, 0, Msg::Mods(ModMsg::Packs(vec![pack], None)));
-    pass(&mut pair, 0, Msg::Mods(ModMsg::PickPack(id)));
+    pass(&mut pair, 0, Msg::Packs(PackMsg::Saved(vec![pack], None)));
+    pass(
+        &mut pair,
+        0,
+        Msg::Packs(PackMsg::Pick(Source::Pack(PackRef::own(id)))),
+    );
     shot("room-pack-asked", "Rust", WIDE, &pair[0].0);
-    pass(&mut pair, 0, Msg::Mods(ModMsg::LoadPack(true)));
+    pass(&mut pair, 0, Msg::Packs(PackMsg::Answer(true)));
     shot("room-conflict", "Rust", Size::new(860.0, 900.0), &pair[0].0);
     pass(&mut pair, 0, Msg::RoomRules(false));
     pass(&mut pair, 0, Msg::Mods(ModMsg::Remove(1)));
@@ -749,6 +755,88 @@ fn shots_of_people_mods_and_settings() {
     shot("settings-narrow", "Rust", Size::new(360.0, 640.0), &l);
 }
 
+#[test]
+#[ignore = "draws pictures"]
+fn shots_of_mod_packs() {
+    let (mut l, _) = lobby("Vesper");
+    let [ann, ..] = people(&mut l);
+    let versions = mods(&mut l);
+    let of = |all: &[usize]| {
+        let mods = all.iter().map(|i| RoomMod::new(versions[*i].digest));
+        mods.collect::<Vec<_>>()
+    };
+    let mut friday = Pack::named("Friday four-way", of(&[0, 1, 2]), &[]).unwrap();
+    friday.description = "What we play on Fridays".into();
+    friday.topics = vec![Topic::Units, Topic::Graphics];
+    let mut tanks = Pack::named("Only tanks", of(&[2, 5, 6, 7]), &[]).unwrap();
+    tanks.created_at = Some(NOW);
+    tanks.published = Some(tanks.contents());
+    let recent = |title: &str, host, mods| Recent {
+        played_at: NOW - 86400,
+        title: title.into(),
+        map: "Iron Coast".into(),
+        host,
+        mods,
+        events: Default::default(),
+    };
+    let played = vec![
+        recent("Come and play", Some(ann), of(&[0, 5])),
+        recent("1v1, no rush", None, of(&[1])),
+    ];
+    l.update(Msg::Packs(PackMsg::Saved(
+        vec![friday.clone(), tanks],
+        None,
+    )));
+    l.update(Msg::Packs(PackMsg::Recent(played)));
+    let fx = l.update(Msg::Packs(PackMsg::Show(true)));
+    let token = fx.into_iter().find_map(|e| match e {
+        Effect::Packs(PackEffect::Catalog { token, .. }) => Some(token),
+        _ => None,
+    });
+    let theirs = |author, id: &str, name: &str, mods| PublishedPack {
+        author,
+        created_at: NOW,
+        event: EventId::from_byte_array([1; 32]),
+        id: id.into(),
+        body: PackBody::Listed(PackContent {
+            name: name.into(),
+            description: "Snow on everything, and the music for it".into(),
+            topics: vec![Topic::Graphics, Topic::Sound],
+            mods,
+            versions: Vec::new(),
+        }),
+    };
+    l.update(Msg::Packs(PackMsg::Catalog {
+        token: token.expect("a query"),
+        result: Ok(vec![
+            theirs(ann, "winter", "Winter", of(&[1, 2])),
+            theirs(key(), "big", "Big armies", of(&[5, 6, 7, 8, 9])),
+        ]),
+    }));
+    shot("packs", "Rust", WIDE, &l);
+    shot("packs-narrow", "Frost", Size::new(360.0, 640.0), &l);
+    l.update(Msg::Packs(PackMsg::Open(Some(friday.at()))));
+    shot("pack", "Lagoon", WIDE, &l);
+    let ask = Question::Delete(friday.at());
+    l.update(Msg::Packs(PackMsg::Ask(ask)));
+    shot("pack-delete", "Lagoon", WIDE, &l);
+    l.update(Msg::Packs(PackMsg::Answer(false)));
+    l.update(Msg::Packs(PackMsg::Edit(friday.id.clone())));
+    shot("pack-edit", "Eclipse", WIDE, &l);
+    l.update(Msg::Packs(PackMsg::CloseForm));
+    l.update(Msg::Tab(Tab::Games));
+    l.update(Msg::OpenHostForm);
+    shot("host-packs", "Rust", WIDE, &l);
+    l.update(Msg::Packs(PackMsg::OpenLoader));
+    l.update(Msg::Packs(PackMsg::Tick(Source::Pack(friday.at()))));
+    l.update(Msg::Packs(PackMsg::Tick(Source::Recent(0))));
+    let load = Size::new(860.0, 900.0);
+    shot("load-pack", "Rust", load, &l);
+    shot("load-pack-narrow", "Frost", Size::new(360.0, 900.0), &l);
+    l.update(Msg::Packs(PackMsg::CloseLoader));
+    l.update(Msg::CloseHostForm);
+}
+
 /// The whole row opens the mod's page, apart from its author's name, which lies in it.
 #[test]
 fn a_mod_is_opened_from_its_row() {
@@ -761,12 +849,12 @@ fn a_mod_is_opened_from_its_row() {
         ui.simulate(iced_test::simulator::click());
         ui.into_messages().collect()
     };
-    let name = press(260.0, 208.0);
+    let name = press(260.0, 246.0);
     assert!(
         matches!(&name[..], [Msg::Mods(ModMsg::Readme(ReadmeMsg::Open(r)))] if r.label.name == "Christmas"),
         "{name:?}"
     );
-    let author = press(90.0, 236.0);
+    let author = press(90.0, 274.0);
     assert!(matches!(&author[..], [Msg::Profile(_)]), "{author:?}");
 }
 
