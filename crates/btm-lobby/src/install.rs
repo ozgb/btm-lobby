@@ -22,9 +22,9 @@ const PROGRAM: &str = if cfg!(windows) {
     "btm-lobby"
 };
 /// Where a developer has Windows install the lobby, in place of the player's own folders.
-const INSTALL_DIR_ENV: &str = "BTM_LOBBY_INSTALL_DIR";
+pub const INSTALL_DIR_ENV: &str = "BTM_LOBBY_INSTALL_DIR";
 /// What starts the name of a program that was running when a newer one took its place.
-const OLD: &str = ".old-";
+const OLD: &str = "btm-lobby.old-";
 /// In every text file the lobby installs, to know its own from another's.
 const MARK: &str = "Written by btm-lobby";
 const ICON: &str = include_str!("../assets/btm-lobby.svg");
@@ -83,9 +83,9 @@ impl Layout {
         if cfg!(windows) {
             if let Some(dir) = std::env::var_os(INSTALL_DIR_ENV).filter(|d| !d.is_empty()) {
                 let dir = std::path::absolute(dir).ok()?;
-                return Some(Self::windows(&dir, &dir));
+                return Some(Self::windows(&dir, &dir.join("Start Menu")));
             }
-            return Some(Self::windows(&dirs::data_local_dir()?, &dirs::data_dir()?));
+            return Some(Self::windows(&dirs::data_local_dir()?, &start_menu()?));
         }
         if !cfg!(target_os = "linux") {
             return None;
@@ -102,9 +102,8 @@ impl Layout {
         }
     }
 
-    /// `local` and `roaming` are the player's two `AppData` folders.
-    pub fn windows(local: &Path, roaming: &Path) -> Self {
-        let menu = roaming.join(r"Microsoft\Windows\Start Menu\Programs");
+    /// `local` is the player's local `AppData` folder, `menu` that of the programs in their Start menu.
+    pub fn windows(local: &Path, menu: &Path) -> Self {
         Self {
             program: local.join("Programs").join("btm-lobby").join(PROGRAM),
             entry: menu.join("btm-lobby.lnk"),
@@ -253,13 +252,14 @@ fn put_in_place(new: &Path, to: &Path) -> Result<(), String> {
     }
     static ASIDE: AtomicU64 = AtomicU64::new(0);
     let n = ASIDE.fetch_add(1, Ordering::Relaxed);
-    let old = folder(to)?.join(format!("{OLD}{}-{n}", std::process::id()));
+    // still a program by its name, so that the player can start it if this is cut off
+    let old = folder(to)?.join(format!("{OLD}{}-{n}.exe", std::process::id()));
     if fs::rename(to, &old).is_err() {
         return moved.map_err(at(to));
     }
     if let Err(e) = fs::rename(new, to) {
         // `clear_old` of a lobby that starts now may have put it back already
-        let back = fs::rename(&old, to).is_ok() || to.exists();
+        let back = move_to_free(&old, to).is_ok() || to.exists();
         let e = at(to)(e);
         return Err(if back {
             e
@@ -270,6 +270,22 @@ fn put_in_place(new: &Path, to: &Path) -> Result<(), String> {
     // stays while it runs: `clear_old` deletes it at a later start
     let _ = fs::remove_file(&old);
     Ok(())
+}
+
+/// Renames `from` to `to`, unless something is there: that is an error, and stays as it is.
+#[cfg(windows)]
+fn move_to_free(from: &Path, to: &Path) -> io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+    use windows::core::HSTRING;
+    let (from, to) = (HSTRING::from(from), HSTRING::from(to));
+    // SAFETY: both strings outlive the call.
+    unsafe { MoveFileExW(&from, &to, MOVE_FILE_FLAGS(0)) }.map_err(io::Error::from)
+}
+
+#[cfg(not(windows))]
+fn move_to_free(from: &Path, to: &Path) -> io::Result<()> {
+    fs::hard_link(from, to)?;
+    fs::remove_file(from)
 }
 
 /// Deletes the programs that updates put aside and that no longer run. When an update was cut off
@@ -284,7 +300,8 @@ pub fn clear_old(layout: &Layout) {
         .collect();
     if !old.is_empty() && !layout.program.exists() {
         old.sort_by_key(|f| f.metadata().and_then(|m| m.modified()).ok());
-        let newest = old.pop().map(|f| fs::rename(f.path(), &layout.program));
+        // another lobby may be updating right now, and its new program must not be replaced
+        let newest = old.pop().map(|f| move_to_free(&f.path(), &layout.program));
         if !matches!(newest, Some(Ok(()))) {
             return;
         }
@@ -339,6 +356,17 @@ fn symlink(program: &Path, command: &Path) -> io::Result<()> {
 #[cfg(not(unix))]
 fn symlink(_: &Path, _: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
+}
+
+/// The folder of the programs in the player's Start menu.
+#[cfg(windows)]
+fn start_menu() -> Option<PathBuf> {
+    windows_shortcut::start_menu().ok()
+}
+
+#[cfg(not(windows))]
+fn start_menu() -> Option<PathBuf> {
+    None
 }
 
 /// Puts a shortcut to `program` at `entry`, unless something else is there: then `false`.

@@ -6,13 +6,27 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-    CoUninitialize, IPersistFile, STGM_READ,
+    CoTaskMemFree, CoUninitialize, IPersistFile, STGM_READ,
 };
-use windows::Win32::UI::Shell::{IShellLinkW, SLGP_RAWPATH, ShellLink};
+use windows::Win32::UI::Shell::{
+    FOLDERID_Programs, IShellLinkW, KF_FLAG_DEFAULT, SHGetKnownFolderPath, SLGP_RAWPATH, ShellLink,
+};
 use windows::core::{HSTRING, Interface, Result};
 
 /// The longest path a shortcut keeps, in UTF-16 units.
 const PATH_MAX: usize = 1024;
+
+/// The folder of the programs in the player's Start menu, which can be anywhere.
+pub fn start_menu() -> Result<PathBuf> {
+    // SAFETY: on success the call gives a string that ends in a zero, which is freed once, after its
+    // last use.
+    unsafe {
+        let path = SHGetKnownFolderPath(&FOLDERID_Programs, KF_FLAG_DEFAULT, None)?;
+        let folder = std::ffi::OsString::from_wide(path.as_wide());
+        CoTaskMemFree(Some(path.0.cast()));
+        Ok(folder.into())
+    }
+}
 
 /// Makes `entry` a shortcut to `program`, unless something other than that is there: then `false`.
 pub fn write(entry: &Path, program: &Path) -> Result<bool> {

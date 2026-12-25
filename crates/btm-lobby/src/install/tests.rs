@@ -134,7 +134,7 @@ mod on_disk {
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let layout = if cfg!(windows) {
-                Layout::windows(&dir.path().join("Local"), &dir.path().join("Roaming"))
+                Layout::windows(&dir.path().join("Local"), &dir.path().join("Menu"))
             } else {
                 Layout::linux(&dir.path().join("share"), &dir.path().join("bin"))
             };
@@ -283,10 +283,29 @@ mod on_disk {
     }
 
     #[test]
+    fn an_old_program_never_replaces_the_one_in_place() {
+        let h = Home::new();
+        let (old, there) = (h.program("0.1.0"), h.program("0.2.0"));
+        assert!(move_to_free(&old, &there).is_err());
+        assert_eq!(version_of(&old).unwrap(), "0.1.0");
+        assert_eq!(version_of(&there).unwrap(), "0.2.0");
+        let free = there.with_file_name("free.exe");
+        move_to_free(&old, &free).unwrap();
+        assert_eq!(version_of(&free).unwrap(), "0.1.0");
+        assert!(!old.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_start_menu_is_a_folder_of_the_player() {
+        assert!(start_menu().unwrap().is_absolute());
+    }
+
+    #[test]
     fn an_update_that_was_cut_off_gives_the_old_program_its_place_back() {
         let h = Home::new();
         h.install("0.2.1").unwrap();
-        let old = |n: u32| h.layout.program.with_file_name(format!("{OLD}1-{n}"));
+        let old = |n: u32| h.layout.program.with_file_name(format!("{OLD}1-{n}.exe"));
         fs::rename(&h.layout.program, old(1)).unwrap();
         fs::copy(h.program("0.1.0"), old(0)).unwrap();
         let long_ago = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1 << 30);
