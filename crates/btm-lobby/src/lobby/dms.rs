@@ -462,7 +462,7 @@ impl Lobby {
 
     /// Notes that the conversation on the screen is read, while the player looks at the window.
     pub(super) fn read_open_talk(&mut self) -> Vec<Effect> {
-        let on_screen = self.page == Page::Messages && self.focused;
+        let on_screen = self.page == Page::Messages && self.focused != Some(false);
         let Some(peer) = self.dms.open.filter(|_| on_screen) else {
             return Vec::new();
         };

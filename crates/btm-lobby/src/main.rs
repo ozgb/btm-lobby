@@ -78,6 +78,9 @@ fn reload(app: &mut App, settings: Settings) -> Task<Tagged> {
             effects.extend(new.lobby.update(Msg::FormGameDir(form.game_dir)));
         }
     }
+    if let Some(on) = app.lobby.focused() {
+        effects.extend(new.lobby.update(Msg::Focused(on)));
+    }
     let old = std::mem::replace(app, new);
     Task::batch([
         Task::future(old.services.close()).discard(),

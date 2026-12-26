@@ -883,9 +883,12 @@ pub struct Lobby {
     threads: HashMap<Subject, comments::Thread>,
     trail: Trail,
     dms: Dms,
-    focused: bool,
-    /// When somebody last caused a notification, by what they did.
-    notified: HashMap<(PublicKey, News), u64>,
+    /// `None` until the window says: one that opens behind another may never do.
+    focused: Option<bool>,
+    /// When a notification was last shown, by what was done and by whom; `None` for any stranger.
+    notified: HashMap<(Option<PublicKey>, News), u64>,
+    /// Each friend's game last heard of. The board forgets one whose listings stop for a while.
+    friends_games: HashMap<PublicKey, String>,
     bans: Bans,
     btm_settings: BtmSettingsState,
     /// Values changed on the settings page and not saved.
@@ -953,8 +956,9 @@ impl Lobby {
             threads: HashMap::new(),
             trail: Trail::default(),
             dms: Dms::default(),
-            focused: true,
+            focused: None,
             notified: HashMap::new(),
+            friends_games: HashMap::new(),
             bans: Bans::default(),
             btm_settings: BtmSettingsState::NoBtm,
             btm_changes: BTreeMap::new(),
@@ -996,6 +1000,11 @@ impl Lobby {
 
     pub fn config_dir(&self) -> &Path {
         &self.config_dir
+    }
+
+    /// Whether the window has the focus, once it has said so.
+    pub fn focused(&self) -> Option<bool> {
+        self.focused
     }
 
     pub fn form(&self) -> &SettingsForm {
@@ -2265,15 +2274,18 @@ impl Lobby {
             Msg::Connected(Err(e)) => self.connection = Connection::Failed(e),
             Msg::Relays(r) => return self.relays_changed(r),
             Msg::Focused(on) => {
-                self.focused = on;
+                self.focused = Some(on);
                 return self.read_open_talk();
             }
             Msg::Listing(l) => {
-                let is_new = !self.board.has(&l.host, &l.game);
-                let host = l.host;
-                let is_open = self.is_friend(&host) && !self.is_blocked(&host) && self.can_join(&l);
-                if self.board.apply(l) && is_new && is_open {
-                    return self.notify(host, News::Hosting).into_iter().collect();
+                let (host, game) = (l.host, l.game.clone());
+                let is_known = self.board.has(&host, &game);
+                let is_open = self.can_join(&l);
+                if self.board.apply(l) && self.is_friend(&host) {
+                    let last = self.friends_games.insert(host, game.clone());
+                    if !is_known && last != Some(game) && is_open {
+                        return self.notify(host, News::Hosting).into_iter().collect();
+                    }
                 }
             }
             Msg::Incoming(m) => return self.incoming(m),

@@ -2178,8 +2178,8 @@ fn count_setting(lobby: &Lobby) -> Element<'static, Msg> {
     .into()
 }
 
-fn notify_setting(lobby: &Lobby) -> Element<'static, Msg> {
-    column![
+fn notify_setting(lobby: &Lobby, narrow: bool) -> Option<Element<'static, Msg>> {
+    let setting = column![
         checkbox(lobby.settings().notifications)
             .label("Notify me when I'm in another window")
             .on_toggle(Msg::Notifications),
@@ -2187,14 +2187,14 @@ fn notify_setting(lobby: &Lobby) -> Element<'static, Msg> {
             "Of messages, players who join or ask to, and friends' new games. Not while you play."
         ),
     ]
-    .spacing(4.0)
-    .into()
+    .spacing(4.0);
+    crate::notify::WORKS.then(|| theme::field("Notifications", "", setting, narrow))
 }
 
 fn settings(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
     if lobby.is_in_session() {
         let col = column![
-            theme::field("Notifications", "", notify_setting(lobby), narrow),
+            notify_setting(lobby, narrow),
             theme::field("Mods", "", count_setting(lobby), narrow),
             btm_settings(lobby, narrow),
             small("btm reads its settings when the match starts. To change the lobby's others, leave the room."),
@@ -2259,7 +2259,7 @@ fn settings(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
 
     let rest = column![
         theme::field("Background", "", background, narrow),
-        theme::field("Notifications", "", notify_setting(lobby), narrow),
+        notify_setting(lobby, narrow),
         theme::field("btm versions", "", builds, narrow),
         theme::field("Mods", "", count_setting(lobby), narrow),
         btm_settings(lobby, narrow),

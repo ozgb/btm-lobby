@@ -127,6 +127,7 @@ fn bare(name: &str) -> (Lobby, PublicKey) {
     );
     l.update(Msg::Builds(Vec::new()));
     l.update(Msg::Connected(Ok(1)));
+    l.update(Msg::Focused(true));
     (l, pk)
 }
 
@@ -8173,7 +8174,10 @@ fn a_host_and_a_guest_in_other_windows_hear_of_each_other() {
     );
     assert!(notes(&w.take(&gk)).is_empty());
     w.send(hk, Msg::AcceptRequest(gk));
-    assert_eq!(notes(&w.take(&gk)), ["Hostess let you into the game"]);
+    assert_eq!(
+        notes(&w.take(&gk)),
+        [format!("{} let you into the game", short_npub(&hk))]
+    );
     assert!(
         notes(&w.take(&hk)).is_empty(),
         "the host let them in itself"
@@ -8191,7 +8195,33 @@ fn a_guest_who_need_not_ask_is_announced() {
     let token = token_of(&w.take(&gk));
     let result = Ok(net(50000));
     w.send(gk, Msg::Discovered { token, result });
-    assert_eq!(notes(&w.take(&hk)), ["Guest joined your game"]);
+    let said = format!("{} joined your game", short_npub(&gk));
+    assert_eq!(notes(&w.take(&hk)), [said], "not the name it gave itself");
+
+    // another key is as quiet as the same one would be
+    let (other, ok) = ready("Other");
+    w.add(other, ok);
+    let listing = w.get(&hk).games()[0].clone();
+    let game = listing.game.clone();
+    w.send(ok, Msg::Listing(listing));
+    w.send(ok, Msg::Join { game, host: hk });
+    let token = token_of(&w.take(&ok));
+    let result = Ok(net(50001));
+    w.send(ok, Msg::Discovered { token, result });
+    assert_eq!(guest_phase(&w, &ok), Some(GuestPhase::Seated));
+    assert!(notes(&w.take(&hk)).is_empty());
+}
+
+#[test]
+fn a_window_that_opened_behind_another_notifies() {
+    let ann = key();
+    let me = key();
+    let (mut l, _) = Lobby::new("/cfg".into(), settings("Me"), me, NOW);
+    l.update(Msg::Connected(Ok(1)));
+    l.update(Msg::Follows(Ok(vec![ann])));
+    l.update(Msg::Followers(Ok(vec![ann])));
+    let fx = arrives(&mut l, &dm(ann, me, "hi", NOW));
+    assert_eq!(notes(&fx).len(), 1, "no focus was ever reported");
 }
 
 #[test]
@@ -8211,7 +8241,16 @@ fn a_friends_new_game_is_announced_once() {
     let mut again = open;
     again.created_at += 60;
     again.expires_at = Some(NOW + 180);
-    assert!(l.update(Msg::Listing(again)).is_empty(), "the same game");
+    assert!(l.update(Msg::Listing(again.clone())).is_empty());
+    // the relays were away for so long that the board forgot it
+    l.update(Msg::Tick(NOW + 600));
+    assert!(l.games().is_empty());
+    again.created_at = NOW + 600;
+    again.expires_at = Some(NOW + 720);
+    assert!(l.update(Msg::Listing(again.clone())).is_empty());
+    assert_eq!(l.games().len(), 1);
+    again.game = "00000000000000aa".into();
+    assert_eq!(notes(&l.update(Msg::Listing(again))).len(), 1, "another");
 }
 
 #[test]
