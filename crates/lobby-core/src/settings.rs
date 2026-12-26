@@ -97,6 +97,8 @@ pub struct Settings {
     /// Players this one wants nothing from (DESIGN 2.7).
     #[serde(deserialize_with = "readable_keys")]
     pub blocked: Vec<PublicKey>,
+    /// The player has seen their nsec, so the lobby no longer asks them to back it up.
+    pub nsec_viewed: bool,
 }
 
 /// Leaves out what isn't a key, as [`readable_colors`] does with colours.
@@ -132,6 +134,7 @@ impl Default for Settings {
             count_downloads: true,
             recent_colors: Vec::new(),
             blocked: Vec::new(),
+            nsec_viewed: false,
         }
     }
 }
@@ -265,6 +268,7 @@ mod tests {
         s.check_updates = false;
         s.world = "Frost".into();
         s.count_downloads = false;
+        s.nsec_viewed = true;
         s.note_color(Rgb([212, 255, 30]));
         s.blossom_servers = vec!["https://cdn.example.com".into()];
         s.game_dir = Some("/games/ta".into());

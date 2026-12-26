@@ -1,5 +1,6 @@
 //! The window: a view of the lobby's state that only turns input into messages.
 
+mod backup;
 mod colors;
 mod comments;
 pub mod messages;
@@ -224,6 +225,7 @@ fn window(lobby: &Lobby, size: Size) -> Element<'_, Msg> {
     if let Some(says) = missing_relays(lobby) {
         page = page.push(theme::news(says, narrow));
     }
+    page = page.push(backup::banner(lobby, narrow));
     if let Some(n) = lobby.notice() {
         page = page.push(theme::news(
             row![
@@ -263,7 +265,7 @@ fn window(lobby: &Lobby, size: Size) -> Element<'_, Msg> {
         layers = layers.push(readme::layer(lobby, readme, covered, narrow));
     }
     // iced keeps focus and scrolling by position in the tree, which a notice must not move.
-    column![
+    stack![column![
         page,
         layers.width(Fill).height(Fill),
         join_popup(lobby, narrow),
@@ -272,7 +274,8 @@ fn window(lobby: &Lobby, size: Size) -> Element<'_, Msg> {
         } else {
             landscape(size)
         }
-    ]
+    ]]
+    .push(backup::modal(lobby))
     .into()
 }
 
@@ -2248,6 +2251,15 @@ fn settings(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
         "Settings are kept in {}",
         lobby.config_dir().display()
     )))
+    .push(
+        row![
+            small("Powered by Nostr, the open social protocol."),
+            quiet("nostr.org").on_press(Msg::OpenNostr),
+        ]
+        .spacing(GAP * 2.0)
+        .align_y(Alignment::Center)
+        .wrap(),
+    )
     .spacing(GAP * 3.0);
     column![
         theme::light(
@@ -2267,6 +2279,7 @@ fn settings(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
         ),
         strip(
             column![
+                backup::field(narrow),
                 theme::field("The game", "Version 3.1", game_dir_field(lobby), narrow),
                 theme::field("Relays", "How players find you", relays, narrow),
             ]

@@ -28,6 +28,7 @@ use crate::fetch::{Fetcher, MODS_AT_ONCE, ModFetch, each_at_once};
 use crate::find_game::{self, Places};
 use crate::install::{self, Layout};
 use crate::interfaces::{self, Interfaces};
+use crate::lobby::backup::BackupMsg;
 use crate::lobby::bans::BanMsg;
 use crate::lobby::comments::CommentMsg;
 use crate::lobby::dms::{DmEffect, DmMsg};
@@ -893,8 +894,8 @@ impl Services {
     }
 
     /// Starts an effect. The synchronous part (queueing relay writes in order) happens now; the
-    /// returned future does the rest. `Effect::Copy` and
-    /// `Effect::AskAttention` are the UI's and do nothing here.
+    /// returned future does the rest. `Effect::Copy`,
+    /// `Effect::CopyNsec` and `Effect::AskAttention` are the UI's and do nothing here.
     pub fn run(&self, effect: Effect) -> Pending {
         let s = self.clone();
         match effect {
@@ -1218,7 +1219,11 @@ impl Services {
                 .err()
                 .map(|e| Msg::Failed(format!("Could not stop btm: {e}")))
             }),
-            Effect::Copy(_) | Effect::AskAttention => nothing(),
+            Effect::Copy(_) | Effect::CopyNsec(_) | Effect::AskAttention => nothing(),
+            Effect::ReadNsec => {
+                let nsec = self.inner.identity.nsec();
+                Box::pin(async move { Some(Msg::Backup(BackupMsg::Read(nsec))) })
+            }
             Effect::LoadMaps(dir) => Box::pin(async move {
                 let d = dir.clone();
                 let data = blocking(move || crate::maps::scan(&d)).await;

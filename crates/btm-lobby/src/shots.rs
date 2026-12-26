@@ -14,6 +14,7 @@ use btm_lobby::builds::{Asset, Installed, Release};
 use btm_lobby::colors::Hsl;
 use btm_lobby::fetch::ModFetch;
 use btm_lobby::install::{Place, Report, ThisCopy};
+use btm_lobby::lobby::backup::BackupMsg;
 use btm_lobby::lobby::bans::BanMsg;
 use btm_lobby::lobby::comments::CommentMsg;
 use btm_lobby::lobby::dms::{DmEffect, DmMsg};
@@ -942,6 +943,32 @@ fn shots_of_messages() {
     shot("messages-narrow", "Frost", phone, &l);
     l.update(Msg::Profile(ProfileMsg::Open(ann)));
     shot("profile-message", "Rust", WIDE, &l);
+}
+
+#[test]
+#[ignore = "draws pictures"]
+fn shots_of_the_nsec_backup() {
+    let (mut l, _) = lobby("Vesper");
+    let phone = Size::new(360.0, 640.0);
+    list(&mut l);
+    shot("backup-banner", "Rust", WIDE, &l);
+    shot("backup-banner-narrow", "Frost", phone, &l);
+    l.update(Msg::Tab(Tab::Settings));
+    shot("backup-settings", "Rust", WIDE, &l);
+    shot("backup-settings-tall", "Rust", Size::new(860.0, 1300.0), &l);
+    l.update(Msg::Backup(BackupMsg::Open));
+    shot("backup-about", "Rust", WIDE, &l);
+    shot(
+        "backup-about-smallest",
+        "Frost",
+        Size::new(360.0, 320.0),
+        &l,
+    );
+    l.update(Msg::Backup(BackupMsg::View));
+    let nsec = Identity::generate().nsec();
+    l.update(Msg::Backup(BackupMsg::Read(nsec)));
+    shot("backup-shown", "Rust", WIDE, &l);
+    shot("backup-shown-narrow", "Frost", phone, &l);
 }
 
 #[test]

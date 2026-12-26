@@ -17,6 +17,22 @@ pub struct Identity {
     keys: Keys,
 }
 
+/// A secret key as `nsec1…`. Debug output leaves it out.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Nsec(String);
+
+impl Nsec {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Nsec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Nsec(…)")
+    }
+}
+
 impl Identity {
     /// Loads `identity.nsec` from `dir`, or makes a new keypair and stores it there.
     pub fn load_or_create(dir: &Path) -> Result<Self> {
@@ -55,6 +71,12 @@ impl Identity {
         npub(&self.public_key())
     }
 
+    /// The secret key, for the player to back up.
+    pub fn nsec(&self) -> Nsec {
+        let Ok(nsec) = self.keys.secret_key().to_bech32();
+        Nsec(nsec)
+    }
+
     pub fn keys(&self) -> &Keys {
         &self.keys
     }
@@ -63,9 +85,9 @@ impl Identity {
         std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
         let path = dir.join(IDENTITY_FILE);
         let tmp: PathBuf = dir.join(format!("{IDENTITY_FILE}.tmp"));
-        let Ok(nsec) = self.keys.secret_key().to_bech32();
+        let nsec = self.nsec();
         let mut file = open_private(&tmp).map_err(|e| Error::io(&tmp, e))?;
-        file.write_all(format!("{nsec}\n").as_bytes())
+        file.write_all(format!("{}\n", nsec.as_str()).as_bytes())
             .and_then(|()| file.sync_all())
             .map_err(|e| Error::io(&tmp, e))?;
         drop(file);
@@ -168,6 +190,8 @@ mod tests {
         assert!(debug.contains(&id.npub()));
         assert!(!debug.contains(&nsec));
         assert!(!debug.contains(&hex));
+        assert_eq!(id.nsec().as_str(), nsec);
+        assert!(!format!("{:?}", id.nsec()).contains(&nsec));
     }
 
     #[test]

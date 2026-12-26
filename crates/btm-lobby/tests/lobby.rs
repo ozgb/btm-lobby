@@ -11,6 +11,7 @@ use btm_lobby::colors::{FALLBACK, Hsl};
 use btm_lobby::fetch::{GithubLink, LinkedMod, ModFetch};
 use btm_lobby::install::{Place, Report, ThisCopy};
 use btm_lobby::interfaces::Interfaces;
+use btm_lobby::lobby::backup::{Backup, BackupMsg};
 use btm_lobby::lobby::bans::BanMsg;
 use btm_lobby::lobby::comments::CommentMsg;
 use btm_lobby::lobby::dms::{Delivery, DmEffect, DmMsg, TALK_MAX, TALKS_MAX};
@@ -223,6 +224,8 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
             Effect::WaitBtm => "wait",
             Effect::KillBtm => "kill",
             Effect::Copy(_) => "copy",
+            Effect::ReadNsec => "read-nsec",
+            Effect::CopyNsec(_) => "copy-nsec",
             Effect::LoadMaps(_) => "maps",
             Effect::LoadModMaps { .. } => "mod-maps",
             Effect::LoadUnits(_) => "units",
@@ -1739,6 +1742,50 @@ fn saving_settings_reconnects_when_needed() {
     l.update(Msg::Connected(Ok(2)));
     l.update(Msg::FormName("Third".into()));
     assert_eq!(kinds(&l.update(Msg::SaveSettings)), ["save", "profile"]);
+}
+
+#[test]
+fn the_backup_warning_stays_until_the_nsec_was_seen() {
+    let (mut l, _) = ready("Me");
+    let nsec = Identity::generate().nsec();
+    let backup = |l: &mut Lobby, m| l.update(Msg::Backup(m));
+    assert!(l.warns_of_backup());
+    backup(&mut l, BackupMsg::Open);
+    assert_eq!(l.backup(), None, "it opens on the settings page only");
+
+    l.update(Msg::Tab(Tab::Settings));
+    backup(&mut l, BackupMsg::Open);
+    assert_eq!(l.backup(), Some(&Backup::About));
+    assert!(backup(&mut l, BackupMsg::Copy).is_empty());
+    assert_eq!(kinds(&backup(&mut l, BackupMsg::View)), ["read-nsec"]);
+    backup(&mut l, BackupMsg::Close);
+    assert!(backup(&mut l, BackupMsg::Read(nsec.clone())).is_empty());
+    assert_eq!(l.backup(), None, "a late answer shows nothing");
+    l.update(Msg::Tab(Tab::Games));
+    assert!(l.warns_of_backup(), "it was not seen yet");
+
+    l.update(Msg::Tab(Tab::Settings));
+    backup(&mut l, BackupMsg::Open);
+    backup(&mut l, BackupMsg::View);
+    let fx = backup(&mut l, BackupMsg::Read(nsec.clone()));
+    assert!(matches!(&fx[..], [Effect::SaveSettings(s)] if s.nsec_viewed));
+    assert_eq!(l.backup(), Some(&Backup::Shown(nsec.clone())));
+    let fx = backup(&mut l, BackupMsg::Copy);
+    assert!(matches!(&fx[..], [Effect::CopyNsec(n)] if *n == nsec));
+    assert!(!format!("{l:?} {fx:?}").contains(nsec.as_str()));
+
+    l.update(Msg::Tab(Tab::Games));
+    assert_eq!(l.backup(), None);
+    assert!(!l.warns_of_backup());
+}
+
+#[test]
+fn the_settings_lead_to_the_website_of_nostr() {
+    let (mut l, _) = ready("Me");
+    let fx = l.update(Msg::OpenNostr);
+    assert!(
+        matches!(&fx[..], [Effect::Mods(ModEffect::OpenLink(u))] if u.as_str() == "https://nostr.org/")
+    );
 }
 
 /// A host whose follow lists are as given, with a room open under `rule`, and a guest that

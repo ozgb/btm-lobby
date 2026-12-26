@@ -49,6 +49,7 @@ fn boot() -> Result<(App, Vec<Effect>), String> {
 fn run(services: &Services, effects: Vec<Effect>) -> Task<Msg> {
     Task::batch(effects.into_iter().map(|e| match e {
         Effect::Copy(text) => iced::clipboard::write(text),
+        Effect::CopyNsec(nsec) => iced::clipboard::write(nsec.as_str().to_string()),
         Effect::AskAttention => window::latest().and_then(|id| {
             window::request_user_attention(id, Some(window::UserAttention::Informational))
         }),

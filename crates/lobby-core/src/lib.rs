@@ -15,6 +15,6 @@ pub mod text;
 
 pub use client::LobbyClient;
 pub use error::{Error, Result};
-pub use identity::Identity;
+pub use identity::{Identity, Nsec};
 pub use nostr::prelude::{EventId, PublicKey};
 pub use settings::Settings;
