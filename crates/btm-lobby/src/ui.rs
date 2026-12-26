@@ -2070,8 +2070,17 @@ fn friends(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
             lobby.followers_only(),
         ),
     ];
+    let groups = groups.map(|(title, says, mut people)| {
+        people.retain(|pk| !lobby.is_blocked(pk));
+        (title, says, people)
+    });
+    let blocked = (
+        "Blocked",
+        "They can't message you or join your games.",
+        lobby.blocked().to_vec(),
+    );
     let mut any = false;
-    for (title, says, people) in groups {
+    for (title, says, people) in groups.into_iter().chain([blocked]) {
         if people.is_empty() {
             continue;
         }
@@ -2123,7 +2132,10 @@ fn person_row<'a>(lobby: &Lobby, pk: PublicKey, narrow: bool) -> Element<'a, Msg
         Some(name) => (name.to_string(), key),
         None => (key, "has no name yet".to_string()),
     };
-    let action = if lobby.is_following(&pk) {
+    let blocked = lobby.is_blocked(&pk);
+    let action = if blocked {
+        quiet("Unblock").on_press(Msg::Unblock(pk))
+    } else if lobby.is_following(&pk) {
         quiet("Unfollow").on_press(Msg::Unfollow(pk))
     } else {
         button("Follow back")
@@ -2140,7 +2152,9 @@ fn person_row<'a>(lobby: &Lobby, pk: PublicKey, narrow: bool) -> Element<'a, Msg
             .width(Fill)
             .into()
     };
-    row![who, messages::message_button(pk), action]
+    row![who]
+        .push((!blocked).then(|| messages::message_button(pk)))
+        .push(action)
         .spacing(GAP * 2.0)
         .height(if narrow { 60 } else { 44 })
         .align_y(Alignment::Center)

@@ -737,6 +737,17 @@ impl Room {
         )])
     }
 
+    /// Answers this and any later `join` from a key with `declined`. A seated guest stays.
+    pub fn bar(&mut self, pubkey: &PublicKey) -> Vec<Outgoing> {
+        self.kicked.entry(*pubkey).or_insert(RefuseReason::Declined);
+        if !self.is_requesting(pubkey) {
+            return Vec::new();
+        }
+        self.requests.retain(|r| r.pubkey != *pubkey);
+        let reason = RefuseReason::Declined;
+        vec![self.to(vec![*pubkey], Body::Refuse { reason })]
+    }
+
     /// Starts the room: drops open seats, numbers the rest from 0, and returns the plan
     /// with the final `room` for the guests. Send `launch` later with [`Room::launch`].
     pub fn start(&mut self) -> Result<(LaunchPlan, Vec<Outgoing>), RoomError> {

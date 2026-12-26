@@ -39,7 +39,7 @@ pub(super) fn feedback(lobby: &Lobby, of: &Subject) -> Option<Element<'static, M
         .align_y(Alignment::Center);
     let line = row![everyone]
         .push(theme::circle_votes(t.up.circle, t.down.circle))
-        .push(read.then(|| theme::comment_count(lobby.comments(of).len())))
+        .push(read.then(|| theme::comment_count(lobby.comment_count(of))))
         .spacing(GAP * 3.0)
         .align_y(Alignment::Center);
     Some(line.wrap().into())
@@ -105,6 +105,7 @@ fn talk(
 ) -> Element<'static, Msg> {
     let mut col = column![match t.top {
         Some(c) => comment(lobby, thread, c, None),
+        None if t.is_top_blocked => small("You blocked the player who wrote this comment.").into(),
         None => small("This comment was deleted, or the relays asked don't have it.").into(),
     }]
     .spacing(GAP * 2.0);

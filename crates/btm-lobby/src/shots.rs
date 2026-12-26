@@ -915,6 +915,14 @@ fn shots_of_messages() {
     }
     shot("messages-list", "Lagoon", WIDE, &l);
     shot("messages-list-narrow", "Frost", phone, &l);
+    l.update(Msg::Dms(DmMsg::Open(marrow)));
+    shot("messages-requests", "Lagoon", WIDE, &l);
+    shot("messages-request-narrow", "Frost", phone, &l);
+    l.update(Msg::Profile(ProfileMsg::Open(marrow)));
+    shot("profile-of-a-stranger", "Rust", WIDE, &l);
+    l.update(Msg::Profile(ProfileMsg::Back));
+    l.update(Msg::Dms(DmMsg::Close));
+    shot("messages-requests-narrow", "Frost", phone, &l);
     l.update(Msg::Tab(Tab::Games));
     shot("games-unread", "Rust", WIDE, &l);
     shot("games-unread-narrow", "Rust", phone, &l);
@@ -953,6 +961,13 @@ fn shots_of_people_mods_and_settings() {
     l.update(Msg::Follows(Ok(more(&follows))));
     l.update(Msg::Followers(Ok(more(&followers))));
     shot("friends", "Rust", WIDE, &l);
+    let blocked = followers[1];
+    l.update(Msg::Block(blocked));
+    shot("friends-blocked", "Lagoon", WIDE, &l);
+    l.update(Msg::Profile(ProfileMsg::Open(blocked)));
+    shot("profile-blocked", "Rust", WIDE, &l);
+    l.update(Msg::Profile(ProfileMsg::Back));
+    l.update(Msg::Unblock(blocked));
     let versions = mods(&mut l);
     shot("mods", "Rust", WIDE, &l);
     let on_a_mod = Some(Point::new(300.0, 250.0));

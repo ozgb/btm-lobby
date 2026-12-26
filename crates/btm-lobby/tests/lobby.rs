@@ -7348,10 +7348,11 @@ fn history(all: &[Dm], complete: bool) -> Msg {
     })
 }
 
-/// A lobby that has heard all the relays kept, and follows `ann`.
+/// A lobby that has heard all the relays kept, and is friends with `ann`.
 fn caught_up(ann: PublicKey) -> (Lobby, PublicKey) {
     let (mut l, me) = ready("Me");
     l.update(Msg::Follows(Ok(vec![ann])));
+    l.update(Msg::Followers(Ok(vec![ann])));
     l.update(history(&[], true));
     (l, me)
 }
@@ -7426,6 +7427,7 @@ fn what_the_relays_kept_comes_quietly() {
     let (mut l, me) = ready("Me");
     let [ann, bob] = [key(), key()];
     l.update(Msg::Follows(Ok(vec![ann, bob])));
+    l.update(Msg::Followers(Ok(vec![ann, bob])));
     let read = dm(ann, me, "read", NOW - 500);
     l.update(Msg::Dms(DmMsg::Read([(ann, vec![read.id])].into())));
     for n in 0..5 {
@@ -7487,7 +7489,9 @@ fn a_strangers_dm_asks_for_nothing_until_it_is_answered() {
     assert_eq!((strangers[0].peer, strangers[0].unread), (eve, 1));
 
     l.update(Msg::Dms(DmMsg::Open(eve)));
+    assert!(l.shows_dm_requests() && l.is_dm_request(&eve));
     writes(&mut l, "no");
+    assert!(!l.shows_dm_requests() && !l.is_dm_request(&eve));
     assert_eq!(l.dm_talks().0[0].peer, eve);
     // also once the answer is too old to be kept
     l.update(Msg::Dms(DmMsg::Close));
@@ -7496,6 +7500,42 @@ fn a_strangers_dm_asks_for_nothing_until_it_is_answered() {
     }
     assert!(l.talk(&eve).iter().all(|m| m.dm.from == eve));
     assert_eq!(l.unread_dms(), TALK_MAX);
+}
+
+#[test]
+fn a_dm_from_somebody_only_followed_or_following_is_a_request() {
+    let ann = key();
+    let (mut l, me) = caught_up(ann);
+    let [followed, follower] = [key(), key()];
+    l.update(Msg::Follows(Ok(vec![ann, followed])));
+    l.update(Msg::Followers(Ok(vec![ann, follower])));
+    let asked = [
+        (followed, vec!["profiles", "followers"]),
+        (follower, vec!["profiles"]),
+    ];
+    for (pk, asks) in asked {
+        let fx = arrives(&mut l, &dm(pk, me, "hi", NOW));
+        assert_eq!(kinds(&fx), asks);
+        assert!(l.is_dm_request(&pk));
+    }
+    assert_eq!((l.dm_talks().1.len(), l.unread_dms()), (2, 0));
+
+    let more = arrives(&mut l, &dm(followed, me, "there?", NOW + 1));
+    assert!(more.is_empty(), "asked already");
+    let fx = l.update(Msg::Followers(Ok(vec![ann, follower, followed])));
+    assert!(kinds(&fx).contains(&"attention"), "{fx:?}");
+    assert!(!l.is_dm_request(&followed), "a friend now");
+    assert_eq!(l.unread_dms(), 2);
+
+    // writing first is no request
+    l.update(Msg::Dms(DmMsg::ShowRequests(true)));
+    let bob = key();
+    l.update(Msg::Dms(DmMsg::Open(bob)));
+    assert!(!l.shows_dm_requests() && !l.is_dm_request(&bob));
+    writes(&mut l, "a game?");
+    let fx = arrives(&mut l, &dm(bob, me, "yes", NOW + 1));
+    assert!(!kinds(&fx).contains(&"attention"), "it is on the screen");
+    assert!(!l.is_dm_request(&bob));
 }
 
 #[test]
@@ -7516,13 +7556,200 @@ fn a_dm_without_a_copy_of_ones_own_says_so() {
 #[test]
 fn strangers_cannot_push_out_a_friends_conversation() {
     let (mut l, me) = ready("Me");
-    let ann = key();
-    let mut all = vec![dm(ann, me, "old", NOW - 9000)];
+    let [ann, followed] = [key(), key()];
+    let mut all = vec![
+        dm(ann, me, "old", NOW - 9000),
+        dm(followed, me, "older", NOW - 9001),
+    ];
     all.extend((0..TALKS_MAX as u64 + 5).map(|n| dm(key(), me, "spam", NOW - 1000 + n)));
     // the relays can send them before the follow list
     l.update(history(&all, true));
-    l.update(Msg::Follows(Ok(vec![ann])));
-    let (contacts, strangers) = l.dm_talks();
-    assert_eq!((contacts.len(), strangers.len()), (1, TALKS_MAX - 1));
+    l.update(Msg::Follows(Ok(vec![ann, followed])));
+    assert_eq!(l.dm_talks().1.len(), TALKS_MAX + 5, "all are kept");
+    l.update(Msg::Followers(Ok(vec![ann])));
+    let (contacts, requests) = l.dm_talks();
+    assert_eq!((contacts.len(), requests.len()), (1, TALKS_MAX - 1));
     assert_eq!(says(&l, &ann), ["old"]);
+    assert_eq!(says(&l, &followed), ["older"]);
+}
+
+#[test]
+fn a_blocked_players_dms_are_dropped_until_they_are_unblocked() {
+    let ann = key();
+    let (mut l, me) = caught_up(ann);
+    let hi = dm(ann, me, "hi", NOW);
+    arrives(&mut l, &hi);
+    l.update(Msg::Dms(DmMsg::Open(ann)));
+    let fx = l.update(Msg::Block(ann));
+    assert_eq!(kinds(&fx), ["save", "unfollow"]);
+    assert!(matches!(&fx[0], Effect::SaveSettings(s) if s.blocked == [ann]));
+    assert!(l.update(Msg::Block(ann)).is_empty(), "once");
+    assert_eq!(l.open_talk(), None);
+
+    let more = dm(ann, me, "hello?", NOW + 1);
+    assert!(arrives(&mut l, &more).is_empty());
+    l.update(history(&[hi.clone(), more.clone()], true));
+    assert!(l.talk(&ann).is_empty());
+    let (contacts, requests) = l.dm_talks();
+    assert!(contacts.is_empty() && requests.is_empty());
+    l.update(Msg::Dms(DmMsg::Open(ann)));
+    assert_eq!(l.open_talk(), None);
+    assert!(l.update(Msg::FollowBack(ann)).is_empty());
+    assert!(l.notice().is_some());
+
+    let fx = l.update(Msg::Unblock(ann));
+    assert_eq!(kinds(&fx), ["save", "dm-history"]);
+    assert!(l.blocked().is_empty());
+    l.update(history(&[hi, more], true));
+    assert_eq!(says(&l, &ann), ["hi", "hello?"]);
+
+    assert!(l.update(Msg::Block(me)).is_empty(), "not oneself");
+}
+
+#[test]
+fn a_followed_player_counts_as_a_friend_until_the_followers_are_known() {
+    let (mut l, me) = ready("Me");
+    let [ann, eve] = [key(), key()];
+    arrives(&mut l, &dm(eve, me, "spam", NOW));
+    let fx = l.update(Msg::Follows(Ok(vec![ann])));
+    assert!(!kinds(&fx).contains(&"attention"), "{fx:?}");
+    arrives(&mut l, &dm(ann, me, "hi", NOW));
+    l.update(Msg::Followers(Err("no answer".into())));
+    assert_eq!(l.unread_dms(), 1);
+    assert!(!l.is_dm_request(&ann) && l.is_dm_request(&eve));
+
+    // a message can come before the follows
+    let (mut l, me) = ready("Me");
+    let fx = arrives(&mut l, &dm(ann, me, "hi", NOW));
+    assert!(!kinds(&fx).contains(&"attention"), "{fx:?}");
+    let fx = l.update(Msg::Follows(Ok(vec![ann])));
+    assert!(kinds(&fx).contains(&"attention"), "{fx:?}");
+}
+
+#[test]
+fn a_player_blocked_before_the_follows_came_is_unfollowed() {
+    let (mut l, _) = ready("Me");
+    let [ann, bob, eve] = [key(), key(), key()];
+    for pk in [bob, eve] {
+        assert_eq!(kinds(&l.update(Msg::Block(pk))), ["save"]);
+    }
+    let unfollowed = |fx: Vec<Effect>| {
+        let keys = fx.iter().filter_map(|e| match e {
+            Effect::Unfollow(pk) => Some(*pk),
+            _ => None,
+        });
+        keys.collect::<Vec<_>>()
+    };
+    let fx = l.update(Msg::Follows(Ok(vec![ann, bob, eve])));
+    assert_eq!(unfollowed(fx), [bob], "one at a time");
+    assert_eq!(
+        unfollowed(l.update(Msg::Follows(Ok(vec![ann, eve])))),
+        [eve]
+    );
+    assert!(unfollowed(l.update(Msg::Follows(Ok(vec![ann])))).is_empty());
+}
+
+#[test]
+fn an_unblock_during_a_history_question_asks_once_more() {
+    let (mut l, _) = ready("Me");
+    let bob = key();
+    l.update(Msg::Block(bob));
+    assert_eq!(
+        kinds(&l.update(Msg::Unblock(bob))),
+        ["save"],
+        "asking already"
+    );
+    assert_eq!(kinds(&l.update(history(&[], true))), ["dm-history"]);
+    assert!(l.update(history(&[], true)).is_empty());
+}
+
+#[test]
+fn a_blocked_player_cannot_ask_to_join() {
+    let (mut w, hk, gk) = ask_under(JoinRule::Friends, false, false);
+    assert_eq!(guest_phase(&w, &gk), WAITING);
+    w.send(hk, Msg::Block(gk));
+    assert!(w.get(&hk).request_rows().is_empty());
+    assert_ne!(guest_phase(&w, &gk), WAITING);
+
+    // nor under a rule that lets everyone in
+    w.send(hk, Msg::JoinRule(JoinRule::Everyone));
+    let game = w.get(&gk).games()[0].game.clone();
+    w.send(gk, Msg::Join { game, host: hk });
+    let token = token_of(&w.take(&gk));
+    let result = Ok(net(50000));
+    w.send(gk, Msg::Discovered { token, result });
+    assert!(w.get(&hk).request_rows().is_empty());
+    assert!(w.get(&hk).seats().iter().all(|s| s.pubkey != Some(gk)));
+
+    w.send(gk, Msg::Block(hk));
+    assert!(w.get(&gk).games().is_empty(), "a blocked host's game");
+}
+
+#[test]
+fn a_player_blocked_before_the_room_opened_cannot_join() {
+    let (host, hk) = ready("Hostess");
+    let (guest, gk) = ready("Guest");
+    let mut w = World::new(vec![(host, hk), (guest, gk)]);
+    w.send(hk, Msg::Block(gk));
+    w.send(hk, Msg::OpenHostForm);
+    w.take(&hk);
+    w.send(hk, Msg::HostJoinRule(JoinRule::Everyone));
+    w.send(hk, Msg::CreateRoom);
+    let token = token_of(&w.take(&hk));
+    let result = Ok(net(40000));
+    w.send(hk, Msg::Discovered { token, result });
+    let game = w.get(&gk).games()[0].game.clone();
+    w.send(gk, Msg::Join { game, host: hk });
+    let token = token_of(&w.take(&gk));
+    let result = Ok(net(50000));
+    w.send(gk, Msg::Discovered { token, result });
+    assert_ne!(guest_phase(&w, &gk), Some(GuestPhase::Seated));
+    assert!(w.get(&hk).seats().iter().all(|s| s.pubkey != Some(gk)));
+}
+
+#[test]
+fn blocking_a_guest_takes_them_out_of_the_open_room() {
+    let (mut w, hk, gk) = seated();
+    w.send(gk, Msg::ChatInput("hello".into()));
+    w.send(gk, Msg::SendChat);
+    assert_eq!(w.get(&hk).chat().len(), 1);
+    w.send(hk, Msg::Block(gk));
+    assert!(w.get(&hk).chat().is_empty());
+    assert!(w.get(&hk).seats().iter().all(|s| s.pubkey != Some(gk)));
+    assert_ne!(guest_phase(&w, &gk), Some(GuestPhase::Seated));
+}
+
+#[test]
+fn blocking_a_guest_in_a_match_leaves_the_match_alone() {
+    let (mut w, hk, gk) = seated();
+    w.send(hk, Msg::Start);
+    w.send(hk, Msg::BtmStarted(Ok(())));
+    w.send(hk, Msg::Block(gk));
+    assert!(w.get(&hk).seats().iter().any(|s| s.pubkey == Some(gk)));
+    assert_eq!(w.get(&gk).page(), Page::Match);
+}
+
+#[test]
+fn a_blocked_players_comments_are_hidden() {
+    let (mut l, _, of, _) = on_a_mods_page(&Identity::generate());
+    let (eve, bob) = (Identity::generate(), Identity::generate());
+    let bait = commented(&of, &eve, "bait", NOW - 9);
+    let answer = replied(&of, Some(&bait), &bob, "answer", NOW - 8);
+    let fine = commented(&of, &bob, "fine", NOW - 7);
+    let more = replied(&of, Some(&fine), &eve, "more", NOW - 6);
+    let alone = commented(&of, &eve, "alone", NOW - 5);
+    read_comments(&mut l, &of, vec![bait, answer, fine, more, alone], vec![]);
+    assert_eq!(l.comment_count(&of), 5);
+    l.update(Msg::Block(eve.public_key()));
+    assert_eq!(l.comment_count(&of), 2);
+    let below = |top: Option<&str>, replies: &[&str]| {
+        let replies = replies.iter().map(|s| s.to_string()).collect();
+        (top.map(str::to_string), replies)
+    };
+    let shown = [below(Some("fine"), &[]), below(None, &["answer"])];
+    assert_eq!(talks(&l, &of), shown);
+    let blocked: Vec<bool> = l.talks(&of).iter().map(|t| t.is_top_blocked).collect();
+    assert_eq!(blocked, [false, true]);
+    l.update(Msg::Unblock(eve.public_key()));
+    assert_eq!(talks(&l, &of).len(), 3);
 }
