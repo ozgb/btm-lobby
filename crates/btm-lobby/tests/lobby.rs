@@ -936,6 +936,7 @@ fn player_colours_come_from_the_game_directory() {
 #[test]
 fn a_colour_another_player_has_names_its_holder() {
     let (mut w, hk, gk) = seated();
+    w.send(gk, Msg::Ready(false));
     w.send(gk, Msg::SeatColor(1, 7));
     for k in [&hk, &gk] {
         let l = w.get(k);
@@ -993,6 +994,7 @@ fn own_colours_are_picked_kept_and_given_to_btm() {
     w.send(hk, takes(token));
     assert!(w.get(&hk).takes_own_colors() && w.get(&gk).takes_own_colors());
 
+    w.send(gk, Msg::Ready(false));
     w.send(gk, Msg::OpenColorPicker(0));
     assert_eq!(w.get(&gk).color_picker(), None, "the host's seat");
     w.send(gk, Msg::OpenColorPicker(1));
@@ -1056,6 +1058,7 @@ fn takes_own_colors(w: &mut World, host: PublicKey) {
 #[test]
 fn colours_that_are_too_close_are_warned_of() {
     let (mut w, hk, gk) = seated();
+    w.send(gk, Msg::Ready(false));
     takes_own_colors(&mut w, hk);
     assert!(w.get(&hk).color_warnings().is_empty());
     let orange = Rgb([255, 128, 0]);
@@ -1077,14 +1080,14 @@ fn colours_that_are_too_close_are_warned_of() {
         let says = w.get(&who).color_warnings();
         assert_eq!(says.len(), 1);
         assert!(says[0].says.contains("(seats 1 and 2)"), "{says:?}");
-        assert!(says[0].can_fix);
+        assert_eq!(says[0].can_fix, who == hk, "only the host");
     }
 
     let rgbs = |w: &World| [0, 1].map(|i: usize| w.get(&hk).seats()[i].rgb);
+    w.take(&gk);
     w.send(gk, Msg::FixColors(0, 1));
-    assert!(w.get(&hk).color_warnings().is_empty());
-    let [host, guest] = rgbs(&w);
-    assert!(host == Some(near) && guest != Some(orange), "only its own");
+    assert!(w.take(&gk).is_empty());
+    assert_eq!(rgbs(&w), [Some(near), Some(orange)]);
     w.send(hk, Msg::OpenColorPicker(0));
     w.send(hk, Msg::UseColor(Rgb([1, 2, 3])));
     w.send(gk, Msg::OpenColorPicker(1));
@@ -1185,6 +1188,7 @@ fn host_and_guest_chat_change_seats_and_launch_in_order() {
     );
     assert_eq!(lines(w.get(&gk)), lines(w.get(&hk)));
 
+    w.send(gk, Msg::Ready(false));
     w.send(gk, Msg::SeatColor(1, 7));
     w.send(gk, Msg::SeatTeam(1, 2));
     w.send(gk, Msg::SeatSide(1, Side::Arm));
@@ -2096,6 +2100,99 @@ fn the_start_waits_for_a_guest_to_ready_up() {
 }
 
 #[test]
+fn a_ready_guests_seat_is_frozen() {
+    let (mut w, hk, gk) = seated();
+    takes_own_colors(&mut w, hk);
+    let mine = |w: &World| {
+        let r = w.get(&gk).seat_rows().remove(1);
+        (r.editable, r.frozen)
+    };
+    let seat = |w: &World| {
+        let s = &w.get(&hk).seats()[1];
+        (s.side, s.color, s.rgb, s.team)
+    };
+    let change = |w: &mut World| {
+        w.send(gk, Msg::SeatSide(1, Side::Arm));
+        w.send(gk, Msg::SeatColor(1, 7));
+        w.send(gk, Msg::SeatTeam(1, 2));
+    };
+    assert_eq!(mine(&w), (false, true));
+    let was = seat(&w);
+    change(&mut w);
+    w.send(gk, Msg::OpenColorPicker(1));
+    assert_eq!(w.get(&gk).color_picker(), None);
+    assert!(w.take(&gk).is_empty());
+    assert_eq!(seat(&w), was);
+    let of_host = w.get(&hk).seat_rows();
+    assert!(of_host.iter().all(|r| !r.frozen), "the host isn't asked");
+    assert!(of_host[0].editable);
+
+    w.send(gk, Msg::Ready(false));
+    assert_eq!(mine(&w), (true, false));
+    change(&mut w);
+    assert_eq!(seat(&w), (Side::Arm, 7, None, 2));
+    w.send(gk, Msg::OpenColorPicker(1));
+    readies(&mut w, gk);
+    assert_eq!(mine(&w), (false, true));
+    w.send(hk, Msg::CommanderDeath(false));
+    assert_eq!(mine(&w), (true, false), "the match has changed");
+    assert_eq!(w.get(&gk).color_picker(), None, "nor does it open again");
+}
+
+#[test]
+fn a_computer_that_a_mod_changes_says_so() {
+    let (mut w, hk, gk) = seated();
+    w.send(hk, Msg::AddComputer(2));
+    let label = |w: &World, at: &PublicKey| w.get(at).seat_rows()[2].label.clone();
+    let made = |part: &str, more: &str| {
+        let digest = sha256(b"part");
+        let json = format!(
+            r#"{{"format": 1, "name": "AI", "version": "1", "parts": [{{"digest": "{digest}", {part}}}]{more}}}"#
+        );
+        InstalledMod {
+            digest: sha256(json.as_bytes()),
+            manifest: Arc::new(btm_lobby::manifest::read_checked(json.as_bytes()).unwrap()),
+        }
+    };
+    let part = |part: &str| made(part, "");
+    let hook = |hook: &str| {
+        let more = format!(r#", "hooks": [{{"hook": "{hook}", "part": "a.lua"}}]"#);
+        made(r#""kind": "lua", "name": "a.lua""#, &more)
+    };
+    for (m, changes) in [
+        (a_mod("Speed", "1"), false),
+        (hook("GameFrame"), false),
+        (hook("AllowComputerPlay"), true),
+        (hook("AIBuildRating"), true),
+        (
+            part(r#""kind": "module", "name": "ai.wasm", "replaces": "ai""#),
+            true,
+        ),
+        (
+            part(r#""kind": "module", "name": "e.wasm", "replaces": "economy""#),
+            false,
+        ),
+        (part(r#""kind": "data", "path": "AI/Default.txt""#), true),
+        (part(r#""kind": "data", "path": "ai/other.txt""#), false),
+    ] {
+        w.send(hk, scanned(&[&m]));
+        w.send(hk, Msg::Mods(ModMsg::Add(m.digest)));
+        let says = if changes {
+            "Computer (mod)"
+        } else {
+            "Computer"
+        };
+        assert_eq!(label(&w, &hk), says, "{:?}", m.manifest);
+        assert_eq!(label(&w, &gk), "Computer", "it doesn't have the mod yet");
+        w.send(gk, scanned(&[&m]));
+        assert_eq!(label(&w, &gk), says);
+        w.send(gk, scanned(&[]));
+        w.send(hk, Msg::Mods(ModMsg::Remove(0)));
+        assert_eq!(label(&w, &hk), "Computer");
+    }
+}
+
+#[test]
 fn a_ready_the_host_never_got_is_sent_again() {
     let (mut w, hk, gk) = seated();
     w.send(gk, Msg::Ready(false));
@@ -2421,9 +2518,14 @@ fn the_host_form_offers_kept_releases_first_and_downloads_before_the_room_opens(
     assert_eq!(
         l.host_form().unwrap().btm,
         Some(BtmChoice::Release(RELEASE.into())),
-        "the release last hosted with"
+        "the newest kept"
     );
     l.update(releases(&["v0.1.5", RELEASE, "v0.2.0-rc.1"]));
+    assert_eq!(
+        l.host_form().unwrap().btm,
+        Some(BtmChoice::Release("v0.1.5".into())),
+        "the newest of all, once GitHub has answered"
+    );
     let options = |l: &Lobby| -> Vec<(String, bool)> {
         l.release_options()
             .into_iter()
@@ -2450,7 +2552,7 @@ fn the_host_form_offers_kept_releases_first_and_downloads_before_the_room_opens(
     l.update(Msg::ShowPrereleases(false));
     assert_eq!(
         l.host_form().unwrap().btm,
-        Some(BtmChoice::Release(RELEASE.into())),
+        Some(BtmChoice::Release("v0.1.5".into())),
         "a prerelease no longer offered isn't kept as the choice"
     );
 
@@ -2484,6 +2586,42 @@ fn the_host_form_offers_kept_releases_first_and_downloads_before_the_room_opens(
             }
         ),
         s => panic!("{s:?}"),
+    }
+}
+
+#[test]
+fn a_room_opens_on_the_newest_btm_unless_the_player_picks_another() {
+    let pick = |l: &Lobby| l.host_form().unwrap().btm.clone();
+    let of = |id: &str| Some(BtmChoice::Release(id.into()));
+    let (mut l, _) = ready("Hostess");
+    assert_eq!(l.settings().release.as_deref(), Some(RELEASE));
+    l.update(Msg::OpenHostForm);
+    assert_eq!(pick(&l), of(RELEASE), "until GitHub has answered");
+    l.update(releases(&["v0.1.5", RELEASE]));
+    assert_eq!(pick(&l), of("v0.1.5"));
+    l.update(Msg::HostBtm(BtmChoice::Release(RELEASE.into())));
+    l.update(Msg::RefreshReleases);
+    l.update(releases(&["v0.2.0", "v0.1.5", RELEASE]));
+    assert_eq!(pick(&l), of(RELEASE), "the player's pick stays");
+    l.update(Msg::CloseHostForm);
+    l.update(Msg::OpenHostForm);
+    l.update(Msg::Releases(Err("no answer".into())));
+    assert_eq!(pick(&l), of(RELEASE), "the newest kept");
+
+    for typed in [false, true] {
+        let mut s = settings("Hostess");
+        s.local_btm = Some(LOCAL.into());
+        let pk = Identity::generate().public_key();
+        let (mut l, _) = Lobby::new("/cfg".into(), s, pk, NOW);
+        l.update(Msg::Connected(Ok(1)));
+        l.update(Msg::OpenHostForm);
+        assert_eq!(pick(&l), Some(BtmChoice::Local), "no release is known yet");
+        if typed {
+            l.update(Msg::LocalPath("/other/btm-playtest".into()));
+        }
+        l.update(releases(&["v0.1.5"]));
+        let local = Some(BtmChoice::Local);
+        assert_eq!(pick(&l), if typed { local } else { of("v0.1.5") });
     }
 }
 
@@ -4532,6 +4670,7 @@ fn a_newest_btm_downloading_gives_way_to_a_game() {
     };
     let (mut l, _) = ready("Me");
     let token = downloading(&mut l);
+    l.update(Msg::HostBtm(BtmChoice::Release(RELEASE.into())));
     assert_eq!(
         kinds(&l.update(Msg::CreateRoom)),
         ["open", "own-colours"],
@@ -5011,19 +5150,26 @@ fn single_player_downloads_its_release_first() {
 #[test]
 fn playing_alone_does_not_change_what_the_next_room_opens_on() {
     let (mut l, _) = ready("Solo");
-    l.update(Msg::Builds(vec![kept("v0.2.0"), kept(RELEASE)]));
+    l.update(Msg::Builds(vec![
+        kept("v0.2.0"),
+        kept("v0.1.5"),
+        kept(RELEASE),
+    ]));
     let pick = |l: &Lobby| l.host_form().unwrap().btm.clone();
     let hosted = Some(BtmChoice::Release(RELEASE.into()));
-    let tried = BtmChoice::Release("v0.2.0".into());
+    let newest = Some(BtmChoice::Release("v0.2.0".into()));
+    let tried = BtmChoice::Release("v0.1.5".into());
     l.update(Msg::OpenSinglePlayer);
     assert_eq!(pick(&l), hosted);
+    l.update(releases(&["v0.2.0", "v0.1.5", RELEASE]));
+    assert_eq!(pick(&l), hosted, "playing alone stays on the last one");
     l.update(Msg::HostBtm(tried.clone()));
     l.update(Msg::PlaySingle);
     l.update(Msg::BtmStarted(Ok(())));
     l.update(ended(Outcome::Finished, Some(0)));
     l.update(Msg::CloseHostForm);
     l.update(Msg::OpenHostForm);
-    assert_eq!(pick(&l), hosted);
+    assert_eq!(pick(&l), newest);
     l.update(Msg::CloseHostForm);
     l.update(Msg::OpenSinglePlayer);
     assert_eq!(pick(&l), Some(tried));

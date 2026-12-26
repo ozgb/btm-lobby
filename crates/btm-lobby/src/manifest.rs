@@ -741,6 +741,22 @@ pub fn read_checked(bytes: &[u8]) -> Result<Manifest, String> {
 }
 
 impl Manifest {
+    /// Whether computer players play otherwise with the mod: it plays for them or steers what
+    /// they build (`AllowComputerPlay` and the hooks named `AI…` of btm's `specs/hooks.md`), or
+    /// has a module or a default profile in place of the game's own.
+    pub fn changes_computers(&self) -> bool {
+        let hooks = self.hooks.iter().map(|h| h.hook.as_str());
+        let mut hooks = hooks.filter(|h| *h == "AllowComputerPlay" || h.starts_with("AI"));
+        hooks.next().is_some()
+            || self.parts.iter().any(|p| match &p.kind {
+                PartKind::Module { replaces, .. } => replaces.as_deref() == Some("ai"),
+                PartKind::Data { path, synced } => {
+                    *synced && path.eq_ignore_ascii_case("ai/default.txt")
+                }
+                PartKind::Lua { .. } => false,
+            })
+    }
+
     /// Whether btm would take these settings from a room; the text says which one it would refuse.
     pub fn check_settings(&self, given: &BTreeMap<String, String>) -> Result<(), String> {
         for (name, text) in given {
