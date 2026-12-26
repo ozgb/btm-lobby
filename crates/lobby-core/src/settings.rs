@@ -91,6 +91,8 @@ pub struct Settings {
     pub world: String,
     /// Says in public which mods the player downloads, for their counts (DESIGN 7.10).
     pub count_downloads: bool,
+    /// Desktop notifications while the player is in another window (DESIGN 5).
+    pub notifications: bool,
     /// The player's own colours last used, the newest first; at most [`RECENT_COLORS_MAX`].
     #[serde(deserialize_with = "readable_colors")]
     pub recent_colors: Vec<Rgb>,
@@ -145,6 +147,7 @@ impl Default for Settings {
             check_updates: true,
             world: String::new(),
             count_downloads: true,
+            notifications: true,
             recent_colors: Vec::new(),
             blocked: Vec::new(),
             blocked_before_import: Vec::new(),
@@ -282,6 +285,7 @@ mod tests {
         s.check_updates = false;
         s.world = "Frost".into();
         s.count_downloads = false;
+        s.notifications = false;
         s.nsec_viewed = Some(crate::Identity::generate().public_key());
         s.note_color(Rgb([212, 255, 30]));
         s.blossom_servers = vec!["https://cdn.example.com".into()];

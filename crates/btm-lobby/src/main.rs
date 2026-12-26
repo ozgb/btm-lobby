@@ -1,5 +1,6 @@
 //! btm-lobby: internet play, friends and room chat for btm, over Nostr.
 
+mod notify;
 #[cfg(test)]
 mod shots;
 mod theme;
@@ -93,6 +94,10 @@ fn run(app: &App, effects: Vec<Effect>) -> Task<Tagged> {
         Effect::AskAttention => window::latest().and_then(|id| {
             window::request_user_attention(id, Some(window::UserAttention::Informational))
         }),
+        Effect::Notify(text) => {
+            notify::show(text);
+            Task::none()
+        }
         e => Task::future(services.run(e)).then(|m| m.map_or_else(Task::none, Task::done)),
     }));
     tasks.map(move |m| (run, m))

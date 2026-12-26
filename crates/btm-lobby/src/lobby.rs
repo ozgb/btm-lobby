@@ -39,6 +39,7 @@ pub mod dms;
 pub mod install;
 pub mod marks;
 pub mod mods;
+mod notify;
 pub mod packs;
 pub mod profile;
 pub mod readme;
@@ -49,6 +50,7 @@ use bans::{BanMsg, Bans};
 use dms::{DmEffect, DmMsg, Dms};
 use install::{InstallEffect, InstallMsg, Own};
 use mods::{ModEffect, ModMsg, Mods};
+use notify::News;
 use packs::{PackEffect, PackMsg, Packs};
 use profile::{ProfileEffect, ProfileMsg, Trail};
 
@@ -155,6 +157,8 @@ pub enum Sub {
 pub enum Effect {
     /// Has the desktop point at the window, when the player is in another one: somebody asks to join.
     AskAttention,
+    /// Shows a desktop notification.
+    Notify(String),
     SaveSettings(Settings),
     /// Reads btm's own settings for first-run defaults; answered by `Msg::BtmDefaults`.
     ReadBtmConfig,
@@ -297,6 +301,7 @@ pub enum Msg {
     /// The world the window shows, by name; empty for another one each start.
     /// Whether to say in public which mods the player downloads.
     CountDownloads(bool),
+    Notifications(bool),
     World(String),
     /// The pointer is over this game in the list.
     PointGame(String),
@@ -879,6 +884,8 @@ pub struct Lobby {
     trail: Trail,
     dms: Dms,
     focused: bool,
+    /// When somebody last caused a notification, by what they did.
+    notified: HashMap<(PublicKey, News), u64>,
     bans: Bans,
     btm_settings: BtmSettingsState,
     /// Values changed on the settings page and not saved.
@@ -947,6 +954,7 @@ impl Lobby {
             trail: Trail::default(),
             dms: Dms::default(),
             focused: true,
+            notified: HashMap::new(),
             bans: Bans::default(),
             btm_settings: BtmSettingsState::NoBtm,
             btm_changes: BTreeMap::new(),
@@ -1913,6 +1921,10 @@ impl Lobby {
                 self.settings.count_downloads = on;
                 return vec![Effect::SaveSettings(self.settings.clone())];
             }
+            Msg::Notifications(on) => {
+                self.settings.notifications = on;
+                return vec![Effect::SaveSettings(self.settings.clone())];
+            }
             Msg::World(name) => {
                 self.settings.world = name;
                 return vec![Effect::SaveSettings(self.settings.clone())];
@@ -2257,7 +2269,12 @@ impl Lobby {
                 return self.read_open_talk();
             }
             Msg::Listing(l) => {
-                self.board.apply(l);
+                let is_new = !self.board.has(&l.host, &l.game);
+                let host = l.host;
+                let is_open = self.is_friend(&host) && !self.is_blocked(&host) && self.can_join(&l);
+                if self.board.apply(l) && is_new && is_open {
+                    return self.notify(host, News::Hosting).into_iter().collect();
+                }
             }
             Msg::Incoming(m) => return self.incoming(m),
             Msg::Tick(now) => {
@@ -3462,9 +3479,11 @@ impl Lobby {
                     _ => None,
                 };
                 let was_requesting = room.is_requesting(&m.sender);
+                let was_guest = room.guest(&m.sender).is_some();
                 let before = room.listing();
                 let out = room.handle(m.sender, &m.message, now);
                 let new_request = !was_requesting && room.is_requesting(&m.sender);
+                let has_joined = !was_guest && room.guest(&m.sender).is_some();
                 let mut fx = host_changes(h.room.as_ref(), before, out);
                 if let Some(left) = left
                     && btm_busy
@@ -3475,9 +3494,13 @@ impl Lobby {
                 }
                 if new_request {
                     fx.push(Effect::AskAttention);
+                    fx.extend(self.notify(m.sender, News::Request));
                     if !self.profiles.contains_key(&m.sender) {
                         fx.push(Effect::FetchProfiles(vec![m.sender]));
                     }
+                }
+                if has_joined {
+                    fx.extend(self.notify(m.sender, News::Joined));
                 }
                 fx
             }
@@ -3517,10 +3540,16 @@ impl Lobby {
                 Vec::new()
             }
             GuestEvent::Accepted { .. } => {
+                let is_news = g.phase != GuestPhase::Seated;
+                let host = g.view.host();
                 g.phase = GuestPhase::Seated;
                 g.ready_sent_at = now;
                 let addr = g.net.and_then(|net| my_addr(&g.view, &net));
-                send(addr.into_iter().collect())
+                let mut fx = send(addr.into_iter().collect());
+                if is_news {
+                    fx.extend(self.notify(host, News::Accepted));
+                }
+                fx
             }
             GuestEvent::Refused(reason) => {
                 let why = match reason {

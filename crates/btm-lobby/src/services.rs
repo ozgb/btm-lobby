@@ -918,7 +918,8 @@ impl Services {
 
     /// Starts an effect. The synchronous part (queueing relay writes in order) happens now; the
     /// returned future does the rest. `Effect::Copy`,
-    /// `Effect::CopyNsec`, `Effect::Reload` and `Effect::AskAttention` are the UI's and do nothing here.
+    /// `Effect::CopyNsec`, `Effect::Reload`,
+    /// `Effect::AskAttention` and `Effect::Notify` are the UI's and do nothing here.
     pub fn run(&self, effect: Effect) -> Pending {
         let s = self.clone();
         match effect {
@@ -1255,9 +1256,11 @@ impl Services {
                 .err()
                 .map(|e| Msg::Failed(format!("Could not stop btm: {e}")))
             }),
-            Effect::Copy(_) | Effect::CopyNsec(_) | Effect::Reload(_) | Effect::AskAttention => {
-                nothing()
-            }
+            Effect::Copy(_)
+            | Effect::CopyNsec(_)
+            | Effect::Reload(_)
+            | Effect::AskAttention
+            | Effect::Notify(_) => nothing(),
             Effect::ImportNsec(nsec) => Box::pin(async move {
                 let result = blocking(move || {
                     let Inner {

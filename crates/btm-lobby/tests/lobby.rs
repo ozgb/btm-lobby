@@ -234,6 +234,7 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
             Effect::LoadModMaps { .. } => "mod-maps",
             Effect::LoadUnits(_) => "units",
             Effect::AskAttention => "attention",
+            Effect::Notify(_) => "notify",
         })
         .collect()
 }
@@ -7600,7 +7601,7 @@ fn a_dm_in_an_open_conversation_waits_for_the_player_to_look() {
     l.update(Msg::Dms(DmMsg::Open(ann)));
     l.update(Msg::Focused(false));
     let fx = arrives(&mut l, &dm(ann, me, "now?", NOW));
-    assert_eq!(kinds(&fx), ["attention"]);
+    assert_eq!(kinds(&fx), ["attention", "notify"]);
     assert_eq!(l.unread_dms(), 1);
     assert_eq!(kinds(&l.update(Msg::Focused(true))), ["dm-mark"]);
     assert_eq!(l.unread_dms(), 0);
@@ -8105,4 +8106,125 @@ fn a_friend_whose_note_was_lost_is_not_marked_or_hidden() {
     // no longer followed
     l.update(Msg::Follows(Ok(Vec::new())));
     assert!(l.never_opened(&ann));
+}
+
+/// The notifications among these effects.
+fn notes(fx: &[Effect]) -> Vec<&str> {
+    fx.iter()
+        .filter_map(|e| match e {
+            Effect::Notify(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn named(pk: PublicKey, name: &str) -> Msg {
+    Msg::Profiles(HashMap::from([(
+        pk,
+        Profile {
+            pubkey: pk,
+            name: Some(name.into()),
+            picture: None,
+        },
+    )]))
+}
+
+#[test]
+fn a_friends_message_notifies_a_player_in_another_window() {
+    let ann = key();
+    let (mut l, me) = caught_up(ann);
+    l.update(named(ann, "Ann"));
+    let fx = arrives(&mut l, &dm(ann, me, "seen", NOW));
+    assert!(notes(&fx).is_empty(), "the window has the focus");
+
+    l.update(Msg::Focused(false));
+    let fx = arrives(&mut l, &dm(ann, me, "one", NOW + 1));
+    assert_eq!(notes(&fx), ["Ann sent you a message"]);
+    let fx = arrives(&mut l, &dm(ann, me, "two", NOW + 2));
+    assert_eq!(kinds(&fx), ["attention"], "not one for each line");
+    l.update(Msg::Tick(NOW + 30));
+    let fx = arrives(&mut l, &dm(ann, me, "three", NOW + 30));
+    assert_eq!(notes(&fx).len(), 1);
+
+    let fx = arrives(&mut l, &dm(key(), me, "spam", NOW + 30));
+    assert!(notes(&fx).is_empty(), "a request is quiet");
+
+    l.update(Msg::Tick(NOW + 90));
+    assert_eq!(kinds(&l.update(Msg::Notifications(false))), ["save"]);
+    let fx = arrives(&mut l, &dm(ann, me, "four", NOW + 90));
+    assert_eq!(kinds(&fx), ["attention"]);
+}
+
+#[test]
+fn a_host_and_a_guest_in_other_windows_hear_of_each_other() {
+    let (mut w, hk, gk) = ask_under(JoinRule::Nobody, false, false);
+    w.send(gk, Msg::Leave);
+    w.send(hk, Msg::Focused(false));
+    w.send(gk, Msg::Focused(false));
+    w.take(&hk);
+    let game = w.get(&gk).games()[0].game.clone();
+    w.send(gk, Msg::Join { game, host: hk });
+    let token = token_of(&w.take(&gk));
+    let result = Ok(net(50000));
+    w.send(gk, Msg::Discovered { token, result });
+    assert_eq!(
+        notes(&w.take(&hk)),
+        [format!("{} asks to join your game", short_npub(&gk))]
+    );
+    assert!(notes(&w.take(&gk)).is_empty());
+    w.send(hk, Msg::AcceptRequest(gk));
+    assert_eq!(notes(&w.take(&gk)), ["Hostess let you into the game"]);
+    assert!(
+        notes(&w.take(&hk)).is_empty(),
+        "the host let them in itself"
+    );
+}
+
+#[test]
+fn a_guest_who_need_not_ask_is_announced() {
+    let (mut w, hk, gk) = ask_under(JoinRule::Everyone, false, false);
+    w.send(gk, Msg::Leave);
+    w.send(hk, Msg::Focused(false));
+    w.take(&hk);
+    let game = w.get(&gk).games()[0].game.clone();
+    w.send(gk, Msg::Join { game, host: hk });
+    let token = token_of(&w.take(&gk));
+    let result = Ok(net(50000));
+    w.send(gk, Msg::Discovered { token, result });
+    assert_eq!(notes(&w.take(&hk)), ["Guest joined your game"]);
+}
+
+#[test]
+fn a_friends_new_game_is_announced_once() {
+    let (w, hk, _) = ask_under(JoinRule::Friends, false, false);
+    let open = w.get(&hk).games()[0].clone();
+    let (mut l, _) = caught_up(hk);
+    l.update(named(hk, "Ann"));
+    l.update(Msg::Focused(false));
+
+    let mut strangers = open.clone();
+    strangers.host = key();
+    assert!(l.update(Msg::Listing(strangers)).is_empty());
+    let fx = l.update(Msg::Listing(open.clone()));
+    assert_eq!(notes(&fx), ["Ann is hosting a game"]);
+    l.update(Msg::Tick(NOW + 60));
+    let mut again = open;
+    again.created_at += 60;
+    again.expires_at = Some(NOW + 180);
+    assert!(l.update(Msg::Listing(again)).is_empty(), "the same game");
+}
+
+#[test]
+fn nothing_notifies_a_player_in_a_match() {
+    let (mut w, hk, gk) = seated();
+    w.send(gk, Msg::Follows(Ok(vec![hk])));
+    w.send(gk, Msg::Followers(Ok(vec![hk])));
+    w.send(gk, history(&[], true));
+    w.send(gk, Msg::Focused(false));
+    readies(&mut w, gk);
+    w.send(hk, Msg::Start);
+    w.send(hk, Msg::BtmStarted(Ok(())));
+    w.take(&gk);
+    w.send(gk, Msg::Dms(DmMsg::Arrived(dm(hk, gk, "gl", NOW))));
+    assert!(notes(&w.take(&gk)).is_empty());
 }
