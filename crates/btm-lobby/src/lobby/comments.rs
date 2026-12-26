@@ -196,21 +196,25 @@ impl Lobby {
             .sum()
     }
 
-    /// How many comments [`Self::talks`] leaves out because their authors never opened the lobby.
-    pub fn hidden_comments(&self, of: &Subject) -> usize {
-        let all = self.comments(of).into_iter();
-        all.filter(|c| !self.is_blocked(&c.by)).count() - self.comment_count(of)
+    /// The comments [`Self::talks`] leaves out because their authors never opened the lobby, the
+    /// newest first.
+    pub fn hidden_comments(&self, of: &Subject) -> Vec<&ModComment> {
+        let talks = self.talks(of);
+        let shown = talks.iter().flat_map(|t| t.top.iter().chain(&t.replies));
+        let shown: HashSet<EventId> = shown.map(|c| c.id).collect();
+        let mut hidden = self.comments(of);
+        hidden.retain(|c| !self.is_blocked(&c.by) && !shown.contains(&c.id));
+        hidden.sort_by_key(|c| (Reverse(c.created_at), c.id));
+        hidden
     }
 
     /// The comments as they are shown: first those where the player, the subject's author or the
     /// player's circle said something, the newest first. Those of blocked players are left out, and
-    /// those of players who never opened the lobby, unless they were asked for or someone else
-    /// replied to them.
+    /// those of players who never opened the lobby, unless someone else replied to them.
     pub fn talks(&self, of: &Subject) -> Vec<Talk<'_>> {
         let all = self.comments(of);
         let by_id: HashMap<EventId, &ModComment> = all.iter().map(|c| (c.id, *c)).collect();
         let mut talks: HashMap<EventId, Talk<'_>> = HashMap::new();
-        let show_all = self.threads.get(of).is_some_and(|t| t.show_outsiders);
         let mut answered: HashSet<EventId> = HashSet::new();
         for c in all
             .iter()
@@ -222,7 +226,7 @@ impl Lobby {
             }
         }
         for c in &all {
-            if !show_all && self.is_outsiders(c) && !answered.contains(&c.id) {
+            if self.is_outsiders(c) && !answered.contains(&c.id) {
                 continue;
             }
             let id = top_of(&by_id, c);

@@ -23,6 +23,9 @@ use crate::theme::{self, GAP, PAD, TEXT, Tone, badge, button, quiet, small, text
 /// other comments away.
 const REPLIES_SHOWN: usize = 3;
 
+const LIKELY_SPAM: &str =
+    "These comments were left by users who've never opened the lobby - likely spam";
+
 /// The votes on a mod or a mod pack, with how many comments it has. `None` until the relays have
 /// been asked.
 pub(super) fn feedback(lobby: &Lobby, of: &Subject) -> Option<Element<'static, Msg>> {
@@ -79,7 +82,7 @@ pub(super) fn section(lobby: &Lobby, of: Subject, narrow: bool) -> Element<'stat
     }
     let talks = lobby.talks(&of);
     let hidden = lobby.hidden_comments(&of);
-    if talks.is_empty() && hidden == 0 && matches!(thread.list, Loaded::Ready(_)) {
+    if talks.is_empty() && hidden.is_empty() && matches!(thread.list, Loaded::Ready(_)) {
         list = list.push(small("The relays asked know of none."));
     }
     for (i, t) in talks.into_iter().enumerate() {
@@ -87,23 +90,27 @@ pub(super) fn section(lobby: &Lobby, of: Subject, narrow: bool) -> Element<'stat
             .push((i > 0).then(theme::faint_rule))
             .push(talk(lobby, thread, &of, t, narrow));
     }
-    if hidden > 0 || thread.show_outsiders {
-        let (says, label) = if thread.show_outsiders {
-            (
-                "Comments by people who have never opened btm-lobby are shown.".into(),
-                "Hide",
-            )
+    if !hidden.is_empty() {
+        let shown = thread.show_outsiders;
+        let label = if shown {
+            "Hide these comments"
         } else {
-            (
-                format!("Hidden, by people who have never opened btm-lobby: {hidden}"),
-                "Show",
-            )
+            "Show hidden comments"
         };
-        let turn = act(CommentMsg::ShowOutsiders(!thread.show_outsiders));
-        let line = row![small(says), quiet(label).on_press(turn)]
-            .spacing(GAP)
-            .align_y(Alignment::Center);
-        list = list.push(line.wrap());
+        list = list.push(quiet(label).on_press(act(CommentMsg::ShowOutsiders(!shown))));
+        if shown {
+            list = list.push(text(LIKELY_SPAM).style(text::warning));
+            let all = lobby.comments(&of);
+            for (i, c) in hidden.into_iter().enumerate() {
+                let to = c.parent.and_then(|p| all.iter().find(|a| a.id == p));
+                list = list.push((i > 0).then(theme::faint_rule)).push(comment(
+                    lobby,
+                    thread,
+                    c,
+                    to.map(|a| a.by),
+                ));
+            }
+        }
     }
     if matches!(&thread.list, Loaded::Ready(l) if l.more) {
         list = list.push(small(format!(

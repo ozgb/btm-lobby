@@ -7790,7 +7790,7 @@ fn comments_by_those_who_never_opened_the_lobby_are_folded_away() {
     ];
     let fx = read_comments(&mut l, &of, comments, Vec::new());
     assert_eq!(kinds(&fx), ["profiles", "users", "mod-comment-details"]);
-    assert_eq!(l.hidden_comments(&of), 0, "until it is known");
+    assert!(l.hidden_comments(&of).is_empty(), "until it is known");
     l.update(Msg::Users(HashMap::from([
         (friend.public_key(), false),
         (author.public_key(), false),
@@ -7809,14 +7809,15 @@ fn comments_by_those_who_never_opened_the_lobby_are_folded_away() {
             answered
         ]
     );
-    assert_eq!(l.hidden_comments(&of), 2);
+    let hidden: Vec<&str> = l.hidden_comments(&of).iter().map(|c| &c.text[..]).collect();
+    assert_eq!(hidden, ["spam", "more spam"]);
+    assert_eq!(l.comment_count(&of), 6);
     assert!(l.never_opened(&friend.public_key()), "shown, but marked");
     assert!(!l.never_opened(&unknown.public_key()));
 
     l.update(comment(&of, CommentMsg::ShowOutsiders(true)));
-    assert_eq!((l.hidden_comments(&of), talks(&l, &of).len()), (0, 6));
-    l.update(comment(&of, CommentMsg::ShowOutsiders(false)));
-    assert_eq!(l.hidden_comments(&of), 2);
+    assert!(l.thread(&of).unwrap().show_outsiders);
+    assert_eq!(talks(&l, &of).len(), 5, "they stay apart");
 }
 
 #[test]
@@ -7860,7 +7861,7 @@ fn a_reply_that_was_answered_is_shown_with_the_answer() {
     l.update(Msg::Users(HashMap::from([(outsider.public_key(), false)])));
     let replies = vec!["middle".to_string(), "answer".to_string()];
     assert_eq!(talks(&l, &of), [(Some("top".to_string()), replies)]);
-    assert_eq!((l.comment_count(&of), l.hidden_comments(&of)), (3, 1));
+    assert_eq!((l.comment_count(&of), l.hidden_comments(&of).len()), (3, 1));
 }
 
 #[test]
