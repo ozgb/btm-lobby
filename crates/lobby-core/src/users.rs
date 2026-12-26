@@ -1,6 +1,6 @@
-//! The public note that a player has opened the lobby (DESIGN 2.7).
+//! The public note that a player has opened the lobby (DESIGN 2.8).
 
-use nostr::prelude::{Event, EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp};
+use nostr::prelude::{Event, EventBuilder, FinalizeEvent, Keys, Kind, PublicKey, Tag, Timestamp};
 
 use crate::error::Result;
 
@@ -26,6 +26,12 @@ pub fn is_user_note(event: &Event) -> bool {
     event.kind == user_kind() && event.tags.identifier().as_deref() == Some(USER_TAG)
 }
 
+/// The note of `author` in this JSON, if it is one.
+pub(crate) fn read_note(json: &str, author: &PublicKey) -> Option<Event> {
+    let note = Event::from_json(json).ok()?;
+    (note.pubkey == *author && is_user_note(&note) && note.verify().is_ok()).then_some(note)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -36,6 +42,9 @@ mod tests {
         let note = to_event(&keys, 7.into()).unwrap();
         assert!(note.verify().is_ok() && is_user_note(&note));
         assert_eq!(note.pubkey, keys.public_key());
+        let read = |by: &Keys| read_note(&note.as_json(), &by.public_key());
+        assert_eq!(read(&keys), Some(note.clone()));
+        assert_eq!(read(&Keys::generate()), None);
         let other = EventBuilder::new(user_kind(), "")
             .tag(Tag::identifier("other"))
             .finalize(&keys)

@@ -824,8 +824,7 @@ pub struct Lobby {
     follows: Vec<PublicKey>,
     followers: Vec<PublicKey>,
     profiles: HashMap<PublicKey, Profile>,
-    /// Whether each player ever opened the lobby, where the relays said.
-    users: HashMap<PublicKey, bool>,
+    users: users::Users,
     friend_input: String,
     host_form: Option<HostForm>,
     session: Session,
@@ -897,7 +896,7 @@ impl Lobby {
             follows: Vec::new(),
             followers: Vec::new(),
             profiles: HashMap::new(),
-            users: HashMap::new(),
+            users: users::Users::default(),
             friend_input: String::new(),
             host_form: None,
             session: Session::None,
@@ -2224,6 +2223,7 @@ impl Lobby {
                     self.connect_dms(generation),
                 ];
                 fx.extend(self.fetch_unknown_profiles(self.blocked().to_vec()));
+                fx.extend(self.ask_users_again());
                 return fx;
             }
             Msg::Connected(Err(e)) => self.connection = Connection::Failed(e),
@@ -2302,7 +2302,7 @@ impl Lobby {
                 return self.fail(&format!("Could not read your followers: {e}"));
             }
             Msg::Profiles(p) => self.profiles.extend(p),
-            Msg::Users(found) => self.users_checked(found),
+            Msg::Users(found) => return self.users_checked(found).into_iter().collect(),
             Msg::Followed(Ok(())) => return vec![Effect::FetchFollows],
             Msg::Followed(Err(e)) => {
                 return self.fail(&format!("Could not save your follows: {e}"));

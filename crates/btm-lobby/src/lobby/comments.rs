@@ -185,7 +185,7 @@ impl Lobby {
 
     /// Whether `c` is kept back because its author never opened the lobby.
     fn is_outsiders(&self, c: &ModComment) -> bool {
-        self.never_opened(&c.by) && c.by != c.of.author && !self.is_in_circle(&c.by)
+        self.is_outsider(&c.by) && c.by != c.of.author
     }
 
     /// How many comments and replies are shown.
@@ -211,8 +211,18 @@ impl Lobby {
         let by_id: HashMap<EventId, &ModComment> = all.iter().map(|c| (c.id, *c)).collect();
         let mut talks: HashMap<EventId, Talk<'_>> = HashMap::new();
         let show_all = self.threads.get(of).is_some_and(|t| t.show_outsiders);
+        let mut answered: HashSet<EventId> = HashSet::new();
+        for c in all
+            .iter()
+            .filter(|c| !self.is_blocked(&c.by) && !self.is_outsiders(c))
+        {
+            let mut parent = c.parent;
+            while let Some(p) = parent.filter(|p| answered.insert(*p)) {
+                parent = by_id.get(&p).and_then(|c| c.parent);
+            }
+        }
         for c in &all {
-            if !show_all && self.is_outsiders(c) {
+            if !show_all && self.is_outsiders(c) && !answered.contains(&c.id) {
                 continue;
             }
             let id = top_of(&by_id, c);

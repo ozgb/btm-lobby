@@ -368,26 +368,38 @@ impl LobbyClient {
         self.publish(&event).await
     }
 
-    /// Notes in public that this player has opened the lobby. A note the relays have is sent again
-    /// as it is: it reaches the relays that lack it, and doesn't tell when the lobby was opened last.
-    pub async fn note_opened(&self) -> Result<()> {
-        let mine = Self::user_notes(&[self.public_key()]);
-        let answer = self.query(mine, MODS_BYTES_MAX).await;
-        let kept = answer
+    /// The note that this player has opened the lobby, as JSON: `kept` if it is one, else what the
+    /// relays have, else a new one. A new one replaces theirs and tells when it was made, so the
+    /// caller keeps what this gives.
+    pub async fn opened_note(&self, kept: Option<&str>) -> Result<String> {
+        let me = self.public_key();
+        if let Some(note) = kept.and_then(|json| users::read_note(json, &me)) {
+            return Ok(note.as_json());
+        }
+        let answer = self.query(Self::user_notes(&[me]), MODS_BYTES_MAX).await;
+        let theirs = answer
             .events
             .into_iter()
-            .filter(|e| e.pubkey == self.public_key() && is_user_note(e) && e.verify().is_ok())
+            .filter(|e| e.pubkey == me && is_user_note(e) && e.verify().is_ok())
             .max_by_key(|e| e.created_at);
-        let note = match kept {
+        let note = match theirs {
             Some(note) => note,
             None => users::to_event(&self.keys, Timestamp::now())?,
         };
+        Ok(note.as_json())
+    }
+
+    /// Sends the note from [`Self::opened_note`] to every relay, also those that have it.
+    pub async fn publish_note(&self, note: &str) -> Result<()> {
+        let note = users::read_note(note, &self.public_key())
+            .ok_or_else(|| Error::Protocol("not this player's note".into()))?;
         self.publish(&note).await
     }
 
     /// Whether each of these players has ever opened the lobby. Those the relays have no note of
-    /// are left out unless every relay asked gave its whole answer.
+    /// are left out unless every relay of the player's is connected and gave its whole answer.
     pub async fn lobby_users(&self, players: &[PublicKey]) -> HashMap<PublicKey, bool> {
+        let all_up = self.relays().await.iter().all(|r| r.connected);
         let chunks: Vec<Vec<PublicKey>> = players.chunks(USERS_ASKED).map(<[_]>::to_vec).collect();
         let asked = futures::stream::iter(chunks)
             .map(|some| async move {
@@ -400,7 +412,7 @@ impl LobbyClient {
                     .collect();
                 let known = some.iter().map(|pk| (*pk, have.contains(pk)));
                 known
-                    .filter(|(_, has)| *has || answer.complete)
+                    .filter(|(_, has)| *has || (all_up && answer.complete && !answer.refused))
                     .collect::<Vec<_>>()
             })
             .buffer_unordered(MARK_QUESTIONS);
@@ -1173,15 +1185,19 @@ impl LobbyClient {
             client: self.client.clone(),
             id: id.clone(),
         };
-        let mut waiting: HashSet<RelayUrl> =
+        let (mut waiting, refused): (HashSet<RelayUrl>, bool) =
             match self.client.subscribe(target).with_id(id.clone()).await {
-                Ok(output) => output.success.into_keys().collect(),
-                Err(_) => HashSet::new(),
+                Ok(output) => (
+                    output.success.into_keys().collect(),
+                    !output.failed.is_empty(),
+                ),
+                Err(_) => (HashSet::new(), true),
             };
         let mut answer = Answer {
             events: Vec::new(),
             answered: false,
             complete: !waiting.is_empty(),
+            refused,
             most: 0,
         };
         // bytes and events
@@ -1363,6 +1379,8 @@ struct Answer {
     answered: bool,
     /// Every relay that was asked sent all it has.
     complete: bool,
+    /// The question didn't get to some relay.
+    refused: bool,
     /// The most events one relay sent.
     most: usize,
 }

@@ -5337,7 +5337,6 @@ fn answers_for_one_profile_do_not_show_on_another() {
             "person-followers",
             "person-mods",
             "profiles",
-            "users"
         ]
     );
     l.update(person_follows(anns, &[cid], false));
@@ -7476,16 +7475,23 @@ fn older_dms_are_asked_for_again_when_a_relay_is_back() {
     assert!(l.update(relays(false)).is_empty());
     l.update(history(&[], false));
     assert!(l.dm_history_failed().is_some());
-    assert_eq!(kinds(&l.update(relays(true))), ["dm-history"]);
+    assert_eq!(
+        kinds(&l.update(relays(true))),
+        ["note-opened", "dm-history"]
+    );
     assert!(l.dm_history_failed().is_none());
 
     // gone and back before the answer
     l.update(relays(false));
-    assert!(l.update(relays(true)).is_empty());
+    assert_eq!(kinds(&l.update(relays(true))), ["note-opened"]);
     assert_eq!(kinds(&l.update(history(&[], false))), ["dm-history"]);
     assert!(l.update(history(&[], true)).is_empty());
     l.update(relays(false));
-    assert!(l.update(relays(true)).is_empty(), "nothing is missing");
+    assert_eq!(
+        kinds(&l.update(relays(true))),
+        ["note-opened"],
+        "nothing is missing"
+    );
 }
 
 #[test]
@@ -7838,4 +7844,58 @@ fn a_stranger_who_writes_is_checked_for_the_lobby() {
     l.update(Msg::Users(HashMap::from([(eve, true)])));
     l.update(Msg::Users(HashMap::from([(eve, false)])));
     assert!(!l.never_opened(&eve), "one relay lacks the note");
+}
+
+#[test]
+fn a_reply_that_was_answered_is_shown_with_the_answer() {
+    let author = Identity::generate();
+    let (mut l, _, of, _) = on_a_mods_page(&author);
+    let [user, outsider] = [(); 2].map(|()| Identity::generate());
+    let top = commented(&of, &user, "top", NOW - 9);
+    let middle = replied(&of, Some(&top), &outsider, "middle", NOW - 8);
+    let answer = replied(&of, Some(&middle), &user, "answer", NOW - 7);
+    let spam = replied(&of, Some(&middle), &outsider, "spam", NOW - 6);
+    let comments = vec![top, middle, answer, spam];
+    read_comments(&mut l, &of, comments, Vec::new());
+    l.update(Msg::Users(HashMap::from([(outsider.public_key(), false)])));
+    let replies = vec!["middle".to_string(), "answer".to_string()];
+    assert_eq!(talks(&l, &of), [(Some("top".to_string()), replies)]);
+    assert_eq!((l.comment_count(&of), l.hidden_comments(&of)), (3, 1));
+}
+
+#[test]
+fn many_strangers_are_checked_in_few_questions() {
+    let (mut l, me) = caught_up(key());
+    let asked = |fx: &[Effect]| -> Vec<Vec<PublicKey>> {
+        let all = fx.iter().filter_map(|e| match e {
+            Effect::CheckUsers(k) => Some(k.clone()),
+            _ => None,
+        });
+        all.collect()
+    };
+    let spammers: Vec<PublicKey> = (0..40).map(|_| key()).collect();
+    let mut questions = Vec::new();
+    for pk in &spammers {
+        questions.extend(asked(&arrives(&mut l, &dm(*pk, me, "spam", NOW))));
+    }
+    assert_eq!(questions, [vec![spammers[0]]]);
+    // no relay gave a whole answer
+    let rest = asked(&l.update(Msg::Users(HashMap::new())));
+    assert_eq!((rest.len(), rest[0].len()), (1, 39));
+    let all = rest[0].iter().map(|pk| (*pk, false)).collect();
+    assert!(l.update(Msg::Users(all)).is_empty());
+    assert!(!l.never_opened(&spammers[0]));
+    // the first one is asked about again
+    let fx = l.update(Msg::Dms(DmMsg::Open(spammers[0])));
+    assert_eq!(asked(&fx), [vec![spammers[0]]]);
+    // also when the connection that was asked is gone
+    let fx = l.update(Msg::Connected(Ok(2)));
+    assert!(asked(&fx).is_empty());
+    let fx = arrives(&mut l, &dm(spammers[0], me, "more", NOW + 1));
+    assert!(asked(&fx).is_empty(), "with the history");
+    let fx = l.update(Msg::Dms(DmMsg::History {
+        generation: 2,
+        result: Ok((Vec::new(), true)),
+    }));
+    assert_eq!(asked(&fx), [vec![spammers[0]]]);
 }

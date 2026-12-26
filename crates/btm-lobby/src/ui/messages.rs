@@ -88,14 +88,18 @@ pub(super) fn messages(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
         .into()
 }
 
-/// Chooses between the conversations and the requests, with how many of these have something new.
+/// Chooses between the conversations and the requests, with how many of these have something new,
+/// without those folded away.
 fn list_tabs(lobby: &Lobby, requests: &[TalkRow]) -> Element<'static, Msg> {
     let tab = |label: String, on: bool| {
         quiet(label)
             .style(button::tab(on == lobby.shows_dm_requests()))
             .on_press(act(DmMsg::ShowRequests(on)))
     };
-    let label = match requests.iter().filter(|r| r.unread > 0).count() {
+    let new = requests
+        .iter()
+        .filter(|r| r.unread > 0 && !lobby.is_outsider(&r.peer));
+    let label = match new.count() {
         0 => "Requests".into(),
         n => format!("Requests ({n})"),
     };
@@ -107,7 +111,7 @@ fn list_tabs(lobby: &Lobby, requests: &[TalkRow]) -> Element<'static, Msg> {
 fn list(lobby: &Lobby, talks: Vec<TalkRow>, none: &'static str) -> Element<'static, Msg> {
     let (outsiders, talks): (Vec<TalkRow>, Vec<TalkRow>) = talks
         .into_iter()
-        .partition(|r| lobby.is_dm_request(&r.peer) && lobby.never_opened(&r.peer));
+        .partition(|r| lobby.is_dm_request(&r.peer) && lobby.is_outsider(&r.peer));
     let mut col = column![].width(Fill);
     if talks.is_empty() {
         col = col.push(container(small(none)).padding([PAD, 0.0]));

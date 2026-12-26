@@ -925,6 +925,7 @@ fn shots_of_messages() {
     shot("messages-outsider", "Rust", WIDE, &l);
     l.update(Msg::Dms(DmMsg::ShowOutsiders(false)));
     l.update(Msg::Dms(DmMsg::Close));
+    l.update(Msg::Dms(DmMsg::ShowRequests(false)));
     shot("messages-list", "Lagoon", WIDE, &l);
     shot("messages-list-narrow", "Frost", phone, &l);
     l.update(Msg::Dms(DmMsg::Open(marrow)));
