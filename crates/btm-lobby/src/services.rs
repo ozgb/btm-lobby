@@ -1032,6 +1032,16 @@ impl Services {
                     Err(e) => Msg::Failed(format!("Could not read profiles: {e}")),
                 })
             }),
+            Effect::NoteOpened => Box::pin(async move {
+                let e = s.client()?.note_opened().await.err()?;
+                Some(Msg::Failed(format!(
+                    "Could not tell the relays that you use the lobby: {e}"
+                )))
+            }),
+            Effect::CheckUsers(keys) => Box::pin(async move {
+                let c = s.client()?;
+                Some(Msg::Users(c.lobby_users(&keys).await))
+            }),
             Effect::Follow(pk) => Box::pin(async move {
                 let c = s.client()?;
                 Some(Msg::Followed(c.follow(pk).await.map_err(|e| e.to_string())))

@@ -39,6 +39,7 @@ pub mod mods;
 pub mod packs;
 pub mod profile;
 pub mod readme;
+mod users;
 
 use bans::{BanMsg, Bans};
 use dms::{DmEffect, DmMsg, Dms};
@@ -189,6 +190,10 @@ pub enum Effect {
     FetchFollowers,
     /// Answered by `Msg::Profiles`.
     FetchProfiles(Vec<PublicKey>),
+    /// Notes in public that this player has opened the lobby.
+    NoteOpened,
+    /// Asks whether these players ever opened the lobby; answered by `Msg::Users`.
+    CheckUsers(Vec<PublicKey>),
     /// Answered by `Msg::Followed`.
     Follow(PublicKey),
     /// Answered by `Msg::Followed`.
@@ -410,6 +415,8 @@ pub enum Msg {
     Follows(Result<Vec<PublicKey>, String>),
     Followers(Result<Vec<PublicKey>, String>),
     Profiles(HashMap<PublicKey, Profile>),
+    /// Whether players ever opened the lobby, without those it isn't known of.
+    Users(HashMap<PublicKey, bool>),
     Followed(Result<(), String>),
     ModMapsLoaded {
         dir: PathBuf,
@@ -809,6 +816,8 @@ pub struct Lobby {
     follows: Vec<PublicKey>,
     followers: Vec<PublicKey>,
     profiles: HashMap<PublicKey, Profile>,
+    /// Whether each player ever opened the lobby, where the relays said.
+    users: HashMap<PublicKey, bool>,
     friend_input: String,
     host_form: Option<HostForm>,
     session: Session,
@@ -880,6 +889,7 @@ impl Lobby {
             follows: Vec::new(),
             followers: Vec::new(),
             profiles: HashMap::new(),
+            users: HashMap::new(),
             friend_input: String::new(),
             host_form: None,
             session: Session::None,
@@ -2182,6 +2192,7 @@ impl Lobby {
                 self.connection = Connection::Online(generation);
                 return vec![
                     Effect::SetProfile(self.settings.name.clone()),
+                    Effect::NoteOpened,
                     Effect::FetchFollows,
                     Effect::FetchFollowers,
                     Effect::RelayStatus,
@@ -2260,6 +2271,7 @@ impl Lobby {
                 return self.fail(&format!("Could not read your followers: {e}"));
             }
             Msg::Profiles(p) => self.profiles.extend(p),
+            Msg::Users(found) => self.users_checked(found),
             Msg::Followed(Ok(())) => return vec![Effect::FetchFollows],
             Msg::Followed(Err(e)) => {
                 return self.fail(&format!("Could not save your follows: {e}"));

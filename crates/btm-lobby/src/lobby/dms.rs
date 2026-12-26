@@ -42,6 +42,8 @@ pub enum DmMsg {
     Retry(EventId),
     /// Asks the relays for older messages again.
     Reload,
+    /// Lists the conversations begun by those who never opened the lobby, or folds them away.
+    ShowOutsiders(bool),
 
     Read(ReadIds),
     Arrived(Dm),
@@ -101,6 +103,7 @@ pub(super) struct Dms {
     caught_up: bool,
     /// Why older messages may be missing.
     history_failed: Option<String>,
+    show_outsiders: bool,
 }
 
 impl Dms {
@@ -157,6 +160,10 @@ impl Lobby {
 
     pub fn can_send_dm(&self) -> bool {
         matches!(self.connection, Connection::Online(_))
+    }
+
+    pub fn shows_outsider_dms(&self) -> bool {
+        self.dms.show_outsiders
     }
 
     pub fn dm_history_failed(&self) -> Option<&str> {
@@ -221,6 +228,7 @@ impl Lobby {
                     return vec![self.ask_dm_history(generation)];
                 }
             }
+            DmMsg::ShowOutsiders(on) => self.dms.show_outsiders = on,
             DmMsg::Read(marks) => {
                 for (pk, ids) in marks {
                     self.dms.read.entry(pk).or_default().extend(ids);
@@ -301,6 +309,9 @@ impl Lobby {
         self.dms.open = Some(pk);
         let mut fx = self.read_open_talk();
         fx.extend(self.name_dm_peers());
+        if self.never_opened(&pk) {
+            fx.extend(self.check_users([pk]));
+        }
         fx
     }
 
@@ -331,16 +342,19 @@ impl Lobby {
         Vec::new()
     }
 
-    /// Asks for the names of the players in the conversations, once each for a connection: some
-    /// have none.
-    fn name_dm_peers(&mut self) -> Option<Effect> {
+    /// Asks for the names of the players in the conversations, and whether the strangers among them
+    /// use the lobby, once each for a connection: some have no name.
+    fn name_dm_peers(&mut self) -> Vec<Effect> {
         let peers = self.dms.talks.keys().chain(&self.dms.open);
         let new: Vec<PublicKey> = peers
             .filter(|pk| !self.dms.named.contains(pk))
             .copied()
             .collect();
         self.dms.named.extend(&new);
-        self.fetch_unknown_profiles(new)
+        let strangers = new.iter().filter(|pk| !self.is_dm_contact(pk)).copied();
+        let users = self.check_users(strangers);
+        let names = self.fetch_unknown_profiles(new);
+        names.into_iter().chain(users).collect()
     }
 
     /// Notes that the conversation on the screen is read, while the player looks at the window.

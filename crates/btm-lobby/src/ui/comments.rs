@@ -16,7 +16,7 @@ use lobby_core::marks::{Subject, Vote, What};
 
 use super::profile::person_link;
 use super::readme::days_ago;
-use super::{reply_input, trust_badge};
+use super::{NEVER_OPENED, reply_input, trust_badge};
 use crate::theme::{self, GAP, PAD, TEXT, Tone, badge, button, quiet, small, text_input};
 
 /// How many replies to a comment are shown at first, so that a flood of them doesn't push the
@@ -37,11 +37,14 @@ pub(super) fn feedback(lobby: &Lobby, of: &Subject) -> Option<Element<'static, M
     let everyone = row![all(t.up, Vote::Up), all(t.down, Vote::Down)]
         .spacing(GAP * 2.0)
         .align_y(Alignment::Center);
-    let line = row![everyone]
-        .push(theme::circle_votes(t.up.circle, t.down.circle))
-        .push(read.then(|| theme::comment_count(lobby.comments(of).len())))
-        .spacing(GAP * 3.0)
-        .align_y(Alignment::Center);
+    let line =
+        row![everyone]
+            .push(theme::circle_votes(t.up.circle, t.down.circle))
+            .push(read.then(|| {
+                theme::comment_count(lobby.comments(of).len() - lobby.hidden_comments(of))
+            }))
+            .spacing(GAP * 3.0)
+            .align_y(Alignment::Center);
     Some(line.wrap().into())
 }
 
@@ -78,13 +81,32 @@ pub(super) fn section(lobby: &Lobby, of: Subject, narrow: bool) -> Element<'stat
         Loaded::Ready(_) => {}
     }
     let talks = lobby.talks(&of);
-    if talks.is_empty() && matches!(thread.list, Loaded::Ready(_)) {
+    let hidden = lobby.hidden_comments(&of);
+    if talks.is_empty() && hidden == 0 && matches!(thread.list, Loaded::Ready(_)) {
         list = list.push(small("The relays asked know of none."));
     }
     for (i, t) in talks.into_iter().enumerate() {
         list = list
             .push((i > 0).then(theme::faint_rule))
             .push(talk(lobby, thread, &of, t, narrow));
+    }
+    if hidden > 0 || thread.show_outsiders {
+        let (says, label) = if thread.show_outsiders {
+            (
+                "Comments by people who have never opened btm-lobby are shown.".into(),
+                "Hide",
+            )
+        } else {
+            (
+                format!("Hidden, by people who have never opened btm-lobby: {hidden}"),
+                "Show",
+            )
+        };
+        let turn = act(CommentMsg::ShowOutsiders(!thread.show_outsiders));
+        let line = row![small(says), quiet(label).on_press(turn)]
+            .spacing(GAP)
+            .align_y(Alignment::Center);
+        list = list.push(line.wrap());
     }
     if matches!(&thread.list, Loaded::Ready(l) if l.more) {
         list = list.push(small(format!(
@@ -157,6 +179,9 @@ fn comment(
         who = who.push(badge("you", Tone::Good));
     } else if let Some(t) = lobby.trust(&c.by) {
         who = who.push(trust_badge(t));
+    }
+    if lobby.never_opened(&c.by) {
+        who = who.push(theme::hint(theme::tag("not a lobby user"), NEVER_OPENED));
     }
     if let Some(to) = to {
         who = who

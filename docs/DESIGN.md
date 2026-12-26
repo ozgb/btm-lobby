@@ -122,6 +122,16 @@ A message from one player to another (`lobby_core::dm`) is a rumor of kind 14 wi
 - A message is unread until its conversation has been on the screen in a window that has the focus. That goes by id and not by time, since a message sent again, or from a clock behind, sorts before ones already read. On another computer everything starts unread.
 - The lobby keeps the newest 200 messages of a conversation and 100 conversations; past that strangers' go first, then the oldest. Until the follow list is known it keeps up to 1000, since friends can't be told from strangers yet.
 
+### 2.7 Who uses the lobby: kind 30781 (addressable), signed by the player
+
+Any Nostr client can write a direct message or a comment, so spam can come from keys that never saw the lobby. Each time the lobby connects it makes sure that the relays have a note that this player has opened it (`lobby_core::users`): `["d", "btm-lobby"]`, `["t", "btm-lobby"]` and the content `{"v":1}`.
+
+- The note is signed once. When a relay still has it, the lobby sends the same event again, which brings it to relays that lack it and doesn't tell anyone when the lobby was opened last. It does tell that the key uses the lobby, and since when.
+- The lobby asks for the notes of strangers who write to the player, of those who comment on a mod whose page is open, and of the player whose profile is open. A key without one counts as never having opened the lobby only when every relay asked gave its whole answer; until then nothing is hidden or said of it.
+- Such a player is marked on their profile, in the conversation with them and on their comments. Conversations they began are folded away below the other strangers' (2.6), and their comments at the end of the list (7.13), each with a button that shows them. What the player's circle (7.10) or the mod's author writes is never hidden.
+- Someone who last used a lobby from before this note counts as never having opened it until they open a newer one.
+- It is a filter against spam that isn't aimed at the lobby, not proof: any key can sign the note.
+
 ## 3. btm launch contract (ozgb/btm#237)
 
 The lobby supports btm from [v0.2.0](https://github.com/ozgb/btm/releases/tag/v0.2.0) on, with no fallback for older builds.
@@ -516,6 +526,7 @@ Players comment on a mod, through all its versions, at the end of its page (7.5)
 - A comment is shown as one paragraph: line ends and runs of spaces become one space, hidden characters go (2), and it is cut to 1000 characters. Links are plain text. Who wrote it stands above it as elsewhere, by profile name, else short npub, with the friend or following marker as a widget of its own, and "MA" when it is the mod's author, which says "Mod Author" under the pointer. One dated over 300 s ahead is dropped.
 - Replies are one step further in than the comment on the mod that they come from, the oldest first; one to another reply names who that was by. The first 3 are shown until the player asks for all. When what they are below was deleted or isn't found, they stay, below a line that says so.
 - At most 300 are read, replies included, and up to 100 more that those reply to. Those by the player, the mod's author and the player's circle (7.10; at most 1000 keys, those the player follows first) are asked for by name, and a comment they wrote or replied to is shown first, so that a flood by strangers can't crowd them out; the newest come first in each group.
+- Comments by players who never opened the lobby (2.7) are left out, and out of the count, until the player asks for them. One that somebody else replied to stays above the replies, with its mark.
 - **A vote** on a comment is a kind 30779 event like the one of 7.10, one for each player and comment: `["d", <the comment's id>]`, `["e", <the same>]`, and `["mark", "liked"]` or `["mark", "disliked"]`, or neither once it is taken back. The author's own doesn't count. The number is of everyone, with that of the player's circle after it when there is one. Votes don't change the order.
 - A player can delete their own comments, after a question: a deletion request (NIP-09, kind 5). The lobby also asks for the requests about the comments it read, and leaves out those their own author took back, since a relay can have missed the request. Nobody else can delete a comment, the mod's author included.
 - They are asked for each time the page opens, and when it turns out whom the player's friends follow; there is no subscription. They show at once. What they reply to, the deletions and the votes are asked for after that, so that a slow relay doesn't hold them up. When not every relay answered in full, the answer is added to what the page had.

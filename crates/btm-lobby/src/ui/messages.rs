@@ -7,7 +7,7 @@ use iced::{Alignment, Element, Fill};
 use lobby_core::PublicKey;
 
 use super::profile::{name_link, person_link};
-use super::trust_badge;
+use super::{NEVER_OPENED, trust_badge};
 use crate::theme::{self, GAP, PAD, button, empty, heading, quiet, small, strip, text_input};
 
 pub const INPUT: &str = "dm-input";
@@ -92,6 +92,9 @@ fn list(lobby: &Lobby, contacts: Vec<TalkRow>, strangers: Vec<TalkRow>) -> Eleme
     for r in contacts {
         col = col.push(talk_row(lobby, r));
     }
+    let (outsiders, strangers): (Vec<TalkRow>, Vec<TalkRow>) = strangers
+        .into_iter()
+        .partition(|r| lobby.never_opened(&r.peer));
     if !strangers.is_empty() {
         let about = column![
             heading("Others", theme::SECTION),
@@ -99,6 +102,23 @@ fn list(lobby: &Lobby, contacts: Vec<TalkRow>, strangers: Vec<TalkRow>) -> Eleme
         ];
         col = col.push(container(about).padding([PAD, 0.0]));
         for r in strangers {
+            col = col.push(talk_row(lobby, r));
+        }
+    }
+    if !outsiders.is_empty() {
+        let shown = lobby.shows_outsider_dms();
+        let label = if shown {
+            "Hide".to_string()
+        } else {
+            format!("Show {}", outsiders.len())
+        };
+        let about = column![
+            heading("Not lobby users", theme::SECTION),
+            small("They have never opened btm-lobby."),
+            quiet(label).on_press(act(DmMsg::ShowOutsiders(!shown))),
+        ];
+        col = col.push(container(about).padding([PAD, 0.0]));
+        for r in outsiders.into_iter().filter(|_| shown) {
             col = col.push(talk_row(lobby, r));
         }
     }
@@ -146,6 +166,7 @@ fn talk(lobby: &Lobby, pk: PublicKey, narrow: bool) -> Element<'_, Msg> {
         Some(t) => top = top.push(trust_badge(t)),
         None => top = top.push(small("You don't follow them.")),
     }
+    top = top.push(lobby.never_opened(&pk).then(|| small(NEVER_OPENED)));
     let close = quiet(if narrow { "Back" } else { "Close" }).on_press(act(DmMsg::Close));
     let top = row![container(top.wrap()).width(Fill), close]
         .spacing(GAP * 2.0)

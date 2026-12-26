@@ -35,6 +35,7 @@ use crate::protocol::{
 use crate::room::Outgoing;
 use crate::settings::check_relay_url;
 use crate::text::clean_text;
+use crate::users::{self, USER_TAG, is_user_note, user_kind};
 
 const CONNECT_WAIT: Duration = Duration::from_secs(5);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
@@ -69,6 +70,8 @@ const MARK_QUESTIONS: usize = 3;
 pub const COMMENTS_MAX: usize = 300;
 /// The most comments whose votes or deletion are asked about at once.
 const COMMENTS_ASKED: usize = 100;
+/// The most players asked about at once, whether they have opened the lobby.
+const USERS_ASKED: usize = 100;
 /// The most keys of one player's follow list that count as people a friend knows.
 const CIRCLE_FOLLOWS_MAX: usize = 1000;
 
@@ -363,6 +366,53 @@ impl LobbyClient {
         meta.picture = picture.map(str::to_string);
         let event = EventBuilder::new(Kind::Metadata, meta.as_json()).finalize(&self.keys)?;
         self.publish(&event).await
+    }
+
+    /// Notes in public that this player has opened the lobby. A note the relays have is sent again
+    /// as it is: it reaches the relays that lack it, and doesn't tell when the lobby was opened last.
+    pub async fn note_opened(&self) -> Result<()> {
+        let mine = Self::user_notes(&[self.public_key()]);
+        let answer = self.query(mine, MODS_BYTES_MAX).await;
+        let kept = answer
+            .events
+            .into_iter()
+            .filter(|e| e.pubkey == self.public_key() && is_user_note(e) && e.verify().is_ok())
+            .max_by_key(|e| e.created_at);
+        let note = match kept {
+            Some(note) => note,
+            None => users::to_event(&self.keys, Timestamp::now())?,
+        };
+        self.publish(&note).await
+    }
+
+    /// Whether each of these players has ever opened the lobby. Those the relays have no note of
+    /// are left out unless every relay asked gave its whole answer.
+    pub async fn lobby_users(&self, players: &[PublicKey]) -> HashMap<PublicKey, bool> {
+        let chunks: Vec<Vec<PublicKey>> = players.chunks(USERS_ASKED).map(<[_]>::to_vec).collect();
+        let asked = futures::stream::iter(chunks)
+            .map(|some| async move {
+                let answer = self.query(Self::user_notes(&some), MODS_BYTES_MAX).await;
+                let have: HashSet<PublicKey> = answer
+                    .events
+                    .iter()
+                    .filter(|e| is_user_note(e) && e.verify().is_ok())
+                    .map(|e| e.pubkey)
+                    .collect();
+                let known = some.iter().map(|pk| (*pk, have.contains(pk)));
+                known
+                    .filter(|(_, has)| *has || answer.complete)
+                    .collect::<Vec<_>>()
+            })
+            .buffer_unordered(MARK_QUESTIONS);
+        let all: Vec<Vec<(PublicKey, bool)>> = asked.collect().await;
+        all.into_iter().flatten().collect()
+    }
+
+    fn user_notes(players: &[PublicKey]) -> Filter {
+        Filter::new()
+            .kind(user_kind())
+            .authors(players.iter().copied())
+            .identifier(USER_TAG)
     }
 
     /// The keys this player follows (kind 3). An error when no relay answered: an empty list

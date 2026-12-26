@@ -28,6 +28,8 @@ pub enum CommentMsg {
     PostReply,
     /// Shows all replies to a comment.
     ShowReplies(EventId),
+    /// Shows the comments of those who never opened the lobby, or folds them away.
+    ShowOutsiders(bool),
     /// Votes on a comment, or takes the vote back.
     Vote(EventId, Option<Vote>),
     /// Asks whether to delete one of the player's own, or takes the question back.
@@ -61,6 +63,8 @@ pub struct Thread {
     pub asked: Option<EventId>,
     /// The comments with all their replies shown.
     open: HashSet<EventId>,
+    /// The comments of those who never opened the lobby are shown.
+    pub show_outsiders: bool,
     /// The votes of others on each comment.
     votes: HashMap<EventId, HashMap<PublicKey, CommentVote>>,
     own_votes: HashMap<EventId, CommentVote>,
@@ -79,6 +83,7 @@ impl Default for Thread {
             sending: None,
             asked: None,
             open: HashSet::new(),
+            show_outsiders: false,
             votes: HashMap::new(),
             own_votes: HashMap::new(),
             posted: Vec::new(),
@@ -176,13 +181,32 @@ impl Lobby {
         all
     }
 
+    /// Whether `c` is kept back because its author never opened the lobby.
+    fn is_outsiders(&self, c: &ModComment) -> bool {
+        self.never_opened(&c.by) && c.by != c.of.author && !self.is_in_circle(&c.by)
+    }
+
+    /// How many comments [`Self::talks`] leaves out.
+    pub fn hidden_comments(&self, of: &Subject) -> usize {
+        let talks = self.talks(of);
+        let shown = talks
+            .iter()
+            .map(|t| t.replies.len() + usize::from(t.top.is_some()));
+        self.comments(of).len() - shown.sum::<usize>()
+    }
+
     /// The comments as they are shown: first those where the player, the subject's author or the
-    /// player's circle said something, the newest first.
+    /// player's circle said something, the newest first. Those of players who never opened the
+    /// lobby are left out, unless they were asked for or someone else replied to them.
     pub fn talks(&self, of: &Subject) -> Vec<Talk<'_>> {
         let all = self.comments(of);
         let by_id: HashMap<EventId, &ModComment> = all.iter().map(|c| (c.id, *c)).collect();
         let mut talks: HashMap<EventId, Talk<'_>> = HashMap::new();
+        let show_all = self.threads.get(of).is_some_and(|t| t.show_outsiders);
         for c in &all {
+            if !show_all && self.is_outsiders(c) {
+                continue;
+            }
             let id = top_of(&by_id, c);
             let talk = talks.entry(id).or_insert_with(|| Talk {
                 id,
@@ -359,6 +383,7 @@ impl Lobby {
             CommentMsg::ShowReplies(to) => {
                 t.open.insert(to);
             }
+            CommentMsg::ShowOutsiders(on) => t.show_outsiders = on,
             CommentMsg::Vote(on, vote) => {
                 let known = t.own_votes.get(&on).cloned();
                 return vec![Effect::Mods(ModEffect::VoteComment {
@@ -380,7 +405,9 @@ impl Lobby {
                 t.read(list);
                 let comments: Vec<ModComment> = self.comments(&of).into_iter().cloned().collect();
                 let by = comments.iter().map(|c| c.by);
-                let mut fx: Vec<Effect> = self.fetch_unknown_profiles(by).into_iter().collect();
+                let users = self.check_users(by.clone());
+                let names = self.fetch_unknown_profiles(by);
+                let mut fx: Vec<Effect> = names.into_iter().chain(users).collect();
                 if !comments.is_empty() {
                     let first = self.circle_first(&of);
                     fx.push(Effect::Mods(ModEffect::CommentDetails {
@@ -394,7 +421,9 @@ impl Lobby {
             CommentMsg::Details(d) => {
                 let by: Vec<PublicKey> = d.parents.iter().map(|c| c.by).collect();
                 t.add_details(d, me);
-                return self.fetch_unknown_profiles(by).into_iter().collect();
+                let users = self.check_users(by.iter().copied());
+                let names = self.fetch_unknown_profiles(by);
+                return names.into_iter().chain(users).collect();
             }
             CommentMsg::Read(Err(e)) => {
                 if matches!(t.list, Loaded::Ready(_)) {

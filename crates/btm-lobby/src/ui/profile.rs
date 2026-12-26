@@ -10,7 +10,7 @@ use lobby_core::client::PEOPLE_MAX;
 use lobby_core::identity::npub;
 
 use super::messages::message_button;
-use super::{mod_row, trust_badge};
+use super::{NEVER_OPENED, mod_row, trust_badge};
 use crate::theme::{self, GAP, PAD, Tone, badge, button, heading, quiet, small, strip};
 
 fn act(m: ProfileMsg) -> Msg {
@@ -167,7 +167,9 @@ fn relation(lobby: &Lobby, p: &Profile) -> Element<'static, Msg> {
     } else {
         button("Follow").on_press_maybe(online.then_some(Msg::FollowBack(pk)))
     };
+    let never = lobby.never_opened(&pk).then(|| text(NEVER_OPENED));
     row![action, message_button(pk), text(mine), text(theirs)]
+        .push(never)
         .spacing(GAP)
         .align_y(Alignment::Center)
         .wrap()

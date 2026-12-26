@@ -1704,6 +1704,8 @@ fn trust_badge(t: Trust) -> Element<'static, Msg> {
     badge(label, Tone::Good)
 }
 
+const NEVER_OPENED: &str = "This player has never opened btm-lobby.";
+
 fn room(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
     let mut news = column![];
     if let Some(s) = lobby.room_status() {

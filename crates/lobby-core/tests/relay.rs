@@ -1006,3 +1006,27 @@ async fn a_pack_has_its_own_votes_and_comments() {
         assert_eq!(texts, [text]);
     }
 }
+
+#[tokio::test]
+async fn a_player_who_opened_the_lobby_is_known() {
+    let Some(relay) = relay() else { return };
+    let (ann, bob) = (player(&relay).await, player(&relay).await);
+    let (a, b) = (ann.identity.public_key(), bob.identity.public_key());
+    ann.client.note_opened().await.unwrap();
+    let found = bob.client.lobby_users(&[a, b]).await;
+    assert_eq!(found, [(a, true), (b, false)].into());
+
+    let raw = nostr_sdk::client::Client::default();
+    raw.add_relay(relay.as_str()).await.unwrap();
+    raw.connect().and_wait(WAIT).await;
+    let note = async || {
+        let of = Filter::new().kind(lobby_core::users::user_kind()).author(a);
+        let events = raw.fetch_events(of).timeout(WAIT).await.unwrap();
+        events.into_iter().map(|e| e.id).collect::<Vec<_>>()
+    };
+    let first = note().await;
+    assert_eq!(first.len(), 1);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    ann.client.note_opened().await.unwrap();
+    assert_eq!(note().await, first, "doesn't tell of the second time");
+}

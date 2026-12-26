@@ -392,6 +392,8 @@ fn comments(l: &mut Lobby, of: &Subject) {
         "Then I can drop my own mod for it.",
     );
     let question = says(key(), None, 1, "Can the keys be changed in a match?");
+    let spam = says(key(), None, 0, "Cheap coins, today only");
+    let spammer = spam.by;
     let vote = |c: &ModComment, by, vote| CommentVote {
         by,
         on: c.id,
@@ -407,7 +409,7 @@ fn comments(l: &mut Lobby, of: &Subject) {
     ];
     let reply = question.id;
     let list = CommentList {
-        comments: vec![top, builder, thanks, question],
+        comments: vec![top, builder, thanks, question, spam],
         more: false,
         complete: true,
     };
@@ -423,6 +425,7 @@ fn comments(l: &mut Lobby, of: &Subject) {
     ] {
         l.update(Msg::Mods(ModMsg::Comment(of.clone(), msg)));
     }
+    l.update(Msg::Users(HashMap::from([(spammer, false)])));
 }
 
 /// Gives `to` a message and carries what the two lobbies send each other.
@@ -872,6 +875,15 @@ fn shots_of_messages() {
         let dm = Dm::new(from, to, text, NOW - before).unwrap();
         l.update(Msg::Dms(DmMsg::Arrived(dm)));
     }
+    let spam = Dm::new(key(), me, "Cheap coins, today only", NOW - 200).unwrap();
+    let spammer = spam.from;
+    l.update(Msg::Dms(DmMsg::Arrived(spam)));
+    l.update(Msg::Users(HashMap::from([(spammer, false)])));
+    l.update(Msg::Dms(DmMsg::Open(spammer)));
+    l.update(Msg::Dms(DmMsg::ShowOutsiders(true)));
+    shot("messages-outsider", "Rust", WIDE, &l);
+    l.update(Msg::Dms(DmMsg::ShowOutsiders(false)));
+    l.update(Msg::Dms(DmMsg::Close));
     shot("messages-list", "Lagoon", WIDE, &l);
     shot("messages-list-narrow", "Frost", phone, &l);
     l.update(Msg::Tab(Tab::Games));
@@ -931,6 +943,13 @@ fn shots_of_people_mods_and_settings() {
     shot("readme", "Rust", WIDE, &l);
     let tall = Size::new(860.0, 1900.0);
     shot("readme-comments", "Rust", tall, &l);
+    let outsiders = |on| {
+        let m = CommentMsg::ShowOutsiders(on);
+        Msg::Mods(ModMsg::Comment(of.clone(), m))
+    };
+    l.update(outsiders(true));
+    shot("readme-comments-outsiders", "Rust", tall, &l);
+    l.update(outsiders(false));
     // the mark of the mod's author
     let mark = iced::Point::new(206.0, 1179.0);
     shot_with("readme-comments-author", "Rust", tall, &l, Some(mark));
