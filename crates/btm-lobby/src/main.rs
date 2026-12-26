@@ -10,11 +10,13 @@ mod worlds;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use btm_lobby::lobby::Page;
 use btm_lobby::lobby::backup::BackupMsg;
 use btm_lobby::lobby::comments::CommentMsg;
 use btm_lobby::lobby::dms::DmMsg;
+use btm_lobby::lobby::links::LinkMsg;
 use btm_lobby::lobby::mods::ModMsg;
 use btm_lobby::services::BtmFiles;
 use btm_lobby::{Effect, Lobby, Msg, Services, Sub};
@@ -22,11 +24,17 @@ use iced::widget::{operation, scrollable::RelativeOffset};
 use iced::{Event, Size, Subscription, Task, event, window};
 use lobby_core::{Identity, Settings, settings};
 
+/// How long the window about a link takes no answer, or the second click of a double click on the
+/// link would be one.
+const LINK_PAUSE: Duration = Duration::from_millis(500);
+
 struct App {
     lobby: Lobby,
     services: Services,
     /// Counts up when another account is imported.
     run: u64,
+    /// When a link was last pressed.
+    link_asked: Option<Instant>,
 }
 
 /// A message with the `App::run` it is for: what the old account's lobby asked for can still be
@@ -60,6 +68,7 @@ fn start(dir: PathBuf, settings: Settings, run: u64) -> Result<(App, Vec<Effect>
         lobby,
         services,
         run,
+        link_asked: None,
     };
     Ok((app, effects))
 }
@@ -114,6 +123,15 @@ fn view(app: &App) -> iced::Element<'_, Tagged> {
 fn update(app: &mut App, (of, msg): Tagged) -> Task<Tagged> {
     if of != app.run {
         return Task::none();
+    }
+    match &msg {
+        Msg::Link(LinkMsg::Ask(_)) => app.link_asked = Some(Instant::now()),
+        Msg::Link(LinkMsg::Open | LinkMsg::Close)
+            if app.link_asked.is_some_and(|at| at.elapsed() < LINK_PAUSE) =>
+        {
+            return Task::none();
+        }
+        _ => {}
     }
     let page = app.lobby.page_below();
     let sent = matches!(msg, Msg::SendChat);
@@ -273,5 +291,20 @@ mod tests {
         assert_eq!(app.lobby.notice(), None, "meant for the old account");
         let _ = update(&mut app, (1, Msg::Failed("new".into())));
         assert_eq!(app.lobby.notice(), Some("new"));
+    }
+
+    #[test]
+    fn a_double_click_on_a_link_doesnt_answer_its_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = start(dir.path().to_path_buf(), Settings::default(), 0).unwrap();
+        let ask = || Msg::Link(LinkMsg::Ask("https://a.example/".into()));
+        for answer in [LinkMsg::Open, LinkMsg::Close] {
+            let _ = update(&mut app, (0, ask()));
+            let _ = update(&mut app, (0, Msg::Link(answer.clone())));
+            assert!(app.lobby.link().is_some(), "{answer:?} at once");
+            app.link_asked = Instant::now().checked_sub(LINK_PAUSE);
+            let _ = update(&mut app, (0, Msg::Link(answer.clone())));
+            assert!(app.lobby.link().is_none(), "{answer:?} later");
+        }
     }
 }

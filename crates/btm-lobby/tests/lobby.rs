@@ -16,6 +16,7 @@ use btm_lobby::lobby::bans::BanMsg;
 use btm_lobby::lobby::comments::CommentMsg;
 use btm_lobby::lobby::dms::{Delivery, DmEffect, DmMsg, TALK_MAX, TALKS_MAX};
 use btm_lobby::lobby::install::{InstallEffect, InstallMsg, InstallState, UpdateState};
+use btm_lobby::lobby::links::{Link, LinkMsg};
 use btm_lobby::lobby::mods::{
     ModEffect, ModFilter, ModJob, ModMsg, ModRow, ModScan, ModState, Offer, PromptStage,
     PublishStage, SetAnswer,
@@ -24,11 +25,11 @@ use btm_lobby::lobby::packs::{
     ModsOf, PackEffect, PackMsg, PackState, PublishAnswer, Question, Source,
 };
 use btm_lobby::lobby::profile::{Loaded, PROFILE_MODS_MAX, ProfileEffect, ProfileMsg};
-use btm_lobby::lobby::readme::{Body as ReadmeBody, Link, Readme, ReadmeMsg};
+use btm_lobby::lobby::readme::{Body as ReadmeBody, ReadmeMsg};
 use btm_lobby::lobby::{
     BtmChoice, BtmSettingsState, BtmState, Connection, Effect, GameSearch, GuestPhase, HostPhase,
-    JOIN_TRIES, JoinRule, Lobby, MapList, Msg, NetInfo, Page, READY_RESEND, ReleaseList, RoomBuild,
-    Session, Sub, Tab, Trust, WAIT_MAX, short_npub,
+    JOIN_TRIES, JoinRule, Lobby, MapList, Msg, NOSTR_URL, NetInfo, Page, READY_RESEND, ReleaseList,
+    RoomBuild, Session, Sub, Tab, Trust, WAIT_MAX, short_npub,
 };
 use btm_lobby::maps::{MapInfo, MapSource};
 use btm_lobby::packs::{Pack, PackChange, PackRef, Recent};
@@ -1935,7 +1936,12 @@ fn a_shown_nsec_doesnt_follow_the_player_into_a_room() {
 #[test]
 fn the_settings_lead_to_the_website_of_nostr() {
     let (mut l, _) = ready("Me");
-    let fx = l.update(Msg::OpenNostr);
+    l.update(Msg::Tab(Tab::Settings));
+    assert!(
+        l.update(Msg::Link(LinkMsg::Ask(NOSTR_URL.into())))
+            .is_empty()
+    );
+    let fx = l.update(Msg::Link(LinkMsg::Open));
     assert!(
         matches!(&fx[..], [Effect::Mods(ModEffect::OpenLink(u))] if u.as_str() == "https://nostr.org/")
     );
@@ -3924,35 +3930,24 @@ fn a_profiles_readme_stays_with_that_profile() {
 }
 
 #[test]
-fn a_link_of_a_readme_opens_only_after_its_address_is_shown() {
+fn a_link_opens_only_after_its_address_is_shown() {
     let (mut l, _) = ready("Me");
-    l.update(Msg::Tab(Tab::Mods));
-    let label = l.mod_label(&sha256(b"x"));
-    l.update(readme(ReadmeMsg::Open(Box::new(ModRow {
-        key: None,
-        label,
-        description: String::new(),
-        topics: Vec::new(),
-        offer: Offer::Install,
-        copies: Vec::new(),
-        readme: Some("text".into()),
-    }))));
-    let link = |l: &Lobby| l.page_readme().and_then(|r: &Readme| r.link.clone());
-    let to = |s: &str| readme(ReadmeMsg::Link(s.into()));
+    let link = |l: &Lobby| l.link().cloned();
+    let to = |s: &str| Msg::Link(LinkMsg::Ask(s.into()));
 
     assert!(l.update(to("https://b\u{fc}cher.example/a?b")).is_empty());
     let url: url::Url = "https://xn--bcher-kva.example/a?b".parse().unwrap();
     assert_eq!(link(&l), Some(Link::Asking(url.clone())));
     assert!(matches!(
-        &l.update(readme(ReadmeMsg::CopyLink))[..],
+        &l.update(Msg::Link(LinkMsg::Copy))[..],
         [Effect::Copy(s)] if s == url.as_str()
     ));
     assert!(matches!(
-        &l.update(readme(ReadmeMsg::OpenLink))[..],
+        &l.update(Msg::Link(LinkMsg::Open))[..],
         [Effect::Mods(ModEffect::OpenLink(u))] if *u == url
     ));
     assert_eq!(link(&l), None);
-    assert!(l.update(readme(ReadmeMsg::OpenLink)).is_empty(), "once");
+    assert!(l.update(Msg::Link(LinkMsg::Open)).is_empty(), "once");
 
     for bad in [
         "file:///etc/passwd",
@@ -3963,8 +3958,15 @@ fn a_link_of_a_readme_opens_only_after_its_address_is_shown() {
     ] {
         l.update(to(bad));
         assert_eq!(link(&l), Some(Link::Refused(bad.into())));
-        assert!(l.update(readme(ReadmeMsg::OpenLink)).is_empty(), "{bad}");
+        assert!(l.update(Msg::Link(LinkMsg::Open)).is_empty(), "{bad}");
     }
+
+    l.update(to("https://a.example/"));
+    l.update(Msg::Link(LinkMsg::Close));
+    assert_eq!(link(&l), None);
+    l.update(to("https://a.example/"));
+    l.update(Msg::Tab(Tab::Mods));
+    assert_eq!(link(&l), None, "it stays with its page");
 }
 
 #[test]

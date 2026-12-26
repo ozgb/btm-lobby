@@ -6,14 +6,13 @@ use std::ops::Range;
 
 use iced::widget::markdown::Content;
 use lobby_core::marks::Subject;
-use lobby_core::mods::{ModVersion, source_url};
-use lobby_core::text::{clean_lines, clean_text};
+use lobby_core::mods::ModVersion;
+use lobby_core::text::clean_lines;
 use pulldown_cmark::{Event, Options, Parser, Tag};
-use url::Url;
 
 use crate::fetch::github_repo;
 
-use super::mods::{ModEffect, ModLabel, ModRow, Offer};
+use super::mods::{ModLabel, ModRow, Offer};
 use super::{Effect, Lobby, Page};
 
 /// iced draws what is nested by recursion, so a README nested deeper could overflow the stack.
@@ -30,11 +29,6 @@ pub enum ReadmeMsg {
     /// Shows the README of the mod in the publish form.
     Preview,
     Close,
-    /// Asks before it opens a link of the page.
-    Link(String),
-    OpenLink,
-    CopyLink,
-    CloseLink,
 }
 
 /// How a README is shown.
@@ -53,15 +47,6 @@ impl fmt::Debug for Body {
     }
 }
 
-/// A link of a mod's page that was pressed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Link {
-    /// Waiting for the player to say yes.
-    Asking(Url),
-    /// Not a web address.
-    Refused(String),
-}
-
 /// An open mod page, or the preview of a README.
 #[derive(Debug)]
 pub struct Readme {
@@ -69,7 +54,6 @@ pub struct Readme {
     row: Option<Box<ModRow>>,
     /// `None` when its author published none.
     pub body: Option<Body>,
-    pub link: Option<Link>,
 }
 
 impl Readme {
@@ -77,7 +61,6 @@ impl Readme {
         Self {
             body: row.readme.as_deref().map(Body::new),
             row: Some(row),
-            link: None,
         }
     }
 
@@ -85,7 +68,6 @@ impl Readme {
         Self {
             row: None,
             body: Some(Body::new(text)),
-            link: None,
         }
     }
 }
@@ -275,29 +257,8 @@ impl Lobby {
                 .into_iter()
                 .collect();
         }
-        let Some(readme) = place else {
-            return Vec::new();
-        };
-        match msg {
-            ReadmeMsg::Open(..) | ReadmeMsg::Preview => {}
-            ReadmeMsg::Close => *place = None,
-            ReadmeMsg::Link(to) => {
-                readme.link = Some(match source_url(&to) {
-                    Some(url) => Link::Asking(url),
-                    None => Link::Refused(clean_text(&to, 200)),
-                });
-            }
-            ReadmeMsg::OpenLink => {
-                if let Some(Link::Asking(url)) = readme.link.take() {
-                    return vec![Effect::Mods(ModEffect::OpenLink(url))];
-                }
-            }
-            ReadmeMsg::CopyLink => {
-                if let Some(Link::Asking(url)) = &readme.link {
-                    return vec![Effect::Copy(url.to_string())];
-                }
-            }
-            ReadmeMsg::CloseLink => readme.link = None,
+        if matches!(msg, ReadmeMsg::Close) {
+            *place = None;
         }
         Vec::new()
     }

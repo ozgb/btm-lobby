@@ -19,6 +19,7 @@ use btm_lobby::lobby::bans::BanMsg;
 use btm_lobby::lobby::comments::CommentMsg;
 use btm_lobby::lobby::dms::{DmEffect, DmMsg};
 use btm_lobby::lobby::install::InstallMsg;
+use btm_lobby::lobby::links::LinkMsg;
 use btm_lobby::lobby::mods::{ModEffect, ModFilter, ModMsg, ModScan};
 use btm_lobby::lobby::packs::{PackEffect, PackMsg, Question, Source};
 use btm_lobby::lobby::profile::ProfileMsg;
@@ -1059,11 +1060,13 @@ fn shots_of_people_mods_and_settings() {
     shot("readme-comments-narrow", "Frost", tall, &l);
     shot("readme-large", "Eclipse", Size::new(1916.0, 1159.0), &l);
     shot("readme-narrow", "Frost", Size::new(360.0, 640.0), &l);
-    l.update(readme(ReadmeMsg::Link(
-        "https://mods.example/guide#keys".into(),
-    )));
+    let ask = |to: &str| Msg::Link(LinkMsg::Ask(to.into()));
+    l.update(ask("https://mods.example/guide#keys"));
     shot("readme-link", "Lagoon", WIDE, &l);
-    l.update(readme(ReadmeMsg::CloseLink));
+    shot("readme-link-narrow", "Frost", Size::new(360.0, 640.0), &l);
+    l.update(ask("docs/more.md"));
+    shot("readme-link-refused", "Rust", WIDE, &l);
+    l.update(Msg::Link(LinkMsg::Close));
     l.update(Msg::Mods(ModMsg::OpenPublish));
     shot("publish-from-a-page", "Rust", WIDE, &l);
     l.update(Msg::Mods(ModMsg::ClosePublish));
@@ -1339,7 +1342,7 @@ fn a_mods_page_links_to_its_repository() {
         l.update(Msg::Mods(ModMsg::Readme(open)));
         let said = press(&l);
         let to = said.iter().find_map(|m| match m {
-            Msg::Mods(ModMsg::Readme(ReadmeMsg::Link(to))) => Some(to.as_str()),
+            Msg::Link(LinkMsg::Ask(to)) => Some(to.as_str()),
             _ => None,
         });
         assert_eq!(to, page, "{name}: {said:?}");

@@ -2,12 +2,12 @@
 
 use btm_lobby::lobby::backup::{Backup, BackupMsg, ImportForm};
 use btm_lobby::lobby::{Lobby, Msg, Page, Tab};
-use iced::widget::{column, container, mouse_area, opaque, row, scrollable, text};
-use iced::{Alignment, Color, Element, Fill};
+use iced::widget::{column, container, row, text};
+use iced::{Alignment, Element, Fill};
 
+use super::dialog;
 use crate::theme::{self, GAP, NAME, PAD, button, gap, heading, quiet, small, text_input};
 
-const WINDOW: f32 = 520.0;
 pub const INPUT: &str = "nsec-input";
 
 pub fn banner(lobby: &Lobby, narrow: bool) -> Option<Element<'_, Msg>> {
@@ -130,19 +130,5 @@ pub fn modal(lobby: &Lobby) -> Option<Element<'_, Msg>> {
             .align_y(Alignment::Center),
         ],
     };
-    let card = container(scrollable(card.spacing(PAD).padding(PAD * 2.0)))
-        .max_width(WINDOW)
-        .style(theme::note);
-    let behind = container(opaque(card))
-        .padding(PAD)
-        .center(Fill)
-        .style(|_| {
-            container::background(Color {
-                a: 0.7,
-                ..Color::BLACK
-            })
-        });
-    Some(opaque(
-        mouse_area(behind).on_press(Msg::Backup(BackupMsg::Close)),
-    ))
+    Some(dialog(card, Msg::Backup(BackupMsg::Close)))
 }
