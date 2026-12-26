@@ -71,7 +71,7 @@ impl Identity {
         npub(&self.public_key())
     }
 
-    /// The secret key, for the player to back up.
+    /// The secret key, for the player to backup.
     pub fn nsec(&self) -> Nsec {
         let Ok(nsec) = self.keys.secret_key().to_bech32();
         Nsec(nsec)

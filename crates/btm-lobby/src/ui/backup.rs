@@ -1,4 +1,4 @@
-//! The nsec: the warning to back it up, its row in the settings and the window that shows it.
+//! The nsec: the warning to backup, its row in the settings and the window that shows it.
 
 use btm_lobby::lobby::backup::{Backup, BackupMsg};
 use btm_lobby::lobby::{Lobby, Msg, Tab};
@@ -12,7 +12,7 @@ const WINDOW: f32 = 520.0;
 pub fn banner(lobby: &Lobby, narrow: bool) -> Option<Element<'_, Msg>> {
     let says = || {
         row![
-            text("Back up your nsec: without it, a lost account can't be recovered.")
+            text("Backup your nsec: without it, a lost account can't be recovered.")
                 .style(text::warning)
                 .width(Fill),
             quiet("Open Settings").on_press(Msg::Tab(Tab::Settings)),
@@ -26,7 +26,7 @@ pub fn banner(lobby: &Lobby, narrow: bool) -> Option<Element<'_, Msg>> {
 pub fn field<'a>(narrow: bool) -> Element<'a, Msg> {
     let hidden = row![
         text("nsec1••••••••••••").width(Fill),
-        quiet("Back up nsec").on_press(Msg::Backup(BackupMsg::Open)),
+        quiet("Backup nsec").on_press(Msg::Backup(BackupMsg::Open)),
     ]
     .spacing(GAP * 2.0)
     .align_y(Alignment::Center);
@@ -38,7 +38,7 @@ pub fn modal(lobby: &Lobby) -> Option<Element<'_, Msg>> {
     let close = |label| quiet(label).on_press(Msg::Backup(BackupMsg::Close));
     let card = match lobby.backup()? {
         Backup::About => column![
-            heading("Back up your nsec", NAME),
+            heading("Backup your nsec", NAME),
             text("Your nsec is the secret key to your account. It is what proves that you are you, to your friends and in every room."),
             text("If you lose your nsec, you lose your account. Nobody can reset it or get it back for you.")
                 .style(text::warning),

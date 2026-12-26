@@ -1,4 +1,4 @@
-//! Backing up the player's nsec: the warning on the games page and the window that shows the key.
+//! Backup of the player's nsec: the warning on the games page and the window that shows the key.
 
 use lobby_core::Nsec;
 
@@ -28,7 +28,7 @@ impl Lobby {
         self.backup.as_ref().filter(|_| self.page == Page::Settings)
     }
 
-    /// Whether to ask the player to back up their nsec: on the games page, where the lobby
+    /// Whether to ask the player to backup their nsec: on the games page, where the lobby
     /// starts, until they have seen it.
     pub fn warns_of_backup(&self) -> bool {
         self.settings.nsec_viewed != Some(self.me)

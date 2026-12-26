@@ -97,7 +97,7 @@ pub struct Settings {
     /// Players this one wants nothing from (DESIGN 2.7).
     #[serde(deserialize_with = "readable_keys")]
     pub blocked: Vec<PublicKey>,
-    /// The account whose nsec the player has seen, so the lobby doesn't ask them to back it up.
+    /// The account whose nsec the player has seen, so the lobby doesn't ask them for a backup.
     #[serde(deserialize_with = "readable_key")]
     pub nsec_viewed: Option<PublicKey>,
 }
