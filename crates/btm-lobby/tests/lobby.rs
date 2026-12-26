@@ -7812,7 +7812,7 @@ fn comments_by_those_who_never_opened_the_lobby_are_folded_away() {
     let hidden: Vec<&str> = l.hidden_comments(&of).iter().map(|c| &c.text[..]).collect();
     assert_eq!(hidden, ["spam", "more spam"]);
     assert_eq!(l.comment_count(&of), 6);
-    assert!(l.never_opened(&friend.public_key()), "shown, but marked");
+    assert!(!l.never_opened(&friend.public_key()), "a lost note");
     assert!(!l.never_opened(&unknown.public_key()));
 
     l.update(comment(&of, CommentMsg::ShowOutsiders(true)));
@@ -7899,4 +7899,21 @@ fn many_strangers_are_checked_in_few_questions() {
         result: Ok((Vec::new(), true)),
     }));
     assert_eq!(asked(&fx), [vec![spammers[0]]]);
+}
+
+#[test]
+fn a_friend_whose_note_was_lost_is_not_marked_or_hidden() {
+    let ann = key();
+    let (mut l, me) = ready("Me");
+    l.update(history(&[], true));
+    arrives(&mut l, &dm(ann, me, "hi", NOW));
+    l.update(Msg::Users(HashMap::from([(ann, false)])));
+    assert!(l.never_opened(&ann) && l.is_outsider(&ann));
+    l.update(Msg::Follows(Ok(vec![ann])));
+    assert!(!l.never_opened(&ann) && !l.is_outsider(&ann));
+    l.update(Msg::Followers(Ok(vec![ann])));
+    assert!(!l.never_opened(&ann) && !l.is_dm_request(&ann));
+    // no longer followed
+    l.update(Msg::Follows(Ok(Vec::new())));
+    assert!(l.never_opened(&ann));
 }

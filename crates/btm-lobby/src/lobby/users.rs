@@ -18,9 +18,10 @@ pub(super) struct Users {
 
 impl Lobby {
     /// Whether the relays have no note that this player ever opened the lobby. `false` while that
-    /// isn't known.
+    /// isn't known, and for friends, whose note a relay may have lost. Whom this player follows is
+    /// enough for that: who follows back can be unknown.
     pub fn never_opened(&self, pk: &PublicKey) -> bool {
-        *pk != self.me && self.users.known.get(pk) == Some(&false)
+        *pk != self.me && !self.is_following(pk) && self.users.known.get(pk) == Some(&false)
     }
 
     /// Whether what this player writes is folded away: they never opened the lobby, and nobody this
