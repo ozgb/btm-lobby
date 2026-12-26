@@ -4,8 +4,9 @@
 
 use std::sync::Arc;
 
+use btm_lobby::lobby::links::LinkMsg;
 use btm_lobby::lobby::mods::{ModMsg, ModRow};
-use btm_lobby::lobby::readme::{Body, Link, Readme, ReadmeMsg};
+use btm_lobby::lobby::readme::{Body, Readme, ReadmeMsg};
 use btm_lobby::lobby::{Lobby, Msg};
 use iced::widget::markdown::{self, HeadingLevel, Settings, Style, Text, Uri};
 use iced::widget::text::{Span, Wrapping};
@@ -16,7 +17,7 @@ use lobby_core::mods::source_url;
 use lobby_core::text::{clean_lines, clean_text, has_hidden_in_lines};
 
 use super::{asked_to_uninstall, comments, covering, is_local, mod_actions, mod_author, row_title};
-use crate::theme::{self, GAP, PAD, TEXT, button, quiet, small, strip, title};
+use crate::theme::{self, GAP, PAD, TEXT, button, small, strip, title};
 use crate::worlds;
 
 /// The most settings and versions a page names.
@@ -24,6 +25,10 @@ const NAMED_MAX: usize = 24;
 
 fn act(m: ReadmeMsg) -> Msg {
     Msg::Mods(ModMsg::Readme(m))
+}
+
+fn ask(to: String) -> Msg {
+    Msg::Link(LinkMsg::Ask(to))
 }
 
 /// The layer that shows `readme`; one covered by a profile only keeps its place.
@@ -51,7 +56,7 @@ pub(super) fn layer<'a>(
         None => about.push(small("The lobby has no README for this mod.").into()),
     }
     let question = shown.as_ref().and_then(|m| asked_to_uninstall(lobby, m));
-    let mut page = column![theme::light(head(lobby, shown.as_ref(), narrow), narrow)]
+    let page = column![theme::light(head(lobby, shown.as_ref(), narrow), narrow)]
         .push(question.map(|q| theme::news(q, narrow)))
         .push(
             // the comments apart, so that their input keeps its place and focus when a fact comes in
@@ -67,9 +72,6 @@ pub(super) fn layer<'a>(
             .width(Fill)
             .height(Fill),
         );
-    if let Some(l) = &r.link {
-        page = page.push(theme::news(link(l), narrow));
-    }
     covering(page)
 }
 
@@ -84,7 +86,7 @@ fn head(lobby: &Lobby, m: Option<&ModRow>, narrow: bool) -> Element<'static, Msg
     };
     let repo = lobby.github_repo(&m.label).map(|repo| {
         let page = format!("https://github.com/{repo}");
-        theme::github_link(repo, act(ReadmeMsg::Link(page)))
+        theme::github_link(repo, ask(page))
     });
     let words = column![
         title(row_title(lobby, m)).wrapping(Wrapping::WordOrGlyph),
@@ -189,35 +191,6 @@ fn body(body: &Body) -> Element<'_, Msg> {
         .into()
 }
 
-fn link(l: &Link) -> Element<'_, Msg> {
-    let close = |label| quiet(label).on_press(act(ReadmeMsg::CloseLink));
-    let address = |s: String| text(s).wrapping(Wrapping::Glyph);
-    match l {
-        Link::Asking(url) => column![
-            text(format!(
-                "Open {} in your browser?",
-                url.host_str().unwrap_or_default()
-            ))
-            .wrapping(Wrapping::WordOrGlyph),
-            address(url.to_string()),
-            row![
-                button("Open").on_press(act(ReadmeMsg::OpenLink)),
-                quiet("Copy").on_press(act(ReadmeMsg::CopyLink)),
-                close("Cancel"),
-            ]
-            .spacing(GAP * 3.0)
-            .align_y(Alignment::Center),
-        ],
-        Link::Refused(to) => column![
-            text("The lobby opens only links to web addresses. This one leads to:"),
-            address(to.clone()),
-            close("Close"),
-        ],
-    }
-    .spacing(GAP)
-    .into()
-}
-
 fn settings() -> Settings {
     // iced's links have the colour of the main button, which is too dark for words
     let style = Style {
@@ -240,7 +213,7 @@ struct Reader;
 
 impl<'a> markdown::Viewer<'a, Msg> for Reader {
     fn on_link_click(to: Uri) -> Msg {
-        act(ReadmeMsg::Link(to))
+        ask(to)
     }
 
     fn heading(
@@ -306,7 +279,7 @@ fn words<'a>(spans: Arc<[Span<'static, Uri>]>, size: Pixels) -> Element<'a, Msg>
     rich_text(spans)
         .size(size)
         .wrapping(Wrapping::WordOrGlyph)
-        .on_link_click(|to| act(ReadmeMsg::Link(to)))
+        .on_link_click(ask)
         .into()
 }
 

@@ -260,6 +260,8 @@ Single player is a form like the host form with only the build, as in 6, and the
 
 **Importing an nsec**, from the first-run page or the settings (not in a room): the key is checked and stored, then the lobby starts anew inside the same window as that account, with new `Services`. Messages carry the number of the start they belong to, so an answer to the old account is dropped. An import is refused while settings are unsaved and while something is being published, sent, downloaded or installed, which starting anew would cut short. The settings stay, the blocked players among them (`blocked_before_import`), but whom the imported account follows is unblocked once its follows are known, so an import never changes its follow list. Mod packs saved under the old key show as another author's. The player isn't warned to backup a key they just imported.
 
+**Links to websites** (`btm_lobby::lobby::links`): pressing any link, a README's, a mod's repository or nostr.org in the settings, opens a window over the page. It warns that the link leads to an external site and shows the host and the whole address, and only its "Open in browser" opens it. Only `http` and `https` addresses without a user name open; for others the window says so. It takes no answer for the first half second, so that a double click on a link can't open it. It closes when the page changes, as when a match starts.
+
 **Profiles** (`btm_lobby::lobby::profile`): a person's name opens their profile wherever the lobby knows the key: friends, a game's host, seats, join requests, chat, a mod's author. It shows the profile name, the npub, whether each follows the other, Follow or Unfollow and Message (not on the player's own), the mods the key published (at most 50, marked and warned about as in 7.5), and whom it follows and is followed by (2.3), whose names lead on to their profiles. It says which of these the relays are still being asked for, which failed, and which are empty.
 
 - It lies over the page it was opened on, which stays as it was: a room goes on, and what was typed and the scroll position are kept. Back goes to the profile before, through at most 16, then to that page, or to the games when its room has ended. A match that starts closes it.
@@ -363,7 +365,7 @@ A mod in the list or on a profile opens its own page over that one when it is pr
 
 - What the lobby says of the mod, its author and the marker below stays above it and doesn't scroll away. The README is in a frame unlike anything else in the lobby.
 - An image is never loaded, since that would show its host who reads the README. Its alternative text and a link are there instead. HTML isn't shown.
-- Pressing a link, the repository's too, shows the host and the whole address, and only a second button opens it in the browser. Only `http` and `https` addresses without a user name open.
+- Pressing a link, the repository's too, opens the window about links (5).
 - Characters that Markdown spells out, such as `&#x202E;`, are removed too.
 - A README nested over 24 deep, with over 4000 blocks and table cells or with over 200 struck out pieces is shown as it is written, since laying it out could stop or crash the lobby.
 

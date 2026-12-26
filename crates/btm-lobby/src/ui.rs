@@ -3,6 +3,7 @@
 pub mod backup;
 mod colors;
 mod comments;
+mod links;
 pub mod messages;
 mod packs;
 mod profile;
@@ -19,6 +20,7 @@ use btm_lobby::fetch::LinkedMod;
 use btm_lobby::install::Place;
 use btm_lobby::lobby::bans::{BanMsg, BanPicker, UnitList};
 use btm_lobby::lobby::install::{InstallMsg, InstallState, UpdateState};
+use btm_lobby::lobby::links::LinkMsg;
 use btm_lobby::lobby::mods::{
     ModFilter, ModLabel, ModMsg, ModPrompt, ModRow, ModState, NOT_FOLLOWED, Offer, PromptStage,
     PublishForm, PublishStage, RoomModRow, SettingRow, WARNING,
@@ -27,15 +29,15 @@ use btm_lobby::lobby::packs::{ModsOf, PackMsg};
 use btm_lobby::lobby::readme::ReadmeMsg;
 use btm_lobby::lobby::{
     AfterDownload, BtmChoice, BtmSettingsState, BtmState, Connection, GameSearch, GuestPhase,
-    HostForm, JoinPrompt, JoinRule, Lobby, MapList, MapPicker, Msg, NO_MAPS_LEFT, Page,
+    HostForm, JoinPrompt, JoinRule, Lobby, MapList, MapPicker, Msg, NO_MAPS_LEFT, NOSTR_URL, Page,
     ReleaseList, ReleaseOption, RequestRow, SeatRow, Session, Tab, Trust, VersionCheck, short_npub,
 };
 use btm_lobby::manifest::SettingKind;
 use btm_lobby::maps::{MapInfo, MapSource};
 use btm_lobby::units::UnitInfo;
 use iced::widget::{
-    Text, column, container, image, mouse_area, opaque, responsive, row, scrollable, space, stack,
-    text, themer, tooltip,
+    Column, Text, column, container, image, mouse_area, opaque, responsive, row, scrollable, space,
+    stack, text, themer, tooltip,
 };
 use iced::{Alignment, Border, Color, ContentFit, Element, Fill, Length, Size, Theme};
 use lobby_core::PublicKey;
@@ -54,6 +56,7 @@ use crate::theme::{
 use crate::worlds::{WORLDS, landscape, landscape_height, light_theme};
 
 const CHAT_SHOWN: usize = 60;
+const DIALOG: f32 = 520.0;
 pub const CHAT_INPUT: &str = "chat-input";
 pub const PAGE: &str = "page";
 /// The first run's name field, which has the focus from the start.
@@ -276,6 +279,7 @@ fn window(lobby: &Lobby, size: Size) -> Element<'_, Msg> {
         }
     ]]
     .push(backup::modal(lobby))
+    .push(links::modal(lobby))
     .into()
 }
 
@@ -586,6 +590,23 @@ fn cover(body: Element<'_, Msg>) -> Element<'_, Msg> {
 /// The page of a pack stays there under that of a mod, so each has its own.
 pub fn reply_input(of: &Subject) -> String {
     format!("reply-input {}", of.address())
+}
+
+/// A window over everything else, which a press beside it closes.
+fn dialog<'a>(card: Column<'a, Msg>, close: Msg) -> Element<'a, Msg> {
+    let card = container(scrollable(card.spacing(PAD).padding(PAD * 2.0)))
+        .max_width(DIALOG)
+        .style(theme::note);
+    let behind = container(opaque(card))
+        .padding(PAD)
+        .center(Fill)
+        .style(|_| {
+            container::background(Color {
+                a: 0.7,
+                ..Color::BLACK
+            })
+        });
+    opaque(mouse_area(behind).on_press(close))
 }
 
 /// A layer that hides what is below it.
@@ -2257,7 +2278,7 @@ fn settings(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
     .push(
         row![
             small("Powered by Nostr, the open social protocol."),
-            quiet("nostr.org").on_press(Msg::OpenNostr),
+            quiet("nostr.org").on_press(Msg::Link(LinkMsg::Ask(NOSTR_URL.into()))),
         ]
         .spacing(GAP * 2.0)
         .align_y(Alignment::Center)

@@ -23,7 +23,6 @@ use lobby_net::{
     BtmLog, BtmVersion, Ended, GuestLaunch, HostLaunch, ModSet, Outcome, Outside, Role, Secret,
     SingleLaunch, invite_addr, invite_code, lan_invite,
 };
-use url::Url;
 
 use crate::btm_config::{self, BtmSettings};
 use crate::builds::{Installed, Release};
@@ -37,6 +36,7 @@ mod block;
 pub mod comments;
 pub mod dms;
 pub mod install;
+pub mod links;
 pub mod marks;
 pub mod mods;
 pub mod packs;
@@ -48,6 +48,7 @@ use backup::{Backup, BackupMsg};
 use bans::{BanMsg, Bans};
 use dms::{DmEffect, DmMsg, Dms};
 use install::{InstallEffect, InstallMsg, Own};
+use links::{Link, LinkMsg};
 use mods::{ModEffect, ModMsg, Mods};
 use packs::{PackEffect, PackMsg, Packs};
 use profile::{ProfileEffect, ProfileMsg, Trail};
@@ -314,8 +315,7 @@ pub enum Msg {
     CancelDownload,
     Tab(Tab),
     CopyNpub,
-    /// Opens the website of Nostr in the browser.
-    OpenNostr,
+    Link(LinkMsg),
     CopyLogPath,
     DismissNotice,
 
@@ -887,6 +887,7 @@ pub struct Lobby {
     btm_saving: Vec<btm_config::Change>,
     own: Own,
     backup: Option<Backup>,
+    link: Option<Link>,
 }
 
 impl Lobby {
@@ -953,6 +954,7 @@ impl Lobby {
             btm_saving: Vec::new(),
             own: Own::default(),
             backup: None,
+            link: None,
         };
         let mut fx = vec![
             Effect::ScanBuilds,
@@ -1850,7 +1852,12 @@ impl Lobby {
 
     /// Takes in one message; returns the effects to run.
     pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
+        let page = self.page;
         let mut fx = self.handle(msg);
+        // a match can start while the window about a link is open
+        if self.page != page {
+            self.link = None;
+        }
         // else it would open again by itself once its seat can be changed again
         if self.color_picker().is_none() {
             self.color_picker = None;
@@ -1959,10 +1966,7 @@ impl Lobby {
             Msg::CancelDownload => self.download = None,
             Msg::Tab(tab) => return self.open_tab(tab),
             Msg::CopyNpub => return vec![Effect::Copy(self.npub.clone())],
-            Msg::OpenNostr => {
-                let url = Url::parse(NOSTR_URL).expect("a valid address");
-                return vec![Effect::Mods(ModEffect::OpenLink(url))];
-            }
+            Msg::Link(m) => return self.update_link(m),
             Msg::CopyLogPath => {
                 let log = self.outcome.as_ref().and_then(|f| f.log.as_ref());
                 return log
