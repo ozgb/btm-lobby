@@ -28,6 +28,8 @@ pub enum CommentMsg {
     PostReply,
     /// Shows all replies to a comment.
     ShowReplies(EventId),
+    /// Shows the comments of those who never opened the lobby, or folds them away.
+    ShowOutsiders(bool),
     /// Votes on a comment, or takes the vote back.
     Vote(EventId, Option<Vote>),
     /// Asks whether to delete one of the player's own, or takes the question back.
@@ -61,6 +63,8 @@ pub struct Thread {
     pub asked: Option<EventId>,
     /// The comments with all their replies shown.
     open: HashSet<EventId>,
+    /// The comments of those who never opened the lobby are shown.
+    pub show_outsiders: bool,
     /// The votes of others on each comment.
     votes: HashMap<EventId, HashMap<PublicKey, CommentVote>>,
     own_votes: HashMap<EventId, CommentVote>,
@@ -79,6 +83,7 @@ impl Default for Thread {
             sending: None,
             asked: None,
             open: HashSet::new(),
+            show_outsiders: false,
             votes: HashMap::new(),
             own_votes: HashMap::new(),
             posted: Vec::new(),
@@ -178,19 +183,52 @@ impl Lobby {
         all
     }
 
-    /// How many comments and replies are shown.
-    pub fn comment_count(&self, of: &Subject) -> usize {
-        let all = self.comments(of).into_iter();
-        all.filter(|c| !self.is_blocked(&c.by)).count()
+    /// Whether `c` is kept back because its author never opened the lobby.
+    fn is_outsiders(&self, c: &ModComment) -> bool {
+        self.is_outsider(&c.by) && c.by != c.of.author
     }
 
-    /// The comments as they are shown, without those of blocked players: first those where the player, the subject's author or the
-    /// player's circle said something, the newest first.
+    /// How many comments and replies are shown.
+    pub fn comment_count(&self, of: &Subject) -> usize {
+        let talks = self.talks(of).into_iter();
+        talks
+            .map(|t| t.replies.len() + usize::from(t.top.is_some()))
+            .sum()
+    }
+
+    /// The comments [`Self::talks`] leaves out because their authors never opened the lobby, the
+    /// newest first.
+    pub fn hidden_comments(&self, of: &Subject) -> Vec<&ModComment> {
+        let talks = self.talks(of);
+        let shown = talks.iter().flat_map(|t| t.top.iter().chain(&t.replies));
+        let shown: HashSet<EventId> = shown.map(|c| c.id).collect();
+        let mut hidden = self.comments(of);
+        hidden.retain(|c| !self.is_blocked(&c.by) && !shown.contains(&c.id));
+        hidden.sort_by_key(|c| (Reverse(c.created_at), c.id));
+        hidden
+    }
+
+    /// The comments as they are shown: first those where the player, the subject's author or the
+    /// player's circle said something, the newest first. Those of blocked players are left out, and
+    /// those of players who never opened the lobby, unless someone else replied to them.
     pub fn talks(&self, of: &Subject) -> Vec<Talk<'_>> {
         let all = self.comments(of);
         let by_id: HashMap<EventId, &ModComment> = all.iter().map(|c| (c.id, *c)).collect();
         let mut talks: HashMap<EventId, Talk<'_>> = HashMap::new();
+        let mut answered: HashSet<EventId> = HashSet::new();
+        for c in all
+            .iter()
+            .filter(|c| !self.is_blocked(&c.by) && !self.is_outsiders(c))
+        {
+            let mut parent = c.parent;
+            while let Some(p) = parent.filter(|p| answered.insert(*p)) {
+                parent = by_id.get(&p).and_then(|c| c.parent);
+            }
+        }
         for c in &all {
+            if self.is_outsiders(c) && !answered.contains(&c.id) {
+                continue;
+            }
             let id = top_of(&by_id, c);
             let talk = talks.entry(id).or_insert_with(|| Talk {
                 id,
@@ -371,6 +409,7 @@ impl Lobby {
             CommentMsg::ShowReplies(to) => {
                 t.open.insert(to);
             }
+            CommentMsg::ShowOutsiders(on) => t.show_outsiders = on,
             CommentMsg::Vote(on, vote) => {
                 let known = t.own_votes.get(&on).cloned();
                 return vec![Effect::Mods(ModEffect::VoteComment {
@@ -392,7 +431,9 @@ impl Lobby {
                 t.read(list);
                 let comments: Vec<ModComment> = self.comments(&of).into_iter().cloned().collect();
                 let by = comments.iter().map(|c| c.by);
-                let mut fx: Vec<Effect> = self.fetch_unknown_profiles(by).into_iter().collect();
+                let users = self.check_users(by.clone());
+                let names = self.fetch_unknown_profiles(by);
+                let mut fx: Vec<Effect> = names.into_iter().chain(users).collect();
                 if !comments.is_empty() {
                     let first = self.circle_first(&of);
                     fx.push(Effect::Mods(ModEffect::CommentDetails {
@@ -406,7 +447,9 @@ impl Lobby {
             CommentMsg::Details(d) => {
                 let by: Vec<PublicKey> = d.parents.iter().map(|c| c.by).collect();
                 t.add_details(d, me);
-                return self.fetch_unknown_profiles(by).into_iter().collect();
+                let users = self.check_users(by.iter().copied());
+                let names = self.fetch_unknown_profiles(by);
+                return names.into_iter().chain(users).collect();
             }
             CommentMsg::Read(Err(e)) => {
                 if matches!(t.list, Loaded::Ready(_)) {

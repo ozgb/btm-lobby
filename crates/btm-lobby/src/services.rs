@@ -36,6 +36,7 @@ use crate::lobby::mods::{ModEffect, ModJob, ModMsg, ModScan};
 use crate::lobby::packs::{PackEffect, PackMsg, PublishAnswer, ToPublish};
 use crate::lobby::profile::{ProfileEffect, ProfileMsg};
 use crate::lobby::{Effect, Msg, NetInfo, Sub};
+use crate::opened;
 use crate::packs::{self, Credit};
 use crate::store::Store;
 
@@ -783,6 +784,28 @@ impl Services {
         }
     }
 
+    async fn note_opened(&self) -> Result<(), String> {
+        // two at once could each sign one
+        static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _one = ONE.lock().await;
+        let Some(c) = self.client() else {
+            return Ok(());
+        };
+        let config = self.inner.config_dir.clone();
+        let kept = blocking({
+            let config = config.clone();
+            move || Ok(opened::read(&config))
+        });
+        let kept = kept.await?;
+        let note = c.opened_note(kept.as_deref()).await;
+        let note = note.map_err(|e| e.to_string())?;
+        if kept.as_ref() != Some(&note) {
+            let note = note.clone();
+            blocking(move || opened::keep(&config, &note).map_err(|e| e.to_string())).await?;
+        }
+        c.publish_note(&note).await.map_err(|e| e.to_string())
+    }
+
     async fn run_dms(&self, effect: DmEffect) -> Option<Msg> {
         let config = self.inner.config_dir.clone();
         Some(match effect {
@@ -1031,6 +1054,19 @@ impl Services {
                     Ok(p) => Msg::Profiles(p),
                     Err(e) => Msg::Failed(format!("Could not read profiles: {e}")),
                 })
+            }),
+            Effect::NoteOpened => Box::pin(async move {
+                let e = s.note_opened().await.err()?;
+                Some(Msg::Failed(format!(
+                    "Could not tell the relays that you use the lobby: {e}"
+                )))
+            }),
+            Effect::CheckUsers(keys) => Box::pin(async move {
+                let found = match s.client() {
+                    Some(c) => c.lobby_users(&keys).await,
+                    None => HashMap::new(),
+                };
+                Some(Msg::Users(found))
             }),
             Effect::Follow(pk) => Box::pin(async move {
                 let c = s.client()?;

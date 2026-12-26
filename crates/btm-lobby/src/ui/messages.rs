@@ -7,7 +7,7 @@ use iced::{Alignment, Element, Fill};
 use lobby_core::PublicKey;
 
 use super::profile::{name_link, person_link};
-use super::trust_badge;
+use super::{NEVER_OPENED, trust_badge};
 use crate::theme::{self, GAP, PAD, button, empty, quiet, small, strip, text_input};
 
 pub const INPUT: &str = "dm-input";
@@ -15,6 +15,8 @@ pub const INPUT: &str = "dm-input";
 pub const TALK: &str = "dm-talk";
 /// The list of conversations beside the open one.
 const LIST: f32 = 260.0;
+const LIKELY_SPAM: &str =
+    "These messages were sent by users who've never opened the lobby - likely spam";
 /// Between the text of a page and its scrollbar.
 const BAR: f32 = 16.0;
 
@@ -88,14 +90,18 @@ pub(super) fn messages(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
         .into()
 }
 
-/// Chooses between the conversations and the requests, with how many of these have something new.
+/// Chooses between the conversations and the requests, with how many of these have something new,
+/// without those folded away.
 fn list_tabs(lobby: &Lobby, requests: &[TalkRow]) -> Element<'static, Msg> {
     let tab = |label: String, on: bool| {
         quiet(label)
             .style(button::tab(on == lobby.shows_dm_requests()))
             .on_press(act(DmMsg::ShowRequests(on)))
     };
-    let label = match requests.iter().filter(|r| r.unread > 0).count() {
+    let new = requests
+        .iter()
+        .filter(|r| r.unread > 0 && !lobby.is_outsider(&r.peer));
+    let label = match new.count() {
         0 => "Requests".into(),
         n => format!("Requests ({n})"),
     };
@@ -105,12 +111,30 @@ fn list_tabs(lobby: &Lobby, requests: &[TalkRow]) -> Element<'static, Msg> {
 }
 
 fn list(lobby: &Lobby, talks: Vec<TalkRow>, none: &'static str) -> Element<'static, Msg> {
+    let (outsiders, talks): (Vec<TalkRow>, Vec<TalkRow>) = talks
+        .into_iter()
+        .partition(|r| lobby.is_dm_request(&r.peer) && lobby.is_outsider(&r.peer));
     let mut col = column![].width(Fill);
     if talks.is_empty() {
         col = col.push(container(small(none)).padding([PAD, 0.0]));
     }
     for r in talks {
         col = col.push(talk_row(lobby, r));
+    }
+    if !outsiders.is_empty() {
+        let shown = lobby.shows_outsider_dms();
+        let label = if shown {
+            "Hide these messages"
+        } else {
+            "Show hidden messages"
+        };
+        let about = column![quiet(label).on_press(act(DmMsg::ShowOutsiders(!shown)))]
+            .push(shown.then(|| text(LIKELY_SPAM).style(text::warning)))
+            .spacing(GAP);
+        col = col.push(container(about).padding([PAD, 0.0]));
+        for r in outsiders.into_iter().filter(|_| shown) {
+            col = col.push(talk_row(lobby, r));
+        }
     }
     col.into()
 }
@@ -156,6 +180,7 @@ fn talk(lobby: &Lobby, pk: PublicKey, narrow: bool) -> Element<'_, Msg> {
         Some(t) => top = top.push(trust_badge(t)),
         None => top = top.push(small("You don't follow them.")),
     }
+    top = top.push(lobby.never_opened(&pk).then(|| small(NEVER_OPENED)));
     let close = quiet(if narrow { "Back" } else { "Close" }).on_press(act(DmMsg::Close));
     let top = row![container(top.wrap()).width(Fill), close]
         .spacing(GAP * 2.0)

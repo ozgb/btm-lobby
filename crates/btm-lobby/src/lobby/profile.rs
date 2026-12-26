@@ -309,6 +309,7 @@ impl Lobby {
         ];
         if pubkey != self.me {
             fx.push(Effect::FetchProfiles(vec![pubkey]));
+            fx.extend(self.check_users([pubkey]));
         }
         fx
     }

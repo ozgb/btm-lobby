@@ -40,6 +40,7 @@ pub mod mods;
 pub mod packs;
 pub mod profile;
 pub mod readme;
+mod users;
 
 use bans::{BanMsg, Bans};
 use dms::{DmEffect, DmMsg, Dms};
@@ -190,6 +191,10 @@ pub enum Effect {
     FetchFollowers,
     /// Answered by `Msg::Profiles`.
     FetchProfiles(Vec<PublicKey>),
+    /// Notes in public that this player has opened the lobby.
+    NoteOpened,
+    /// Asks whether these players ever opened the lobby; answered by `Msg::Users`.
+    CheckUsers(Vec<PublicKey>),
     /// Answered by `Msg::Followed`.
     Follow(PublicKey),
     /// Answered by `Msg::Followed`.
@@ -414,6 +419,8 @@ pub enum Msg {
     Follows(Result<Vec<PublicKey>, String>),
     Followers(Result<Vec<PublicKey>, String>),
     Profiles(HashMap<PublicKey, Profile>),
+    /// Whether players ever opened the lobby, without those it isn't known of.
+    Users(HashMap<PublicKey, bool>),
     Followed(Result<(), String>),
     ModMapsLoaded {
         dir: PathBuf,
@@ -817,6 +824,7 @@ pub struct Lobby {
     follows: Vec<PublicKey>,
     followers: Vec<PublicKey>,
     profiles: HashMap<PublicKey, Profile>,
+    users: users::Users,
     friend_input: String,
     host_form: Option<HostForm>,
     session: Session,
@@ -888,6 +896,7 @@ impl Lobby {
             follows: Vec::new(),
             followers: Vec::new(),
             profiles: HashMap::new(),
+            users: users::Users::default(),
             friend_input: String::new(),
             host_form: None,
             session: Session::None,
@@ -2207,12 +2216,14 @@ impl Lobby {
                 self.connection = Connection::Online(generation);
                 let mut fx = vec![
                     Effect::SetProfile(self.settings.name.clone()),
+                    Effect::NoteOpened,
                     Effect::FetchFollows,
                     Effect::FetchFollowers,
                     Effect::RelayStatus,
                     self.connect_dms(generation),
                 ];
                 fx.extend(self.fetch_unknown_profiles(self.blocked().to_vec()));
+                fx.extend(self.ask_users_again());
                 return fx;
             }
             Msg::Connected(Err(e)) => self.connection = Connection::Failed(e),
@@ -2291,6 +2302,7 @@ impl Lobby {
                 return self.fail(&format!("Could not read your followers: {e}"));
             }
             Msg::Profiles(p) => self.profiles.extend(p),
+            Msg::Users(found) => return self.users_checked(found).into_iter().collect(),
             Msg::Followed(Ok(())) => return vec![Effect::FetchFollows],
             Msg::Followed(Err(e)) => {
                 return self.fail(&format!("Could not save your follows: {e}"));

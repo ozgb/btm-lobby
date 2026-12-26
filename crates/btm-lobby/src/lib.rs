@@ -19,6 +19,7 @@ pub mod interfaces;
 pub mod lobby;
 pub mod manifest;
 pub mod maps;
+pub mod opened;
 pub mod originals;
 pub mod packs;
 pub mod services;

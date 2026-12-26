@@ -1006,3 +1006,26 @@ async fn a_pack_has_its_own_votes_and_comments() {
         assert_eq!(texts, [text]);
     }
 }
+
+#[tokio::test]
+async fn a_player_who_opened_the_lobby_is_known() {
+    let Some(relay) = relay() else { return };
+    let (ann, bob) = (player(&relay).await, player(&relay).await);
+    let (a, b) = (ann.identity.public_key(), bob.identity.public_key());
+    let first = ann.client.opened_note(None).await.unwrap();
+    ann.client.publish_note(&first).await.unwrap();
+    assert!(bob.client.publish_note(&first).await.is_err(), "not Bob's");
+    let found = bob.client.lobby_users(&[a, b]).await;
+    assert_eq!(found, [(a, true), (b, false)].into());
+
+    // it doesn't tell of the second time, on this computer or another
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    for kept in [None, Some("{"), Some(&first[..])] {
+        assert_eq!(ann.client.opened_note(kept).await.unwrap(), first);
+    }
+
+    // one that is away may have Bob's
+    let relays = [relay, "ws://127.0.0.1:1".to_string()];
+    let client = LobbyClient::connect(&ann.identity, &relays).await.unwrap();
+    assert_eq!(client.lobby_users(&[a, b]).await, [(a, true)].into());
+}

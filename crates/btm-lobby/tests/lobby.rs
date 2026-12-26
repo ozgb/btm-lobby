@@ -205,6 +205,8 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
             Effect::FetchFollows => "follows",
             Effect::FetchFollowers => "followers",
             Effect::FetchProfiles(_) => "profiles",
+            Effect::NoteOpened => "note-opened",
+            Effect::CheckUsers(_) => "users",
             Effect::Follow(_) => "follow",
             Effect::Unfollow(_) => "unfollow",
             Effect::RelayStatus => "relays",
@@ -491,7 +493,14 @@ fn first_run_needs_a_name_and_a_game_directory_and_reads_btms_defaults() {
 
     assert_eq!(
         kinds(&l.update(Msg::Connected(Ok(7)))),
-        ["profile", "follows", "followers", "relays", "dm-history"]
+        [
+            "profile",
+            "note-opened",
+            "follows",
+            "followers",
+            "relays",
+            "dm-history"
+        ]
     );
     assert_eq!(
         l.subscriptions(),
@@ -5269,7 +5278,8 @@ fn a_profile_asks_the_relays_and_follows_from_there() {
             "person-follows",
             "person-followers",
             "person-mods",
-            "profiles"
+            "profiles",
+            "users"
         ]
     );
     assert_eq!((l.page(), l.page_below()), (Page::Profile, Page::Friends));
@@ -5326,7 +5336,7 @@ fn answers_for_one_profile_do_not_show_on_another() {
             "person-follows",
             "person-followers",
             "person-mods",
-            "profiles"
+            "profiles",
         ]
     );
     l.update(person_follows(anns, &[cid], false));
@@ -5931,7 +5941,7 @@ fn a_mods_page_shows_the_comments_of_people_the_player_knows_first() {
         commented(&of, &stranger, "old", NOW - 7),
     ];
     let fx = read_comments(&mut l, &of, comments, Vec::new());
-    assert_eq!(kinds(&fx), ["profiles", "mod-comment-details"]);
+    assert_eq!(kinds(&fx), ["profiles", "users", "mod-comment-details"]);
     assert_eq!(texts(&l), ["author", "friend", "newest", "old"]);
 
     // what is known stays when the relays don't answer again
@@ -7465,16 +7475,23 @@ fn older_dms_are_asked_for_again_when_a_relay_is_back() {
     assert!(l.update(relays(false)).is_empty());
     l.update(history(&[], false));
     assert!(l.dm_history_failed().is_some());
-    assert_eq!(kinds(&l.update(relays(true))), ["dm-history"]);
+    assert_eq!(
+        kinds(&l.update(relays(true))),
+        ["note-opened", "dm-history"]
+    );
     assert!(l.dm_history_failed().is_none());
 
     // gone and back before the answer
     l.update(relays(false));
-    assert!(l.update(relays(true)).is_empty());
+    assert_eq!(kinds(&l.update(relays(true))), ["note-opened"]);
     assert_eq!(kinds(&l.update(history(&[], false))), ["dm-history"]);
     assert!(l.update(history(&[], true)).is_empty());
     l.update(relays(false));
-    assert!(l.update(relays(true)).is_empty(), "nothing is missing");
+    assert_eq!(
+        kinds(&l.update(relays(true))),
+        ["note-opened"],
+        "nothing is missing"
+    );
 }
 
 #[test]
@@ -7482,7 +7499,7 @@ fn a_strangers_dm_asks_for_nothing_until_it_is_answered() {
     let (mut l, me) = caught_up(key());
     let eve = key();
     let fx = arrives(&mut l, &dm(eve, me, "buy this", NOW));
-    assert_eq!(kinds(&fx), ["profiles"]);
+    assert_eq!(kinds(&fx), ["profiles", "users"]);
     assert_eq!(l.unread_dms(), 0);
     let (contacts, strangers) = l.dm_talks();
     assert!(contacts.is_empty());
@@ -7511,7 +7528,7 @@ fn a_dm_from_somebody_only_followed_or_following_is_a_request() {
     l.update(Msg::Followers(Ok(vec![ann, follower])));
     let asked = [
         (followed, vec!["profiles", "followers"]),
-        (follower, vec!["profiles"]),
+        (follower, vec!["profiles", "users"]),
     ];
     for (pk, asks) in asked {
         let fx = arrives(&mut l, &dm(pk, me, "hi", NOW));
@@ -7752,4 +7769,151 @@ fn a_blocked_players_comments_are_hidden() {
     assert_eq!(blocked, [false, true]);
     l.update(Msg::Unblock(eve.public_key()));
     assert_eq!(talks(&l, &of).len(), 3);
+}
+
+#[test]
+fn comments_by_those_who_never_opened_the_lobby_are_folded_away() {
+    let author = Identity::generate();
+    let (mut l, _, of, _) = on_a_mods_page(&author);
+    let [friend, user, spammer, unknown] = [(); 4].map(|()| Identity::generate());
+    l.update(Msg::Follows(Ok(vec![friend.public_key()])));
+    let asked = commented(&of, &spammer, "asked", NOW - 9);
+    let comments = vec![
+        commented(&of, &friend, "friend", NOW - 1),
+        commented(&of, &user, "user", NOW - 2),
+        commented(&of, &unknown, "unknown", NOW - 3),
+        commented(&of, &spammer, "spam", NOW - 4),
+        commented(&of, &author, "author", NOW - 5),
+        replied(&of, Some(&asked), &user, "answer", NOW - 6),
+        replied(&of, Some(&asked), &spammer, "more spam", NOW - 7),
+        asked,
+    ];
+    let fx = read_comments(&mut l, &of, comments, Vec::new());
+    assert_eq!(kinds(&fx), ["profiles", "users", "mod-comment-details"]);
+    assert!(l.hidden_comments(&of).is_empty(), "until it is known");
+    l.update(Msg::Users(HashMap::from([
+        (friend.public_key(), false),
+        (author.public_key(), false),
+        (user.public_key(), true),
+        (spammer.public_key(), false),
+    ])));
+    let top = |s: &str| (Some(s.to_string()), Vec::<String>::new());
+    let answered = (Some("asked".to_string()), vec!["answer".to_string()]);
+    assert_eq!(
+        talks(&l, &of),
+        [
+            top("friend"),
+            top("author"),
+            top("user"),
+            top("unknown"),
+            answered
+        ]
+    );
+    let hidden: Vec<&str> = l.hidden_comments(&of).iter().map(|c| &c.text[..]).collect();
+    assert_eq!(hidden, ["spam", "more spam"]);
+    assert_eq!(l.comment_count(&of), 6);
+    assert!(!l.never_opened(&friend.public_key()), "a lost note");
+    assert!(!l.never_opened(&unknown.public_key()));
+
+    l.update(comment(&of, CommentMsg::ShowOutsiders(true)));
+    assert!(l.thread(&of).unwrap().show_outsiders);
+    assert_eq!(talks(&l, &of).len(), 5, "they stay apart");
+}
+
+#[test]
+fn a_stranger_who_writes_is_checked_for_the_lobby() {
+    let ann = key();
+    let (mut l, me) = caught_up(ann);
+    let eve = key();
+    assert_eq!(
+        kinds(&arrives(&mut l, &dm(ann, me, "hi", NOW))),
+        ["profiles", "attention"],
+        "someone followed isn't"
+    );
+    let fx = arrives(&mut l, &dm(eve, me, "buy this", NOW));
+    assert!(
+        matches!(&fx[..], [Effect::FetchProfiles(_), Effect::CheckUsers(k)] if k == &[eve]),
+        "{fx:?}"
+    );
+    assert!(!l.never_opened(&eve), "not known yet");
+    l.update(Msg::Users(HashMap::from([(eve, false)])));
+    assert!(l.never_opened(&eve));
+
+    // they may have opened it since
+    let fx = l.update(Msg::Dms(DmMsg::Open(eve)));
+    assert_eq!(kinds(&fx), ["dm-mark", "users"]);
+    l.update(Msg::Users(HashMap::from([(eve, true)])));
+    l.update(Msg::Users(HashMap::from([(eve, false)])));
+    assert!(!l.never_opened(&eve), "one relay lacks the note");
+}
+
+#[test]
+fn a_reply_that_was_answered_is_shown_with_the_answer() {
+    let author = Identity::generate();
+    let (mut l, _, of, _) = on_a_mods_page(&author);
+    let [user, outsider] = [(); 2].map(|()| Identity::generate());
+    let top = commented(&of, &user, "top", NOW - 9);
+    let middle = replied(&of, Some(&top), &outsider, "middle", NOW - 8);
+    let answer = replied(&of, Some(&middle), &user, "answer", NOW - 7);
+    let spam = replied(&of, Some(&middle), &outsider, "spam", NOW - 6);
+    let comments = vec![top, middle, answer, spam];
+    read_comments(&mut l, &of, comments, Vec::new());
+    l.update(Msg::Users(HashMap::from([(outsider.public_key(), false)])));
+    let replies = vec!["middle".to_string(), "answer".to_string()];
+    assert_eq!(talks(&l, &of), [(Some("top".to_string()), replies)]);
+    assert_eq!((l.comment_count(&of), l.hidden_comments(&of).len()), (3, 1));
+}
+
+#[test]
+fn many_strangers_are_checked_in_few_questions() {
+    let (mut l, me) = caught_up(key());
+    let asked = |fx: &[Effect]| -> Vec<Vec<PublicKey>> {
+        let all = fx.iter().filter_map(|e| match e {
+            Effect::CheckUsers(k) => Some(k.clone()),
+            _ => None,
+        });
+        all.collect()
+    };
+    let spammers: Vec<PublicKey> = (0..40).map(|_| key()).collect();
+    let mut questions = Vec::new();
+    for pk in &spammers {
+        questions.extend(asked(&arrives(&mut l, &dm(*pk, me, "spam", NOW))));
+    }
+    assert_eq!(questions, [vec![spammers[0]]]);
+    // no relay gave a whole answer
+    let rest = asked(&l.update(Msg::Users(HashMap::new())));
+    assert_eq!((rest.len(), rest[0].len()), (1, 39));
+    let all = rest[0].iter().map(|pk| (*pk, false)).collect();
+    assert!(l.update(Msg::Users(all)).is_empty());
+    assert!(!l.never_opened(&spammers[0]));
+    // the first one is asked about again
+    let fx = l.update(Msg::Dms(DmMsg::Open(spammers[0])));
+    assert_eq!(asked(&fx), [vec![spammers[0]]]);
+    // also when the connection that was asked is gone
+    let fx = l.update(Msg::Connected(Ok(2)));
+    assert!(asked(&fx).is_empty());
+    let fx = arrives(&mut l, &dm(spammers[0], me, "more", NOW + 1));
+    assert!(asked(&fx).is_empty(), "with the history");
+    let fx = l.update(Msg::Dms(DmMsg::History {
+        generation: 2,
+        result: Ok((Vec::new(), true)),
+    }));
+    assert_eq!(asked(&fx), [vec![spammers[0]]]);
+}
+
+#[test]
+fn a_friend_whose_note_was_lost_is_not_marked_or_hidden() {
+    let ann = key();
+    let (mut l, me) = ready("Me");
+    l.update(history(&[], true));
+    arrives(&mut l, &dm(ann, me, "hi", NOW));
+    l.update(Msg::Users(HashMap::from([(ann, false)])));
+    assert!(l.never_opened(&ann) && l.is_outsider(&ann));
+    l.update(Msg::Follows(Ok(vec![ann])));
+    assert!(!l.never_opened(&ann) && !l.is_outsider(&ann));
+    l.update(Msg::Followers(Ok(vec![ann])));
+    assert!(!l.never_opened(&ann) && !l.is_dm_request(&ann));
+    // no longer followed
+    l.update(Msg::Follows(Ok(Vec::new())));
+    assert!(l.never_opened(&ann));
 }

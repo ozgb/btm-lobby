@@ -44,6 +44,8 @@ pub enum DmMsg {
     Retry(EventId),
     /// Asks the relays for older messages again.
     Reload,
+    /// Lists the conversations begun by those who never opened the lobby, or folds them away.
+    ShowOutsiders(bool),
 
     Read(ReadIds),
     Arrived(Dm),
@@ -110,6 +112,7 @@ pub(super) struct Dms {
     caught_up: bool,
     /// Why older messages may be missing.
     history_failed: Option<String>,
+    show_outsiders: bool,
 }
 
 impl Dms {
@@ -166,6 +169,10 @@ impl Lobby {
 
     pub fn can_send_dm(&self) -> bool {
         matches!(self.connection, Connection::Online(_))
+    }
+
+    pub fn shows_outsider_dms(&self) -> bool {
+        self.dms.show_outsiders
     }
 
     pub fn dm_history_failed(&self) -> Option<&str> {
@@ -246,6 +253,7 @@ impl Lobby {
                     return vec![self.ask_dm_history(generation)];
                 }
             }
+            DmMsg::ShowOutsiders(on) => self.dms.show_outsiders = on,
             DmMsg::Read(marks) => {
                 for (pk, ids) in marks {
                     self.dms.read.entry(pk).or_default().extend(ids);
@@ -343,6 +351,9 @@ impl Lobby {
         self.dms.requests = self.is_dm_request(&pk);
         let mut fx = self.read_open_talk();
         fx.extend(self.name_dm_peers());
+        if self.never_opened(&pk) {
+            fx.extend(self.check_users([pk]));
+        }
         fx
     }
 
@@ -394,29 +405,46 @@ impl Lobby {
         Effect::Dms(DmEffect::History(generation))
     }
 
-    /// Asks for older messages again when a relay that may have missed the question is back.
+    /// Sends the note of 2.8 again when a relay is back, which may lack it, and asks again what it
+    /// may not have answered.
     pub(super) fn relays_changed(&mut self, now: Vec<RelayState>) -> Vec<Effect> {
         let was_off = |url: &str| self.relays.iter().any(|r| r.url == url && !r.connected);
         let back = now.iter().any(|r| r.connected && was_off(&r.url));
         self.relays = now;
-        if back && self.dms.asking {
-            self.dms.ask_again = true;
-        } else if back && self.dms.history_failed.is_some() {
-            return self.update_dms(DmMsg::Reload);
+        if !back {
+            return Vec::new();
         }
-        Vec::new()
+        let mut fx = vec![Effect::NoteOpened];
+        fx.extend(self.check_dm_peers());
+        if self.dms.asking {
+            self.dms.ask_again = true;
+        } else if self.dms.history_failed.is_some() {
+            fx.extend(self.update_dms(DmMsg::Reload));
+        }
+        fx
     }
 
-    /// Asks for the names of the players in the conversations, once each for a connection: some
-    /// have none.
-    fn name_dm_peers(&mut self) -> Option<Effect> {
+    /// Asks for the names of the players in the conversations, once each for a connection as some
+    /// have none, and whether the strangers among them use the lobby, until that is known.
+    fn name_dm_peers(&mut self) -> Vec<Effect> {
         let peers = self.dms.talks.keys().chain(&self.dms.open);
         let new: Vec<PublicKey> = peers
             .filter(|pk| !self.dms.named.contains(pk))
             .copied()
             .collect();
         self.dms.named.extend(&new);
-        self.fetch_unknown_profiles(new)
+        let names = self.fetch_unknown_profiles(new);
+        names.into_iter().chain(self.check_dm_peers()).collect()
+    }
+
+    fn check_dm_peers(&mut self) -> Option<Effect> {
+        let peers = self.dms.talks.keys().chain(&self.dms.open).copied();
+        let strangers: Vec<PublicKey> = peers
+            .filter(|pk| {
+                self.is_user_unknown(pk) && !self.is_dm_contact(pk) && !self.is_in_circle(pk)
+            })
+            .collect();
+        self.check_users(strangers)
     }
 
     /// Notes that the conversation on the screen is read, while the player looks at the window.
