@@ -8,13 +8,15 @@ use lobby_core::PublicKey;
 
 use super::profile::{name_link, person_link};
 use super::{NEVER_OPENED, trust_badge};
-use crate::theme::{self, GAP, PAD, button, empty, heading, quiet, small, strip, text_input};
+use crate::theme::{self, GAP, PAD, button, empty, quiet, small, strip, text_input};
 
 pub const INPUT: &str = "dm-input";
 /// The messages of the open conversation.
 pub const TALK: &str = "dm-talk";
 /// The list of conversations beside the open one.
 const LIST: f32 = 260.0;
+const LIKELY_SPAM: &str =
+    "These messages were sent by users who've never opened the lobby - likely spam";
 /// Between the text of a page and its scrollbar.
 const BAR: f32 = 16.0;
 
@@ -122,15 +124,13 @@ fn list(lobby: &Lobby, talks: Vec<TalkRow>, none: &'static str) -> Element<'stat
     if !outsiders.is_empty() {
         let shown = lobby.shows_outsider_dms();
         let label = if shown {
-            "Hide".to_string()
+            "Hide these messages"
         } else {
-            format!("Show {}", outsiders.len())
+            "Show hidden messages"
         };
-        let about = column![
-            heading("Not lobby users", theme::SECTION),
-            small("They have never opened btm-lobby."),
-            quiet(label).on_press(act(DmMsg::ShowOutsiders(!shown))),
-        ];
+        let about = column![quiet(label).on_press(act(DmMsg::ShowOutsiders(!shown)))]
+            .push(shown.then(|| text(LIKELY_SPAM).style(text::warning)))
+            .spacing(GAP);
         col = col.push(container(about).padding([PAD, 0.0]));
         for r in outsiders.into_iter().filter(|_| shown) {
             col = col.push(talk_row(lobby, r));
