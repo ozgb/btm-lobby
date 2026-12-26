@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use lobby_core::dm::{DM_MAX, Dm};
 use lobby_core::{EventId, PublicKey};
 
+use super::notify::News;
 use super::{BtmState, Connection, Effect, Lobby, Page, RelayState};
 use crate::dm_read::ReadIds;
 
@@ -281,7 +282,7 @@ impl Lobby {
                 }
                 if theirs && is_new {
                     if self.is_dm_contact(&peer) {
-                        fx.extend(self.point_at_dms(&[peer]));
+                        fx.extend(self.point_at_dms(vec![peer]));
                     } else if self.is_following(&peer) {
                         // they may have followed back since the followers were asked for
                         if self.dms.unsure.is_empty() {
@@ -363,18 +364,25 @@ impl Lobby {
     }
 
     /// Asks for attention if one of these has written something unread.
-    fn point_at_dms(&self, peers: &[PublicKey]) -> Option<Effect> {
-        let has_new = peers.iter().any(|pk| self.dms.unread(pk).next().is_some());
-        (has_new && self.btm == BtmState::Idle).then_some(Effect::AskAttention)
+    fn point_at_dms(&mut self, mut peers: Vec<PublicKey>) -> Vec<Effect> {
+        peers.retain(|pk| self.dms.unread(pk).next().is_some());
+        if peers.is_empty() || self.btm != BtmState::Idle {
+            return Vec::new();
+        }
+        let mut fx = vec![Effect::AskAttention];
+        for pk in peers {
+            fx.extend(self.notify(pk, News::Message));
+        }
+        fx
     }
 
     /// Sorts the conversations by the follows and followers that just came.
-    pub(super) fn sort_talks(&mut self) -> Option<Effect> {
+    pub(super) fn sort_talks(&mut self) -> Vec<Effect> {
         self.drop_talks();
         let unsure = std::mem::take(&mut self.dms.unsure);
         let mut friends: Vec<PublicKey> = unsure.into_iter().collect();
         friends.retain(|pk| self.is_dm_contact(pk));
-        self.point_at_dms(&friends)
+        self.point_at_dms(friends)
     }
 
     /// The followers couldn't be read, so the next message asks for them again.
@@ -454,7 +462,7 @@ impl Lobby {
 
     /// Notes that the conversation on the screen is read, while the player looks at the window.
     pub(super) fn read_open_talk(&mut self) -> Vec<Effect> {
-        let on_screen = self.page == Page::Messages && self.focused;
+        let on_screen = self.page == Page::Messages && self.focused != Some(false);
         let Some(peer) = self.dms.open.filter(|_| on_screen) else {
             return Vec::new();
         };

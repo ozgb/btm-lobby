@@ -732,6 +732,11 @@ impl ListingBoard {
         Self::default()
     }
 
+    /// Whether a listing of this game is here, also a closed one.
+    pub fn has(&self, host: &PublicKey, game: &str) -> bool {
+        self.listings.contains_key(&(*host, game.to_string()))
+    }
+
     /// Takes a listing in; returns whether the board changed. A listing with a bad game id or
     /// no expiration is dropped. Past [`LISTINGS_PER_HOST`] for its host or [`BOARD_MAX`] in
     /// all, the oldest listings go.
