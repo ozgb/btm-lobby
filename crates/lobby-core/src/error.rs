@@ -16,6 +16,10 @@ pub enum Error {
     Config { path: PathBuf, message: String },
     #[error("invalid relay URL {0:?}: use ws:// or wss://")]
     RelayUrl(String),
+    #[error("this isn't an nsec, which starts with nsec1")]
+    SecretKey,
+    #[error("this is the nsec of the account you use now")]
+    SameAccount,
     #[error("no relays configured")]
     NoRelays,
     #[error("invalid public key {0:?}")]

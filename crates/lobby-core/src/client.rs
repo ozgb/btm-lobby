@@ -359,9 +359,37 @@ impl LobbyClient {
 
     /// Publishes this player's kind 0 profile.
     pub async fn set_profile(&self, name: &str, picture: Option<&str>) -> Result<()> {
-        let mut meta = Metadata::new().name(name);
-        meta.picture = picture.map(str::to_string);
-        let event = EventBuilder::new(Kind::Metadata, meta.as_json()).finalize(&self.keys)?;
+        let me = self.public_key();
+        let filter = Filter::new().kind(Kind::Metadata).author(me);
+        let (events, _) = self.ask_some(filter, usize::MAX).await?;
+        let old = events
+            .into_iter()
+            .filter(|e| e.kind == Kind::Metadata && e.pubkey == me)
+            .max_by_key(|e| e.created_at);
+        let had: serde_json::Map<String, serde_json::Value> = old
+            .as_ref()
+            .and_then(|e| serde_json::from_str(&e.content).ok())
+            .unwrap_or_default();
+        let mut meta = had.clone();
+        meta.insert("name".into(), name.into());
+        if let Some(url) = picture {
+            meta.insert("picture".into(), url.into());
+        }
+        let event = match old {
+            // relays that don't have it yet get it
+            Some(e) if meta == had => e,
+            old => {
+                let content = serde_json::Value::Object(meta).to_string();
+                let mut new = EventBuilder::new(Kind::Metadata, content);
+                if let Some(e) = old {
+                    let after = Timestamp::from(e.created_at.as_secs() + 1);
+                    new = new
+                        .tags(e.tags.to_vec())
+                        .custom_created_at(after.max(Timestamp::now()));
+                }
+                new.finalize(&self.keys)?
+            }
+        };
         self.publish(&event).await
     }
 

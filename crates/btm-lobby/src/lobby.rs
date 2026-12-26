@@ -251,6 +251,10 @@ pub enum Effect {
     ReadNsec,
     /// Puts the secret key on the clipboard.
     CopyNsec(Nsec),
+    /// Makes another key the player's, keeping the old one; answered by `BackupMsg::Imported`.
+    ImportNsec(Nsec),
+    /// Starts the lobby anew with these settings, as the account that is stored now.
+    Reload(Settings),
     /// Reads the maps and player colours of a game directory; answered by `Msg::MapsLoaded`.
     LoadMaps(PathBuf),
     /// Reads the maps of a game directory as these mods leave them; answered by

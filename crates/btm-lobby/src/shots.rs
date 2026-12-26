@@ -948,6 +948,15 @@ fn shots_of_messages() {
 #[test]
 #[ignore = "draws pictures"]
 fn shots_of_the_nsec_backup() {
+    let (mut first, _) = Lobby::new("/cfg".into(), Settings::default(), key(), NOW);
+    first.update(Msg::GameDirsFound(vec!["/games/ta".into()]));
+    shot("import-setup", "Rust", WIDE, &first);
+    shot(
+        "import-setup-narrow",
+        "Frost",
+        Size::new(360.0, 640.0),
+        &first,
+    );
     let (mut l, _) = lobby("Vesper");
     let phone = Size::new(360.0, 640.0);
     list(&mut l);
@@ -964,6 +973,13 @@ fn shots_of_the_nsec_backup() {
         Size::new(360.0, 320.0),
         &l,
     );
+    l.update(Msg::Backup(BackupMsg::OpenImport));
+    shot("import", "Rust", WIDE, &l);
+    l.update(Msg::Backup(BackupMsg::Type("nsec1nope".to_string().into())));
+    let wrong = "this isn't an nsec, which starts with nsec1".into();
+    l.update(Msg::Backup(BackupMsg::Imported(Err(wrong))));
+    shot("import-failed-narrow", "Frost", phone, &l);
+    l.update(Msg::Backup(BackupMsg::Open));
     l.update(Msg::Backup(BackupMsg::View));
     let nsec = Identity::generate().nsec();
     l.update(Msg::Backup(BackupMsg::Read(nsec)));

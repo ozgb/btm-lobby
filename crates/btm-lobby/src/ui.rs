@@ -1,6 +1,6 @@
 //! The window: a view of the lobby's state that only turns input into messages.
 
-mod backup;
+pub mod backup;
 mod colors;
 mod comments;
 pub mod messages;
@@ -998,7 +998,8 @@ fn setup(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
         ),
         _ => theme::field("The game", "Needs version 3.1", typed(), narrow),
     };
-    column![who, strip(game, narrow).padding([GAP * 3.0, 0.0])].into()
+    let rest = column![game, backup::setup_field(narrow)].spacing(GAP * 3.0);
+    column![who, strip(rest, narrow).padding([GAP * 3.0, 0.0])].into()
 }
 
 fn games(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {

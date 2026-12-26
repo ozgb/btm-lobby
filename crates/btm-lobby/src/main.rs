@@ -7,9 +7,11 @@ mod ui;
 mod worlds;
 
 use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use btm_lobby::lobby::Page;
+use btm_lobby::lobby::backup::BackupMsg;
 use btm_lobby::lobby::comments::CommentMsg;
 use btm_lobby::lobby::dms::DmMsg;
 use btm_lobby::lobby::mods::ModMsg;
@@ -22,14 +24,24 @@ use lobby_core::{Identity, Settings, settings};
 struct App {
     lobby: Lobby,
     services: Services,
+    /// Counts up when another account is imported.
+    run: u64,
 }
+
+/// A message with the `App::run` it is for: what the old account's lobby asked for can still be
+/// answered after an import.
+type Tagged = (u64, Msg);
 
 fn boot() -> Result<(App, Vec<Effect>), String> {
     let dir = settings::config_dir().map_err(|e| e.to_string())?;
     let settings = Settings::load(&dir).map_err(|e| e.to_string())?;
+    worlds::choose(&settings.world);
+    start(dir, settings, 0)
+}
+
+fn start(dir: PathBuf, settings: Settings, run: u64) -> Result<(App, Vec<Effect>), String> {
     let data = settings::data_dir().map_err(|e| e.to_string())?;
     let identity = Identity::load_or_create(&dir).map_err(|e| e.to_string())?;
-    worlds::choose(&settings.world);
     let services = Services::new(
         identity.clone(),
         dir.clone(),
@@ -43,25 +55,58 @@ fn boot() -> Result<(App, Vec<Effect>), String> {
         identity.public_key(),
         btm_lobby::services::now(),
     );
-    Ok((App { lobby, services }, effects))
+    let app = App {
+        lobby,
+        services,
+        run,
+    };
+    Ok((app, effects))
 }
 
-fn run(services: &Services, effects: Vec<Effect>) -> Task<Msg> {
-    Task::batch(effects.into_iter().map(|e| match e {
+/// Starts the lobby anew, keeping what was typed on the first-run page.
+fn reload(app: &mut App, settings: Settings) -> Task<Tagged> {
+    let dir = app.lobby.config_dir().to_path_buf();
+    let (mut new, mut effects) = match start(dir, settings, app.run + 1) {
+        Ok(started) => started,
+        Err(e) => return Task::done((app.run, Msg::Failed(e))),
+    };
+    if new.lobby.page() == Page::Setup {
+        let form = app.lobby.form().clone();
+        effects.extend(new.lobby.update(Msg::FormName(form.name)));
+        if !form.game_dir.is_empty() {
+            effects.extend(new.lobby.update(Msg::FormGameDir(form.game_dir)));
+        }
+    }
+    let old = std::mem::replace(app, new);
+    Task::batch([
+        Task::future(old.services.close()).discard(),
+        run(app, effects),
+    ])
+}
+
+fn run(app: &App, effects: Vec<Effect>) -> Task<Tagged> {
+    let services = &app.services;
+    let run = app.run;
+    let tasks = Task::batch(effects.into_iter().map(|e| match e {
         Effect::Copy(text) => iced::clipboard::write(text),
         Effect::CopyNsec(nsec) => iced::clipboard::write(nsec.as_str().to_string()),
         Effect::AskAttention => window::latest().and_then(|id| {
             window::request_user_attention(id, Some(window::UserAttention::Informational))
         }),
         e => Task::future(services.run(e)).then(|m| m.map_or_else(Task::none, Task::done)),
-    }))
+    }));
+    tasks.map(move |m| (run, m))
 }
 
-fn view(app: &App) -> iced::Element<'_, Msg> {
-    ui::view(&app.lobby)
+fn view(app: &App) -> iced::Element<'_, Tagged> {
+    let run = app.run;
+    ui::view(&app.lobby).map(move |m| (run, m))
 }
 
-fn update(app: &mut App, msg: Msg) -> Task<Msg> {
+fn update(app: &mut App, (of, msg): Tagged) -> Task<Tagged> {
+    if of != app.run {
+        return Task::none();
+    }
     let page = app.lobby.page_below();
     let sent = matches!(msg, Msg::SendChat);
     let pack = app.lobby.open_pack_ref().cloned();
@@ -73,8 +118,18 @@ fn update(app: &mut App, msg: Msg) -> Task<Msg> {
     if let Msg::World(name) = &msg {
         worlds::choose(name);
     }
-    let effects = app.lobby.update(msg);
-    let mut task = run(&app.services, effects);
+    let imports = matches!(msg, Msg::Backup(BackupMsg::OpenImport));
+    let mut effects = app.lobby.update(msg);
+    let anew = effects
+        .extract_if(.., |e| matches!(e, Effect::Reload(_)))
+        .next();
+    let mut task = run(app, effects);
+    if let Some(Effect::Reload(settings)) = anew {
+        return Task::batch([task, reload(app, settings)]);
+    }
+    if imports {
+        task = Task::batch([task, operation::focus(ui::backup::INPUT)]);
+    }
     if sent {
         // Pressing Send takes the focus from the input.
         task = Task::batch([task, operation::focus(ui::CHAT_INPUT)]);
@@ -109,7 +164,7 @@ impl Hash for SubKey {
     }
 }
 
-fn subscription(app: &App) -> Subscription<Msg> {
+fn subscription(app: &App) -> Subscription<Tagged> {
     let focus = event::listen_with(|event, _, _| match event {
         Event::Window(window::Event::Focused) => Some(Msg::Focused(true)),
         Event::Window(window::Event::Unfocused) => Some(Msg::Focused(false)),
@@ -124,7 +179,8 @@ fn subscription(app: &App) -> Subscription<Msg> {
             |k| k.services.stream(k.sub),
         )
     });
-    Subscription::batch(subs.chain([focus]))
+    // the run is a part of what tells subscriptions apart, so a new one starts them all again
+    Subscription::batch(subs.chain([focus])).with(app.run)
 }
 
 #[cfg(target_os = "linux")]
@@ -157,7 +213,7 @@ fn main() -> iced::Result {
     iced::application(
         move || {
             let (app, effects) = started.lock().unwrap().take().expect("the app boots once");
-            let mut task = run(&app.services, effects);
+            let mut task = run(&app, effects);
             if app.lobby.page() == Page::Setup {
                 task = Task::batch([task, operation::focus(ui::SETUP_NAME)]);
             }
@@ -181,4 +237,33 @@ fn main() -> iced::Result {
         ..window::Settings::default()
     })
     .run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_import_starts_the_lobby_anew_as_the_other_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().to_path_buf();
+        let (mut app, _) = start(at.clone(), Settings::default(), 0).unwrap();
+        let old = app.lobby.me();
+        let _ = update(&mut app, (0, Msg::FormName("Vesper".into())));
+
+        let other = Identity::generate();
+        let mine = Identity::load_or_create(&at).unwrap();
+        mine.replace(&at, &other.nsec()).unwrap();
+        let done = BackupMsg::Imported(Ok(other.public_key()));
+        let _ = update(&mut app, (0, Msg::Backup(done)));
+        assert_ne!(app.lobby.me(), old);
+        assert_eq!(app.lobby.me(), other.public_key());
+        assert_eq!(app.lobby.settings().nsec_viewed, Some(other.public_key()));
+        assert_eq!(app.lobby.form().name, "Vesper", "what was typed stays");
+
+        let _ = update(&mut app, (0, Msg::Failed("late".into())));
+        assert_eq!(app.lobby.notice(), None, "meant for the old account");
+        let _ = update(&mut app, (1, Msg::Failed("new".into())));
+        assert_eq!(app.lobby.notice(), Some("new"));
+    }
 }

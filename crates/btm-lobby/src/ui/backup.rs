@@ -1,13 +1,14 @@
 //! The nsec: the warning to backup, its row in the settings and the window that shows it.
 
-use btm_lobby::lobby::backup::{Backup, BackupMsg};
-use btm_lobby::lobby::{Lobby, Msg, Tab};
+use btm_lobby::lobby::backup::{Backup, BackupMsg, ImportForm};
+use btm_lobby::lobby::{Lobby, Msg, Page, Tab};
 use iced::widget::{column, container, mouse_area, opaque, row, scrollable, text};
 use iced::{Alignment, Color, Element, Fill};
 
-use crate::theme::{self, GAP, NAME, PAD, button, gap, heading, quiet, small};
+use crate::theme::{self, GAP, NAME, PAD, button, gap, heading, quiet, small, text_input};
 
 const WINDOW: f32 = 520.0;
+pub const INPUT: &str = "nsec-input";
 
 pub fn banner(lobby: &Lobby, narrow: bool) -> Option<Element<'_, Msg>> {
     let says = || {
@@ -26,11 +27,68 @@ pub fn banner(lobby: &Lobby, narrow: bool) -> Option<Element<'_, Msg>> {
 pub fn field<'a>(narrow: bool) -> Element<'a, Msg> {
     let hidden = row![
         text("nsec1••••••••••••").width(Fill),
+        import_button(),
         quiet("Backup nsec").on_press(Msg::Backup(BackupMsg::Open)),
     ]
     .spacing(GAP * 2.0)
     .align_y(Alignment::Center);
     theme::field("Your nsec", "The key to your account", hidden, narrow)
+}
+
+fn import_button<'a>() -> Element<'a, Msg> {
+    quiet("Import nsec")
+        .on_press(Msg::Backup(BackupMsg::OpenImport))
+        .into()
+}
+
+/// The offer on the first-run page to go on with an account the player has.
+pub fn setup_field<'a>(narrow: bool) -> Element<'a, Msg> {
+    let offer = row![
+        text("You get a new account. Have one already, from another computer or a Nostr app?")
+            .width(Fill),
+        import_button(),
+    ]
+    .spacing(GAP * 2.0)
+    .align_y(Alignment::Center);
+    theme::field("Your account", "", offer, narrow)
+}
+
+fn import<'a>(lobby: &'a Lobby, f: &'a ImportForm) -> iced::widget::Column<'a, Msg> {
+    let go = f.can_import().then_some(Msg::Backup(BackupMsg::Import));
+    let on_input = (!f.busy).then_some(|t: String| Msg::Backup(BackupMsg::Type(t.into())));
+    let mut col = column![
+        heading("Import your nsec", NAME),
+        text("Paste the nsec of the account to use here."),
+        text_input("nsec1…", f.typed.as_str())
+            .id(INPUT)
+            .secure(true)
+            .on_input_maybe(on_input)
+            .on_submit_maybe(go.clone()),
+    ];
+    if let Some(e) = &f.failed {
+        col = col.push(text(format!("Not imported: {e}.")).style(text::danger));
+    }
+    if lobby.page() == Page::Settings {
+        col = col.push(
+            text("It takes the place of the account you use now, with its friends and messages.")
+                .style(text::warning),
+        );
+        col = col.push(small(format!(
+            "The nsec you have now is kept in {}",
+            lobby.config_dir().display()
+        )));
+    }
+    col.push(small(
+        "Your name in the lobby becomes the account's name on Nostr. The rest of its profile stays.",
+    ))
+    .push(
+        row![
+            quiet("Cancel").on_press_maybe((!f.busy).then_some(Msg::Backup(BackupMsg::Close))),
+            gap(),
+            button("Import nsec").on_press_maybe(go),
+        ]
+        .align_y(Alignment::Center),
+    )
 }
 
 /// The window about the nsec, over everything else.
@@ -51,6 +109,7 @@ pub fn modal(lobby: &Lobby) -> Option<Element<'_, Msg>> {
             ]
             .align_y(Alignment::Center),
         ],
+        Backup::Import(f) => import(lobby, f),
         Backup::Shown(nsec) => column![
             heading("Your nsec", NAME),
             container(text(nsec.as_str()).wrapping(text::Wrapping::Glyph))

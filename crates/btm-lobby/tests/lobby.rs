@@ -226,6 +226,8 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
             Effect::Copy(_) => "copy",
             Effect::ReadNsec => "read-nsec",
             Effect::CopyNsec(_) => "copy-nsec",
+            Effect::ImportNsec(_) => "import-nsec",
+            Effect::Reload(_) => "reload",
             Effect::LoadMaps(_) => "maps",
             Effect::LoadModMaps { .. } => "mod-maps",
             Effect::LoadUnits(_) => "units",
@@ -1777,6 +1779,49 @@ fn the_backup_warning_stays_until_the_nsec_was_seen() {
     l.update(Msg::Tab(Tab::Games));
     assert_eq!(l.backup(), None);
     assert!(!l.warns_of_backup());
+}
+
+#[test]
+fn an_nsec_is_imported_from_the_settings_and_the_first_run() {
+    let typed = |s: &str| BackupMsg::Type(s.to_string().into());
+    let backup = |l: &mut Lobby, m| l.update(Msg::Backup(m));
+    let failed = |l: &Lobby| match l.backup() {
+        Some(Backup::Import(f)) => (f.busy, f.failed.clone()),
+        b => panic!("{b:?}"),
+    };
+    let (mut settled, _) = ready("Me");
+    backup(&mut settled, BackupMsg::OpenImport);
+    assert_eq!(settled.backup(), None, "not from the games page");
+    settled.update(Msg::Tab(Tab::Settings));
+    let pk = Identity::generate().public_key();
+    let (first, _) = Lobby::new("/cfg".into(), Settings::default(), pk, NOW);
+    for mut l in [settled, first] {
+        backup(&mut l, BackupMsg::OpenImport);
+        assert!(
+            backup(&mut l, BackupMsg::Import).is_empty(),
+            "nothing typed"
+        );
+        backup(&mut l, typed("nsec1nope"));
+        let fx = backup(&mut l, BackupMsg::Import);
+        assert_eq!(kinds(&fx), ["import-nsec"]);
+        assert!(!format!("{fx:?} {l:?}").contains("nsec1nope"));
+        assert!(
+            backup(&mut l, BackupMsg::Import).is_empty(),
+            "one at a time"
+        );
+        backup(&mut l, BackupMsg::Close);
+        assert_eq!(failed(&l), (true, None), "it stays open until it is stored");
+        backup(&mut l, BackupMsg::Imported(Err("no".into())));
+        assert_eq!(failed(&l), (false, Some("no".into())));
+        backup(&mut l, typed("nsec1other"));
+        assert_eq!(failed(&l), (false, None));
+        backup(&mut l, BackupMsg::Import);
+        let other = Identity::generate().public_key();
+        let fx = backup(&mut l, BackupMsg::Imported(Ok(other)));
+        assert_eq!(kinds(&fx), ["save", "reload"]);
+        assert!(matches!(&fx[1], Effect::Reload(s) if s.nsec_viewed == Some(other)));
+        assert_eq!(l.backup(), None);
+    }
 }
 
 #[test]

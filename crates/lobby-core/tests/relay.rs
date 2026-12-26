@@ -373,6 +373,40 @@ async fn profiles_and_follows() {
 }
 
 #[tokio::test]
+async fn a_name_leaves_the_rest_of_a_profile_as_it_was() {
+    let Some(relay) = relay() else { return };
+    let a = player(&relay).await;
+    let content = r#"{"name":"old","about":"hello","picture":"https://example.com/a.png","nip05":"a@example.com","own":[1]}"#;
+    let old = EventBuilder::new(Kind::Metadata, content)
+        .tag(Tag::parse(["i", "github:a", "proof"]).unwrap())
+        .finalize(a.identity.keys())
+        .unwrap();
+    let raw = nostr_sdk::client::Client::default();
+    raw.add_relay(&relay).await.unwrap();
+    raw.connect().await;
+    raw.send_event(&old).await.unwrap();
+    let newest = async || {
+        let f = Filter::new()
+            .kind(Kind::Metadata)
+            .author(a.identity.public_key());
+        let events = raw.fetch_events(f).timeout(WAIT).await.unwrap();
+        events.into_iter().max_by_key(|e| e.created_at).unwrap()
+    };
+
+    a.client.set_profile("new", None).await.unwrap();
+    let new = newest().await;
+    let was: serde_json::Value = serde_json::from_str(content).unwrap();
+    let mut now: serde_json::Value = serde_json::from_str(&new.content).unwrap();
+    assert_eq!(now["name"], "new");
+    now["name"] = "old".into();
+    assert_eq!(now, was);
+    assert_eq!(new.tags, old.tags);
+
+    a.client.set_profile("new", None).await.unwrap();
+    assert_eq!(newest().await.id, new.id, "nothing changed");
+}
+
+#[tokio::test]
 async fn followers_see_follows_and_unfollows() {
     let Some(relay) = relay() else { return };
     let a = player(&relay).await;
