@@ -1843,6 +1843,17 @@ pub(crate) fn seat_row(
         ]
         .spacing(PAD)
         .into()
+    } else if r.frozen {
+        let part = |e: Element<'static, Msg>, part| {
+            container(theme::frozen(e)).width(Length::FillPortion(part))
+        };
+        row![
+            part(text(SideOpt(side).to_string()).into(), 10),
+            part(colors::shown(lobby, &r.seat), 14),
+            part(text(TeamOpt(team).to_string()).into(), 11),
+        ]
+        .spacing(PAD)
+        .into()
     } else if open {
         space().into()
     } else {

@@ -595,7 +595,7 @@ impl ColorPicker {
 pub struct ColorWarning {
     pub says: String,
     pub slots: (u8, u8),
-    /// Whether this player may move one of the two colours.
+    /// Whether this player may move the two apart, which only the host may.
     pub can_fix: bool,
 }
 
@@ -679,6 +679,8 @@ pub struct HostForm {
     pub join_rule: JoinRule,
     /// `None` until there is a build to offer.
     pub btm: Option<BtmChoice>,
+    /// The player chose `btm`, so a newer release doesn't take its place.
+    btm_picked: bool,
     /// In load order.
     pub mods: Vec<RoomMod>,
 }
@@ -773,6 +775,8 @@ pub struct SeatRow {
     pub mine: bool,
     /// Side, colour and team can be changed.
     pub editable: bool,
+    /// They could be, had this player not said it is ready.
+    pub frozen: bool,
     pub can_add_computer: bool,
     pub can_remove_computer: bool,
     pub can_kick: bool,
@@ -1630,9 +1634,14 @@ impl Lobby {
             Session::Host(h) => h.phase == HostPhase::Open && h.room.is_some(),
             _ => false,
         };
-        let guest_seated = match &self.session {
-            Session::Guest(g) => g.view.status() == GuestStatus::Seated,
-            _ => false,
+        let (guest_seated, ready) = match &self.session {
+            Session::Guest(g) => (g.view.status() == GuestStatus::Seated, g.view.is_ready()),
+            _ => (false, false),
+        };
+        let computer = if self.has_modded_computers() {
+            "Computer (mod)"
+        } else {
+            "Computer"
         };
         self.seats()
             .iter()
@@ -1640,7 +1649,7 @@ impl Lobby {
                 let mine = s.kind == SeatKind::Human && s.pubkey == Some(self.me);
                 let label = match s.kind {
                     SeatKind::Open => "Open".to_string(),
-                    SeatKind::Ai => "Computer".to_string(),
+                    SeatKind::Ai => computer.to_string(),
                     SeatKind::Human => s.name.clone().unwrap_or_else(|| "Player".into()),
                 };
                 let mut seat = s.clone();
@@ -1658,8 +1667,9 @@ impl Lobby {
                     editable: if host {
                         mine || s.kind != SeatKind::Human
                     } else {
-                        mine && guest_seated
+                        mine && guest_seated && !ready
                     },
+                    frozen: mine && guest_seated && ready,
                     can_add_computer: host && s.kind == SeatKind::Open,
                     can_remove_computer: host && s.kind == SeatKind::Ai,
                     can_kick: host && s.kind == SeatKind::Human && !mine,
@@ -1703,6 +1713,7 @@ impl Lobby {
     pub fn color_warnings(&self) -> Vec<ColorWarning> {
         let mut rows = self.seat_rows();
         rows.retain(|r| r.seat.kind != SeatKind::Open);
+        let can_fix = self.can_fix_colors();
         let mut warnings = Vec::new();
         for (i, a) in rows.iter().enumerate() {
             for b in &rows[i + 1..] {
@@ -1717,7 +1728,7 @@ impl Lobby {
                             slots.1 + 1
                         ),
                         slots,
-                        can_fix: [a, b].into_iter().any(|r| self.can_recolor(r)),
+                        can_fix,
                     });
                 }
             }
@@ -1725,19 +1736,22 @@ impl Lobby {
         warnings
     }
 
-    /// Whether "Fix colours" may move this seat's: the host's moves anyone's, a guest's its own.
-    fn can_recolor(&self, r: &SeatRow) -> bool {
+    /// Whether this player has "Fix colours", which moves anyone's: only the host.
+    fn can_fix_colors(&self) -> bool {
         let hosting = matches!(&self.session, Session::Host(h) if h.phase == HostPhase::Open);
-        self.takes_own_colors() && (hosting || r.editable)
+        self.takes_own_colors() && hosting
     }
 
     fn fix_colors(&mut self, slots: (u8, u8)) -> Vec<Effect> {
+        if !self.can_fix_colors() {
+            return Vec::new();
+        }
         let mut rows = self.seat_rows();
         rows.retain(|r| r.seat.kind != SeatKind::Open);
         let movable: Vec<usize> = (0..rows.len())
             .filter(|&i| {
                 let slot = rows[i].seat.slot;
-                (slot == slots.0 || slot == slots.1) && self.can_recolor(&rows[i])
+                slot == slots.0 || slot == slots.1
             })
             .collect();
         let was: Vec<Rgb> = rows.iter().map(|r| self.shown_color(&r.seat)).collect();
@@ -1748,13 +1762,7 @@ impl Lobby {
             .filter(|&i| now[i] != was[i])
             .map(|i| (rows[i].seat.slot, self.color_change(now[i])))
             .collect();
-        if matches!(self.session, Session::Host(_)) {
-            return self.with_room(|r| r.change_seats(&changes));
-        }
-        changes
-            .into_iter()
-            .flat_map(|(slot, change)| self.change_seat(slot, change))
-            .collect()
+        self.with_room(|r| r.change_seats(&changes))
     }
 
     /// The change that shows a seat in `rgb`. One of the game's goes by its number, which the
@@ -1876,7 +1884,7 @@ impl Lobby {
             Msg::ShowPrereleases(on) => {
                 self.settings.show_prereleases = on;
                 let hidden = match self.host_form.as_ref().and_then(|f| f.btm.as_ref()) {
-                    Some(BtmChoice::Release(id)) => {
+                    Some(BtmChoice::Release(id)) if !self.host_downloading() => {
                         !on && crate::builds::is_prerelease_id(id)
                             && self.installed_program(id).is_none()
                     }
@@ -1884,8 +1892,8 @@ impl Lobby {
                 };
                 if hidden {
                     self.edit_host_form(|f| f.btm = None);
-                    self.choose_default_btm();
                 }
+                self.choose_default_btm();
                 let mut fx = vec![Effect::SaveSettings(self.settings.clone())];
                 fx.extend(self.ask_release_mods());
                 return fx;
@@ -1899,8 +1907,12 @@ impl Lobby {
                 self.finding_newest = true;
                 return self.fetch_releases();
             }
-            Msg::LocalPath(v) => self.local_path = v,
+            Msg::LocalPath(v) => {
+                self.local_path = v;
+                self.keep_local_btm();
+            }
             Msg::CheckBtm => {
+                self.keep_local_btm();
                 return match local_path(&self.local_path) {
                     Some(p) => vec![self.check_btm(p)],
                     None => self.fail("Enter the path of btm-playtest."),
@@ -1939,7 +1951,10 @@ impl Lobby {
                     return Vec::new();
                 }
                 let local = choice == BtmChoice::Local;
-                self.edit_host_form(|f| f.btm = Some(choice));
+                self.edit_host_form(|f| {
+                    f.btm = Some(choice);
+                    f.btm_picked = true;
+                });
                 if local {
                     return self.fill_local_path();
                 }
@@ -2160,8 +2175,7 @@ impl Lobby {
             Msg::Releases(result) => return self.releases_listed(result),
             Msg::Builds(list) => {
                 self.installed = list;
-                if self.host_form.as_ref().is_some_and(|f| f.btm.is_none()) {
-                    self.choose_default_btm();
+                if self.choose_default_btm() {
                     return self.ask_release_mods().into_iter().collect();
                 }
             }
@@ -2532,6 +2546,7 @@ impl Lobby {
             commander_death: true,
             join_rule: JoinRule::default(),
             btm: None,
+            btm_picked: false,
             mods: Vec::new(),
         });
         self.join_prompt = None;
@@ -2542,29 +2557,43 @@ impl Lobby {
         fx
     }
 
-    /// Gives the host form a build when it has none: the release last hosted with (for playing
-    /// alone, the one last played alone on, else that), else the newest offered, else the last
-    /// local build.
-    fn choose_default_btm(&mut self) {
+    /// Gives the host form a build, unless the player picked one: the newest release offered, also
+    /// in place of an older one when GitHub's list comes in, else the last local build. For playing
+    /// alone it is the release last played alone on, else last hosted with, else as above, and it
+    /// stays. Returns whether the build is another one now.
+    fn choose_default_btm(&mut self) -> bool {
+        if self.host_downloading() {
+            return false;
+        }
         let options = self.release_options();
         let newest = self.newest_release();
         let local = self.settings.local_btm.is_some();
         let Some(form) = &mut self.host_form else {
-            return;
+            return false;
         };
-        if form.btm.is_some() {
-            return;
+        if form.btm.is_some() && (form.single || form.btm_picked) {
+            return false;
         }
-        let alone = self.settings.single_release.clone().filter(|_| form.single);
-        let last = alone.or_else(|| self.settings.release.clone());
+        let last = self.settings.single_release.as_ref();
+        let last = last.or(self.settings.release.as_ref());
         let pick = last
-            .filter(|id| options.iter().any(|o| o.id == *id))
+            .filter(|id| form.single && options.iter().any(|o| o.id == **id))
+            .cloned()
             .or_else(|| newest.map(|o| o.id));
-        form.btm = match pick {
+        let btm = match pick {
             Some(id) => Some(BtmChoice::Release(id)),
             None if local => Some(BtmChoice::Local),
             None => None,
         };
+        form.btm_picked = false;
+        let changed = form.btm != btm;
+        form.btm = btm;
+        changed
+    }
+
+    /// A player who fills in the local build's field has picked it.
+    fn keep_local_btm(&mut self) {
+        self.edit_host_form(|f| f.btm_picked |= f.btm == Some(BtmChoice::Local));
     }
 
     /// Whether the host form's release is downloading; its build can't change meanwhile.
@@ -2605,9 +2634,7 @@ impl Lobby {
             Ok(list) => ReleaseList::Ready(list),
             Err(e) => ReleaseList::Failed(e),
         };
-        if self.host_form.as_ref().is_some_and(|f| f.btm.is_none()) {
-            self.choose_default_btm();
-        }
+        self.choose_default_btm();
         self.retry_release_mods();
         let mut fx: Vec<Effect> = self.ask_release_mods().into_iter().collect();
         fx.extend(self.resume_download());
@@ -3201,7 +3228,7 @@ impl Lobby {
 
     fn change_seat(&mut self, slot: u8, change: SeatChange) -> Vec<Effect> {
         if let Session::Guest(g) = &self.session {
-            if g.view.my_slot() != Some(slot) {
+            if g.view.my_slot() != Some(slot) || g.view.is_ready() {
                 return Vec::new();
             }
             return send(g.view.change_seat(change).into_iter().collect());
@@ -3230,6 +3257,7 @@ impl Lobby {
             return Vec::new();
         };
         g.ready_sent_at = now;
+        self.color_picker = None;
         send(g.view.set_ready(on).into_iter().collect())
     }
 

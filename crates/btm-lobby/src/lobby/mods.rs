@@ -1143,6 +1143,16 @@ impl Lobby {
         }
     }
 
+    /// Whether a mod of the room changes its computer players. One that isn't installed can't be
+    /// told, as only its manifest says so.
+    pub(super) fn has_modded_computers(&self) -> bool {
+        let mut mods = self.room_mods().unwrap_or_default().iter();
+        mods.any(|m| {
+            self.installed_mod(&m.digest)
+                .is_some_and(|i| i.manifest.changes_computers())
+        })
+    }
+
     /// Whether this player can change those mods now.
     pub fn can_edit_mods(&self) -> bool {
         match &self.session {
@@ -2132,6 +2142,8 @@ impl Lobby {
             ModMsg::Set(i, name, text) => return self.set_mod_setting(i, name, &text),
 
             ModMsg::OpenPublish => {
+                // a mod's page lies over the form
+                self.close_mod_page();
                 self.mods.publish.get_or_insert_with(PublishForm::new);
             }
             ModMsg::ClosePublish => self.mods.publish = None,

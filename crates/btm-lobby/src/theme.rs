@@ -390,6 +390,21 @@ where
         })
 }
 
+/// What a [`pick_list`] shows once it can't be opened, in its place and of its height.
+pub fn frozen<'a, M: 'a>(shown: impl Into<Element<'a, M>>) -> Container<'a, M> {
+    container(shown)
+        .padding([7, 10])
+        .width(Fill)
+        .style(|theme: &Theme| {
+            let p = theme.extended_palette();
+            container::Style {
+                text_color: Some(p.secondary.base.color),
+                border: border(mix(p.secondary.base.color, p.background.base.color, 0.6)),
+                ..container::Style::default()
+            }
+        })
+}
+
 pub fn checkbox<'a, M: 'a>(checked: bool) -> Checkbox<'a, M> {
     use iced::widget::checkbox::{Status, Style};
     iced::widget::checkbox(checked)
