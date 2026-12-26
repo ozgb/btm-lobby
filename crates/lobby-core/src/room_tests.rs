@@ -1551,6 +1551,22 @@ fn a_declined_key_may_ask_again_until_the_last_decline() {
 }
 
 #[test]
+fn a_barred_key_is_declined_at_once() {
+    let (mut r, _) = asking_room(3);
+    let (s, _) = ask(&mut r, "sam");
+    let declined = vec![Body::Refuse {
+        reason: RefuseReason::Declined,
+    }];
+    assert_eq!(bodies_to(&r.bar(&s), &s), declined);
+    assert_eq!(r.requests().count(), 0);
+    assert!(r.bar(&s).is_empty(), "told once");
+    r.set_admit(Admit::Everyone);
+    let out = r.handle(s, &join_body("sam"), 1);
+    assert_eq!(bodies_to(&out, &s), declined);
+    assert_eq!(taken(&r), 1);
+}
+
+#[test]
 fn a_key_declined_before_can_still_be_accepted() {
     let (mut r, _) = asking_room(3);
     let (s, _) = ask(&mut r, "sam");

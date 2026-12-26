@@ -36,6 +36,8 @@ pub enum DmMsg {
     Open(PublicKey),
     /// Back to the list of conversations.
     Close,
+    /// Lists the requests, or the other conversations.
+    ShowRequests(bool),
     Input(String),
     Send,
     /// Sends a message of the open conversation again.
@@ -88,6 +90,8 @@ pub(super) struct Dms {
     /// Each with at least one message, oldest first.
     talks: HashMap<PublicKey, Vec<DmLine>>,
     open: Option<PublicKey>,
+    /// The requests are listed, not the other conversations.
+    requests: bool,
     drafts: HashMap<PublicKey, String>,
     read: HashMap<PublicKey, HashSet<EventId>>,
     /// Those the player has written to, also when that message is no longer kept.
@@ -95,10 +99,15 @@ pub(super) struct Dms {
     /// Those whose profile this connection was asked for.
     named: HashSet<PublicKey>,
     pub(super) follows_known: bool,
+    pub(super) followers_known: bool,
+    /// Those whose fresh message asked for no attention, but who may turn out to be friends.
+    unsure: HashSet<PublicKey>,
     /// The relays are being asked for older messages.
     asking: bool,
     /// A relay came back meanwhile.
     ask_again: bool,
+    /// The answer they are working on may lack what was dropped.
+    outdated: bool,
     /// They have answered, so what comes now is new.
     caught_up: bool,
     /// Why older messages may be missing.
@@ -170,8 +179,8 @@ impl Lobby {
         self.dms.history_failed.as_deref()
     }
 
-    /// The conversations, the newest first: those with players this one follows or has written to,
-    /// and those that strangers began.
+    /// The conversations, the newest first: those with friends and players this one has written to,
+    /// and the requests, which others began.
     pub fn dm_talks(&self) -> (Vec<TalkRow>, Vec<TalkRow>) {
         let mut rows: Vec<TalkRow> = self
             .dms
@@ -190,20 +199,36 @@ impl Lobby {
         rows.into_iter().partition(|r| self.is_dm_contact(&r.peer))
     }
 
-    /// Unread messages, without those of strangers.
+    /// Whether the messages page lists the requests.
+    pub fn shows_dm_requests(&self) -> bool {
+        self.dms.requests
+    }
+
+    /// Whether the conversation with `pk` is one they began and this player hasn't answered.
+    pub fn is_dm_request(&self, pk: &PublicKey) -> bool {
+        self.dms.talks.contains_key(pk) && !self.is_dm_contact(pk)
+    }
+
+    /// Unread messages, without those of requests.
     pub fn unread_dms(&self) -> usize {
         let contacts = self.dms.talks.keys().filter(|pk| self.is_dm_contact(pk));
         contacts.map(|pk| self.dms.unread(pk).count()).sum()
     }
 
     fn is_dm_contact(&self, pk: &PublicKey) -> bool {
-        self.is_following(pk) || self.dms.written.contains(pk)
+        let is_friend = if self.dms.followers_known {
+            self.is_friend(pk)
+        } else {
+            self.is_following(pk)
+        };
+        is_friend || self.dms.written.contains(pk)
     }
 
     pub(super) fn update_dms(&mut self, msg: DmMsg) -> Vec<Effect> {
         match msg {
             DmMsg::Open(pk) => return self.open_dms(pk),
             DmMsg::Close => self.dms.open = None,
+            DmMsg::ShowRequests(on) => self.dms.requests = on,
             DmMsg::Input(v) => {
                 if let Some(pk) = self.dms.open {
                     let v = v.chars().take(DM_MAX).collect();
@@ -236,6 +261,9 @@ impl Lobby {
             }
             DmMsg::Arrived(dm) => {
                 let (peer, theirs) = (dm.peer(&self.me), dm.from != self.me);
+                if self.is_blocked(&peer) {
+                    return Vec::new();
+                }
                 let is_new = self.dms.caught_up || dm.at + FRESH >= self.now;
                 if !self.dms.insert(peer, dm, Delivery::Done) {
                     return Vec::new();
@@ -246,13 +274,18 @@ impl Lobby {
                     // else they are all asked for at once after the history
                     fx.extend(self.name_dm_peers());
                 }
-                if theirs
-                    && is_new
-                    && self.dms.unread(&peer).next().is_some()
-                    && self.is_dm_contact(&peer)
-                    && self.btm == BtmState::Idle
-                {
-                    fx.push(Effect::AskAttention);
+                if theirs && is_new {
+                    if self.is_dm_contact(&peer) {
+                        fx.extend(self.point_at_dms(&[peer]));
+                    } else if self.is_following(&peer) {
+                        // they may have followed back since the followers were asked for
+                        if self.dms.unsure.is_empty() {
+                            fx.push(Effect::FetchFollowers);
+                        }
+                        self.dms.unsure.insert(peer);
+                    } else if !self.dms.follows_known {
+                        self.dms.unsure.insert(peer);
+                    }
                 }
                 return fx;
             }
@@ -269,12 +302,17 @@ impl Lobby {
                 };
                 self.dms.history_failed = failed;
                 for dm in all {
-                    self.dms.insert(dm.peer(&self.me), dm, Delivery::Done);
+                    let peer = dm.peer(&self.me);
+                    if !self.is_blocked(&peer) {
+                        self.dms.insert(peer, dm, Delivery::Done);
+                    }
                 }
                 self.drop_talks();
                 let mut fx = self.read_open_talk();
                 fx.extend(self.name_dm_peers());
-                if std::mem::take(&mut self.dms.ask_again) && self.dms.history_failed.is_some() {
+                let again = std::mem::take(&mut self.dms.ask_again);
+                let outdated = std::mem::take(&mut self.dms.outdated);
+                if outdated || again && self.dms.history_failed.is_some() {
                     fx.push(self.ask_dm_history(generation));
                 }
                 return fx;
@@ -302,11 +340,15 @@ impl Lobby {
         if pk == self.me {
             return self.fail("That is your own key.");
         }
+        if self.is_blocked(&pk) {
+            return self.fail("You blocked this player. Unblock them first.");
+        }
         if self.tabs().is_empty() {
             return Vec::new();
         }
         self.page = Page::Messages;
         self.dms.open = Some(pk);
+        self.dms.requests = self.is_dm_request(&pk);
         let mut fx = self.read_open_talk();
         fx.extend(self.name_dm_peers());
         if self.never_opened(&pk) {
@@ -315,11 +357,45 @@ impl Lobby {
         fx
     }
 
+    /// Asks for attention if one of these has written something unread.
+    fn point_at_dms(&self, peers: &[PublicKey]) -> Option<Effect> {
+        let has_new = peers.iter().any(|pk| self.dms.unread(pk).next().is_some());
+        (has_new && self.btm == BtmState::Idle).then_some(Effect::AskAttention)
+    }
+
+    /// Sorts the conversations by the follows and followers that just came.
+    pub(super) fn sort_talks(&mut self) -> Option<Effect> {
+        self.drop_talks();
+        let unsure = std::mem::take(&mut self.dms.unsure);
+        let mut friends: Vec<PublicKey> = unsure.into_iter().collect();
+        friends.retain(|pk| self.is_dm_contact(pk));
+        self.point_at_dms(&friends)
+    }
+
+    /// The followers couldn't be read, so the next message asks for them again.
+    pub(super) fn followers_failed(&mut self) {
+        self.dms.unsure.clear();
+    }
+
+    /// Asks for older messages again after some were dropped.
+    pub(super) fn restore_dms(&mut self) -> Vec<Effect> {
+        self.dms.outdated = self.dms.asking;
+        self.update_dms(DmMsg::Reload)
+    }
+
+    /// Drops the conversation with a player who was blocked.
+    pub(super) fn forget_talk(&mut self, pk: &PublicKey) {
+        self.dms.talks.remove(pk);
+        self.dms.drafts.remove(pk);
+        self.dms.open.take_if(|open| open == pk);
+    }
+
     /// The new connection's questions about direct messages.
     pub(super) fn connect_dms(&mut self, generation: u64) -> Effect {
         self.dms.named.clear();
         self.dms.caught_up = false;
         self.dms.ask_again = false;
+        self.dms.outdated = false;
         self.ask_dm_history(generation)
     }
 
@@ -351,7 +427,10 @@ impl Lobby {
             .copied()
             .collect();
         self.dms.named.extend(&new);
-        let strangers = new.iter().filter(|pk| !self.is_dm_contact(pk)).copied();
+        let strangers = new
+            .iter()
+            .filter(|pk| !self.is_dm_contact(pk) && !self.is_in_circle(pk))
+            .copied();
         let users = self.check_users(strangers);
         let names = self.fetch_unknown_profiles(new);
         names.into_iter().chain(users).collect()
@@ -382,14 +461,17 @@ impl Lobby {
             return Vec::new();
         };
         self.dms.insert(peer, dm.clone(), Delivery::Sending);
+        // an answered request is listed with the others
+        self.dms.requests = false;
         self.drop_talks();
         vec![Effect::Dms(DmEffect::Send(dm))]
     }
 
-    /// Forgets the conversations past [`TALKS_MAX`]: strangers' first, then the oldest. Before the
-    /// follow list has come, everyone could be a stranger.
-    pub(super) fn drop_talks(&mut self) {
-        let max = if self.dms.follows_known {
+    /// Forgets the conversations past [`TALKS_MAX`]: strangers' first, then those of players only
+    /// followed, then the oldest. Before the follows and followers have come, everyone could be a
+    /// stranger.
+    fn drop_talks(&mut self) {
+        let max = if self.dms.follows_known && self.dms.followers_known {
             TALKS_MAX
         } else {
             UNSORTED_MAX
@@ -397,8 +479,9 @@ impl Lobby {
         if self.dms.talks.len() <= max {
             return;
         }
-        let (contacts, strangers) = self.dm_talks();
-        let ranked = contacts.into_iter().chain(strangers).map(|r| r.peer);
+        let (contacts, mut requests) = self.dm_talks();
+        requests.sort_by_key(|r| !self.is_following(&r.peer));
+        let ranked = contacts.into_iter().chain(requests).map(|r| r.peer);
         let open = self.dms.open;
         let dropped: Vec<PublicKey> = ranked.skip(max).filter(|pk| Some(*pk) != open).collect();
         for pk in dropped {

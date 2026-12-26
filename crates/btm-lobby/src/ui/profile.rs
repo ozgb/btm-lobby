@@ -149,6 +149,16 @@ pub(super) fn profile(lobby: &Lobby, p: &Profile, narrow: bool) -> Element<'stat
 
 fn relation(lobby: &Lobby, p: &Profile) -> Element<'static, Msg> {
     let pk = p.pubkey;
+    if lobby.is_blocked(&pk) {
+        return row![
+            quiet("Unblock").on_press(Msg::Unblock(pk)),
+            text("You blocked them."),
+        ]
+        .spacing(GAP)
+        .align_y(Alignment::Center)
+        .wrap()
+        .into();
+    }
     let following = lobby.is_following(&pk);
     let mine = if following {
         "You follow them."
@@ -167,8 +177,9 @@ fn relation(lobby: &Lobby, p: &Profile) -> Element<'static, Msg> {
     } else {
         button("Follow").on_press_maybe(online.then_some(Msg::FollowBack(pk)))
     };
+    let block = quiet("Block").on_press(Msg::Block(pk));
     let never = lobby.never_opened(&pk).then(|| text(NEVER_OPENED));
-    row![action, message_button(pk), text(mine), text(theirs)]
+    row![action, message_button(pk), block, text(mine), text(theirs)]
         .push(never)
         .spacing(GAP)
         .align_y(Alignment::Center)

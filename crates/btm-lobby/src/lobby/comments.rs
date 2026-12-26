@@ -145,8 +145,10 @@ impl Thread {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Talk<'a> {
     pub id: EventId,
-    /// `None` when it was deleted, or the relays don't have it.
+    /// `None` when it was deleted, the relays don't have it, or a blocked player wrote it.
     pub top: Option<&'a ModComment>,
+    /// A blocked player wrote what the replies are below.
+    pub is_top_blocked: bool,
     /// The oldest first, those to another reply among them.
     pub replies: Vec<&'a ModComment>,
 }
@@ -186,18 +188,24 @@ impl Lobby {
         self.never_opened(&c.by) && c.by != c.of.author && !self.is_in_circle(&c.by)
     }
 
-    /// How many comments [`Self::talks`] leaves out.
+    /// How many comments and replies are shown.
+    pub fn comment_count(&self, of: &Subject) -> usize {
+        let talks = self.talks(of).into_iter();
+        talks
+            .map(|t| t.replies.len() + usize::from(t.top.is_some()))
+            .sum()
+    }
+
+    /// How many comments [`Self::talks`] leaves out because their authors never opened the lobby.
     pub fn hidden_comments(&self, of: &Subject) -> usize {
-        let talks = self.talks(of);
-        let shown = talks
-            .iter()
-            .map(|t| t.replies.len() + usize::from(t.top.is_some()));
-        self.comments(of).len() - shown.sum::<usize>()
+        let all = self.comments(of).into_iter();
+        all.filter(|c| !self.is_blocked(&c.by)).count() - self.comment_count(of)
     }
 
     /// The comments as they are shown: first those where the player, the subject's author or the
-    /// player's circle said something, the newest first. Those of players who never opened the
-    /// lobby are left out, unless they were asked for or someone else replied to them.
+    /// player's circle said something, the newest first. Those of blocked players are left out, and
+    /// those of players who never opened the lobby, unless they were asked for or someone else
+    /// replied to them.
     pub fn talks(&self, of: &Subject) -> Vec<Talk<'_>> {
         let all = self.comments(of);
         let by_id: HashMap<EventId, &ModComment> = all.iter().map(|c| (c.id, *c)).collect();
@@ -211,6 +219,7 @@ impl Lobby {
             let talk = talks.entry(id).or_insert_with(|| Talk {
                 id,
                 top: by_id.get(&id).copied(),
+                is_top_blocked: false,
                 replies: Vec::new(),
             });
             if c.id != id {
@@ -221,8 +230,11 @@ impl Lobby {
             |c: &ModComment| c.by == self.me || c.by == of.author || self.is_in_circle(&c.by);
         let mut talks: Vec<Talk<'_>> = talks.into_values().collect();
         for t in &mut talks {
+            t.is_top_blocked = t.top.take_if(|c| self.is_blocked(&c.by)).is_some();
+            t.replies.retain(|c| !self.is_blocked(&c.by));
             t.replies.sort_by_key(|c| (c.created_at, c.id));
         }
+        talks.retain(|t| t.top.is_some() || !t.replies.is_empty());
         talks.sort_by_cached_key(|t| {
             let first = t.top.or(t.replies.first().copied());
             let strangers = !t.top.iter().chain(&t.replies).any(|c| known(c));

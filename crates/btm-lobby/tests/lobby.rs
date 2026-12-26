@@ -945,6 +945,7 @@ fn player_colours_come_from_the_game_directory() {
 #[test]
 fn a_colour_another_player_has_names_its_holder() {
     let (mut w, hk, gk) = seated();
+    w.send(gk, Msg::Ready(false));
     w.send(gk, Msg::SeatColor(1, 7));
     for k in [&hk, &gk] {
         let l = w.get(k);
@@ -1002,6 +1003,7 @@ fn own_colours_are_picked_kept_and_given_to_btm() {
     w.send(hk, takes(token));
     assert!(w.get(&hk).takes_own_colors() && w.get(&gk).takes_own_colors());
 
+    w.send(gk, Msg::Ready(false));
     w.send(gk, Msg::OpenColorPicker(0));
     assert_eq!(w.get(&gk).color_picker(), None, "the host's seat");
     w.send(gk, Msg::OpenColorPicker(1));
@@ -1065,6 +1067,7 @@ fn takes_own_colors(w: &mut World, host: PublicKey) {
 #[test]
 fn colours_that_are_too_close_are_warned_of() {
     let (mut w, hk, gk) = seated();
+    w.send(gk, Msg::Ready(false));
     takes_own_colors(&mut w, hk);
     assert!(w.get(&hk).color_warnings().is_empty());
     let orange = Rgb([255, 128, 0]);
@@ -1086,14 +1089,14 @@ fn colours_that_are_too_close_are_warned_of() {
         let says = w.get(&who).color_warnings();
         assert_eq!(says.len(), 1);
         assert!(says[0].says.contains("(seats 1 and 2)"), "{says:?}");
-        assert!(says[0].can_fix);
+        assert_eq!(says[0].can_fix, who == hk, "only the host");
     }
 
     let rgbs = |w: &World| [0, 1].map(|i: usize| w.get(&hk).seats()[i].rgb);
+    w.take(&gk);
     w.send(gk, Msg::FixColors(0, 1));
-    assert!(w.get(&hk).color_warnings().is_empty());
-    let [host, guest] = rgbs(&w);
-    assert!(host == Some(near) && guest != Some(orange), "only its own");
+    assert!(w.take(&gk).is_empty());
+    assert_eq!(rgbs(&w), [Some(near), Some(orange)]);
     w.send(hk, Msg::OpenColorPicker(0));
     w.send(hk, Msg::UseColor(Rgb([1, 2, 3])));
     w.send(gk, Msg::OpenColorPicker(1));
@@ -1194,6 +1197,7 @@ fn host_and_guest_chat_change_seats_and_launch_in_order() {
     );
     assert_eq!(lines(w.get(&gk)), lines(w.get(&hk)));
 
+    w.send(gk, Msg::Ready(false));
     w.send(gk, Msg::SeatColor(1, 7));
     w.send(gk, Msg::SeatTeam(1, 2));
     w.send(gk, Msg::SeatSide(1, Side::Arm));
@@ -2105,6 +2109,99 @@ fn the_start_waits_for_a_guest_to_ready_up() {
 }
 
 #[test]
+fn a_ready_guests_seat_is_frozen() {
+    let (mut w, hk, gk) = seated();
+    takes_own_colors(&mut w, hk);
+    let mine = |w: &World| {
+        let r = w.get(&gk).seat_rows().remove(1);
+        (r.editable, r.frozen)
+    };
+    let seat = |w: &World| {
+        let s = &w.get(&hk).seats()[1];
+        (s.side, s.color, s.rgb, s.team)
+    };
+    let change = |w: &mut World| {
+        w.send(gk, Msg::SeatSide(1, Side::Arm));
+        w.send(gk, Msg::SeatColor(1, 7));
+        w.send(gk, Msg::SeatTeam(1, 2));
+    };
+    assert_eq!(mine(&w), (false, true));
+    let was = seat(&w);
+    change(&mut w);
+    w.send(gk, Msg::OpenColorPicker(1));
+    assert_eq!(w.get(&gk).color_picker(), None);
+    assert!(w.take(&gk).is_empty());
+    assert_eq!(seat(&w), was);
+    let of_host = w.get(&hk).seat_rows();
+    assert!(of_host.iter().all(|r| !r.frozen), "the host isn't asked");
+    assert!(of_host[0].editable);
+
+    w.send(gk, Msg::Ready(false));
+    assert_eq!(mine(&w), (true, false));
+    change(&mut w);
+    assert_eq!(seat(&w), (Side::Arm, 7, None, 2));
+    w.send(gk, Msg::OpenColorPicker(1));
+    readies(&mut w, gk);
+    assert_eq!(mine(&w), (false, true));
+    w.send(hk, Msg::CommanderDeath(false));
+    assert_eq!(mine(&w), (true, false), "the match has changed");
+    assert_eq!(w.get(&gk).color_picker(), None, "nor does it open again");
+}
+
+#[test]
+fn a_computer_that_a_mod_changes_says_so() {
+    let (mut w, hk, gk) = seated();
+    w.send(hk, Msg::AddComputer(2));
+    let label = |w: &World, at: &PublicKey| w.get(at).seat_rows()[2].label.clone();
+    let made = |part: &str, more: &str| {
+        let digest = sha256(b"part");
+        let json = format!(
+            r#"{{"format": 1, "name": "AI", "version": "1", "parts": [{{"digest": "{digest}", {part}}}]{more}}}"#
+        );
+        InstalledMod {
+            digest: sha256(json.as_bytes()),
+            manifest: Arc::new(btm_lobby::manifest::read_checked(json.as_bytes()).unwrap()),
+        }
+    };
+    let part = |part: &str| made(part, "");
+    let hook = |hook: &str| {
+        let more = format!(r#", "hooks": [{{"hook": "{hook}", "part": "a.lua"}}]"#);
+        made(r#""kind": "lua", "name": "a.lua""#, &more)
+    };
+    for (m, changes) in [
+        (a_mod("Speed", "1"), false),
+        (hook("GameFrame"), false),
+        (hook("AllowComputerPlay"), true),
+        (hook("AIBuildRating"), true),
+        (
+            part(r#""kind": "module", "name": "ai.wasm", "replaces": "ai""#),
+            true,
+        ),
+        (
+            part(r#""kind": "module", "name": "e.wasm", "replaces": "economy""#),
+            false,
+        ),
+        (part(r#""kind": "data", "path": "AI/Default.txt""#), true),
+        (part(r#""kind": "data", "path": "ai/other.txt""#), false),
+    ] {
+        w.send(hk, scanned(&[&m]));
+        w.send(hk, Msg::Mods(ModMsg::Add(m.digest)));
+        let says = if changes {
+            "Computer (mod)"
+        } else {
+            "Computer"
+        };
+        assert_eq!(label(&w, &hk), says, "{:?}", m.manifest);
+        assert_eq!(label(&w, &gk), "Computer", "it doesn't have the mod yet");
+        w.send(gk, scanned(&[&m]));
+        assert_eq!(label(&w, &gk), says);
+        w.send(gk, scanned(&[]));
+        w.send(hk, Msg::Mods(ModMsg::Remove(0)));
+        assert_eq!(label(&w, &hk), "Computer");
+    }
+}
+
+#[test]
 fn a_ready_the_host_never_got_is_sent_again() {
     let (mut w, hk, gk) = seated();
     w.send(gk, Msg::Ready(false));
@@ -2430,9 +2527,14 @@ fn the_host_form_offers_kept_releases_first_and_downloads_before_the_room_opens(
     assert_eq!(
         l.host_form().unwrap().btm,
         Some(BtmChoice::Release(RELEASE.into())),
-        "the release last hosted with"
+        "the newest kept"
     );
     l.update(releases(&["v0.1.5", RELEASE, "v0.2.0-rc.1"]));
+    assert_eq!(
+        l.host_form().unwrap().btm,
+        Some(BtmChoice::Release("v0.1.5".into())),
+        "the newest of all, once GitHub has answered"
+    );
     let options = |l: &Lobby| -> Vec<(String, bool)> {
         l.release_options()
             .into_iter()
@@ -2459,7 +2561,7 @@ fn the_host_form_offers_kept_releases_first_and_downloads_before_the_room_opens(
     l.update(Msg::ShowPrereleases(false));
     assert_eq!(
         l.host_form().unwrap().btm,
-        Some(BtmChoice::Release(RELEASE.into())),
+        Some(BtmChoice::Release("v0.1.5".into())),
         "a prerelease no longer offered isn't kept as the choice"
     );
 
@@ -2493,6 +2595,42 @@ fn the_host_form_offers_kept_releases_first_and_downloads_before_the_room_opens(
             }
         ),
         s => panic!("{s:?}"),
+    }
+}
+
+#[test]
+fn a_room_opens_on_the_newest_btm_unless_the_player_picks_another() {
+    let pick = |l: &Lobby| l.host_form().unwrap().btm.clone();
+    let of = |id: &str| Some(BtmChoice::Release(id.into()));
+    let (mut l, _) = ready("Hostess");
+    assert_eq!(l.settings().release.as_deref(), Some(RELEASE));
+    l.update(Msg::OpenHostForm);
+    assert_eq!(pick(&l), of(RELEASE), "until GitHub has answered");
+    l.update(releases(&["v0.1.5", RELEASE]));
+    assert_eq!(pick(&l), of("v0.1.5"));
+    l.update(Msg::HostBtm(BtmChoice::Release(RELEASE.into())));
+    l.update(Msg::RefreshReleases);
+    l.update(releases(&["v0.2.0", "v0.1.5", RELEASE]));
+    assert_eq!(pick(&l), of(RELEASE), "the player's pick stays");
+    l.update(Msg::CloseHostForm);
+    l.update(Msg::OpenHostForm);
+    l.update(Msg::Releases(Err("no answer".into())));
+    assert_eq!(pick(&l), of(RELEASE), "the newest kept");
+
+    for typed in [false, true] {
+        let mut s = settings("Hostess");
+        s.local_btm = Some(LOCAL.into());
+        let pk = Identity::generate().public_key();
+        let (mut l, _) = Lobby::new("/cfg".into(), s, pk, NOW);
+        l.update(Msg::Connected(Ok(1)));
+        l.update(Msg::OpenHostForm);
+        assert_eq!(pick(&l), Some(BtmChoice::Local), "no release is known yet");
+        if typed {
+            l.update(Msg::LocalPath("/other/btm-playtest".into()));
+        }
+        l.update(releases(&["v0.1.5"]));
+        let local = Some(BtmChoice::Local);
+        assert_eq!(pick(&l), if typed { local } else { of("v0.1.5") });
     }
 }
 
@@ -4541,6 +4679,7 @@ fn a_newest_btm_downloading_gives_way_to_a_game() {
     };
     let (mut l, _) = ready("Me");
     let token = downloading(&mut l);
+    l.update(Msg::HostBtm(BtmChoice::Release(RELEASE.into())));
     assert_eq!(
         kinds(&l.update(Msg::CreateRoom)),
         ["open", "own-colours"],
@@ -5020,19 +5159,26 @@ fn single_player_downloads_its_release_first() {
 #[test]
 fn playing_alone_does_not_change_what_the_next_room_opens_on() {
     let (mut l, _) = ready("Solo");
-    l.update(Msg::Builds(vec![kept("v0.2.0"), kept(RELEASE)]));
+    l.update(Msg::Builds(vec![
+        kept("v0.2.0"),
+        kept("v0.1.5"),
+        kept(RELEASE),
+    ]));
     let pick = |l: &Lobby| l.host_form().unwrap().btm.clone();
     let hosted = Some(BtmChoice::Release(RELEASE.into()));
-    let tried = BtmChoice::Release("v0.2.0".into());
+    let newest = Some(BtmChoice::Release("v0.2.0".into()));
+    let tried = BtmChoice::Release("v0.1.5".into());
     l.update(Msg::OpenSinglePlayer);
     assert_eq!(pick(&l), hosted);
+    l.update(releases(&["v0.2.0", "v0.1.5", RELEASE]));
+    assert_eq!(pick(&l), hosted, "playing alone stays on the last one");
     l.update(Msg::HostBtm(tried.clone()));
     l.update(Msg::PlaySingle);
     l.update(Msg::BtmStarted(Ok(())));
     l.update(ended(Outcome::Finished, Some(0)));
     l.update(Msg::CloseHostForm);
     l.update(Msg::OpenHostForm);
-    assert_eq!(pick(&l), hosted);
+    assert_eq!(pick(&l), newest);
     l.update(Msg::CloseHostForm);
     l.update(Msg::OpenSinglePlayer);
     assert_eq!(pick(&l), Some(tried));
@@ -7213,10 +7359,11 @@ fn history(all: &[Dm], complete: bool) -> Msg {
     })
 }
 
-/// A lobby that has heard all the relays kept, and follows `ann`.
+/// A lobby that has heard all the relays kept, and is friends with `ann`.
 fn caught_up(ann: PublicKey) -> (Lobby, PublicKey) {
     let (mut l, me) = ready("Me");
     l.update(Msg::Follows(Ok(vec![ann])));
+    l.update(Msg::Followers(Ok(vec![ann])));
     l.update(history(&[], true));
     (l, me)
 }
@@ -7291,6 +7438,7 @@ fn what_the_relays_kept_comes_quietly() {
     let (mut l, me) = ready("Me");
     let [ann, bob] = [key(), key()];
     l.update(Msg::Follows(Ok(vec![ann, bob])));
+    l.update(Msg::Followers(Ok(vec![ann, bob])));
     let read = dm(ann, me, "read", NOW - 500);
     l.update(Msg::Dms(DmMsg::Read([(ann, vec![read.id])].into())));
     for n in 0..5 {
@@ -7352,7 +7500,9 @@ fn a_strangers_dm_asks_for_nothing_until_it_is_answered() {
     assert_eq!((strangers[0].peer, strangers[0].unread), (eve, 1));
 
     l.update(Msg::Dms(DmMsg::Open(eve)));
+    assert!(l.shows_dm_requests() && l.is_dm_request(&eve));
     writes(&mut l, "no");
+    assert!(!l.shows_dm_requests() && !l.is_dm_request(&eve));
     assert_eq!(l.dm_talks().0[0].peer, eve);
     // also once the answer is too old to be kept
     l.update(Msg::Dms(DmMsg::Close));
@@ -7361,6 +7511,42 @@ fn a_strangers_dm_asks_for_nothing_until_it_is_answered() {
     }
     assert!(l.talk(&eve).iter().all(|m| m.dm.from == eve));
     assert_eq!(l.unread_dms(), TALK_MAX);
+}
+
+#[test]
+fn a_dm_from_somebody_only_followed_or_following_is_a_request() {
+    let ann = key();
+    let (mut l, me) = caught_up(ann);
+    let [followed, follower] = [key(), key()];
+    l.update(Msg::Follows(Ok(vec![ann, followed])));
+    l.update(Msg::Followers(Ok(vec![ann, follower])));
+    let asked = [
+        (followed, vec!["profiles", "followers"]),
+        (follower, vec!["profiles", "users"]),
+    ];
+    for (pk, asks) in asked {
+        let fx = arrives(&mut l, &dm(pk, me, "hi", NOW));
+        assert_eq!(kinds(&fx), asks);
+        assert!(l.is_dm_request(&pk));
+    }
+    assert_eq!((l.dm_talks().1.len(), l.unread_dms()), (2, 0));
+
+    let more = arrives(&mut l, &dm(followed, me, "there?", NOW + 1));
+    assert!(more.is_empty(), "asked already");
+    let fx = l.update(Msg::Followers(Ok(vec![ann, follower, followed])));
+    assert!(kinds(&fx).contains(&"attention"), "{fx:?}");
+    assert!(!l.is_dm_request(&followed), "a friend now");
+    assert_eq!(l.unread_dms(), 2);
+
+    // writing first is no request
+    l.update(Msg::Dms(DmMsg::ShowRequests(true)));
+    let bob = key();
+    l.update(Msg::Dms(DmMsg::Open(bob)));
+    assert!(!l.shows_dm_requests() && !l.is_dm_request(&bob));
+    writes(&mut l, "a game?");
+    let fx = arrives(&mut l, &dm(bob, me, "yes", NOW + 1));
+    assert!(!kinds(&fx).contains(&"attention"), "it is on the screen");
+    assert!(!l.is_dm_request(&bob));
 }
 
 #[test]
@@ -7381,15 +7567,202 @@ fn a_dm_without_a_copy_of_ones_own_says_so() {
 #[test]
 fn strangers_cannot_push_out_a_friends_conversation() {
     let (mut l, me) = ready("Me");
-    let ann = key();
-    let mut all = vec![dm(ann, me, "old", NOW - 9000)];
+    let [ann, followed] = [key(), key()];
+    let mut all = vec![
+        dm(ann, me, "old", NOW - 9000),
+        dm(followed, me, "older", NOW - 9001),
+    ];
     all.extend((0..TALKS_MAX as u64 + 5).map(|n| dm(key(), me, "spam", NOW - 1000 + n)));
     // the relays can send them before the follow list
     l.update(history(&all, true));
-    l.update(Msg::Follows(Ok(vec![ann])));
-    let (contacts, strangers) = l.dm_talks();
-    assert_eq!((contacts.len(), strangers.len()), (1, TALKS_MAX - 1));
+    l.update(Msg::Follows(Ok(vec![ann, followed])));
+    assert_eq!(l.dm_talks().1.len(), TALKS_MAX + 5, "all are kept");
+    l.update(Msg::Followers(Ok(vec![ann])));
+    let (contacts, requests) = l.dm_talks();
+    assert_eq!((contacts.len(), requests.len()), (1, TALKS_MAX - 1));
     assert_eq!(says(&l, &ann), ["old"]);
+    assert_eq!(says(&l, &followed), ["older"]);
+}
+
+#[test]
+fn a_blocked_players_dms_are_dropped_until_they_are_unblocked() {
+    let ann = key();
+    let (mut l, me) = caught_up(ann);
+    let hi = dm(ann, me, "hi", NOW);
+    arrives(&mut l, &hi);
+    l.update(Msg::Dms(DmMsg::Open(ann)));
+    let fx = l.update(Msg::Block(ann));
+    assert_eq!(kinds(&fx), ["save", "unfollow"]);
+    assert!(matches!(&fx[0], Effect::SaveSettings(s) if s.blocked == [ann]));
+    assert!(l.update(Msg::Block(ann)).is_empty(), "once");
+    assert_eq!(l.open_talk(), None);
+
+    let more = dm(ann, me, "hello?", NOW + 1);
+    assert!(arrives(&mut l, &more).is_empty());
+    l.update(history(&[hi.clone(), more.clone()], true));
+    assert!(l.talk(&ann).is_empty());
+    let (contacts, requests) = l.dm_talks();
+    assert!(contacts.is_empty() && requests.is_empty());
+    l.update(Msg::Dms(DmMsg::Open(ann)));
+    assert_eq!(l.open_talk(), None);
+    assert!(l.update(Msg::FollowBack(ann)).is_empty());
+    assert!(l.notice().is_some());
+
+    let fx = l.update(Msg::Unblock(ann));
+    assert_eq!(kinds(&fx), ["save", "dm-history"]);
+    assert!(l.blocked().is_empty());
+    l.update(history(&[hi, more], true));
+    assert_eq!(says(&l, &ann), ["hi", "hello?"]);
+
+    assert!(l.update(Msg::Block(me)).is_empty(), "not oneself");
+}
+
+#[test]
+fn a_followed_player_counts_as_a_friend_until_the_followers_are_known() {
+    let (mut l, me) = ready("Me");
+    let [ann, eve] = [key(), key()];
+    arrives(&mut l, &dm(eve, me, "spam", NOW));
+    let fx = l.update(Msg::Follows(Ok(vec![ann])));
+    assert!(!kinds(&fx).contains(&"attention"), "{fx:?}");
+    arrives(&mut l, &dm(ann, me, "hi", NOW));
+    l.update(Msg::Followers(Err("no answer".into())));
+    assert_eq!(l.unread_dms(), 1);
+    assert!(!l.is_dm_request(&ann) && l.is_dm_request(&eve));
+
+    // a message can come before the follows
+    let (mut l, me) = ready("Me");
+    let fx = arrives(&mut l, &dm(ann, me, "hi", NOW));
+    assert!(!kinds(&fx).contains(&"attention"), "{fx:?}");
+    let fx = l.update(Msg::Follows(Ok(vec![ann])));
+    assert!(kinds(&fx).contains(&"attention"), "{fx:?}");
+}
+
+#[test]
+fn a_player_blocked_before_the_follows_came_is_unfollowed() {
+    let (mut l, _) = ready("Me");
+    let [ann, bob, eve] = [key(), key(), key()];
+    for pk in [bob, eve] {
+        assert_eq!(kinds(&l.update(Msg::Block(pk))), ["save"]);
+    }
+    let unfollowed = |fx: Vec<Effect>| {
+        let keys = fx.iter().filter_map(|e| match e {
+            Effect::Unfollow(pk) => Some(*pk),
+            _ => None,
+        });
+        keys.collect::<Vec<_>>()
+    };
+    let fx = l.update(Msg::Follows(Ok(vec![ann, bob, eve])));
+    assert_eq!(unfollowed(fx), [bob], "one at a time");
+    assert_eq!(
+        unfollowed(l.update(Msg::Follows(Ok(vec![ann, eve])))),
+        [eve]
+    );
+    assert!(unfollowed(l.update(Msg::Follows(Ok(vec![ann])))).is_empty());
+}
+
+#[test]
+fn an_unblock_during_a_history_question_asks_once_more() {
+    let (mut l, _) = ready("Me");
+    let bob = key();
+    l.update(Msg::Block(bob));
+    assert_eq!(
+        kinds(&l.update(Msg::Unblock(bob))),
+        ["save"],
+        "asking already"
+    );
+    assert_eq!(kinds(&l.update(history(&[], true))), ["dm-history"]);
+    assert!(l.update(history(&[], true)).is_empty());
+}
+
+#[test]
+fn a_blocked_player_cannot_ask_to_join() {
+    let (mut w, hk, gk) = ask_under(JoinRule::Friends, false, false);
+    assert_eq!(guest_phase(&w, &gk), WAITING);
+    w.send(hk, Msg::Block(gk));
+    assert!(w.get(&hk).request_rows().is_empty());
+    assert_ne!(guest_phase(&w, &gk), WAITING);
+
+    // nor under a rule that lets everyone in
+    w.send(hk, Msg::JoinRule(JoinRule::Everyone));
+    let game = w.get(&gk).games()[0].game.clone();
+    w.send(gk, Msg::Join { game, host: hk });
+    let token = token_of(&w.take(&gk));
+    let result = Ok(net(50000));
+    w.send(gk, Msg::Discovered { token, result });
+    assert!(w.get(&hk).request_rows().is_empty());
+    assert!(w.get(&hk).seats().iter().all(|s| s.pubkey != Some(gk)));
+
+    w.send(gk, Msg::Block(hk));
+    assert!(w.get(&gk).games().is_empty(), "a blocked host's game");
+}
+
+#[test]
+fn a_player_blocked_before_the_room_opened_cannot_join() {
+    let (host, hk) = ready("Hostess");
+    let (guest, gk) = ready("Guest");
+    let mut w = World::new(vec![(host, hk), (guest, gk)]);
+    w.send(hk, Msg::Block(gk));
+    w.send(hk, Msg::OpenHostForm);
+    w.take(&hk);
+    w.send(hk, Msg::HostJoinRule(JoinRule::Everyone));
+    w.send(hk, Msg::CreateRoom);
+    let token = token_of(&w.take(&hk));
+    let result = Ok(net(40000));
+    w.send(hk, Msg::Discovered { token, result });
+    let game = w.get(&gk).games()[0].game.clone();
+    w.send(gk, Msg::Join { game, host: hk });
+    let token = token_of(&w.take(&gk));
+    let result = Ok(net(50000));
+    w.send(gk, Msg::Discovered { token, result });
+    assert_ne!(guest_phase(&w, &gk), Some(GuestPhase::Seated));
+    assert!(w.get(&hk).seats().iter().all(|s| s.pubkey != Some(gk)));
+}
+
+#[test]
+fn blocking_a_guest_takes_them_out_of_the_open_room() {
+    let (mut w, hk, gk) = seated();
+    w.send(gk, Msg::ChatInput("hello".into()));
+    w.send(gk, Msg::SendChat);
+    assert_eq!(w.get(&hk).chat().len(), 1);
+    w.send(hk, Msg::Block(gk));
+    assert!(w.get(&hk).chat().is_empty());
+    assert!(w.get(&hk).seats().iter().all(|s| s.pubkey != Some(gk)));
+    assert_ne!(guest_phase(&w, &gk), Some(GuestPhase::Seated));
+}
+
+#[test]
+fn blocking_a_guest_in_a_match_leaves_the_match_alone() {
+    let (mut w, hk, gk) = seated();
+    w.send(hk, Msg::Start);
+    w.send(hk, Msg::BtmStarted(Ok(())));
+    w.send(hk, Msg::Block(gk));
+    assert!(w.get(&hk).seats().iter().any(|s| s.pubkey == Some(gk)));
+    assert_eq!(w.get(&gk).page(), Page::Match);
+}
+
+#[test]
+fn a_blocked_players_comments_are_hidden() {
+    let (mut l, _, of, _) = on_a_mods_page(&Identity::generate());
+    let (eve, bob) = (Identity::generate(), Identity::generate());
+    let bait = commented(&of, &eve, "bait", NOW - 9);
+    let answer = replied(&of, Some(&bait), &bob, "answer", NOW - 8);
+    let fine = commented(&of, &bob, "fine", NOW - 7);
+    let more = replied(&of, Some(&fine), &eve, "more", NOW - 6);
+    let alone = commented(&of, &eve, "alone", NOW - 5);
+    read_comments(&mut l, &of, vec![bait, answer, fine, more, alone], vec![]);
+    assert_eq!(l.comment_count(&of), 5);
+    l.update(Msg::Block(eve.public_key()));
+    assert_eq!(l.comment_count(&of), 2);
+    let below = |top: Option<&str>, replies: &[&str]| {
+        let replies = replies.iter().map(|s| s.to_string()).collect();
+        (top.map(str::to_string), replies)
+    };
+    let shown = [below(Some("fine"), &[]), below(None, &["answer"])];
+    assert_eq!(talks(&l, &of), shown);
+    let blocked: Vec<bool> = l.talks(&of).iter().map(|t| t.is_top_blocked).collect();
+    assert_eq!(blocked, [false, true]);
+    l.update(Msg::Unblock(eve.public_key()));
+    assert_eq!(talks(&l, &of).len(), 3);
 }
 
 #[test]

@@ -582,6 +582,7 @@ fn shots_of_own_colours() {
         s => panic!("{s:?}"),
     };
     pass(&mut pair, 0, Msg::OwnColors { token, takes: true });
+    pass(&mut pair, 1, Msg::Ready(false));
     for (at, slot, color) in [
         (1, 1, own[2]),
         (0, 2, own[1]),
@@ -610,6 +611,46 @@ fn shots_of_own_colours() {
     shot("own-colours-close-room-narrow", "Frost", phone, &pair[0].0);
     pass(&mut pair, 0, Msg::FixColors(0, 1));
     shot("own-colours-fixed-room", "Rust", WIDE, &pair[0].0);
+}
+
+#[test]
+#[ignore = "draws pictures"]
+fn shots_of_a_ready_guest_and_a_mods_computer() {
+    let mut pair = room(4);
+    let token = match pair[0].0.session() {
+        Session::Host(h) => h.token,
+        s => panic!("{s:?}"),
+    };
+    pass(&mut pair, 0, Msg::OwnColors { token, takes: true });
+    pass(&mut pair, 1, Msg::Ready(false));
+    for (at, slot, color) in [(0, 0, [255, 140, 20]), (1, 1, [255, 128, 0])] {
+        pass(&mut pair, at, Msg::OpenColorPicker(slot));
+        pass(&mut pair, at, Msg::UseColor(Rgb(color)));
+    }
+    pass(&mut pair, 1, Msg::Ready(true));
+    let phone = Size::new(360.0, 640.0);
+    shot("ready-guest", "Ember", WIDE, &pair[1].0);
+    shot("ready-guest-narrow", "Frost", phone, &pair[1].0);
+    let digest = sha256(b"ai");
+    let json = format!(
+        r#"{{"format": 1, "name": "AI Plus", "version": "1.1", "parts": [{{"kind": "lua", "name": "ai.lua", "digest": "{digest}"}}], "hooks": [{{"hook": "AllowComputerPlay", "part": "ai.lua"}}]}}"#
+    );
+    let ai = InstalledMod {
+        digest: sha256(json.as_bytes()),
+        manifest: Arc::new(read_checked(json.as_bytes()).unwrap()),
+    };
+    let digest = ai.digest;
+    let scan = ModScan {
+        number: 0,
+        store: "/store".into(),
+        mods: vec![ai],
+        commanders: HashMap::new(),
+        downloaded: Default::default(),
+    };
+    pass(&mut pair, 0, Msg::Mods(ModMsg::Scanned(Ok(scan))));
+    pass(&mut pair, 0, Msg::Mods(ModMsg::Add(digest)));
+    shot("modded-computer", "Rust", WIDE, &pair[0].0);
+    shot("modded-computer-narrow", "Frost", phone, &pair[0].0);
 }
 
 #[test]
@@ -886,6 +927,14 @@ fn shots_of_messages() {
     l.update(Msg::Dms(DmMsg::Close));
     shot("messages-list", "Lagoon", WIDE, &l);
     shot("messages-list-narrow", "Frost", phone, &l);
+    l.update(Msg::Dms(DmMsg::Open(marrow)));
+    shot("messages-requests", "Lagoon", WIDE, &l);
+    shot("messages-request-narrow", "Frost", phone, &l);
+    l.update(Msg::Profile(ProfileMsg::Open(marrow)));
+    shot("profile-of-a-stranger", "Rust", WIDE, &l);
+    l.update(Msg::Profile(ProfileMsg::Back));
+    l.update(Msg::Dms(DmMsg::Close));
+    shot("messages-requests-narrow", "Frost", phone, &l);
     l.update(Msg::Tab(Tab::Games));
     shot("games-unread", "Rust", WIDE, &l);
     shot("games-unread-narrow", "Rust", phone, &l);
@@ -924,6 +973,13 @@ fn shots_of_people_mods_and_settings() {
     l.update(Msg::Follows(Ok(more(&follows))));
     l.update(Msg::Followers(Ok(more(&followers))));
     shot("friends", "Rust", WIDE, &l);
+    let blocked = followers[1];
+    l.update(Msg::Block(blocked));
+    shot("friends-blocked", "Lagoon", WIDE, &l);
+    l.update(Msg::Profile(ProfileMsg::Open(blocked)));
+    shot("profile-blocked", "Rust", WIDE, &l);
+    l.update(Msg::Profile(ProfileMsg::Back));
+    l.update(Msg::Unblock(blocked));
     let versions = mods(&mut l);
     shot("mods", "Rust", WIDE, &l);
     let on_a_mod = Some(Point::new(300.0, 250.0));
@@ -963,6 +1019,10 @@ fn shots_of_people_mods_and_settings() {
         "https://mods.example/guide#keys".into(),
     )));
     shot("readme-link", "Lagoon", WIDE, &l);
+    l.update(readme(ReadmeMsg::CloseLink));
+    l.update(Msg::Mods(ModMsg::OpenPublish));
+    shot("publish-from-a-page", "Rust", WIDE, &l);
+    l.update(Msg::Mods(ModMsg::ClosePublish));
     l.update(readme(ReadmeMsg::Close));
     shot("mods-large", "Lagoon", Size::new(1916.0, 1159.0), &l);
     l.update(Msg::Mods(ModMsg::Page(2)));
@@ -1261,6 +1321,24 @@ fn a_mods_page_makes_way_for_the_download_prompt() {
     assert!(!shows(&l, "Version"));
     l.update(Msg::Mods(ModMsg::ClosePrompt));
     assert!(shows(&l, "Version"), "the page is still open below");
+}
+
+/// So is the publish form.
+#[test]
+fn a_mods_page_makes_way_for_the_publish_form() {
+    let (mut l, _) = lobby("Vesper");
+    mods(&mut l);
+    let row = l.mod_rows().remove(0);
+    l.update(Msg::Mods(ModMsg::Readme(ReadmeMsg::Open(Box::new(row)))));
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let shows = |l: &Lobby, words: &str| {
+        let mut ui = Simulator::with_size(iced::Settings::default(), WIDE, ui::view(l));
+        ui.find(words).is_ok()
+    };
+    assert!(shows(&l, "Version") && shows(&l, "Publish a mod"));
+    l.update(Msg::Mods(ModMsg::OpenPublish));
+    assert!(l.publish_form().is_some());
+    assert!(!shows(&l, "Version"));
 }
 
 #[test]
