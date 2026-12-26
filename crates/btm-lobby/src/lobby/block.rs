@@ -19,6 +19,7 @@ impl Lobby {
             return Vec::new();
         }
         self.settings.blocked.push(pk);
+        self.settings.blocked_before_import.retain(|k| *k != pk);
         let mut fx = vec![Effect::SaveSettings(self.settings.clone())];
         if self.is_following(&pk) {
             fx.push(Effect::Unfollow(pk));
@@ -41,9 +42,28 @@ impl Lobby {
             return Vec::new();
         }
         self.settings.blocked.retain(|k| *k != pk);
+        self.settings.blocked_before_import.retain(|k| *k != pk);
         let mut fx = vec![Effect::SaveSettings(self.settings.clone())];
         // what they wrote meanwhile was dropped
         fx.extend(self.restore_dms());
+        fx
+    }
+
+    /// Unblocks whom an imported account follows, once its follows are known.
+    pub(super) fn settle_imported_blocks(&mut self) -> Vec<Effect> {
+        let before = std::mem::take(&mut self.settings.blocked_before_import);
+        if before.is_empty() {
+            return Vec::new();
+        }
+        let follows = &self.follows;
+        let had = self.settings.blocked.len();
+        self.settings
+            .blocked
+            .retain(|pk| !(before.contains(pk) && follows.contains(pk)));
+        let mut fx = vec![Effect::SaveSettings(self.settings.clone())];
+        if self.settings.blocked.len() != had {
+            fx.extend(self.restore_dms());
+        }
         fx
     }
 

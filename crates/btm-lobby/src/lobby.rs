@@ -2275,7 +2275,8 @@ impl Lobby {
                 self.follows = keys;
                 self.dms.follows_known = true;
                 self.refresh_own_profile();
-                let mut fx = self.refresh_admit();
+                let mut fx = self.settle_imported_blocks();
+                fx.extend(self.refresh_admit());
                 fx.extend(self.sort_talks());
                 fx.extend(self.unfollow_blocked());
                 if !self.follows.is_empty() {

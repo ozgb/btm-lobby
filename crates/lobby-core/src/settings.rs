@@ -97,6 +97,10 @@ pub struct Settings {
     /// Players this one wants nothing from (DESIGN 2.7).
     #[serde(deserialize_with = "readable_keys")]
     pub blocked: Vec<PublicKey>,
+    /// Those of `blocked` that another account blocked, until the follows of the one imported
+    /// since are known: whom it follows is unblocked, rather than unfollowed.
+    #[serde(deserialize_with = "readable_keys")]
+    pub blocked_before_import: Vec<PublicKey>,
     /// The account whose nsec the player has seen, so the lobby doesn't ask them for a backup.
     #[serde(deserialize_with = "readable_key")]
     pub nsec_viewed: Option<PublicKey>,
@@ -143,6 +147,7 @@ impl Default for Settings {
             count_downloads: true,
             recent_colors: Vec::new(),
             blocked: Vec::new(),
+            blocked_before_import: Vec::new(),
             nsec_viewed: None,
         }
     }

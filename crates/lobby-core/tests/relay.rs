@@ -376,7 +376,7 @@ async fn profiles_and_follows() {
 async fn a_name_leaves_the_rest_of_a_profile_as_it_was() {
     let Some(relay) = relay() else { return };
     let a = player(&relay).await;
-    let content = r#"{"name":"old","about":"hello","picture":"https://example.com/a.png","nip05":"a@example.com","own":[1]}"#;
+    let content = r#"{"name":"old","display_name":"Old Name","about":"hello","picture":"https://example.com/a.png","nip05":"a@example.com","own":[1]}"#;
     let old = EventBuilder::new(Kind::Metadata, content)
         .tag(Tag::parse(["i", "github:a", "proof"]).unwrap())
         .finalize(a.identity.keys())
@@ -404,6 +404,35 @@ async fn a_name_leaves_the_rest_of_a_profile_as_it_was() {
 
     a.client.set_profile("new", None).await.unwrap();
     assert_eq!(newest().await.id, new.id, "nothing changed");
+    let me = a.identity.public_key();
+    let shown = a.client.profiles(&[me]).await.unwrap()[&me].name.clone();
+    assert_eq!(shown.as_deref(), Some("new"), "not the display name");
+}
+
+#[tokio::test]
+async fn a_profile_isnt_replaced_while_a_relay_is_missing() {
+    let Some(relay) = relay() else { return };
+    let a = player(&relay).await;
+    let relays = [relay.clone(), "ws://127.0.0.1:1".to_string()];
+    let partly = LobbyClient::connect(&a.identity, &relays).await.unwrap();
+    let unknown = partly.set_profile("me", None).await;
+    assert!(matches!(unknown, Err(lobby_core::Error::ProfileUnknown)));
+    a.client.set_profile("me", None).await.unwrap();
+    partly.set_profile("again", None).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_last_name_asked_for_is_the_one_kept() {
+    let Some(relay) = relay() else { return };
+    let a = player(&relay).await;
+    let me = a.identity.public_key();
+    let names = ["one", "two", "three"];
+    let all = futures::future::join_all(names.map(|n| a.client.set_profile(n, None))).await;
+    assert!(all.iter().all(Result::is_ok), "{all:?}");
+    let name = async || a.client.profiles(&[me]).await.unwrap()[&me].name.clone();
+    assert_eq!(name().await.as_deref(), Some("three"));
+    a.client.set_profile("four", None).await.unwrap();
+    assert_eq!(name().await.as_deref(), Some("four"), "in the same second");
 }
 
 #[tokio::test]

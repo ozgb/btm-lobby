@@ -54,7 +54,9 @@ pub fn setup_field<'a>(narrow: bool) -> Element<'a, Msg> {
 }
 
 fn import<'a>(lobby: &'a Lobby, f: &'a ImportForm) -> iced::widget::Column<'a, Msg> {
-    let go = f.can_import().then_some(Msg::Backup(BackupMsg::Import));
+    let refusal = lobby.import_refusal();
+    let can = f.can_import() && refusal.is_none();
+    let go = can.then_some(Msg::Backup(BackupMsg::Import));
     let on_input = (!f.busy).then_some(|t: String| Msg::Backup(BackupMsg::Type(t.into())));
     let mut col = column![
         heading("Import your nsec", NAME),
@@ -67,6 +69,9 @@ fn import<'a>(lobby: &'a Lobby, f: &'a ImportForm) -> iced::widget::Column<'a, M
     ];
     if let Some(e) = &f.failed {
         col = col.push(text(format!("Not imported: {e}.")).style(text::danger));
+    }
+    if let Some(why) = refusal {
+        col = col.push(text(why).style(text::danger));
     }
     if lobby.page() == Page::Settings {
         col = col.push(

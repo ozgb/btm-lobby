@@ -3,7 +3,8 @@
 
 use lobby_core::{Nsec, PublicKey};
 
-use super::{BtmState, Effect, Lobby, Page};
+use super::install::{InstallState, UpdateState};
+use super::{BtmState, Effect, Lobby, Page, SettingsForm};
 
 #[derive(Debug, Clone)]
 pub enum BackupMsg {
@@ -67,6 +68,28 @@ impl Lobby {
             && self.btm == BtmState::Idle
     }
 
+    /// What an import would cut short or lose, as the lobby starts anew after it.
+    pub fn import_refusal(&self) -> Option<&'static str> {
+        let unsaved = self.page == Page::Settings
+            && (self.form != SettingsForm::from_settings(&self.settings) || self.has_btm_changes());
+        if unsaved {
+            Some("Save the settings you changed first.")
+        } else if self.is_publishing_mod() || self.pack_form().is_some_and(|f| f.is_publishing) {
+            Some("Wait until the lobby has finished publishing.")
+        } else if self.is_sending_dms() {
+            Some("Wait until your messages are sent.")
+        } else if self.download.is_some()
+            || self.finding_newest
+            || self.is_downloading_mods()
+            || matches!(self.update_state(), UpdateState::Downloading { .. })
+            || *self.install_state() == InstallState::Installing
+        {
+            Some("Wait until the download or installation has finished.")
+        } else {
+            None
+        }
+    }
+
     fn is_importing(&self) -> bool {
         matches!(&self.backup, Some(Backup::Import(f)) if f.busy)
     }
@@ -106,15 +129,12 @@ impl Lobby {
                     f.failed = None;
                 }
             }
-            BackupMsg::Import if self.can_change_account() => {
+            BackupMsg::Import if self.can_change_account() && self.import_refusal().is_none() => {
                 if let Some(Backup::Import(f)) = &mut self.backup
                     && f.can_import()
                 {
                     f.busy = true;
                     let typed = f.typed.clone();
-                    // when it ends it could open a room as the old account
-                    self.download = None;
-                    self.finding_newest = false;
                     return vec![Effect::ImportNsec(typed)];
                 }
             }
@@ -122,6 +142,7 @@ impl Lobby {
                 self.backup = None;
                 // whoever has the nsec to import has a copy of it
                 self.settings.nsec_viewed = Some(account);
+                self.settings.blocked_before_import = self.settings.blocked.clone();
                 let settings = self.settings.clone();
                 return vec![
                     Effect::SaveSettings(settings.clone()),

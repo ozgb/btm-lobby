@@ -1825,6 +1825,65 @@ fn an_nsec_is_imported_from_the_settings_and_the_first_run() {
 }
 
 #[test]
+fn an_import_waits_for_what_it_would_cut_short() {
+    let refused = |l: &mut Lobby| {
+        l.update(Msg::Tab(Tab::Settings));
+        l.update(Msg::Backup(BackupMsg::OpenImport));
+        l.update(Msg::Backup(BackupMsg::Type("nsec1x".to_string().into())));
+        let refused = l.import_refusal().is_some();
+        let fx = l.update(Msg::Backup(BackupMsg::Import));
+        assert_eq!(fx.is_empty(), refused, "{fx:?}");
+        refused
+    };
+    let (mut l, _) = ready("Me");
+    assert!(!refused(&mut l));
+
+    let (mut l, _) = ready("Me");
+    l.update(Msg::Tab(Tab::Settings));
+    l.update(Msg::FormName("Vesper".into()));
+    assert!(refused(&mut l), "a name that isn't saved");
+    l.update(Msg::SaveSettings);
+    assert!(!refused(&mut l));
+
+    let (mut l, _) = ready("Me");
+    let bob = Identity::generate().public_key();
+    l.update(Msg::Dms(DmMsg::Open(bob)));
+    l.update(Msg::Dms(DmMsg::Input("hello".into())));
+    assert_eq!(kinds(&l.update(Msg::Dms(DmMsg::Send))), ["dm-send"]);
+    assert!(refused(&mut l), "a message on its way");
+
+    let (mut l, _) = ready("Me");
+    l.update(Msg::DownloadNewest);
+    assert!(refused(&mut l), "a download");
+}
+
+#[test]
+fn an_imported_account_keeps_following_whom_the_old_one_blocked() {
+    let (mut l, _) = ready("Me");
+    let [ann, bob, eve] = [key(), key(), key()];
+    for pk in [ann, bob] {
+        l.update(Msg::Block(pk));
+    }
+    let account = key();
+    let fx = l.update(Msg::Backup(BackupMsg::Imported(Ok(account))));
+    let [_, Effect::Reload(s)] = &fx[..] else {
+        panic!("{fx:?}")
+    };
+    let (mut l, _) = Lobby::new("/cfg".into(), s.clone(), account, NOW);
+    l.update(Msg::Connected(Ok(1)));
+    // blocked as the new account
+    l.update(Msg::Block(eve));
+    let fx = l.update(Msg::Follows(Ok(vec![ann, eve])));
+    let unfollowed = fx.iter().filter_map(|e| match e {
+        Effect::Unfollow(pk) => Some(*pk),
+        _ => None,
+    });
+    assert_eq!(unfollowed.collect::<Vec<_>>(), [eve]);
+    assert_eq!(l.blocked(), [bob, eve]);
+    assert!(l.settings().blocked_before_import.is_empty());
+}
+
+#[test]
 fn a_new_account_is_warned_about_again() {
     let old = Settings {
         nsec_viewed: Some(Identity::generate().public_key()),

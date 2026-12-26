@@ -34,6 +34,8 @@ pub enum Error {
     ContactsUnavailable,
     #[error("no relay answered")]
     NoAnswer,
+    #[error("not every relay answered when asked for the profile you have, so none was published")]
+    ProfileUnknown,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
