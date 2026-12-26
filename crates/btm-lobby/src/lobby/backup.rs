@@ -23,14 +23,15 @@ pub enum Backup {
 }
 
 impl Lobby {
+    /// Only on the settings page: a finished download can move the player to a room or a match.
     pub fn backup(&self) -> Option<&Backup> {
-        self.backup.as_ref()
+        self.backup.as_ref().filter(|_| self.page == Page::Settings)
     }
 
     /// Whether to ask the player to back up their nsec: on the games page, where the lobby
     /// starts, until they have seen it.
     pub fn warns_of_backup(&self) -> bool {
-        !self.settings.nsec_viewed
+        self.settings.nsec_viewed != Some(self.me)
             && self.page == Page::Games
             && self.host_form.is_none()
             && self.join_prompt.is_none()
@@ -39,17 +40,17 @@ impl Lobby {
     pub(super) fn update_backup(&mut self, msg: BackupMsg) -> Vec<Effect> {
         match msg {
             BackupMsg::Open if self.page == Page::Settings => self.backup = Some(Backup::About),
-            BackupMsg::View if self.backup.is_some() => return vec![Effect::ReadNsec],
+            BackupMsg::View if self.backup().is_some() => return vec![Effect::ReadNsec],
             // the window may have been closed since it asked
-            BackupMsg::Read(nsec) if self.backup.is_some() => {
+            BackupMsg::Read(nsec) if self.backup().is_some() => {
                 self.backup = Some(Backup::Shown(nsec));
-                if !self.settings.nsec_viewed {
-                    self.settings.nsec_viewed = true;
+                if self.settings.nsec_viewed != Some(self.me) {
+                    self.settings.nsec_viewed = Some(self.me);
                     return vec![Effect::SaveSettings(self.settings.clone())];
                 }
             }
             BackupMsg::Copy => {
-                if let Some(Backup::Shown(nsec)) = &self.backup {
+                if let Some(Backup::Shown(nsec)) = self.backup() {
                     return vec![Effect::CopyNsec(nsec.clone())];
                 }
             }

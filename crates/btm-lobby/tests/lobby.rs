@@ -1746,7 +1746,7 @@ fn saving_settings_reconnects_when_needed() {
 
 #[test]
 fn the_backup_warning_stays_until_the_nsec_was_seen() {
-    let (mut l, _) = ready("Me");
+    let (mut l, pk) = ready("Me");
     let nsec = Identity::generate().nsec();
     let backup = |l: &mut Lobby, m| l.update(Msg::Backup(m));
     assert!(l.warns_of_backup());
@@ -1768,7 +1768,7 @@ fn the_backup_warning_stays_until_the_nsec_was_seen() {
     backup(&mut l, BackupMsg::Open);
     backup(&mut l, BackupMsg::View);
     let fx = backup(&mut l, BackupMsg::Read(nsec.clone()));
-    assert!(matches!(&fx[..], [Effect::SaveSettings(s)] if s.nsec_viewed));
+    assert!(matches!(&fx[..], [Effect::SaveSettings(s)] if s.nsec_viewed == Some(pk)));
     assert_eq!(l.backup(), Some(&Backup::Shown(nsec.clone())));
     let fx = backup(&mut l, BackupMsg::Copy);
     assert!(matches!(&fx[..], [Effect::CopyNsec(n)] if *n == nsec));
@@ -1777,6 +1777,44 @@ fn the_backup_warning_stays_until_the_nsec_was_seen() {
     l.update(Msg::Tab(Tab::Games));
     assert_eq!(l.backup(), None);
     assert!(!l.warns_of_backup());
+}
+
+#[test]
+fn a_new_account_is_warned_about_again() {
+    let old = Settings {
+        nsec_viewed: Some(Identity::generate().public_key()),
+        ..settings("Me")
+    };
+    let pk = Identity::generate().public_key();
+    let (l, _) = Lobby::new("/cfg".into(), old, pk, NOW);
+    assert!(l.warns_of_backup());
+}
+
+#[test]
+fn a_shown_nsec_doesnt_follow_the_player_into_a_room() {
+    let (host, hk) = ready("Hostess");
+    let (guest, gk) = bare("Guest");
+    let mut w = World::new(vec![(host, hk), (guest, gk)]);
+    open_room(&mut w, hk);
+    let game = w.get(&gk).games()[0].game.clone();
+    w.send(gk, Msg::Join { game, host: hk });
+    w.send(gk, releases(&[RELEASE]));
+    let token = download_token(&w.take(&gk));
+    w.send(gk, Msg::Tab(Tab::Settings));
+    w.send(gk, Msg::Backup(BackupMsg::Open));
+    w.send(
+        gk,
+        Msg::Backup(BackupMsg::Read(Identity::generate().nsec())),
+    );
+    assert!(matches!(w.get(&gk).backup(), Some(Backup::Shown(_))));
+    w.take(&gk);
+
+    let result = Ok(kept(RELEASE));
+    w.send(gk, Msg::Downloaded { token, result });
+    assert_eq!(w.get(&gk).page(), Page::Room);
+    assert_eq!(w.get(&gk).backup(), None);
+    w.send(gk, Msg::Tab(Tab::Settings));
+    assert_eq!(w.get(&gk).backup(), None);
 }
 
 #[test]
