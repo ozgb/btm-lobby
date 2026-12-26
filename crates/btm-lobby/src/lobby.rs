@@ -5,7 +5,6 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lobby_core::PublicKey;
 use lobby_core::client::{Profile, RelayState};
 use lobby_core::identity::{npub, parse_public_key};
 use lobby_core::marks::Subject;
@@ -19,10 +18,12 @@ use lobby_core::room::{
     Room, RoomError, RoomSetup, SeatChange,
 };
 use lobby_core::settings::{BtmConfig, Settings, check_relay_url, clean_name, run_dir};
+use lobby_core::{Nsec, PublicKey};
 use lobby_net::{
     BtmLog, BtmVersion, Ended, GuestLaunch, HostLaunch, ModSet, Outcome, Outside, Role, Secret,
     SingleLaunch, invite_addr, invite_code, lan_invite,
 };
+use url::Url;
 
 use crate::btm_config::{self, BtmSettings};
 use crate::builds::{Installed, Release};
@@ -30,6 +31,7 @@ use crate::colors::{self, Hsl, PlayerColors};
 use crate::maps::{self, MapInfo};
 use crate::store::InstalledMod;
 
+pub mod backup;
 pub mod bans;
 mod block;
 pub mod comments;
@@ -42,6 +44,7 @@ pub mod profile;
 pub mod readme;
 mod users;
 
+use backup::{Backup, BackupMsg};
 use bans::{BanMsg, Bans};
 use dms::{DmEffect, DmMsg, Dms};
 use install::{InstallEffect, InstallMsg, Own};
@@ -249,6 +252,14 @@ pub enum Effect {
     KillBtm,
     /// Puts text on the clipboard.
     Copy(String),
+    /// Reads the player's secret key; answered by `BackupMsg::Read`.
+    ReadNsec,
+    /// Puts the secret key on the clipboard.
+    CopyNsec(Nsec),
+    /// Makes another key the player's, keeping the old one; answered by `BackupMsg::Imported`.
+    ImportNsec(Nsec),
+    /// Starts the lobby anew with these settings, as the account that is stored now.
+    Reload(Settings),
     /// Reads the maps and player colours of a game directory; answered by `Msg::MapsLoaded`.
     LoadMaps(PathBuf),
     /// Reads the maps of a game directory as these mods leave them; answered by
@@ -280,6 +291,7 @@ pub enum Msg {
     Profile(ProfileMsg),
     Dms(DmMsg),
     Bans(BanMsg),
+    Backup(BackupMsg),
     Install(InstallMsg),
     ShowPrereleases(bool),
     /// The world the window shows, by name; empty for another one each start.
@@ -302,6 +314,8 @@ pub enum Msg {
     CancelDownload,
     Tab(Tab),
     CopyNpub,
+    /// Opens the website of Nostr in the browser.
+    OpenNostr,
     CopyLogPath,
     DismissNotice,
 
@@ -529,6 +543,9 @@ pub enum MapList {
     Ready(PathBuf, Arc<Vec<MapInfo>>),
     Failed(PathBuf, String),
 }
+
+/// The website that says what Nostr is.
+pub const NOSTR_URL: &str = "https://nostr.org";
 
 /// What is said when the mods hide every map.
 pub const NO_MAPS_LEFT: &str = "The mods leave no maps to play on.";
@@ -869,6 +886,7 @@ pub struct Lobby {
     /// Those being saved now.
     btm_saving: Vec<btm_config::Change>,
     own: Own,
+    backup: Option<Backup>,
 }
 
 impl Lobby {
@@ -934,6 +952,7 @@ impl Lobby {
             btm_changes: BTreeMap::new(),
             btm_saving: Vec::new(),
             own: Own::default(),
+            backup: None,
         };
         let mut fx = vec![
             Effect::ScanBuilds,
@@ -1888,6 +1907,7 @@ impl Lobby {
             Msg::Profile(m) => return self.update_profile(m),
             Msg::Dms(m) => return self.update_dms(m),
             Msg::Bans(m) => return self.update_bans(m),
+            Msg::Backup(m) => return self.update_backup(m),
             Msg::Install(m) => return self.update_install(m),
             Msg::CountDownloads(on) => {
                 self.settings.count_downloads = on;
@@ -1939,6 +1959,10 @@ impl Lobby {
             Msg::CancelDownload => self.download = None,
             Msg::Tab(tab) => return self.open_tab(tab),
             Msg::CopyNpub => return vec![Effect::Copy(self.npub.clone())],
+            Msg::OpenNostr => {
+                let url = Url::parse(NOSTR_URL).expect("a valid address");
+                return vec![Effect::Mods(ModEffect::OpenLink(url))];
+            }
             Msg::CopyLogPath => {
                 let log = self.outcome.as_ref().and_then(|f| f.log.as_ref());
                 return log
@@ -2262,7 +2286,8 @@ impl Lobby {
                 self.follows = keys;
                 self.dms.follows_known = true;
                 self.refresh_own_profile();
-                let mut fx = self.refresh_admit();
+                let mut fx = self.settle_imported_blocks();
+                fx.extend(self.refresh_admit());
                 fx.extend(self.sort_talks());
                 fx.extend(self.unfollow_blocked());
                 if !self.follows.is_empty() {
@@ -2479,6 +2504,7 @@ impl Lobby {
             Tab::Room => Page::Room,
         };
         self.mods.readme = None;
+        self.backup = None;
         match tab {
             // A subscription would miss unfollows: the new list no longer carries our p tag.
             Tab::Friends if matches!(self.connection, Connection::Online(_)) => {

@@ -28,6 +28,7 @@ use crate::fetch::{Fetcher, MODS_AT_ONCE, ModFetch, each_at_once};
 use crate::find_game::{self, Places};
 use crate::install::{self, Layout};
 use crate::interfaces::{self, Interfaces};
+use crate::lobby::backup::BackupMsg;
 use crate::lobby::bans::BanMsg;
 use crate::lobby::comments::CommentMsg;
 use crate::lobby::dms::{DmEffect, DmMsg};
@@ -916,8 +917,8 @@ impl Services {
     }
 
     /// Starts an effect. The synchronous part (queueing relay writes in order) happens now; the
-    /// returned future does the rest. `Effect::Copy` and
-    /// `Effect::AskAttention` are the UI's and do nothing here.
+    /// returned future does the rest. `Effect::Copy`,
+    /// `Effect::CopyNsec`, `Effect::Reload` and `Effect::AskAttention` are the UI's and do nothing here.
     pub fn run(&self, effect: Effect) -> Pending {
         let s = self.clone();
         match effect {
@@ -1254,7 +1255,26 @@ impl Services {
                 .err()
                 .map(|e| Msg::Failed(format!("Could not stop btm: {e}")))
             }),
-            Effect::Copy(_) | Effect::AskAttention => nothing(),
+            Effect::Copy(_) | Effect::CopyNsec(_) | Effect::Reload(_) | Effect::AskAttention => {
+                nothing()
+            }
+            Effect::ImportNsec(nsec) => Box::pin(async move {
+                let result = blocking(move || {
+                    let Inner {
+                        identity,
+                        config_dir,
+                        ..
+                    } = &*s.inner;
+                    let new = identity.replace(config_dir, &nsec);
+                    new.map(|i| i.public_key()).map_err(|e| e.to_string())
+                })
+                .await;
+                Some(Msg::Backup(BackupMsg::Imported(result)))
+            }),
+            Effect::ReadNsec => {
+                let nsec = self.inner.identity.nsec();
+                Box::pin(async move { Some(Msg::Backup(BackupMsg::Read(nsec))) })
+            }
             Effect::LoadMaps(dir) => Box::pin(async move {
                 let d = dir.clone();
                 let data = blocking(move || crate::maps::scan(&d)).await;
@@ -1288,6 +1308,19 @@ impl Services {
     }
 
     /// `None` when a newer connect was asked for meanwhile: its result is the one that counts.
+    /// Sends what is still to be sent and leaves the relays, also those still being connected to.
+    pub async fn close(self) {
+        let _ = tokio::time::timeout(LAST_WRITES, self.write(Vec::new())).await;
+        let old = {
+            let mut slot = self.inner.client.lock().unwrap();
+            slot.next();
+            slot.take_any()
+        };
+        if let Some(c) = old {
+            c.shutdown().await;
+        }
+    }
+
     async fn connect(&self, generation: u64, relays: Vec<String>) -> Option<Msg> {
         let result = LobbyClient::connect(&self.inner.identity, &relays).await;
         let (msg, unwanted) = {

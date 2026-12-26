@@ -152,6 +152,11 @@ impl Dms {
 }
 
 impl Lobby {
+    pub(super) fn is_sending_dms(&self) -> bool {
+        let mut lines = self.dms.talks.values().flatten();
+        lines.any(|l| l.delivery == Delivery::Sending)
+    }
+
     /// The player whose conversation is open on the messages page.
     pub fn open_talk(&self) -> Option<PublicKey> {
         self.dms.open

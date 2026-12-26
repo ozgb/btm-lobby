@@ -97,6 +97,13 @@ pub struct Settings {
     /// Players this one wants nothing from (DESIGN 2.7).
     #[serde(deserialize_with = "readable_keys")]
     pub blocked: Vec<PublicKey>,
+    /// Those of `blocked` that another account blocked, until the follows of the one imported
+    /// since are known: whom it follows is unblocked, rather than unfollowed.
+    #[serde(deserialize_with = "readable_keys")]
+    pub blocked_before_import: Vec<PublicKey>,
+    /// The account whose nsec the player has seen, so the lobby doesn't ask them for a backup.
+    #[serde(deserialize_with = "readable_key")]
+    pub nsec_viewed: Option<PublicKey>,
 }
 
 /// Leaves out what isn't a key, as [`readable_colors`] does with colours.
@@ -106,6 +113,14 @@ fn readable_keys<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<Pub
     Ok(keys
         .filter_map(|k| parse_public_key(k.as_str()?).ok())
         .collect())
+}
+
+/// `None` for what isn't a key, as [`readable_keys`] leaves it out.
+fn readable_key<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<PublicKey>, D::Error> {
+    let key = toml::Value::deserialize(d)?;
+    Ok(key.as_str().and_then(|k| parse_public_key(k).ok()))
 }
 
 /// Leaves out what isn't a colour, so that a slip in the file doesn't cost the other settings.
@@ -132,6 +147,8 @@ impl Default for Settings {
             count_downloads: true,
             recent_colors: Vec::new(),
             blocked: Vec::new(),
+            blocked_before_import: Vec::new(),
+            nsec_viewed: None,
         }
     }
 }
@@ -265,6 +282,7 @@ mod tests {
         s.check_updates = false;
         s.world = "Frost".into();
         s.count_downloads = false;
+        s.nsec_viewed = Some(crate::Identity::generate().public_key());
         s.note_color(Rgb([212, 255, 30]));
         s.blossom_servers = vec!["https://cdn.example.com".into()];
         s.game_dir = Some("/games/ta".into());
@@ -299,6 +317,12 @@ mod tests {
         assert_eq!(s.recent_colors, [Rgb([212, 255, 30]), Rgb([0, 0, 255])]);
         let s: Settings = toml::from_str("name = \"x\"\nrecent_colors = \"D4FF1E\"\n").unwrap();
         assert_eq!((s.name.as_str(), s.recent_colors), ("x", Vec::new()));
+    }
+
+    #[test]
+    fn a_bad_viewed_key_doesnt_cost_the_other_settings() {
+        let s: Settings = toml::from_str("name = \"x\"\nnsec_viewed = true\n").unwrap();
+        assert_eq!((s.name.as_str(), s.nsec_viewed), ("x", None));
     }
 
     #[test]

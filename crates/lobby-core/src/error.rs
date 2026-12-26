@@ -16,6 +16,10 @@ pub enum Error {
     Config { path: PathBuf, message: String },
     #[error("invalid relay URL {0:?}: use ws:// or wss://")]
     RelayUrl(String),
+    #[error("this isn't an nsec, which starts with nsec1")]
+    SecretKey,
+    #[error("this is the nsec of the account you use now")]
+    SameAccount,
     #[error("no relays configured")]
     NoRelays,
     #[error("invalid public key {0:?}")]
@@ -30,6 +34,8 @@ pub enum Error {
     ContactsUnavailable,
     #[error("no relay answered")]
     NoAnswer,
+    #[error("not every relay answered when asked for the profile you have, so none was published")]
+    ProfileUnknown,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

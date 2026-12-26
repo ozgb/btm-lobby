@@ -11,6 +11,7 @@ use btm_lobby::colors::{FALLBACK, Hsl};
 use btm_lobby::fetch::{GithubLink, LinkedMod, ModFetch};
 use btm_lobby::install::{Place, Report, ThisCopy};
 use btm_lobby::interfaces::Interfaces;
+use btm_lobby::lobby::backup::{Backup, BackupMsg};
 use btm_lobby::lobby::bans::BanMsg;
 use btm_lobby::lobby::comments::CommentMsg;
 use btm_lobby::lobby::dms::{Delivery, DmEffect, DmMsg, TALK_MAX, TALKS_MAX};
@@ -225,6 +226,10 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
             Effect::WaitBtm => "wait",
             Effect::KillBtm => "kill",
             Effect::Copy(_) => "copy",
+            Effect::ReadNsec => "read-nsec",
+            Effect::CopyNsec(_) => "copy-nsec",
+            Effect::ImportNsec(_) => "import-nsec",
+            Effect::Reload(_) => "reload",
             Effect::LoadMaps(_) => "maps",
             Effect::LoadModMaps { .. } => "mod-maps",
             Effect::LoadUnits(_) => "units",
@@ -1748,6 +1753,190 @@ fn saving_settings_reconnects_when_needed() {
     l.update(Msg::Connected(Ok(2)));
     l.update(Msg::FormName("Third".into()));
     assert_eq!(kinds(&l.update(Msg::SaveSettings)), ["save", "profile"]);
+}
+
+#[test]
+fn the_backup_warning_stays_until_the_nsec_was_seen() {
+    let (mut l, pk) = ready("Me");
+    let nsec = Identity::generate().nsec();
+    let backup = |l: &mut Lobby, m| l.update(Msg::Backup(m));
+    assert!(l.warns_of_backup());
+    backup(&mut l, BackupMsg::Open);
+    assert_eq!(l.backup(), None, "it opens on the settings page only");
+
+    l.update(Msg::Tab(Tab::Settings));
+    backup(&mut l, BackupMsg::Open);
+    assert_eq!(l.backup(), Some(&Backup::About));
+    assert!(backup(&mut l, BackupMsg::Copy).is_empty());
+    assert_eq!(kinds(&backup(&mut l, BackupMsg::View)), ["read-nsec"]);
+    backup(&mut l, BackupMsg::Close);
+    assert!(backup(&mut l, BackupMsg::Read(nsec.clone())).is_empty());
+    assert_eq!(l.backup(), None, "a late answer shows nothing");
+    l.update(Msg::Tab(Tab::Games));
+    assert!(l.warns_of_backup(), "it was not seen yet");
+
+    l.update(Msg::Tab(Tab::Settings));
+    backup(&mut l, BackupMsg::Open);
+    backup(&mut l, BackupMsg::View);
+    let fx = backup(&mut l, BackupMsg::Read(nsec.clone()));
+    assert!(matches!(&fx[..], [Effect::SaveSettings(s)] if s.nsec_viewed == Some(pk)));
+    assert_eq!(l.backup(), Some(&Backup::Shown(nsec.clone())));
+    let fx = backup(&mut l, BackupMsg::Copy);
+    assert!(matches!(&fx[..], [Effect::CopyNsec(n)] if *n == nsec));
+    assert!(!format!("{l:?} {fx:?}").contains(nsec.as_str()));
+
+    l.update(Msg::Tab(Tab::Games));
+    assert_eq!(l.backup(), None);
+    assert!(!l.warns_of_backup());
+}
+
+#[test]
+fn an_nsec_is_imported_from_the_settings_and_the_first_run() {
+    let typed = |s: &str| BackupMsg::Type(s.to_string().into());
+    let backup = |l: &mut Lobby, m| l.update(Msg::Backup(m));
+    let failed = |l: &Lobby| match l.backup() {
+        Some(Backup::Import(f)) => (f.busy, f.failed.clone()),
+        b => panic!("{b:?}"),
+    };
+    let (mut settled, _) = ready("Me");
+    backup(&mut settled, BackupMsg::OpenImport);
+    assert_eq!(settled.backup(), None, "not from the games page");
+    settled.update(Msg::Tab(Tab::Settings));
+    let pk = Identity::generate().public_key();
+    let (first, _) = Lobby::new("/cfg".into(), Settings::default(), pk, NOW);
+    for mut l in [settled, first] {
+        backup(&mut l, BackupMsg::OpenImport);
+        assert!(
+            backup(&mut l, BackupMsg::Import).is_empty(),
+            "nothing typed"
+        );
+        backup(&mut l, typed("nsec1nope"));
+        let fx = backup(&mut l, BackupMsg::Import);
+        assert_eq!(kinds(&fx), ["import-nsec"]);
+        assert!(!format!("{fx:?} {l:?}").contains("nsec1nope"));
+        assert!(
+            backup(&mut l, BackupMsg::Import).is_empty(),
+            "one at a time"
+        );
+        backup(&mut l, BackupMsg::Close);
+        assert_eq!(failed(&l), (true, None), "it stays open until it is stored");
+        backup(&mut l, BackupMsg::Imported(Err("no".into())));
+        assert_eq!(failed(&l), (false, Some("no".into())));
+        backup(&mut l, typed("nsec1other"));
+        assert_eq!(failed(&l), (false, None));
+        backup(&mut l, BackupMsg::Import);
+        let other = Identity::generate().public_key();
+        let fx = backup(&mut l, BackupMsg::Imported(Ok(other)));
+        assert_eq!(kinds(&fx), ["save", "reload"]);
+        assert!(matches!(&fx[1], Effect::Reload(s) if s.nsec_viewed == Some(other)));
+        assert_eq!(l.backup(), None);
+    }
+}
+
+#[test]
+fn an_import_waits_for_what_it_would_cut_short() {
+    let refused = |l: &mut Lobby| {
+        l.update(Msg::Tab(Tab::Settings));
+        l.update(Msg::Backup(BackupMsg::OpenImport));
+        l.update(Msg::Backup(BackupMsg::Type("nsec1x".to_string().into())));
+        let refused = l.import_refusal().is_some();
+        let fx = l.update(Msg::Backup(BackupMsg::Import));
+        assert_eq!(fx.is_empty(), refused, "{fx:?}");
+        refused
+    };
+    let (mut l, _) = ready("Me");
+    assert!(!refused(&mut l));
+
+    let (mut l, _) = ready("Me");
+    l.update(Msg::Tab(Tab::Settings));
+    l.update(Msg::FormName("Vesper".into()));
+    assert!(refused(&mut l), "a name that isn't saved");
+    l.update(Msg::SaveSettings);
+    assert!(!refused(&mut l));
+
+    let (mut l, _) = ready("Me");
+    let bob = Identity::generate().public_key();
+    l.update(Msg::Dms(DmMsg::Open(bob)));
+    l.update(Msg::Dms(DmMsg::Input("hello".into())));
+    assert_eq!(kinds(&l.update(Msg::Dms(DmMsg::Send))), ["dm-send"]);
+    assert!(refused(&mut l), "a message on its way");
+
+    let (mut l, _) = ready("Me");
+    l.update(Msg::DownloadNewest);
+    assert!(refused(&mut l), "a download");
+}
+
+#[test]
+fn an_imported_account_keeps_following_whom_the_old_one_blocked() {
+    let (mut l, _) = ready("Me");
+    let [ann, bob, eve] = [key(), key(), key()];
+    for pk in [ann, bob] {
+        l.update(Msg::Block(pk));
+    }
+    let account = key();
+    let fx = l.update(Msg::Backup(BackupMsg::Imported(Ok(account))));
+    let [_, Effect::Reload(s)] = &fx[..] else {
+        panic!("{fx:?}")
+    };
+    let (mut l, _) = Lobby::new("/cfg".into(), s.clone(), account, NOW);
+    l.update(Msg::Connected(Ok(1)));
+    // blocked as the new account
+    l.update(Msg::Block(eve));
+    let fx = l.update(Msg::Follows(Ok(vec![ann, eve])));
+    let unfollowed = fx.iter().filter_map(|e| match e {
+        Effect::Unfollow(pk) => Some(*pk),
+        _ => None,
+    });
+    assert_eq!(unfollowed.collect::<Vec<_>>(), [eve]);
+    assert_eq!(l.blocked(), [bob, eve]);
+    assert!(l.settings().blocked_before_import.is_empty());
+}
+
+#[test]
+fn a_new_account_is_warned_about_again() {
+    let old = Settings {
+        nsec_viewed: Some(Identity::generate().public_key()),
+        ..settings("Me")
+    };
+    let pk = Identity::generate().public_key();
+    let (l, _) = Lobby::new("/cfg".into(), old, pk, NOW);
+    assert!(l.warns_of_backup());
+}
+
+#[test]
+fn a_shown_nsec_doesnt_follow_the_player_into_a_room() {
+    let (host, hk) = ready("Hostess");
+    let (guest, gk) = bare("Guest");
+    let mut w = World::new(vec![(host, hk), (guest, gk)]);
+    open_room(&mut w, hk);
+    let game = w.get(&gk).games()[0].game.clone();
+    w.send(gk, Msg::Join { game, host: hk });
+    w.send(gk, releases(&[RELEASE]));
+    let token = download_token(&w.take(&gk));
+    w.send(gk, Msg::Tab(Tab::Settings));
+    w.send(gk, Msg::Backup(BackupMsg::Open));
+    w.send(
+        gk,
+        Msg::Backup(BackupMsg::Read(Identity::generate().nsec())),
+    );
+    assert!(matches!(w.get(&gk).backup(), Some(Backup::Shown(_))));
+    w.take(&gk);
+
+    let result = Ok(kept(RELEASE));
+    w.send(gk, Msg::Downloaded { token, result });
+    assert_eq!(w.get(&gk).page(), Page::Room);
+    assert_eq!(w.get(&gk).backup(), None);
+    w.send(gk, Msg::Tab(Tab::Settings));
+    assert_eq!(w.get(&gk).backup(), None);
+}
+
+#[test]
+fn the_settings_lead_to_the_website_of_nostr() {
+    let (mut l, _) = ready("Me");
+    let fx = l.update(Msg::OpenNostr);
+    assert!(
+        matches!(&fx[..], [Effect::Mods(ModEffect::OpenLink(u))] if u.as_str() == "https://nostr.org/")
+    );
 }
 
 /// A host whose follow lists are as given, with a room open under `rule`, and a guest that

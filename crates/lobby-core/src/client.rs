@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -112,6 +113,10 @@ pub struct LobbyClient {
     client: Client,
     keys: Keys,
     contacts: Arc<Mutex<Option<Event>>>,
+    /// The player's own profile as last published, held through a change.
+    profile: Arc<tokio::sync::Mutex<Option<Event>>>,
+    /// How many changes of the profile were asked for.
+    profile_asked: Arc<AtomicU64>,
     /// The player's own marks as last published. Held through a change, so that a vote and a
     /// download at once don't undo each other.
     marks: Arc<tokio::sync::Mutex<HashMap<Subject, ModMark>>>,
@@ -148,6 +153,8 @@ impl LobbyClient {
             client,
             keys: identity.keys().clone(),
             contacts: Arc::new(Mutex::new(None)),
+            profile: Arc::default(),
+            profile_asked: Arc::default(),
             marks: Arc::default(),
             comment_votes: Arc::default(),
         })
@@ -344,10 +351,11 @@ impl LobbyClient {
                 let meta = Metadata::from_json(&event.content).ok()?;
                 let clean =
                     |n: String| Some(clean_text(&n, PROFILE_NAME_MAX)).filter(|n| !n.is_empty());
+                // `name` is the one the lobby sets, and other apps' `display_name` stays beside it
                 let name = meta
-                    .display_name
+                    .name
                     .and_then(clean)
-                    .or_else(|| meta.name.and_then(clean));
+                    .or_else(|| meta.display_name.and_then(clean));
                 Some((
                     pubkey,
                     Profile {
@@ -360,12 +368,54 @@ impl LobbyClient {
             .collect())
     }
 
-    /// Publishes this player's kind 0 profile.
+    /// Changes the name, and the picture when there is one, in this player's kind 0 profile; the
+    /// rest of it stays. Of several calls at once the last one counts.
     pub async fn set_profile(&self, name: &str, picture: Option<&str>) -> Result<()> {
-        let mut meta = Metadata::new().name(name);
-        meta.picture = picture.map(str::to_string);
-        let event = EventBuilder::new(Kind::Metadata, meta.as_json()).finalize(&self.keys)?;
-        self.publish(&event).await
+        let turn = self.profile_asked.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut last = self.profile.lock().await;
+        if self.profile_asked.load(Ordering::Relaxed) != turn {
+            return Ok(());
+        }
+        let me = self.public_key();
+        let filter = Filter::new().kind(Kind::Metadata).author(me);
+        let answer = self.query(filter, usize::MAX).await;
+        let old = answer
+            .events
+            .into_iter()
+            .filter(|e| e.kind == Kind::Metadata && e.pubkey == me && e.verify().is_ok())
+            .chain(last.clone())
+            .max_by_key(|e| e.created_at);
+        // a relay that is missing may have one, which a new one would replace everywhere
+        if old.is_none() && !(answer.complete && self.relays().await.iter().all(|r| r.connected)) {
+            return Err(Error::ProfileUnknown);
+        }
+        let had: serde_json::Map<String, serde_json::Value> = old
+            .as_ref()
+            .and_then(|e| serde_json::from_str(&e.content).ok())
+            .unwrap_or_default();
+        let mut meta = had.clone();
+        meta.insert("name".into(), name.into());
+        if let Some(url) = picture {
+            meta.insert("picture".into(), url.into());
+        }
+        let event = match old {
+            // relays that don't have it yet get it
+            Some(e) if meta == had => e,
+            old => {
+                let content = serde_json::Value::Object(meta).to_string();
+                let mut new = EventBuilder::new(Kind::Metadata, content);
+                if let Some(e) = old {
+                    let after = Timestamp::from(e.created_at.as_secs() + 1);
+                    new = new
+                        .tags(e.tags.to_vec())
+                        .custom_created_at(after.max(Timestamp::now()));
+                }
+                new.finalize(&self.keys)?
+            }
+        };
+        self.publish(&event).await?;
+        *last = Some(event);
+        Ok(())
     }
 
     /// The note that this player has opened the lobby, as JSON: `kept` if it is one, else what the

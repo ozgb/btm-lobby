@@ -373,6 +373,69 @@ async fn profiles_and_follows() {
 }
 
 #[tokio::test]
+async fn a_name_leaves_the_rest_of_a_profile_as_it_was() {
+    let Some(relay) = relay() else { return };
+    let a = player(&relay).await;
+    let content = r#"{"name":"old","display_name":"Old Name","about":"hello","picture":"https://example.com/a.png","nip05":"a@example.com","own":[1]}"#;
+    let old = EventBuilder::new(Kind::Metadata, content)
+        .tag(Tag::parse(["i", "github:a", "proof"]).unwrap())
+        .finalize(a.identity.keys())
+        .unwrap();
+    let raw = nostr_sdk::client::Client::default();
+    raw.add_relay(&relay).await.unwrap();
+    raw.connect().await;
+    raw.send_event(&old).await.unwrap();
+    let newest = async || {
+        let f = Filter::new()
+            .kind(Kind::Metadata)
+            .author(a.identity.public_key());
+        let events = raw.fetch_events(f).timeout(WAIT).await.unwrap();
+        events.into_iter().max_by_key(|e| e.created_at).unwrap()
+    };
+
+    a.client.set_profile("new", None).await.unwrap();
+    let new = newest().await;
+    let was: serde_json::Value = serde_json::from_str(content).unwrap();
+    let mut now: serde_json::Value = serde_json::from_str(&new.content).unwrap();
+    assert_eq!(now["name"], "new");
+    now["name"] = "old".into();
+    assert_eq!(now, was);
+    assert_eq!(new.tags, old.tags);
+
+    a.client.set_profile("new", None).await.unwrap();
+    assert_eq!(newest().await.id, new.id, "nothing changed");
+    let me = a.identity.public_key();
+    let shown = a.client.profiles(&[me]).await.unwrap()[&me].name.clone();
+    assert_eq!(shown.as_deref(), Some("new"), "not the display name");
+}
+
+#[tokio::test]
+async fn a_profile_isnt_replaced_while_a_relay_is_missing() {
+    let Some(relay) = relay() else { return };
+    let a = player(&relay).await;
+    let relays = [relay.clone(), "ws://127.0.0.1:1".to_string()];
+    let partly = LobbyClient::connect(&a.identity, &relays).await.unwrap();
+    let unknown = partly.set_profile("me", None).await;
+    assert!(matches!(unknown, Err(lobby_core::Error::ProfileUnknown)));
+    a.client.set_profile("me", None).await.unwrap();
+    partly.set_profile("again", None).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_last_name_asked_for_is_the_one_kept() {
+    let Some(relay) = relay() else { return };
+    let a = player(&relay).await;
+    let me = a.identity.public_key();
+    let names = ["one", "two", "three"];
+    let all = futures::future::join_all(names.map(|n| a.client.set_profile(n, None))).await;
+    assert!(all.iter().all(Result::is_ok), "{all:?}");
+    let name = async || a.client.profiles(&[me]).await.unwrap()[&me].name.clone();
+    assert_eq!(name().await.as_deref(), Some("three"));
+    a.client.set_profile("four", None).await.unwrap();
+    assert_eq!(name().await.as_deref(), Some("four"), "in the same second");
+}
+
+#[tokio::test]
 async fn followers_see_follows_and_unfollows() {
     let Some(relay) = relay() else { return };
     let a = player(&relay).await;

@@ -4,8 +4,8 @@ use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use nostr::nips::nip19::ToBech32;
-use nostr::prelude::{Keys, PublicKey};
+use nostr::nips::nip19::{FromBech32, ToBech32};
+use nostr::prelude::{Keys, PublicKey, SecretKey};
 
 use crate::error::{Error, Result};
 
@@ -15,6 +15,28 @@ pub const IDENTITY_FILE: &str = "identity.nsec";
 #[derive(Clone)]
 pub struct Identity {
     keys: Keys,
+}
+
+/// A secret key as `nsec1…`, or what the player typed as one. Debug output leaves it out.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Nsec(String);
+
+impl Nsec {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for Nsec {
+    fn from(typed: String) -> Self {
+        Self(typed)
+    }
+}
+
+impl fmt::Debug for Nsec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Nsec(…)")
+    }
 }
 
 impl Identity {
@@ -32,7 +54,7 @@ impl Identity {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let identity = Self::generate();
-                identity.store(dir)?;
+                identity.store(dir, IDENTITY_FILE)?;
                 Ok(identity)
             }
             Err(e) => Err(Error::io(path, e)),
@@ -55,17 +77,38 @@ impl Identity {
         npub(&self.public_key())
     }
 
+    /// The secret key, for the player to backup.
+    pub fn nsec(&self) -> Nsec {
+        let Ok(nsec) = self.keys.secret_key().to_bech32();
+        Nsec(nsec)
+    }
+
     pub fn keys(&self) -> &Keys {
         &self.keys
     }
 
-    fn store(&self, dir: &Path) -> Result<()> {
+    /// Makes `nsec` the identity stored in `dir`, and keeps this one beside it in
+    /// `identity-<npub>.nsec`.
+    pub fn replace(&self, dir: &Path, nsec: &Nsec) -> Result<Self> {
+        let keys = SecretKey::from_bech32(nsec.as_str().trim())
+            .map(Keys::new)
+            .map_err(|_| Error::SecretKey)?;
+        if keys.public_key() == self.public_key() {
+            return Err(Error::SameAccount);
+        }
+        let new = Self { keys };
+        self.store(dir, &format!("identity-{}.nsec", self.npub()))?;
+        new.store(dir, IDENTITY_FILE)?;
+        Ok(new)
+    }
+
+    fn store(&self, dir: &Path, name: &str) -> Result<()> {
         std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
-        let path = dir.join(IDENTITY_FILE);
-        let tmp: PathBuf = dir.join(format!("{IDENTITY_FILE}.tmp"));
-        let Ok(nsec) = self.keys.secret_key().to_bech32();
+        let path = dir.join(name);
+        let tmp: PathBuf = dir.join(format!("{name}.tmp"));
+        let nsec = self.nsec();
         let mut file = open_private(&tmp).map_err(|e| Error::io(&tmp, e))?;
-        file.write_all(format!("{nsec}\n").as_bytes())
+        file.write_all(format!("{}\n", nsec.as_str()).as_bytes())
             .and_then(|()| file.sync_all())
             .map_err(|e| Error::io(&tmp, e))?;
         drop(file);
@@ -168,6 +211,36 @@ mod tests {
         assert!(debug.contains(&id.npub()));
         assert!(!debug.contains(&nsec));
         assert!(!debug.contains(&hex));
+        assert_eq!(id.nsec().as_str(), nsec);
+        assert!(!format!("{:?}", id.nsec()).contains(&nsec));
+    }
+
+    #[test]
+    fn an_import_replaces_the_key_and_keeps_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = Identity::load_or_create(dir.path()).unwrap();
+        for bad in ["", "nsec1nope", &old.npub()] {
+            let e = old.replace(dir.path(), &Nsec::from(bad.to_string()));
+            assert!(matches!(e, Err(Error::SecretKey)), "{bad}");
+        }
+        let e = old.replace(dir.path(), &old.nsec());
+        assert!(matches!(e, Err(Error::SameAccount)));
+
+        let other = Identity::generate();
+        let typed = Nsec::from(format!(" {}\n", other.nsec().as_str()));
+        let new = old.replace(dir.path(), &typed).unwrap();
+        assert_eq!(new.public_key(), other.public_key());
+        let loaded = Identity::load_or_create(dir.path()).unwrap();
+        assert_eq!(loaded.public_key(), other.public_key());
+        let kept = dir.path().join(format!("identity-{}.nsec", old.npub()));
+        let text = std::fs::read_to_string(&kept).unwrap();
+        assert_eq!(text.trim(), old.nsec().as_str());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&kept).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 
     #[test]
