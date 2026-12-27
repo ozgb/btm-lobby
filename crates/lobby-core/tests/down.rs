@@ -255,6 +255,13 @@ async fn the_list_of_followers_waits_for_every_relay() {
 }
 
 #[tokio::test]
+async fn with_no_relay_answering_the_followers_are_unknown_rather_than_none() {
+    let quiet = Relay::start(Kind::Mute).await;
+    let (client, _) = client(&[&quiet.url]).await;
+    assert!(client.followers().await.is_err());
+}
+
+#[tokio::test]
 async fn a_relay_that_repeats_itself_is_cut_off() {
     let good = Relay::start(Kind::Good).await;
     let loud = Relay::start(Kind::Repeats).await;

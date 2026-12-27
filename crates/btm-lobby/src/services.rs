@@ -1361,7 +1361,8 @@ impl Services {
             slot.take_any()
         };
         if let Some(c) = old {
-            c.shutdown().await;
+            // what it was still sending has had its time above
+            c.disconnect().await;
         }
     }
 

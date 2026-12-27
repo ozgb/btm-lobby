@@ -4,7 +4,8 @@
 #[path = "../../lobby-core/tests/standin/mod.rs"]
 mod standin;
 
-use std::time::Duration;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use btm_lobby::lobby::Effect;
 use btm_lobby::services::{BtmFiles, Services};
@@ -15,36 +16,60 @@ use lobby_net::Mode;
 use nostr::prelude::Keys;
 use standin::{Kind, Relay};
 
-#[tokio::test(flavor = "multi_thread")]
-async fn closing_waits_for_the_sends_of_a_client_that_was_replaced() {
-    let good = Relay::start(Kind::Good).await;
-    let late = Relay::start(Kind::Late(Duration::from_secs(3))).await;
-    let dir = tempfile::tempdir().unwrap();
-    let services = Services::new(
-        Identity::load_or_create(dir.path()).unwrap(),
-        dir.path().to_path_buf(),
-        dir.path(),
+fn services(dir: &Path) -> Services {
+    Services::new(
+        Identity::load_or_create(dir).unwrap(),
+        dir.to_path_buf(),
+        dir,
         BtmFiles {
             config: None,
             store: None,
         },
         Mode::Loopback,
+    )
+}
+
+fn farewell() -> Effect {
+    let message = Message::new(
+        new_game_id(),
+        Body::Chat {
+            text: "bye".into(),
+            from: None,
+        },
     );
+    Effect::Send(vec![Outgoing {
+        to: vec![Keys::generate().public_key()],
+        message,
+    }])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_waits_for_the_sends_of_a_client_that_was_replaced() {
+    let good = Relay::start(Kind::Good).await;
+    let late = Relay::start(Kind::Late(Duration::from_secs(3))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let services = services(dir.path());
     services
         .run(Effect::Connect(vec![good.url.clone(), late.url.clone()]))
         .await;
-    let out = Outgoing {
-        to: vec![Keys::generate().public_key()],
-        message: Message::new(
-            new_game_id(),
-            Body::Chat {
-                text: "bye".into(),
-                from: None,
-            },
-        ),
-    };
-    assert!(services.run(Effect::Send(vec![out])).await.is_none());
+    assert!(services.run(farewell()).await.is_none());
     services.run(Effect::Connect(vec![good.url.clone()])).await;
     services.close().await;
     assert_eq!(late.events().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_waits_only_once_for_a_relay_that_says_nothing() {
+    let good = Relay::start(Kind::Good).await;
+    let mute = Relay::start(Kind::Mute).await;
+    let dir = tempfile::tempdir().unwrap();
+    let services = services(dir.path());
+    services
+        .run(Effect::Connect(vec![good.url.clone(), mute.url.clone()]))
+        .await;
+    assert!(services.run(farewell()).await.is_none());
+    let started = Instant::now();
+    services.close().await;
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(8), "{took:?}");
 }

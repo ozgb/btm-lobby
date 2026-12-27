@@ -255,6 +255,11 @@ impl LobbyClient {
     /// streams end.
     pub async fn shutdown(&self) {
         let _ = tokio::time::timeout(CONNECT_WAIT, self.flush()).await;
+        self.disconnect().await;
+    }
+
+    /// [`Self::shutdown`] without the wait, for a caller that has had it.
+    pub async fn disconnect(&self) {
         self.client.shutdown().await;
     }
 
@@ -470,7 +475,7 @@ impl LobbyClient {
             .into_iter()
             .filter(|e| e.kind == Kind::Metadata && e.pubkey == me && e.verify().is_ok())
             .chain(last.clone())
-            .max_by_key(|e| e.created_at);
+            .max_by_key(rank);
         // a relay that is missing may have one, which a new one would replace everywhere
         if old.is_none() && !(answer.complete && self.relays().await.iter().all(|r| r.connected)) {
             return Err(Error::ProfileUnknown);
@@ -519,7 +524,7 @@ impl LobbyClient {
             .events
             .into_iter()
             .filter(|e| e.pubkey == me && is_user_note(e) && e.verify().is_ok())
-            .max_by_key(|e| e.created_at);
+            .max_by_key(rank);
         let note = match theirs {
             Some(note) => note,
             None => users::to_event(&self.keys, Timestamp::now())?,
@@ -577,14 +582,15 @@ impl LobbyClient {
     }
 
     /// The keys whose newest follow list (kind 3) names this player, sorted. It takes the
-    /// place of the list the caller had, so no relay is given up on early.
+    /// place of the list the caller had, so no relay is given up on early, and it is an error
+    /// when none answered.
     pub async fn followers(&self) -> Result<Vec<PublicKey>> {
         let me = self.public_key();
         let tagged = Filter::new()
             .kind(Kind::ContactList)
             .pubkey(me)
             .limit(FOLLOWERS_MAX);
-        let events = valid(self.query_all(tagged, ANSWER_BYTES_MAX).await.events);
+        let (events, _) = some_of(self.query_all(tagged, ANSWER_BYTES_MAX).await)?;
         self.still_following(me, events, true).await
     }
 
@@ -630,7 +636,7 @@ impl LobbyClient {
         // author's newest list on any relay decides.
         let lists = Filter::new().kind(Kind::ContactList).authors(authors);
         events.extend(if all {
-            valid(self.query_all(lists, ANSWER_BYTES_MAX).await.events)
+            some_of(self.query_all(lists, ANSWER_BYTES_MAX).await)?.0
         } else {
             self.fetch(lists).await?
         });
@@ -713,13 +719,13 @@ impl LobbyClient {
             .events
             .into_iter()
             .filter(|e| e.kind == Kind::ContactList && e.pubkey == me && e.verify().is_ok())
-            .max_by_key(|e| e.created_at);
+            .max_by_key(rank);
         if !answer.answered && fetched.is_none() {
             return Err(Error::ContactsUnavailable);
         }
         let mut cached = self.contacts.lock().expect("contacts lock");
         let newest = match (cached.take(), fetched) {
-            (Some(a), Some(b)) => Some(if a.created_at >= b.created_at { a } else { b }),
+            (Some(a), Some(b)) => Some(if rank(&a) >= rank(&b) { a } else { b }),
             (a, b) => a.or(b),
         };
         cached.clone_from(&newest);
@@ -1700,12 +1706,17 @@ fn text_size(event: &Event) -> usize {
     event.content.len() + tags.map(String::len).sum::<usize>()
 }
 
+/// Which of two events that replace one another counts, whichever came first: the later, and of
+/// two from the same second the one with the lower id (NIP-01).
+fn rank(e: &Event) -> (Timestamp, std::cmp::Reverse<EventId>) {
+    (e.created_at, std::cmp::Reverse(e.id))
+}
+
 fn newest_by_author(events: impl IntoIterator<Item = Event>) -> HashMap<PublicKey, Event> {
     let mut newest: HashMap<PublicKey, Event> = HashMap::new();
     for event in events {
         match newest.get(&event.pubkey) {
-            // of two from the same second the lower id counts (NIP-01), whichever came first
-            Some(old) if (old.created_at, event.id) >= (event.created_at, old.id) => {}
+            Some(old) if rank(old) >= rank(&event) => {}
             _ => {
                 newest.insert(event.pubkey, event);
             }
@@ -1901,6 +1912,22 @@ mod tests {
             .custom_created_at(Timestamp::from(at))
             .finalize(author)
             .unwrap()
+    }
+
+    #[test]
+    fn of_two_from_the_same_second_the_lower_id_counts_in_either_order() {
+        let keys = Keys::generate();
+        let [a, b] = ["a", "b"].map(|text| {
+            EventBuilder::new(Kind::Metadata, text)
+                .custom_created_at(Timestamp::from(7))
+                .finalize(&keys)
+                .unwrap()
+        });
+        let lower = if a.id < b.id { a.id } else { b.id };
+        for events in [[a.clone(), b.clone()], [b, a]] {
+            assert_eq!(events.iter().cloned().max_by_key(rank).unwrap().id, lower);
+            assert_eq!(newest_by_author(events)[&keys.public_key()].id, lower);
+        }
     }
 
     #[test]
