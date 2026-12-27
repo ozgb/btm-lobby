@@ -21,6 +21,10 @@ pub enum Kind {
     Late(Duration),
     /// On a question, says something else after a fifth of a second and answers after this long.
     Stirs(Duration),
+    /// Answers a question with its first event over and over, and never ends.
+    Repeats,
+    /// Closes every question until it is logged in, and refuses the login.
+    WantsLogin,
     /// Closes the connection when asked something.
     Drops,
     /// Asks for a login, refuses it, and answers the question all the same, a moment later.
@@ -133,7 +137,12 @@ async fn serve(
             continue;
         }
         let late = kind == Kind::RefusesLogin && parts[0] == "REQ";
-        if kind == Kind::RefusesLogin {
+        if kind == Kind::WantsLogin && parts[0] == "REQ" {
+            let _ = answer.send(json!(["AUTH", "who is it"]));
+            let _ = answer.send(json!(["CLOSED", parts[1], "auth-required: log in"]));
+            continue;
+        }
+        if matches!(kind, Kind::RefusesLogin | Kind::WantsLogin) {
             if parts[0] == "AUTH" {
                 let _ = answer.send(json!(["OK", parts[1]["id"], false, "restricted: not you"]));
                 continue;
@@ -170,6 +179,19 @@ async fn serve(
                         tokio::time::sleep(Duration::from_millis(200)).await;
                         let _ = answer.send(json!(["NOTICE", "working"]));
                         tokio::time::sleep(wait - Duration::from_millis(200)).await;
+                    }
+                    if kind == Kind::Repeats {
+                        // a few at a time, so that the channel doesn't fill the memory
+                        while let Some(e) = found.first() {
+                            for _ in 0..64 {
+                                let _ = answer.send(json!(["EVENT", parts[1], e]));
+                            }
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                            if answer.is_closed() {
+                                break;
+                            }
+                        }
+                        return;
                     }
                     for (n, e) in found.into_iter().enumerate() {
                         if let Kind::Trickle(wait) = kind

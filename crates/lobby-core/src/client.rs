@@ -51,6 +51,8 @@ const SILENT_GRACE: Duration = Duration::from_millis(500);
 /// How often a waiting question looks whether a relay has dropped, which nothing need tell it.
 const SILENT_LOOK: Duration = Duration::from_millis(100);
 const SEEN_MAX: usize = 10_000;
+/// The most events one relay may send in answer, as many as the sdk's fetch takes.
+const EVENTS_MAX: usize = 10_000;
 const AUTH_RETRIES: u32 = 5;
 const AUTH_RETRY_DELAY: Duration = Duration::from_millis(500);
 /// How often the history of direct messages is asked for: a relay that wants NIP-42 AUTH can leave
@@ -901,7 +903,10 @@ impl LobbyClient {
             .identifier(draft.mod_id.as_str());
         let now = Timestamp::now();
         // relays keep the listing with the later created_at, as with the follow list
-        let listed = self.query_all(filter, usize::MAX).await;
+        // with the most events the sdk's fetch would take
+        let (answered, _) = watch::channel(false);
+        let max = (usize::MAX, EVENTS_MAX);
+        let listed = self.query_at(None, filter, max, true, &answered).await;
         let listing_at = listed
             .events
             .iter()
@@ -1152,7 +1157,13 @@ impl LobbyClient {
                 ask = ask.until(t);
             }
             let answer = self
-                .query_at(Some(relay.clone()), ask, MODS_BYTES_MAX, false, answered)
+                .query_at(
+                    Some(relay.clone()),
+                    ask,
+                    (MODS_BYTES_MAX, EVENTS_MAX),
+                    false,
+                    answered,
+                )
                 .await;
             if page == 0 && !answer.answered && answer.events.is_empty() {
                 return None;
@@ -1371,20 +1382,23 @@ impl LobbyClient {
     }
 
     /// Asks every connected relay once, waiting for each one's EOSE up to [`FETCH_TIMEOUT`], or
-    /// until it has sent over `max` bytes. Relays send the newest events first.
+    /// until it has sent over `max` bytes or [`EVENTS_MAX`] events. Relays send the newest
+    /// events first.
     ///
     /// For what is only shown: once one has answered, those that are down or silent are waited
-    /// for only [`SILENT_GRACE`] more.
+    /// for only [`SILENT_GRACE`] more, and one that wants a login it then refuses not at all.
     async fn query(&self, filter: Filter, max: usize) -> Answer {
         let (answered, _) = watch::channel(false);
-        self.query_at(None, filter, max, false, &answered).await
+        self.query_at(None, filter, (max, EVENTS_MAX), false, &answered)
+            .await
     }
 
     /// [`Self::query`] that gives no relay up early, for what is read to be written back: a
     /// relay whose answer is missing is one whose newer list gets overwritten.
     async fn query_all(&self, filter: Filter, max: usize) -> Answer {
         let (answered, _) = watch::channel(false);
-        self.query_at(None, filter, max, true, &answered).await
+        self.query_at(None, filter, (max, usize::MAX), true, &answered)
+            .await
     }
 
     /// Asks `only` that relay, or all of them. `answered` is shared by the questions that are
@@ -1393,7 +1407,8 @@ impl LobbyClient {
         &self,
         only: Option<RelayUrl>,
         filter: Filter,
-        max: usize,
+        // bytes and events
+        max: (usize, usize),
         all: bool,
         answered: &watch::Sender<bool>,
     ) -> Answer {
@@ -1447,8 +1462,21 @@ impl LobbyClient {
         let mut received: HashMap<RelayUrl, (usize, usize)> = HashMap::new();
         // a repeat is counted but not kept, so that it takes no memory
         let mut seen = HashSet::new();
+        // those that closed the question until the player has logged in
+        let mut wants_login: HashSet<RelayUrl> = HashSet::new();
         let read = async {
             while !waiting.is_empty() {
+                if !all {
+                    // the sdk asks again once it has logged in, which this one won't
+                    waiting.retain(|url| {
+                        let lost = wants_login.contains(url) && self.heard.refused_login(url);
+                        answer.complete &= !lost;
+                        !lost
+                    });
+                    if waiting.is_empty() {
+                        break;
+                    }
+                }
                 // decided anew each time round: a relay that has said something isn't silent
                 let quiet =
                     !all && *another.borrow_and_update() && waiting.iter().all(down_or_silent);
@@ -1485,7 +1513,7 @@ impl LobbyClient {
                         if seen.insert(event.id) {
                             answer.events.push(event.into_owned());
                         }
-                        if received.0 > max {
+                        if received.0 > max.0 || received.1 > max.1 {
                             answered.send_replace(true);
                             answer.answered = true;
                             answer.complete = false;
@@ -1504,9 +1532,13 @@ impl LobbyClient {
                     RelayMessage::Closed {
                         subscription_id,
                         message,
-                    } if *subscription_id == id && !message.contains("auth-required") => {
-                        answer.complete = false;
-                        waiting.remove(&relay_url);
+                    } if *subscription_id == id => {
+                        if message.contains("auth-required") {
+                            wants_login.insert(relay_url);
+                        } else {
+                            answer.complete = false;
+                            waiting.remove(&relay_url);
+                        }
                     }
                     _ => {}
                 }

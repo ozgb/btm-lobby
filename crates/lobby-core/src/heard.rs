@@ -1,6 +1,7 @@
 //! Which relays have gone silent: asked something long ago, on the connection they still have,
-//! and not heard from since. A listener for each, for as long as the client lives, takes
-//! everything it says, so nothing else has to take the mark off again.
+//! and not heard from since. And which refused the player's login. A listener for each, for as
+//! long as the client lives, takes everything it says, so nothing else has to mark a relay or
+//! take the mark off again.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -18,6 +19,8 @@ struct Relay {
     unanswered: Option<(Instant, usize)>,
     /// Until when a question that was given up on is still kept open for it.
     open_until: Option<Instant>,
+    /// It refused the login of the connection it has now.
+    refused_login: bool,
 }
 
 /// Cheap to clone; clones share what was heard.
@@ -33,12 +36,26 @@ impl Heard {
             let heard = self.clone();
             tokio::spawn(async move {
                 while let Some(n) = notifications.next().await {
-                    if matches!(n, RelayNotification::Message { .. }) {
-                        heard.from(&url);
+                    match n {
+                        RelayNotification::Message { .. } => heard.from(&url),
+                        RelayNotification::AuthenticationFailed => heard.login(&url, false),
+                        // a new connection logs in anew
+                        RelayNotification::Authenticated
+                        | RelayNotification::RelayStatus { .. } => heard.login(&url, true),
+                        RelayNotification::Event { .. } => {}
                     }
                 }
             });
         }
+    }
+
+    /// How the relay's login stands: `false` once it has refused it.
+    fn login(&self, url: &RelayUrl, stands: bool) {
+        self.with(url, |r| r.refused_login = !stands);
+    }
+
+    pub fn refused_login(&self, url: &RelayUrl) -> bool {
+        self.with(url, |r| r.refused_login)
     }
 
     fn with<T>(&self, url: &RelayUrl, f: impl FnOnce(&mut Relay) -> T) -> T {

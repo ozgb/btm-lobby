@@ -592,3 +592,48 @@ async fn every_read_of_a_client_that_is_left_ends_at_once() {
     let (_, left) = tokio::join!(reads, leave);
     assert!(left.elapsed() < SECOND, "{:?}", left.elapsed());
 }
+
+#[tokio::test]
+async fn a_relay_that_goes_on_and_on_is_cut_off() {
+    let good = Relay::start(Kind::Good).await;
+    let loud = Relay::start(Kind::Repeats).await;
+    let (client, me) = client(&[&good.url, &loud.url]).await;
+    loud.add(profile(me.keys(), "me"));
+    let listing = vec![Tag::identifier("keys")];
+    loud.add(dated(mod_listing_kind(), "{}", listing, before_now(), &me));
+    let started = Instant::now();
+    let found = client.profiles(&[me.public_key()]).await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert!(started.elapsed() < 7 * SECOND, "{:?}", started.elapsed());
+    // the date of a mod listing is read with the same limit
+    let started = Instant::now();
+    client
+        .publish_mod(&ModDraft {
+            mod_id: "keys".into(),
+            digest: me.public_key().to_hex().parse().unwrap(),
+            size: 10,
+            name: "Keys".into(),
+            version: "1".into(),
+            url: "https://mods.example/mod.json".parse().unwrap(),
+            sources: PartSources::default(),
+            description: String::new(),
+            readme: None,
+            topics: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(started.elapsed() < 7 * SECOND, "{:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn a_shown_question_doesnt_wait_for_a_relay_that_refuses_the_login_it_wants() {
+    let good = Relay::start(Kind::Good).await;
+    let shut = Relay::start(Kind::WantsLogin).await;
+    let (client, _) = client(&[&good.url, &shut.url]).await;
+    let nobody = [Keys::generate().public_key()];
+    for call in 0..2 {
+        let started = Instant::now();
+        client.profiles(&nobody).await.unwrap();
+        assert!(started.elapsed() < 3 * SECOND, "{call}");
+    }
+}
