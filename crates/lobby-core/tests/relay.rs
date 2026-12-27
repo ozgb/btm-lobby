@@ -469,14 +469,14 @@ async fn followers_see_follows_and_unfollows() {
     let ak = a.identity.public_key();
     let bk = b.identity.public_key();
 
-    assert!(a.client.followers().await.unwrap().is_empty());
+    assert!(a.client.followers().await.unwrap().keys.is_empty());
     b.client.follow(ak).await.unwrap();
-    assert_eq!(a.client.followers().await.unwrap(), vec![bk]);
-    assert!(b.client.followers().await.unwrap().is_empty());
+    assert_eq!(a.client.followers().await.unwrap().keys, vec![bk]);
+    assert!(b.client.followers().await.unwrap().keys.is_empty());
 
     tokio::time::sleep(Duration::from_millis(1100)).await;
     b.client.unfollow(ak).await.unwrap();
-    assert!(a.client.followers().await.unwrap().is_empty());
+    assert!(a.client.followers().await.unwrap().keys.is_empty());
 }
 
 #[tokio::test]

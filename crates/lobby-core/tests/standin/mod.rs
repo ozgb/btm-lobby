@@ -23,6 +23,8 @@ pub enum Kind {
     Stirs(Duration),
     /// Answers a question with its first event over and over, and never ends.
     Repeats,
+    /// Closes the connection when asked something.
+    Drops,
     /// Sends what it has with this long between one event and the next.
     Trickle(Duration),
     /// Refuses what is published.
@@ -110,6 +112,10 @@ async fn serve(
     });
     tokio::spawn(async move {
         while let Some(value) = answers.recv().await {
+            if value.is_null() {
+                let _ = write.close().await;
+                break;
+            }
             if write.send(Message::text(value.to_string())).await.is_err() {
                 break;
             }
@@ -132,6 +138,9 @@ async fn serve(
                 tokio::time::sleep(wait).await;
             }
             match parts[0].as_str() {
+                Some("REQ") if kind == Kind::Drops => {
+                    let _ = answer.send(Value::Null);
+                }
                 Some("REQ") => {
                     let filters: Vec<Filter> = parts[2..]
                         .iter()

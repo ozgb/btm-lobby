@@ -1083,9 +1083,14 @@ impl Services {
             }),
             Effect::FetchFollowers => Box::pin(async move {
                 let c = s.client()?;
-                Some(Msg::Followers(
-                    c.followers().await.map_err(|e| e.to_string()),
-                ))
+                Some(match c.followers().await {
+                    Ok(f) if f.whole => Msg::Followers(Ok(f.keys)),
+                    Ok(f) => Msg::SomeFollowers {
+                        keys: f.keys,
+                        gone: f.gone,
+                    },
+                    Err(e) => Msg::Followers(Err(e.to_string())),
+                })
             }),
             Effect::FetchProfiles(keys) => Box::pin(async move {
                 let c = s.client()?;

@@ -17,6 +17,7 @@ use nostr::prelude::{
 };
 use nostr_sdk::authenticator::SignerAuthenticator;
 use nostr_sdk::client::{Client, ClientNotification, ReqTarget};
+use nostr_sdk::monitor::{Monitor, MonitorNotification};
 use nostr_sdk::relay::RelayStatus;
 use tokio::sync::watch;
 use url::Url;
@@ -112,6 +113,18 @@ pub struct FollowList {
     pub names_me: bool,
 }
 
+/// Who follows this player.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Followers {
+    /// Those whose newest follow list seen names the player, sorted.
+    pub keys: Vec<PublicKey>,
+    /// Those asked about whose newest follow list seen doesn't.
+    pub gone: Vec<PublicKey>,
+    /// Every relay gave all it has, so `keys` is all there are. Without that, one known before
+    /// and not named either way may still follow.
+    pub whole: bool,
+}
+
 /// Connection state of one relay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayState {
@@ -129,6 +142,9 @@ pub struct LobbyClient {
     heard: Heard,
     /// The date of the last listing of each game.
     listed: Arc<Mutex<HashMap<String, u64>>>,
+    /// Those reported as followers, to be asked about again: an unfollow takes the player out
+    /// of a list, so asking for the lists that name them doesn't find it.
+    followed: Arc<tokio::sync::Mutex<HashSet<PublicKey>>>,
     /// How many relays are still being sent something.
     sending: Arc<tokio::sync::watch::Sender<usize>>,
     keys: Keys,
@@ -191,6 +207,8 @@ impl LobbyClient {
         // Relays like strfry only serve gift wraps (kind 1059) to their authenticated recipient.
         let client = Client::builder()
             .authenticator(SignerAuthenticator::new(identity.keys().clone()))
+            // tells a question that waits when a relay drops, which no message does
+            .monitor(Monitor::new(64))
             .build();
         for url in relays {
             client.add_relay(url.as_str()).await?;
@@ -205,6 +223,7 @@ impl LobbyClient {
             settle_by,
             heard,
             listed: Arc::default(),
+            followed: Arc::default(),
             sending: Arc::default(),
             keys: identity.keys().clone(),
             contacts: Arc::new(Mutex::new(None)),
@@ -265,8 +284,14 @@ impl LobbyClient {
 
     /// Publishes one version of a listing.
     pub async fn publish_listing(&self, game: &str, content: &ListingContent) -> Result<()> {
-        // relays keep the listing with the later second, and of two with the same one the
-        // lower id: a close must not lose to the update just before it
+        let event = self.date_listing(game, content)?;
+        self.publish(&event).await
+    }
+
+    /// Signs a listing with the next date of its game. Relays keep the listing with the later
+    /// second, and of two with the same one the lower id: a close must not lose to the update
+    /// just before it.
+    fn date_listing(&self, game: &str, content: &ListingContent) -> Result<Event> {
         let at = {
             let mut listed = self.listed.lock().expect("listed lock");
             let last = listed.get(game).map_or(0, |t| t + 1);
@@ -274,8 +299,21 @@ impl LobbyClient {
             listed.insert(game.to_string(), at);
             Timestamp::from(at)
         };
-        let event = content.to_event(&self.keys, game, at)?;
-        self.publish(&event).await
+        content.to_event(&self.keys, game, at)
+    }
+
+    /// Changes what a hosted game's listing says, and signs it if `change` says to. What it says
+    /// stays locked until it has its date, so that a later date never says something older.
+    fn change_listing(
+        &self,
+        game: &str,
+        content: &Mutex<ListingContent>,
+        change: impl FnOnce(&mut ListingContent) -> bool,
+    ) -> Result<Option<Event>> {
+        let mut content = content.lock().expect("listing lock");
+        change(&mut content)
+            .then(|| self.date_listing(game, &content))
+            .transpose()
     }
 
     /// Publishes a listing and keeps republishing it every 30 s while it is open.
@@ -581,17 +619,47 @@ impl LobbyClient {
             .unwrap_or_default())
     }
 
-    /// The keys whose newest follow list (kind 3) names this player, sorted. It takes the
-    /// place of the list the caller had, so no relay is given up on early, and it is an error
-    /// when none answered.
-    pub async fn followers(&self) -> Result<Vec<PublicKey>> {
+    /// The keys whose newest follow list (kind 3) names this player. It takes the place of the
+    /// list the caller had, so every relay gets its time, and [`Followers::whole`] says whether
+    /// they all answered. An error when none did.
+    pub async fn followers(&self) -> Result<Followers> {
+        // one at a time, so that an older answer can't undo what a newer one learned
+        let mut followed = self.followed.lock().await;
         let me = self.public_key();
         let tagged = Filter::new()
             .kind(Kind::ContactList)
             .pubkey(me)
             .limit(FOLLOWERS_MAX);
-        let (events, _) = some_of(self.query_all(tagged, ANSWER_BYTES_MAX).await)?;
-        self.still_following(me, events, true).await
+        let tagged = self.query_all(tagged, ANSWER_BYTES_MAX).await;
+        let mut whole = tagged.complete && !tagged.refused && tagged.most < FOLLOWERS_MAX;
+        let (mut events, _) = some_of(tagged)?;
+        let mut authors: HashSet<PublicKey> = events.iter().map(|e| e.pubkey).collect();
+        authors.extend(followed.iter().copied());
+        authors.remove(&me);
+        if authors.is_empty() {
+            return Ok(Followers {
+                whole,
+                ..Followers::default()
+            });
+        }
+        // A relay can keep a stale list that still names a key after an unfollow, so each
+        // author's newest list on any relay decides.
+        let lists = Filter::new()
+            .kind(Kind::ContactList)
+            .authors(authors.iter().copied());
+        let lists = self.query_all(lists, ANSWER_BYTES_MAX).await;
+        whole &= lists.complete && !lists.refused;
+        events.extend(some_of(lists)?.0);
+        let seen: HashSet<PublicKey> = events.iter().map(|e| e.pubkey).collect();
+        let keys = followers_in(me, events);
+        let mut gone: Vec<PublicKey> = authors
+            .into_iter()
+            .filter(|pk| (whole || seen.contains(pk)) && !keys.contains(pk))
+            .collect();
+        gone.sort();
+        followed.extend(keys.iter().copied());
+        followed.retain(|pk| !gone.contains(pk));
+        Ok(Followers { keys, gone, whole })
     }
 
     /// Who `pubkey` follows, by its newest follow list (kind 3). An error when no relay answered.
@@ -612,7 +680,7 @@ impl LobbyClient {
         let more = !all || events.len() >= PEOPLE_MAX;
         events.sort_by_key(|e| std::cmp::Reverse(e.created_at));
         events.truncate(PEOPLE_MAX);
-        let mut keys = self.still_following(pubkey, events, false).await?;
+        let mut keys = self.still_following(pubkey, events).await?;
         keys.truncate(PEOPLE_MAX);
         Ok(KeyList { keys, more })
     }
@@ -622,7 +690,6 @@ impl LobbyClient {
         &self,
         whom: PublicKey,
         mut events: Vec<Event>,
-        all: bool,
     ) -> Result<Vec<PublicKey>> {
         let authors: HashSet<PublicKey> = events
             .iter()
@@ -635,11 +702,7 @@ impl LobbyClient {
         // A relay can keep a stale list that still names a key after an unfollow, so each
         // author's newest list on any relay decides.
         let lists = Filter::new().kind(Kind::ContactList).authors(authors);
-        events.extend(if all {
-            some_of(self.query_all(lists, ANSWER_BYTES_MAX).await)?.0
-        } else {
-            self.fetch(lists).await?
-        });
+        events.extend(self.fetch(lists).await?);
         Ok(followers_in(whom, events))
     }
 
@@ -1338,7 +1401,7 @@ impl LobbyClient {
     }
 
     /// Asks every connected relay once, waiting for each one's EOSE up to [`FETCH_TIMEOUT`], or
-    /// until it has sent over `max` bytes. Relays send the newest events first.
+    /// until it drops or has sent over `max` bytes. Relays send the newest events first.
     ///
     /// Once one has answered, those that are down or silent are waited for only
     /// [`SILENT_GRACE`] more.
@@ -1372,6 +1435,12 @@ impl LobbyClient {
             client: self.client.clone(),
             id: id.clone(),
         };
+        // before the question goes, so that no change of status is missed
+        let mut changes = self
+            .client
+            .monitor()
+            .expect("connect gives the client one")
+            .subscribe();
         let relays = self.client.relays().await;
         // before the question goes, so that a quick answer can't come first
         for (url, r) in &relays {
@@ -1416,9 +1485,18 @@ impl LobbyClient {
             give_up = quiet
                 .then(|| give_up.unwrap_or_else(|| tokio::time::Instant::now() + SILENT_GRACE));
             let until = give_up.map_or(deadline, |t| t.min(deadline));
+            // in this order, so that what a relay sent before it dropped is taken first
             let next = tokio::select! {
+                biased;
                 next = tokio::time::timeout_at(until, notifications.next()) => next,
                 Ok(()) = another.changed() => continue,
+                Ok(MonitorNotification::StatusChanged { relay_url, status }) = changes.recv() => {
+                    let gone = matches!(status, RelayStatus::Disconnected | RelayStatus::Terminated);
+                    if gone && waiting.remove(&relay_url) {
+                        answer.complete = false;
+                    }
+                    continue;
+                }
             };
             let Ok(Some(n)) = next else {
                 break;
@@ -1870,23 +1948,28 @@ impl HostedListing {
 
     /// Replaces the listing and publishes it now.
     pub async fn update(&self, content: ListingContent) -> Result<()> {
-        *self.inner.content.lock().expect("listing lock") = content.clone();
-        self.inner
-            .client
-            .publish_listing(&self.inner.game, &content)
-            .await
+        self.publish_changed(|c| *c = content).await
     }
 
     /// Stops republishing and publishes the listing as closed.
     pub async fn close(&self) -> Result<()> {
         self.inner.task.abort();
-        let mut content = self.content();
-        content.state = ListingState::Closed;
-        *self.inner.content.lock().expect("listing lock") = content.clone();
-        self.inner
-            .client
-            .publish_listing(&self.inner.game, &content)
+        self.publish_changed(|c| c.state = ListingState::Closed)
             .await
+    }
+
+    async fn publish_changed(&self, change: impl FnOnce(&mut ListingContent)) -> Result<()> {
+        let inner = &self.inner;
+        let event = inner
+            .client
+            .change_listing(&inner.game, &inner.content, |c| {
+                change(c);
+                true
+            })?;
+        match event {
+            Some(event) => inner.client.publish(&event).await,
+            None => Ok(()),
+        }
     }
 }
 
@@ -1895,9 +1978,9 @@ async fn republish(client: LobbyClient, game: String, content: Arc<Mutex<Listing
     ticks.tick().await;
     loop {
         ticks.tick().await;
-        let current = content.lock().expect("listing lock").clone();
-        if current.state == ListingState::Open {
-            let _ = client.publish_listing(&game, &current).await;
+        let open = client.change_listing(&game, &content, |c| c.state == ListingState::Open);
+        if let Ok(Some(event)) = open {
+            let _ = client.publish(&event).await;
         }
     }
 }
@@ -1905,6 +1988,7 @@ async fn republish(client: LobbyClient, game: String, content: Arc<Mutex<Listing
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::room::{Admit, Room, RoomSetup};
 
     fn contacts(author: &Keys, follows: &[PublicKey], at: u64) -> Event {
         EventBuilder::new(Kind::ContactList, "")
@@ -1912,6 +1996,42 @@ mod tests {
             .custom_created_at(Timestamp::from(at))
             .finalize(author)
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn what_a_listing_says_stays_locked_until_it_has_its_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = Identity::load_or_create(dir.path()).unwrap();
+        let client = LobbyClient::connect(&me, &["ws://127.0.0.1:1".to_string()])
+            .await
+            .unwrap();
+        let room = Room::new(
+            me.public_key(),
+            "h",
+            RoomSetup {
+                game: "0123456789abcdef".into(),
+                title: "t".into(),
+                map: "m".into(),
+                commander_death: true,
+                mods: Vec::new(),
+                btm: "b".into(),
+                seats: 2,
+                invite: "i".into(),
+                admit: Admit::Everyone,
+            },
+        )
+        .unwrap();
+        let shared = Arc::new(Mutex::new(room.listing()));
+        // while the date can't be taken, a close must not get in between
+        let dates = client.listed.lock().unwrap();
+        let republish = std::thread::spawn({
+            let (client, shared) = (client.clone(), shared.clone());
+            move || client.change_listing("0123456789abcdef", &shared, |_| true)
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(shared.try_lock().is_err());
+        drop(dates);
+        assert!(republish.join().unwrap().unwrap().is_some());
     }
 
     #[test]
