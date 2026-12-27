@@ -6,6 +6,9 @@ mod standin;
 use std::time::{Duration, Instant};
 
 use lobby_core::dm::Dm;
+use lobby_core::marks::{MarkChange, ModKey, ModMark, Subject, mod_mark_kind};
+use lobby_core::mods::{ModDraft, PartSources, RoomMod, mod_listing_kind};
+use lobby_core::packs::PackContent;
 use lobby_core::protocol::{Body, ListingState, Message, new_game_id};
 use lobby_core::room::{Admit, Room, RoomSetup};
 use lobby_core::{Identity, LobbyClient};
@@ -338,14 +341,10 @@ async fn a_relay_that_closes_the_question_isnt_waited_for() {
 #[tokio::test]
 async fn a_relay_that_refuses_the_login_isnt_waited_for() {
     let good = Relay::start(Kind::Good).await;
-    for login in [Login::Refuses, Login::RefusesOnce, Login::RefusesUnclosed] {
+    for login in [Login::Refuses, Login::RefusesOnce] {
         let relay = Relay::start(Kind::Login(login)).await;
         let (client, _) = client(&[&good.url, &relay.url]).await;
         for call in 0..2 {
-            // one that never closes is silent about later questions, not refusing them
-            if login == Login::RefusesUnclosed && call == 1 {
-                break;
-            }
             let started = Instant::now();
             assert!(!client.followers().await.unwrap().whole, "{login:?} {call}");
             assert!(started.elapsed() < 3 * SECOND, "{login:?} {call}");
@@ -467,7 +466,262 @@ async fn a_relay_that_is_down_doesnt_hold_up_the_first_question() {
     let refused = Relay::refusing().await;
     let started = Instant::now();
     let (client, _) = client(&[&good.url, &refused]).await;
-    client.follows().await.unwrap();
+    let nobody = [Keys::generate().public_key()];
+    client.profiles(&nobody).await.unwrap();
     // connecting's 5 s, and not the 8 s a question waits on top
     assert!(started.elapsed() < 8 * SECOND, "{:?}", started.elapsed());
+}
+
+/// How the second relay, the one that has what is about to be replaced, gets in the way.
+const HINDRANCES: [Kind; 4] = [
+    Kind::Lag(Duration::from_secs(2)),
+    Kind::Login(Login::RefusesButServes),
+    Kind::Drops,
+    Kind::Login(Login::RefusesUnclosed),
+];
+
+/// Whether what only that relay has is missing from the answer however long it is waited for.
+fn lost(hindrance: Kind) -> bool {
+    matches!(hindrance, Kind::Drops | Kind::Login(Login::RefusesUnclosed))
+}
+
+/// A client with a relay that has nothing and one that will be `hindrance`.
+async fn hindered(hindrance: Kind) -> (Relay, Relay, LobbyClient, Identity) {
+    let good = Relay::start(Kind::Good).await;
+    let other = Relay::start(Kind::Good).await;
+    let (client, me) = client(&[&good.url, &other.url]).await;
+    other.now(hindrance);
+    (good, other, client, me)
+}
+
+/// The newest event of this kind that either relay holds, once all is sent.
+async fn newest(client: &LobbyClient, relays: [&Relay; 2], kind: EventKind) -> Event {
+    client.flush().await;
+    let events = relays.iter().flat_map(|r| r.events());
+    events
+        .filter(|e| e.kind == kind)
+        .max_by_key(|e| e.created_at)
+        .unwrap()
+}
+
+fn dated(kind: EventKind, content: &str, tags: Vec<Tag>, at: u64, me: &Identity) -> Event {
+    EventBuilder::new(kind, content)
+        .tags(tags)
+        .custom_created_at(Timestamp::from(at))
+        .finalize(me.keys())
+        .unwrap()
+}
+
+fn before_now() -> u64 {
+    Timestamp::now().as_secs() - 100
+}
+
+/// An answer that never comes is waited for as long as before.
+fn waited(started: Instant, hindrance: Kind) {
+    if lost(hindrance) {
+        assert!(started.elapsed() >= 7 * SECOND, "{:?}", started.elapsed());
+    }
+}
+
+#[tokio::test]
+async fn a_hindered_relay_doesnt_shorten_the_follow_list() {
+    for hindrance in HINDRANCES {
+        for unfollows in [false, true] {
+            let (good, other, client, me) = hindered(hindrance).await;
+            let [first, second] = [(); 2].map(|()| Keys::generate().public_key());
+            let tags = vec![Tag::public_key(first), Tag::public_key(second)];
+            let list = dated(EventKind::ContactList, "", tags, before_now(), &me);
+            other.add(list.clone());
+            if lost(hindrance) {
+                good.add(list);
+            }
+            let started = Instant::now();
+            let third = Keys::generate().public_key();
+            if unfollows {
+                client.unfollow(second).await.unwrap();
+            } else {
+                client.follow(third).await.unwrap();
+            }
+            waited(started, hindrance);
+            let left = newest(&client, [&good, &other], EventKind::ContactList).await;
+            let left: Vec<_> = left.tags.public_keys().collect();
+            let kept = if unfollows {
+                vec![first]
+            } else {
+                vec![first, second, third]
+            };
+            assert_eq!(left, kept, "{hindrance:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_list_that_only_a_relay_without_an_answer_has_isnt_started_over() {
+    for hindrance in HINDRANCES.into_iter().filter(|h| lost(*h)) {
+        let (good, other, client, me) = hindered(hindrance).await;
+        let tags = vec![Tag::public_key(Keys::generate().public_key())];
+        other.add(dated(EventKind::ContactList, "", tags, before_now(), &me));
+        let followed = client.follow(Keys::generate().public_key()).await;
+        assert!(followed.is_err(), "{hindrance:?}");
+        client.flush().await;
+        assert!(good.events().is_empty(), "{hindrance:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_hindered_relay_doesnt_lose_the_profile() {
+    for hindrance in HINDRANCES {
+        let (good, other, client, me) = hindered(hindrance).await;
+        let had = r#"{"name":"old","about":"kept"}"#;
+        other.add(dated(EventKind::Metadata, had, vec![], before_now(), &me));
+        let set = client.set_profile("new", None).await;
+        if lost(hindrance) {
+            assert!(set.is_err(), "it may have one");
+            continue;
+        }
+        set.unwrap();
+        let now = newest(&client, [&good, &other], EventKind::Metadata).await;
+        assert!(
+            now.content.contains("kept"),
+            "{hindrance:?} {}",
+            now.content
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_hindered_relay_doesnt_replace_the_note_of_having_opened() {
+    for hindrance in HINDRANCES {
+        let (good, other, client, me) = hindered(hindrance).await;
+        let at = Timestamp::from(before_now());
+        let note = lobby_core::users::to_event(me.keys(), at).unwrap();
+        other.add(note.clone());
+        if lost(hindrance) {
+            good.add(note.clone());
+        }
+        let started = Instant::now();
+        let kept = client.opened_note(None).await.unwrap();
+        waited(started, hindrance);
+        assert_eq!(kept, note.as_json(), "{hindrance:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_hindered_relay_doesnt_take_back_a_mark() {
+    for hindrance in HINDRANCES {
+        let (good, other, client, me) = hindered(hindrance).await;
+        let of = Subject::from(ModKey {
+            author: Keys::generate().public_key(),
+            id: "keys".into(),
+        });
+        let mut had = ModMark::none(client.public_key(), of.clone());
+        had.downloaded = true;
+        had.created_at = before_now();
+        other.add(had.to_event(me.keys()).unwrap());
+        let change = MarkChange::Vote(Some(lobby_core::marks::Vote::Up));
+        let marked = client.mark_mod(&of, change, None).await;
+        if lost(hindrance) {
+            assert!(marked.is_err(), "it may have one");
+            continue;
+        }
+        assert!(marked.unwrap().downloaded, "{hindrance:?}");
+        let now = newest(&client, [&good, &other], mod_mark_kind()).await;
+        assert!(ModMark::from_event(&now).unwrap().downloaded);
+    }
+}
+
+#[tokio::test]
+async fn a_hindered_relay_doesnt_let_a_pack_be_published_over() {
+    for hindrance in HINDRANCES {
+        let (good, other, client, me) = hindered(hindrance).await;
+        let content = PackContent {
+            name: "Friday".into(),
+            description: String::new(),
+            topics: Vec::new(),
+            mods: vec![RoomMod::new(me.public_key().to_hex().parse().unwrap())],
+            versions: Vec::new(),
+            forked_from: None,
+        };
+        let had = content
+            .to_event("friday", me.keys(), Timestamp::from(before_now()))
+            .unwrap();
+        other.add(had.clone());
+        if lost(hindrance) {
+            good.add(had);
+        }
+        let started = Instant::now();
+        let published = client.publish_pack("friday", &content, None).await;
+        waited(started, hindrance);
+        assert!(published.is_err(), "{hindrance:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_hindered_relay_doesnt_set_a_mod_listing_back() {
+    for hindrance in HINDRANCES {
+        let (good, other, client, me) = hindered(hindrance).await;
+        // later than now, as from a computer whose clock is ahead
+        let at = Timestamp::now().as_secs() + 100;
+        let tags = vec![Tag::identifier("keys")];
+        let had = dated(mod_listing_kind(), "{}", tags, at, &me);
+        other.add(had.clone());
+        if lost(hindrance) {
+            good.add(had);
+        }
+        let draft = ModDraft {
+            mod_id: "keys".into(),
+            digest: me.public_key().to_hex().parse().unwrap(),
+            size: 10,
+            name: "Keys".into(),
+            version: "1".into(),
+            url: "https://mods.example/mod.json".parse().unwrap(),
+            sources: PartSources::default(),
+            description: String::new(),
+            readme: None,
+            topics: Vec::new(),
+        };
+        client.publish_mod(&draft).await.unwrap();
+        client.flush().await;
+        let listed = [&good, &other].into_iter().flat_map(|r| r.events());
+        let new = listed
+            .filter(|e| e.kind == mod_listing_kind() && e.content != "{}")
+            .map(|e| e.created_at.as_secs())
+            .max();
+        assert!(new.unwrap() > at, "{hindrance:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_relay_that_serves_without_the_login_it_asked_for_is_heard() {
+    let relay = Relay::start(Kind::Login(Login::RefusesButServes)).await;
+    let (client, _) = client(&[&relay.url]).await;
+    let follower = Keys::generate();
+    relay.add(contacts(&follower, &[&client], Timestamp::now().as_secs()));
+    for _ in 0..2 {
+        let found = client.followers().await.unwrap();
+        assert!(found.whole);
+        assert_eq!(found.keys, [follower.public_key()]);
+    }
+}
+
+#[tokio::test]
+async fn followers_asked_for_during_a_read_get_one_that_started_after() {
+    // it looks for its answer at once, and sends it two seconds on
+    let relay = Relay::start(Kind::Stirs(2 * SECOND)).await;
+    let (client, _) = client(&[&relay.url]).await;
+    let follower = Keys::generate();
+    let first = tokio::spawn({
+        let client = client.clone();
+        async move { client.followers().await.unwrap() }
+    });
+    tokio::time::sleep(SECOND / 2).await;
+    relay.add(contacts(&follower, &[&client], Timestamp::now().as_secs()));
+    let started = Instant::now();
+    let later = futures::future::join_all((0..3).map(|_| client.followers())).await;
+    assert!(first.await.unwrap().keys.is_empty());
+    for found in later {
+        assert_eq!(found.unwrap().keys, [follower.public_key()]);
+    }
+    // the read under way, and one more for all three
+    assert!(started.elapsed() < 9 * SECOND, "{:?}", started.elapsed());
 }

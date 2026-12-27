@@ -120,8 +120,8 @@ struct Followed {
     /// Those reported as followers, to be asked about again: an unfollow takes the player out
     /// of a list, so asking for the lists that name them doesn't find it.
     keys: HashSet<PublicKey>,
-    /// What the last read gave, `None` when no relay answered it.
-    last: Option<Followers>,
+    /// The number of the last read and what it gave, `None` when no relay answered it.
+    last: Option<(u64, Option<Followers>)>,
 }
 
 /// Who follows this player.
@@ -154,7 +154,7 @@ pub struct LobbyClient {
     /// The date of the last listing of each game.
     listed: Arc<Mutex<HashMap<String, u64>>>,
     followed: Arc<tokio::sync::Mutex<Followed>>,
-    /// How many reads of the followers have ended.
+    /// How many reads of the followers have started.
     follower_reads: Arc<AtomicU64>,
     /// How many relays are still being sent something.
     sending: Arc<tokio::sync::watch::Sender<usize>>,
@@ -517,7 +517,7 @@ impl LobbyClient {
         }
         let me = self.public_key();
         let filter = Filter::new().kind(Kind::Metadata).author(me);
-        let answer = self.query_all(filter, ANSWER_BYTES_MAX).await;
+        let answer = self.query_to_replace(filter, ANSWER_BYTES_MAX).await;
         let old = answer
             .events
             .into_iter()
@@ -566,7 +566,7 @@ impl LobbyClient {
             return Ok(note.as_json());
         }
         let answer = self
-            .query_all(Self::user_notes(&[me]), MODS_BYTES_MAX)
+            .query_to_replace(Self::user_notes(&[me]), MODS_BYTES_MAX)
             .await;
         let theirs = answer
             .events
@@ -622,7 +622,7 @@ impl LobbyClient {
     /// The keys this player follows (kind 3). An error when no relay answered: an empty list
     /// would then be a guess.
     pub async fn follows(&self) -> Result<Vec<PublicKey>> {
-        let list = self.contact_list(false).await?;
+        let (list, _) = self.contact_list().await?;
         let mut seen = HashSet::new();
         Ok(list
             .map(|e| e.tags.public_keys().filter(|pk| seen.insert(*pk)).collect())
@@ -631,17 +631,19 @@ impl LobbyClient {
 
     /// The keys whose newest follow list (kind 3) names this player. It takes the place of the
     /// list the caller had, so every relay gets its time, and [`Followers::whole`] says whether
-    /// they all answered. An error when none did. A call made while another reads takes what
-    /// that one gets.
+    /// they all answered. An error when none did. Calls made while another reads share one read
+    /// that starts after them: a relay may have answered the one under way before they were made.
     pub async fn followers(&self) -> Result<Followers> {
-        let ended = self.follower_reads.load(Ordering::Acquire);
+        let started = self.follower_reads.load(Ordering::Acquire);
         let mut followed = self.followed.lock().await;
-        if self.follower_reads.load(Ordering::Acquire) != ended {
-            return followed.last.clone().ok_or(Error::NoAnswer);
+        if let Some((read, last)) = &followed.last
+            && *read > started
+        {
+            return last.clone().ok_or(Error::NoAnswer);
         }
+        let number = self.follower_reads.fetch_add(1, Ordering::AcqRel) + 1;
         let read = self.read_followers(&mut followed.keys).await;
-        followed.last = read.as_ref().ok().cloned();
-        self.follower_reads.fetch_add(1, Ordering::Release);
+        followed.last = Some((number, read.as_ref().ok().cloned()));
         read
     }
 
@@ -730,7 +732,11 @@ impl LobbyClient {
     /// Adds `pubkey` to the follow list, keeping everything else in it (other clients' tags
     /// and content). Refused when no relay answered, since the list could not be read.
     pub async fn follow(&self, pubkey: PublicKey) -> Result<()> {
-        let list = self.contact_list(true).await?;
+        let (list, complete) = self.contact_list().await?;
+        // the one whose answer is missing may have one, which this key alone would replace
+        if list.is_none() && !complete {
+            return Err(Error::ContactsUnavailable);
+        }
         if list
             .as_ref()
             .is_some_and(|e| e.tags.public_keys().any(|pk| pk == pubkey))
@@ -748,7 +754,7 @@ impl LobbyClient {
     /// Removes `pubkey` from the follow list, keeping everything else in it. Refused when no
     /// relay answered.
     pub async fn unfollow(&self, pubkey: PublicKey) -> Result<()> {
-        let Some(list) = self.contact_list(true).await? else {
+        let (Some(list), _) = self.contact_list().await? else {
             return Ok(());
         };
         let target = pubkey.to_hex();
@@ -787,18 +793,15 @@ impl LobbyClient {
         Ok(())
     }
 
-    // The relays' newest list, unless the one we last published or saw is newer (relays can
-    // lag or miss it, and publishing from a stale list would drop follows). With no relay
-    // answering, "no list" can't be told from "couldn't ask", so that is an error.
-    /// `to_change`: the list is about to be replaced, so no relay is given up on early.
-    async fn contact_list(&self, to_change: bool) -> Result<Option<Event>> {
+    /// The relays' newest list, unless the one we last published or saw is newer (relays can
+    /// lag or miss it, and publishing from a stale list would drop follows). With no relay
+    /// answering, "no list" can't be told from "couldn't ask", so that is an error. The bool is
+    /// whether every relay that was asked gave all it has.
+    async fn contact_list(&self) -> Result<(Option<Event>, bool)> {
         let me = self.public_key();
         let filter = Filter::new().kind(Kind::ContactList).author(me);
-        let answer = if to_change {
-            self.query_all(filter, ANSWER_BYTES_MAX).await
-        } else {
-            self.query(filter, ANSWER_BYTES_MAX).await
-        };
+        // also when only shown: imported blocks are settled by it, and that is kept
+        let answer = self.query_to_replace(filter, ANSWER_BYTES_MAX).await;
         let fetched = answer
             .events
             .into_iter()
@@ -813,7 +816,7 @@ impl LobbyClient {
             (a, b) => a.or(b),
         };
         cached.clone_from(&newest);
-        Ok(newest)
+        Ok((newest, answer.complete))
     }
 
     /// The mods published by `authors`, or by anyone when it is `None`: the newest listing of
@@ -950,9 +953,8 @@ impl LobbyClient {
             .identifier(draft.mod_id.as_str());
         let now = Timestamp::now();
         // relays keep the listing with the later created_at, as with the follow list
-        let listing_at = self
-            .query_all(filter, ANSWER_BYTES_MAX)
-            .await
+        let listed = self.query_to_replace(filter, ANSWER_BYTES_MAX).await;
+        let listing_at = listed
             .events
             .iter()
             .filter(|e| e.verify().is_ok())
@@ -1112,8 +1114,7 @@ impl LobbyClient {
     async fn own_pack(&self, id: &str) -> Result<Option<PublishedPack>> {
         let me = self.public_key();
         let filter = Filter::new().kind(pack_kind()).author(me).identifier(id);
-        // it is about to be replaced, so no relay is given up on early
-        let (events, _) = some_of(self.query_all(filter, MODS_BYTES_MAX).await)?;
+        let (events, _) = some_of(self.query_to_replace(filter, MODS_BYTES_MAX).await)?;
         let packs = events.iter().filter_map(PublishedPack::from_event);
         Ok(PublishedPack::newest(packs.filter(|p| p.author == me && p.id == id)).pop())
     }
@@ -1238,7 +1239,7 @@ impl LobbyClient {
             .kind(mod_mark_kind())
             .author(me)
             .identifier(of.address());
-        let answer = self.query_all(filter, ANSWER_BYTES_MAX).await;
+        let answer = self.query_to_replace(filter, ANSWER_BYTES_MAX).await;
         let theirs = answer.events.iter().filter(|e| e.verify().is_ok());
         let all: Vec<ModMark> = theirs
             .filter_map(ModMark::from_event)
@@ -1421,7 +1422,91 @@ impl LobbyClient {
         self.publish(&removal(id, &self.keys)?).await
     }
 
-    /// Asks every connected relay once, waiting for each one's EOSE up to [`FETCH_TIMEOUT`], or
+    /// For what is read to replace something: the profile, the follows, the note of having opened
+    /// the lobby, a mark, a published pack or mod listing. A relay that ends early is one whose answer is missing
+    /// from what is written back, so this is left simple: it asks every relay and waits for each
+    /// one's EOSE up to [`FETCH_TIMEOUT`], giving it up only when it closes the question for
+    /// something other than a login. Not for a silent one, a dropped one or a failed login. Of
+    /// one that sends over `max` bytes no more is kept, and each event is kept once.
+    async fn query_to_replace(&self, filter: Filter, max: usize) -> Answer {
+        self.settled().await;
+        let id = SubscriptionId::generate();
+        // Listen before subscribing so nothing sent in between is missed.
+        let mut notifications = self.client.notifications();
+        // not the sdk's auto-close: `unsubscribe` leaves such a subscription running
+        let _guard = Unsubscribe {
+            client: self.client.clone(),
+            id: id.clone(),
+        };
+        for (url, r) in self.client.relays().await {
+            if r.status().is_connected() {
+                self.heard.asked(&url, r.stats().success());
+            }
+        }
+        let (mut waiting, refused): (HashSet<RelayUrl>, bool) =
+            match self.client.subscribe(filter).with_id(id.clone()).await {
+                Ok(output) => (
+                    output.success.into_keys().collect(),
+                    !output.failed.is_empty(),
+                ),
+                Err(_) => (HashSet::new(), true),
+            };
+        let mut answer = Answer {
+            events: Vec::new(),
+            answered: false,
+            complete: !waiting.is_empty(),
+            refused,
+            most: 0,
+        };
+        let mut received = Received::default();
+        // those that have sent over `max`, of which no more is kept
+        let mut over: HashSet<RelayUrl> = HashSet::new();
+        let _ = tokio::time::timeout(FETCH_TIMEOUT, async {
+            while !waiting.is_empty() {
+                let Some(n) = notifications.next().await else {
+                    break;
+                };
+                let ClientNotification::Message { relay_url, message } = n else {
+                    continue;
+                };
+                match *message {
+                    RelayMessage::Event {
+                        subscription_id,
+                        event,
+                    } if *subscription_id == id && waiting.contains(&relay_url) => {
+                        // still waited for: only its EOSE says that it has had its say
+                        if !over.contains(&relay_url)
+                            && !received.take(&relay_url, event.into_owned(), max)
+                        {
+                            answer.answered = true;
+                            answer.complete = false;
+                            over.insert(relay_url);
+                        }
+                    }
+                    RelayMessage::EndOfStoredEvents(subscription_id) if *subscription_id == id => {
+                        answer.answered = true;
+                        waiting.remove(&relay_url);
+                    }
+                    // the sdk subscribes again once it has authenticated
+                    RelayMessage::Closed {
+                        subscription_id,
+                        message,
+                    } if *subscription_id == id && !message.contains("auth-required") => {
+                        answer.complete = false;
+                        waiting.remove(&relay_url);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        answer.complete &= waiting.is_empty();
+        answer.most = received.most();
+        answer.events = received.events;
+        answer
+    }
+
+    /// For what is only shown. Asks every connected relay once, waiting for each one's EOSE up to [`FETCH_TIMEOUT`], or
     /// until it drops or has sent over `max` bytes. Relays send the newest events first.
     ///
     /// Once one has answered, those that are down or silent are waited for only
@@ -1431,7 +1516,8 @@ impl LobbyClient {
         self.query_at(None, filter, max, false, &answered).await
     }
 
-    /// [`Self::query`] that gives no relay up early, for what takes the place of something.
+    /// [`Self::query`] that gives no silent relay up early, for the followers, whose list takes
+    /// the place of the one on screen.
     async fn query_all(&self, filter: Filter, max: usize) -> Answer {
         let (answered, _) = watch::channel(false);
         self.query_at(None, filter, max, true, &answered).await
@@ -1503,6 +1589,8 @@ impl LobbyClient {
             most: 0,
         };
         let mut received = Received::default();
+        // those that closed the question until the player has logged in
+        let mut wants_login: HashSet<RelayUrl> = HashSet::new();
         while !waiting.is_empty() {
             // decided anew each time round: a relay that has said something isn't silent
             let quiet = !all && *another.borrow_and_update() && waiting.iter().all(down_or_silent);
@@ -1533,9 +1621,12 @@ impl LobbyClient {
                     }
                     continue;
                 }
+                // many answer without one: only a question it closed for the login is lost
                 RelayNotification::AuthenticationFailed => {
                     self.heard.login(&relay_url, false);
-                    answer.complete &= !waiting.remove(&relay_url);
+                    if wants_login.contains(&relay_url) {
+                        answer.complete &= !waiting.remove(&relay_url);
+                    }
                     continue;
                 }
                 _ => continue,
@@ -1563,13 +1654,15 @@ impl LobbyClient {
                     waiting.remove(&relay_url);
                 }
                 // the sdk subscribes again once it has logged in, unless it couldn't
-                RelayMessage::Closed { message, .. }
-                    if MachineReadablePrefix::parse(&message)
-                        != Some(MachineReadablePrefix::AuthRequired)
-                        || self.heard.refused_login(&relay_url) =>
-                {
-                    answer.complete = false;
-                    waiting.remove(&relay_url);
+                RelayMessage::Closed { message, .. } => {
+                    let for_login = MachineReadablePrefix::parse(&message)
+                        == Some(MachineReadablePrefix::AuthRequired);
+                    if for_login && !self.heard.refused_login(&relay_url) {
+                        wants_login.insert(relay_url);
+                    } else {
+                        answer.complete = false;
+                        waiting.remove(&relay_url);
+                    }
                 }
                 _ => {}
             }

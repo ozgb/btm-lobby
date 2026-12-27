@@ -44,6 +44,8 @@ pub enum Login {
     RefusesOnce,
     /// Never closes the question it asked a login for.
     RefusesUnclosed,
+    /// Asks for one, refuses it, and answers the question all the same, a moment later.
+    RefusesButServes,
 }
 
 pub struct Relay {
@@ -148,6 +150,7 @@ async fn serve(
         if kind == Kind::Mute {
             continue;
         }
+        let mut late = false;
         if let Kind::Login(login) = kind {
             if parts[0] == "AUTH" {
                 logged_in = login == Login::Accepts;
@@ -160,16 +163,23 @@ async fn serve(
                     let _ = answer.send(json!(["AUTH", "who is it"]));
                     challenged = true;
                 }
-                if login != Login::RefusesUnclosed {
-                    let _ = answer.send(json!(["CLOSED", parts[1], "auth-required: log in"]));
+                // after the refusal has got there
+                late = login == Login::RefusesButServes;
+                if !late {
+                    if login != Login::RefusesUnclosed {
+                        let _ = answer.send(json!(["CLOSED", parts[1], "auth-required: log in"]));
+                    }
+                    continue;
                 }
-                continue;
             }
         }
         let (answer, stored) = (answer.clone(), stored.clone());
         tokio::spawn(async move {
             if let Kind::Lag(wait) = kind {
                 tokio::time::sleep(wait).await;
+            }
+            if late {
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
             match parts[0].as_str() {
                 Some("REQ") if kind == Kind::Drops => {
