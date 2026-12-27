@@ -25,10 +25,25 @@ pub enum Kind {
     Repeats,
     /// Closes the connection when asked something.
     Drops,
+    /// Closes every question, saying this.
+    Closes(&'static str),
+    /// Wants a login before it answers a question.
+    Login(Login),
     /// Sends what it has with this long between one event and the next.
     Trickle(Duration),
     /// Refuses what is published.
     Deny,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Login {
+    Accepts,
+    /// Asks for one again at every question.
+    Refuses,
+    /// Asks at the first question only.
+    RefusesOnce,
+    /// Never closes the question it asked a login for.
+    RefusesUnclosed,
 }
 
 pub struct Relay {
@@ -121,6 +136,7 @@ async fn serve(
             }
         }
     });
+    let (mut challenged, mut logged_in) = (false, false);
     while let Some(Ok(message)) = read.next().await {
         let Ok(text) = message.to_text() else {
             continue;
@@ -132,6 +148,24 @@ async fn serve(
         if kind == Kind::Mute {
             continue;
         }
+        if let Kind::Login(login) = kind {
+            if parts[0] == "AUTH" {
+                logged_in = login == Login::Accepts;
+                let why = if logged_in { "" } else { "restricted: not you" };
+                let _ = answer.send(json!(["OK", parts[1]["id"], logged_in, why]));
+                continue;
+            }
+            if parts[0] == "REQ" && !logged_in {
+                if !(challenged && login == Login::RefusesOnce) {
+                    let _ = answer.send(json!(["AUTH", "who is it"]));
+                    challenged = true;
+                }
+                if login != Login::RefusesUnclosed {
+                    let _ = answer.send(json!(["CLOSED", parts[1], "auth-required: log in"]));
+                }
+                continue;
+            }
+        }
         let (answer, stored) = (answer.clone(), stored.clone());
         tokio::spawn(async move {
             if let Kind::Lag(wait) = kind {
@@ -140,6 +174,12 @@ async fn serve(
             match parts[0].as_str() {
                 Some("REQ") if kind == Kind::Drops => {
                     let _ = answer.send(Value::Null);
+                }
+                Some("REQ") if matches!(kind, Kind::Closes(_)) => {
+                    let Kind::Closes(why) = kind else {
+                        return;
+                    };
+                    let _ = answer.send(json!(["CLOSED", parts[1], why]));
                 }
                 Some("REQ") => {
                     let filters: Vec<Filter> = parts[2..]

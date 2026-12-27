@@ -10,15 +10,16 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use futures::stream::select_all;
 use futures::{Stream, StreamExt};
+use nostr::message::MachineReadablePrefix;
 use nostr::prelude::{
     Event, EventBuilder, EventId, Filter, FinalizeEvent, Keys, Kind, Metadata, PublicKey,
     RelayMessage, RelayUrl, SingleLetterTag, SubscriptionId, Tag, Timestamp,
 };
 use nostr_sdk::authenticator::SignerAuthenticator;
 use nostr_sdk::client::{Client, ClientNotification, ReqTarget};
-use nostr_sdk::monitor::{Monitor, MonitorNotification};
-use nostr_sdk::relay::RelayStatus;
+use nostr_sdk::relay::{RelayNotification, RelayStatus};
 use tokio::sync::watch;
 use url::Url;
 
@@ -113,6 +114,16 @@ pub struct FollowList {
     pub names_me: bool,
 }
 
+/// What the reads of the followers share.
+#[derive(Debug, Default)]
+struct Followed {
+    /// Those reported as followers, to be asked about again: an unfollow takes the player out
+    /// of a list, so asking for the lists that name them doesn't find it.
+    keys: HashSet<PublicKey>,
+    /// What the last read gave, `None` when no relay answered it.
+    last: Option<Followers>,
+}
+
 /// Who follows this player.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Followers {
@@ -142,9 +153,9 @@ pub struct LobbyClient {
     heard: Heard,
     /// The date of the last listing of each game.
     listed: Arc<Mutex<HashMap<String, u64>>>,
-    /// Those reported as followers, to be asked about again: an unfollow takes the player out
-    /// of a list, so asking for the lists that name them doesn't find it.
-    followed: Arc<tokio::sync::Mutex<HashSet<PublicKey>>>,
+    followed: Arc<tokio::sync::Mutex<Followed>>,
+    /// How many reads of the followers have ended.
+    follower_reads: Arc<AtomicU64>,
     /// How many relays are still being sent something.
     sending: Arc<tokio::sync::watch::Sender<usize>>,
     keys: Keys,
@@ -207,14 +218,12 @@ impl LobbyClient {
         // Relays like strfry only serve gift wraps (kind 1059) to their authenticated recipient.
         let client = Client::builder()
             .authenticator(SignerAuthenticator::new(identity.keys().clone()))
-            // tells a question that waits when a relay drops, which no message does
-            .monitor(Monitor::new(64))
             .build();
         for url in relays {
             client.add_relay(url.as_str()).await?;
         }
         let heard = Heard::default();
-        heard.listen(&client);
+        heard.listen(&client).await;
         let settle_by = Instant::now() + CONNECT_WAIT;
         client.connect().await;
         wait_for_relays(&client, settle_by, Some(CONNECT_GRACE)).await;
@@ -224,6 +233,7 @@ impl LobbyClient {
             heard,
             listed: Arc::default(),
             followed: Arc::default(),
+            follower_reads: Arc::default(),
             sending: Arc::default(),
             keys: identity.keys().clone(),
             contacts: Arc::new(Mutex::new(None)),
@@ -621,10 +631,21 @@ impl LobbyClient {
 
     /// The keys whose newest follow list (kind 3) names this player. It takes the place of the
     /// list the caller had, so every relay gets its time, and [`Followers::whole`] says whether
-    /// they all answered. An error when none did.
+    /// they all answered. An error when none did. A call made while another reads takes what
+    /// that one gets.
     pub async fn followers(&self) -> Result<Followers> {
-        // one at a time, so that an older answer can't undo what a newer one learned
+        let ended = self.follower_reads.load(Ordering::Acquire);
         let mut followed = self.followed.lock().await;
+        if self.follower_reads.load(Ordering::Acquire) != ended {
+            return followed.last.clone().ok_or(Error::NoAnswer);
+        }
+        let read = self.read_followers(&mut followed.keys).await;
+        followed.last = read.as_ref().ok().cloned();
+        self.follower_reads.fetch_add(1, Ordering::Release);
+        read
+    }
+
+    async fn read_followers(&self, followed: &mut HashSet<PublicKey>) -> Result<Followers> {
         let me = self.public_key();
         let tagged = Filter::new()
             .kind(Kind::ContactList)
@@ -1428,20 +1449,23 @@ impl LobbyClient {
     ) -> Answer {
         self.settled().await;
         let id = SubscriptionId::generate();
-        // Listen before subscribing so nothing sent in between is missed.
-        let mut notifications = self.client.notifications();
         // not the sdk's auto-close: `unsubscribe` leaves such a subscription running
         let guard = Unsubscribe {
             client: self.client.clone(),
             id: id.clone(),
         };
-        // before the question goes, so that no change of status is missed
-        let mut changes = self
-            .client
-            .monitor()
-            .expect("connect gives the client one")
-            .subscribe();
         let relays = self.client.relays().await;
+        // Listen before subscribing so nothing sent in between is missed. Each relay's own
+        // stream has what it said, its status and how its login went, in the order they came.
+        let mut notifications = select_all(
+            relays
+                .iter()
+                .filter(|(url, _)| only.as_ref().is_none_or(|o| o == *url))
+                .map(|(url, r)| {
+                    let url = url.clone();
+                    r.notifications().map(move |n| (url.clone(), n))
+                }),
+        );
         // before the question goes, so that a quick answer can't come first
         for (url, r) in &relays {
             if only.as_ref().is_none_or(|o| o == url) && r.status().is_connected() {
@@ -1485,24 +1509,36 @@ impl LobbyClient {
             give_up = quiet
                 .then(|| give_up.unwrap_or_else(|| tokio::time::Instant::now() + SILENT_GRACE));
             let until = give_up.map_or(deadline, |t| t.min(deadline));
-            // in this order, so that what a relay sent before it dropped is taken first
             let next = tokio::select! {
-                biased;
                 next = tokio::time::timeout_at(until, notifications.next()) => next,
                 Ok(()) = another.changed() => continue,
-                Ok(MonitorNotification::StatusChanged { relay_url, status }) = changes.recv() => {
-                    let gone = matches!(status, RelayStatus::Disconnected | RelayStatus::Terminated);
-                    if gone && waiting.remove(&relay_url) {
-                        answer.complete = false;
+            };
+            let Ok(Some((relay_url, n))) = next else {
+                break;
+            };
+            // the cases in which the sdk's own fetch stops waiting for a relay, besides what
+            // it sends about the question
+            let message = match n {
+                RelayNotification::Message { message } => message,
+                RelayNotification::RelayStatus { status } => {
+                    if matches!(
+                        status,
+                        RelayStatus::Disconnected
+                            | RelayStatus::Terminated
+                            | RelayStatus::Banned
+                            | RelayStatus::Sleeping
+                            | RelayStatus::Shutdown
+                    ) {
+                        answer.complete &= !waiting.remove(&relay_url);
                     }
                     continue;
                 }
-            };
-            let Ok(Some(n)) = next else {
-                break;
-            };
-            let ClientNotification::Message { relay_url, message } = n else {
-                continue;
+                RelayNotification::AuthenticationFailed => {
+                    self.heard.login(&relay_url, false);
+                    answer.complete &= !waiting.remove(&relay_url);
+                    continue;
+                }
+                _ => continue,
             };
             // the listener that lives with the client may not have got to it yet
             self.heard.from(&relay_url);
@@ -1526,8 +1562,12 @@ impl LobbyClient {
                     answer.answered = true;
                     waiting.remove(&relay_url);
                 }
-                // the sdk subscribes again once it has authenticated
-                RelayMessage::Closed { message, .. } if !message.contains("auth-required") => {
+                // the sdk subscribes again once it has logged in, unless it couldn't
+                RelayMessage::Closed { message, .. }
+                    if MachineReadablePrefix::parse(&message)
+                        != Some(MachineReadablePrefix::AuthRequired)
+                        || self.heard.refused_login(&relay_url) =>
+                {
                     answer.complete = false;
                     waiting.remove(&relay_url);
                 }

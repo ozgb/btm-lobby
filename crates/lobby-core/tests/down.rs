@@ -10,7 +10,7 @@ use lobby_core::protocol::{Body, ListingState, Message, new_game_id};
 use lobby_core::room::{Admit, Room, RoomSetup};
 use lobby_core::{Identity, LobbyClient};
 use nostr::prelude::{Event, EventBuilder, FinalizeEvent, Keys, Kind as EventKind, Tag, Timestamp};
-use standin::{Kind, Relay};
+use standin::{Kind, Login, Relay};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -315,6 +315,93 @@ async fn a_relay_that_drops_during_a_question_isnt_waited_for() {
             client.profiles(&nobody).await.unwrap();
         }
         assert!(started.elapsed() < 3 * SECOND, "{:?}", started.elapsed());
+    }
+}
+
+#[tokio::test]
+async fn a_relay_that_closes_the_question_isnt_waited_for() {
+    let good = Relay::start(Kind::Good).await;
+    for why in [
+        "",
+        "blocked: no",
+        "rate-limited: slow down",
+        "restricted: not for auth-required players",
+    ] {
+        let closes = Relay::start(Kind::Closes(why)).await;
+        let (client, _) = client(&[&good.url, &closes.url]).await;
+        let started = Instant::now();
+        assert!(!client.followers().await.unwrap().whole, "{why}");
+        assert!(started.elapsed() < 3 * SECOND, "{why}");
+    }
+}
+
+#[tokio::test]
+async fn a_relay_that_refuses_the_login_isnt_waited_for() {
+    let good = Relay::start(Kind::Good).await;
+    for login in [Login::Refuses, Login::RefusesOnce, Login::RefusesUnclosed] {
+        let relay = Relay::start(Kind::Login(login)).await;
+        let (client, _) = client(&[&good.url, &relay.url]).await;
+        for call in 0..2 {
+            // one that never closes is silent about later questions, not refusing them
+            if login == Login::RefusesUnclosed && call == 1 {
+                break;
+            }
+            let started = Instant::now();
+            assert!(!client.followers().await.unwrap().whole, "{login:?} {call}");
+            assert!(started.elapsed() < 3 * SECOND, "{login:?} {call}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_relay_that_takes_the_login_is_waited_for() {
+    let relay = Relay::start(Kind::Login(Login::Accepts)).await;
+    let (client, _) = client(&[&relay.url]).await;
+    let follower = Keys::generate();
+    relay.add(contacts(&follower, &[&client], Timestamp::now().as_secs()));
+    let found = client.followers().await.unwrap();
+    assert!(found.whole);
+    assert_eq!(found.keys, [follower.public_key()]);
+}
+
+#[tokio::test]
+async fn closing_the_connection_ends_a_waiting_question() {
+    let mute = Relay::start(Kind::Mute).await;
+    let (client, _) = client(&[&mute.url]).await;
+    let asking = tokio::spawn({
+        let client = client.clone();
+        async move { client.followers().await }
+    });
+    tokio::time::sleep(SECOND / 2).await;
+    let started = Instant::now();
+    client.disconnect().await;
+    assert!(asking.await.unwrap().is_err());
+    assert!(started.elapsed() < 3 * SECOND);
+}
+
+#[tokio::test]
+async fn followers_asked_for_during_a_read_share_it() {
+    let good = Relay::start(Kind::Good).await;
+    for relays in [vec![Kind::Good, Kind::Mute], vec![Kind::Mute]] {
+        let mut started_relays = Vec::new();
+        for kind in &relays {
+            started_relays.push(match kind {
+                Kind::Good => None,
+                kind => Some(Relay::start(*kind).await),
+            });
+        }
+        let urls: Vec<&str> = started_relays
+            .iter()
+            .map(|r| r.as_ref().map_or(good.url.as_str(), |r| r.url.as_str()))
+            .collect();
+        let (client, _) = client(&urls).await;
+        let started = Instant::now();
+        let all = futures::future::join_all((0..4).map(|_| client.followers())).await;
+        assert!(started.elapsed() < 20 * SECOND, "{:?}", started.elapsed());
+        for found in &all {
+            assert_eq!(found.is_ok(), urls.len() == 2);
+            assert!(found.as_ref().map_or(true, |f| !f.whole));
+        }
     }
 }
 
