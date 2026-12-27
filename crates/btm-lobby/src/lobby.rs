@@ -437,12 +437,6 @@ pub enum Msg {
     BtmStarted(Result<(), String>),
     BtmEnded(Result<Ended, String>),
     Follows(Result<Vec<PublicKey>, String>),
-    /// Followers from an answer that not every relay gave: those known before stay, but for
-    /// `gone`.
-    SomeFollowers {
-        keys: Vec<PublicKey>,
-        gone: Vec<PublicKey>,
-    },
     Followers(Result<Vec<PublicKey>, String>),
     Profiles(HashMap<PublicKey, Profile>),
     /// Whether players ever opened the lobby, without those it isn't known of.
@@ -2350,14 +2344,6 @@ impl Lobby {
                 return fx;
             }
             Msg::Follows(Err(e)) => return self.follows_failed(&e.to_string()),
-            Msg::SomeFollowers { keys, gone } => {
-                // applied to the list as it is now: it may have changed since it was asked for
-                let mut all = self.followers.clone();
-                all.retain(|pk| !gone.contains(pk) && !keys.contains(pk));
-                all.extend(keys);
-                all.sort();
-                return self.update(Msg::Followers(Ok(all)));
-            }
             Msg::Followers(Ok(mut keys)) => {
                 keys.retain(|pk| *pk != self.me);
                 let before = self.friends();

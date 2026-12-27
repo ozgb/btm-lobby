@@ -21,31 +21,14 @@ pub enum Kind {
     Late(Duration),
     /// On a question, says something else after a fifth of a second and answers after this long.
     Stirs(Duration),
-    /// Answers a question with its first event over and over, and never ends.
-    Repeats,
     /// Closes the connection when asked something.
     Drops,
-    /// Closes every question, saying this.
-    Closes(&'static str),
-    /// Wants a login before it answers a question.
-    Login(Login),
+    /// Asks for a login, refuses it, and answers the question all the same, a moment later.
+    RefusesLogin,
     /// Sends what it has with this long between one event and the next.
     Trickle(Duration),
     /// Refuses what is published.
     Deny,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Login {
-    Accepts,
-    /// Asks for one again at every question.
-    Refuses,
-    /// Asks at the first question only.
-    RefusesOnce,
-    /// Never closes the question it asked a login for.
-    RefusesUnclosed,
-    /// Asks for one, refuses it, and answers the question all the same, a moment later.
-    RefusesButServes,
 }
 
 pub struct Relay {
@@ -138,7 +121,6 @@ async fn serve(
             }
         }
     });
-    let (mut challenged, mut logged_in) = (false, false);
     while let Some(Ok(message)) = read.next().await {
         let Ok(text) = message.to_text() else {
             continue;
@@ -150,27 +132,14 @@ async fn serve(
         if kind == Kind::Mute {
             continue;
         }
-        let mut late = false;
-        if let Kind::Login(login) = kind {
+        let late = kind == Kind::RefusesLogin && parts[0] == "REQ";
+        if kind == Kind::RefusesLogin {
             if parts[0] == "AUTH" {
-                logged_in = login == Login::Accepts;
-                let why = if logged_in { "" } else { "restricted: not you" };
-                let _ = answer.send(json!(["OK", parts[1]["id"], logged_in, why]));
+                let _ = answer.send(json!(["OK", parts[1]["id"], false, "restricted: not you"]));
                 continue;
             }
-            if parts[0] == "REQ" && !logged_in {
-                if !(challenged && login == Login::RefusesOnce) {
-                    let _ = answer.send(json!(["AUTH", "who is it"]));
-                    challenged = true;
-                }
-                // after the refusal has got there
-                late = login == Login::RefusesButServes;
-                if !late {
-                    if login != Login::RefusesUnclosed {
-                        let _ = answer.send(json!(["CLOSED", parts[1], "auth-required: log in"]));
-                    }
-                    continue;
-                }
+            if late {
+                let _ = answer.send(json!(["AUTH", "who is it"]));
             }
         }
         let (answer, stored) = (answer.clone(), stored.clone());
@@ -184,12 +153,6 @@ async fn serve(
             match parts[0].as_str() {
                 Some("REQ") if kind == Kind::Drops => {
                     let _ = answer.send(Value::Null);
-                }
-                Some("REQ") if matches!(kind, Kind::Closes(_)) => {
-                    let Kind::Closes(why) = kind else {
-                        return;
-                    };
-                    let _ = answer.send(json!(["CLOSED", parts[1], why]));
                 }
                 Some("REQ") => {
                     let filters: Vec<Filter> = parts[2..]
@@ -207,19 +170,6 @@ async fn serve(
                         tokio::time::sleep(Duration::from_millis(200)).await;
                         let _ = answer.send(json!(["NOTICE", "working"]));
                         tokio::time::sleep(wait - Duration::from_millis(200)).await;
-                    }
-                    if kind == Kind::Repeats {
-                        // a few at a time, so that the channel doesn't fill the memory
-                        while let Some(e) = found.first() {
-                            for _ in 0..8 {
-                                let _ = answer.send(json!(["EVENT", parts[1], e]));
-                            }
-                            tokio::time::sleep(Duration::from_millis(1)).await;
-                            if answer.is_closed() {
-                                break;
-                            }
-                        }
-                        return;
                     }
                     for (n, e) in found.into_iter().enumerate() {
                         if let Kind::Trickle(wait) = kind

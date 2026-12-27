@@ -13,7 +13,7 @@ use lobby_core::protocol::{Body, ListingState, Message, new_game_id};
 use lobby_core::room::{Admit, Room, RoomSetup};
 use lobby_core::{Identity, LobbyClient};
 use nostr::prelude::{Event, EventBuilder, FinalizeEvent, Keys, Kind as EventKind, Tag, Timestamp};
-use standin::{Kind, Login, Relay};
+use standin::{Kind, Relay};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -243,186 +243,40 @@ async fn a_relay_asked_on_its_own_isnt_given_up_before_another_has_answered() {
 }
 
 #[tokio::test]
-async fn the_list_of_followers_waits_for_every_relay() {
+async fn a_relay_that_drops_during_a_shown_question_isnt_waited_for() {
     let good = Relay::start(Kind::Good).await;
-    let quiet = Relay::start(Kind::Mute).await;
-    let (client, me) = with_silent(&good, &quiet).await;
-    let follower = Keys::generate();
-    let list = EventBuilder::new(EventKind::ContactList, "")
-        .tags([Tag::public_key(me.public_key())])
-        .finalize(&follower)
-        .unwrap();
-    quiet.add(list);
-    quiet.now(Kind::Lag(2 * SECOND));
-    let found = client.followers().await.unwrap();
-    assert_eq!(found.keys, [follower.public_key()]);
-    assert!(found.whole);
-}
-
-fn contacts(of: &Keys, names: &[&LobbyClient], at: u64) -> Event {
-    EventBuilder::new(EventKind::ContactList, "")
-        .tags(names.iter().map(|c| Tag::public_key(c.public_key())))
-        .custom_created_at(Timestamp::from(at))
-        .finalize(of)
-        .unwrap()
+    let drops = Relay::start(Kind::Drops).await;
+    let (client, _) = client(&[&good.url, &drops.url]).await;
+    let started = Instant::now();
+    let nobody = [Keys::generate().public_key()];
+    client.profiles(&nobody).await.unwrap();
+    assert!(started.elapsed() < 3 * SECOND, "{:?}", started.elapsed());
 }
 
 #[tokio::test]
-async fn followers_say_when_a_relay_didnt_answer_and_who_is_gone() {
+async fn a_client_that_is_left_stops_reading_at_once_and_publishes_nothing_more() {
     let good = Relay::start(Kind::Good).await;
-    let other = Relay::start(Kind::Good).await;
-    let (client, _) = client(&[&good.url, &other.url]).await;
-    let [stays, leaves, elsewhere] = [(); 3].map(|()| Keys::generate());
-    let now = Timestamp::now().as_secs();
-    good.add(contacts(&stays, &[&client], now - 10));
-    good.add(contacts(&leaves, &[&client], now - 10));
-    other.add(contacts(&elsewhere, &[&client], now - 10));
-    let found = client.followers().await.unwrap();
-    assert!(found.whole && found.keys.len() == 3 && found.gone.is_empty());
-
-    good.add(contacts(&leaves, &[], now));
-    other.now(Kind::Mute);
-    let found = client.followers().await.unwrap();
-    assert!(!found.whole);
-    assert_eq!(found.keys, [stays.public_key()]);
-    // the one only the mute relay knows of is neither there nor gone
-    assert_eq!(found.gone, [leaves.public_key()]);
-}
-
-#[tokio::test]
-async fn a_cut_answer_about_followers_is_not_the_whole_list() {
-    let good = Relay::start(Kind::Good).await;
-    let loud = Relay::start(Kind::Repeats).await;
-    let (client, _) = client(&[&good.url, &loud.url]).await;
-    let follower = Keys::generate();
-    let list = EventBuilder::new(EventKind::ContactList, "n".repeat(60_000))
-        .tags([Tag::public_key(client.public_key())])
-        .finalize(&follower)
-        .unwrap();
-    loud.add(list);
-    let found = client.followers().await.unwrap();
-    assert!(!found.whole);
-}
-
-#[tokio::test]
-async fn a_relay_that_drops_during_a_question_isnt_waited_for() {
-    let good = Relay::start(Kind::Good).await;
-    for followers in [false, true] {
-        let drops = Relay::start(Kind::Drops).await;
-        let (client, _) = client(&[&good.url, &drops.url]).await;
-        let started = Instant::now();
-        if followers {
-            assert!(!client.followers().await.unwrap().whole);
-        } else {
-            let nobody = [Keys::generate().public_key()];
-            client.profiles(&nobody).await.unwrap();
-        }
-        assert!(started.elapsed() < 3 * SECOND, "{:?}", started.elapsed());
-    }
-}
-
-#[tokio::test]
-async fn a_relay_that_closes_the_question_isnt_waited_for() {
-    let good = Relay::start(Kind::Good).await;
-    for why in [
-        "",
-        "blocked: no",
-        "rate-limited: slow down",
-        "restricted: not for auth-required players",
-    ] {
-        let closes = Relay::start(Kind::Closes(why)).await;
-        let (client, _) = client(&[&good.url, &closes.url]).await;
-        let started = Instant::now();
-        assert!(!client.followers().await.unwrap().whole, "{why}");
-        assert!(started.elapsed() < 3 * SECOND, "{why}");
-    }
-}
-
-#[tokio::test]
-async fn a_relay_that_refuses_the_login_isnt_waited_for() {
-    let good = Relay::start(Kind::Good).await;
-    for login in [Login::Refuses, Login::RefusesOnce] {
-        let relay = Relay::start(Kind::Login(login)).await;
-        let (client, _) = client(&[&good.url, &relay.url]).await;
-        for call in 0..2 {
-            let started = Instant::now();
-            assert!(!client.followers().await.unwrap().whole, "{login:?} {call}");
-            assert!(started.elapsed() < 3 * SECOND, "{login:?} {call}");
-        }
-    }
-}
-
-#[tokio::test]
-async fn a_relay_that_takes_the_login_is_waited_for() {
-    let relay = Relay::start(Kind::Login(Login::Accepts)).await;
-    let (client, _) = client(&[&relay.url]).await;
-    let follower = Keys::generate();
-    relay.add(contacts(&follower, &[&client], Timestamp::now().as_secs()));
-    let found = client.followers().await.unwrap();
-    assert!(found.whole);
-    assert_eq!(found.keys, [follower.public_key()]);
-}
-
-#[tokio::test]
-async fn closing_the_connection_ends_a_waiting_question() {
     let mute = Relay::start(Kind::Mute).await;
-    let (client, _) = client(&[&mute.url]).await;
+    let (client, _) = client(&[&good.url, &mute.url]).await;
     let asking = tokio::spawn({
         let client = client.clone();
-        async move { client.followers().await }
+        async move {
+            let followed = client.follow(Keys::generate().public_key()).await;
+            (
+                followed,
+                client.followers().await,
+                client.opened_note(None).await,
+            )
+        }
     });
     tokio::time::sleep(SECOND / 2).await;
     let started = Instant::now();
-    client.disconnect().await;
-    assert!(asking.await.unwrap().is_err());
-    assert!(started.elapsed() < 3 * SECOND);
-}
-
-#[tokio::test]
-async fn followers_asked_for_during_a_read_share_it() {
-    let good = Relay::start(Kind::Good).await;
-    for relays in [vec![Kind::Good, Kind::Mute], vec![Kind::Mute]] {
-        let mut started_relays = Vec::new();
-        for kind in &relays {
-            started_relays.push(match kind {
-                Kind::Good => None,
-                kind => Some(Relay::start(*kind).await),
-            });
-        }
-        let urls: Vec<&str> = started_relays
-            .iter()
-            .map(|r| r.as_ref().map_or(good.url.as_str(), |r| r.url.as_str()))
-            .collect();
-        let (client, _) = client(&urls).await;
-        let started = Instant::now();
-        let all = futures::future::join_all((0..4).map(|_| client.followers())).await;
-        assert!(started.elapsed() < 20 * SECOND, "{:?}", started.elapsed());
-        for found in &all {
-            assert_eq!(found.is_ok(), urls.len() == 2);
-            assert!(found.as_ref().map_or(true, |f| !f.whole));
-        }
-    }
-}
-
-#[tokio::test]
-async fn with_no_relay_answering_the_followers_are_unknown_rather_than_none() {
-    let quiet = Relay::start(Kind::Mute).await;
-    let (client, _) = client(&[&quiet.url]).await;
-    assert!(client.followers().await.is_err());
-}
-
-#[tokio::test]
-async fn a_relay_that_repeats_itself_is_cut_off() {
-    let good = Relay::start(Kind::Good).await;
-    let loud = Relay::start(Kind::Repeats).await;
-    let other = Keys::generate();
-    let big = "n".repeat(60_000);
-    loud.add(profile(&other, &big));
-    let (client, _) = client(&[&good.url, &loud.url]).await;
-    let started = Instant::now();
-    let found = client.profiles(&[other.public_key()]).await.unwrap();
-    assert_eq!(found.len(), 1);
-    assert!(started.elapsed() < 7 * SECOND, "{:?}", started.elapsed());
+    client.leave();
+    let (followed, _, note) = asking.await.unwrap();
+    assert!(started.elapsed() < SECOND, "{:?}", started.elapsed());
+    assert!(followed.is_err(), "it rested on a read that was cut off");
+    assert!(note.is_err(), "a new note would be kept");
+    assert!(good.events().is_empty());
 }
 
 #[tokio::test]
@@ -473,16 +327,15 @@ async fn a_relay_that_is_down_doesnt_hold_up_the_first_question() {
 }
 
 /// How the second relay, the one that has what is about to be replaced, gets in the way.
-const HINDRANCES: [Kind; 4] = [
+const HINDRANCES: [Kind; 3] = [
     Kind::Lag(Duration::from_secs(2)),
-    Kind::Login(Login::RefusesButServes),
+    Kind::RefusesLogin,
     Kind::Drops,
-    Kind::Login(Login::RefusesUnclosed),
 ];
 
 /// Whether what only that relay has is missing from the answer however long it is waited for.
 fn lost(hindrance: Kind) -> bool {
-    matches!(hindrance, Kind::Drops | Kind::Login(Login::RefusesUnclosed))
+    hindrance == Kind::Drops
 }
 
 /// A client with a relay that has nothing and one that will be `hindrance`.
@@ -692,37 +545,50 @@ async fn a_hindered_relay_doesnt_set_a_mod_listing_back() {
     }
 }
 
+// Whatever a read gives the lobby, it gives it before the relays that replace these are asked.
 #[tokio::test]
-async fn a_relay_that_serves_without_the_login_it_asked_for_is_heard() {
-    let relay = Relay::start(Kind::Login(Login::RefusesButServes)).await;
-    let (client, _) = client(&[&relay.url]).await;
-    let follower = Keys::generate();
-    relay.add(contacts(&follower, &[&client], Timestamp::now().as_secs()));
-    for _ in 0..2 {
-        let found = client.followers().await.unwrap();
-        assert!(found.whole);
-        assert_eq!(found.keys, [follower.public_key()]);
-    }
-}
-
-#[tokio::test]
-async fn followers_asked_for_during_a_read_get_one_that_started_after() {
-    // it looks for its answer at once, and sends it two seconds on
-    let relay = Relay::start(Kind::Stirs(2 * SECOND)).await;
-    let (client, _) = client(&[&relay.url]).await;
-    let follower = Keys::generate();
-    let first = tokio::spawn({
-        let client = client.clone();
-        async move { client.followers().await.unwrap() }
-    });
-    tokio::time::sleep(SECOND / 2).await;
-    relay.add(contacts(&follower, &[&client], Timestamp::now().as_secs()));
-    let started = Instant::now();
-    let later = futures::future::join_all((0..3).map(|_| client.followers())).await;
-    assert!(first.await.unwrap().keys.is_empty());
-    for found in later {
-        assert_eq!(found.unwrap().keys, [follower.public_key()]);
-    }
-    // the read under way, and one more for all three
-    assert!(started.elapsed() < 9 * SECOND, "{:?}", started.elapsed());
+async fn every_read_of_a_client_that_is_left_ends_at_once() {
+    let mute = Relay::start(Kind::Mute).await;
+    let (c, me) = client(&[&mute.url]).await;
+    let pk = [me.public_key()];
+    let mod_key = ModKey {
+        author: pk[0],
+        id: "keys".into(),
+    };
+    let of = Subject::from(mod_key.clone());
+    let pack = lobby_core::packs::PackKey {
+        author: pk[0],
+        id: "friday".into(),
+    };
+    let digest = [pk[0].to_hex().parse().unwrap()];
+    let event = [profile(me.keys(), "me").id];
+    let reads = async {
+        tokio::join!(
+            c.follows(),
+            c.followers(),
+            c.follows_of(pk[0]),
+            c.followers_of(pk[0]),
+            c.followed_by(&pk),
+            c.profiles(&pk),
+            c.lobby_users(&pk),
+            c.mod_catalog(None),
+            c.mod_versions(&digest, &pk),
+            c.versions_by_id(&event),
+            c.mod_history(std::slice::from_ref(&mod_key)),
+            c.blossom_servers(&pk),
+            c.packs(None),
+            c.forks(&pack, None),
+            c.packs_by_key(std::slice::from_ref(&pack)),
+            c.mod_marks(std::slice::from_ref(&of), &pk),
+            c.mod_comments(&of, &pk),
+            c.dm_history(),
+        )
+    };
+    let leave = async {
+        tokio::time::sleep(SECOND / 2).await;
+        c.leave();
+        Instant::now()
+    };
+    let (_, left) = tokio::join!(reads, leave);
+    assert!(left.elapsed() < SECOND, "{:?}", left.elapsed());
 }

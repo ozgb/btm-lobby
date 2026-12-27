@@ -1056,6 +1056,7 @@ impl Services {
                 };
                 self.inner.hosted.lock().unwrap().take();
                 if let Some(c) = &old {
+                    c.leave();
                     let mut leaving = self.inner.leaving.lock().unwrap();
                     leaving.retain(LobbyClient::is_sending);
                     leaving.push(c.clone());
@@ -1077,20 +1078,17 @@ impl Services {
             }),
             Effect::Profile(effect) => Box::pin(async move { Some(s.read_profile(effect).await) }),
             Effect::Dms(effect) => Box::pin(async move { s.run_dms(effect).await }),
+            // what a client that was left read says nothing about the relays in use now, and the
+            // new one is asked as soon as it has connected
             Effect::FetchFollows => Box::pin(async move {
                 let c = s.client()?;
-                Some(Msg::Follows(c.follows().await.map_err(|e| e.to_string())))
+                let found = c.follows().await.map_err(|e| e.to_string());
+                (!c.has_left()).then_some(Msg::Follows(found))
             }),
             Effect::FetchFollowers => Box::pin(async move {
                 let c = s.client()?;
-                Some(match c.followers().await {
-                    Ok(f) if f.whole => Msg::Followers(Ok(f.keys)),
-                    Ok(f) => Msg::SomeFollowers {
-                        keys: f.keys,
-                        gone: f.gone,
-                    },
-                    Err(e) => Msg::Followers(Err(e.to_string())),
-                })
+                let found = c.followers().await.map_err(|e| e.to_string());
+                (!c.has_left()).then_some(Msg::Followers(found))
             }),
             Effect::FetchProfiles(keys) => Box::pin(async move {
                 let c = s.client()?;

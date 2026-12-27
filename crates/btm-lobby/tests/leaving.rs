@@ -73,3 +73,23 @@ async fn closing_waits_only_once_for_a_relay_that_says_nothing() {
     let took = started.elapsed();
     assert!(took < Duration::from_secs(8), "{took:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn follows_read_from_relays_that_were_replaced_are_not_reported() {
+    let good = Relay::start(Kind::Good).await;
+    let mute = Relay::start(Kind::Mute).await;
+    let dir = tempfile::tempdir().unwrap();
+    let services = services(dir.path());
+    for read in [Effect::FetchFollows, Effect::FetchFollowers] {
+        services
+            .run(Effect::Connect(vec![good.url.clone(), mute.url.clone()]))
+            .await;
+        let reading = tokio::spawn(services.run(read));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let started = Instant::now();
+        services.run(Effect::Connect(vec![good.url.clone()])).await;
+        assert!(reading.await.unwrap().is_none());
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(3), "{took:?}");
+    }
+}

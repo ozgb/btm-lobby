@@ -1588,22 +1588,6 @@ fn outside_address_changes_reach_the_host() {
 }
 
 #[test]
-fn followers_from_a_partial_answer_are_added_to_those_known() {
-    let (mut l, _) = ready("Me");
-    let [a, b, c] = [(); 3].map(|()| Identity::generate().public_key());
-    let mut known = vec![a, b];
-    known.sort();
-    l.update(Msg::Followers(Ok(known)));
-    l.update(Msg::SomeFollowers {
-        keys: vec![c],
-        gone: vec![b],
-    });
-    let mut left = vec![a, c];
-    left.sort();
-    assert_eq!(l.followers(), left);
-}
-
-#[test]
 fn friends_following_and_followers() {
     let (mut l, me) = ready("Me");
     assert_eq!(kinds(&l.update(Msg::Tab(Tab::Friends))), ["followers"]);
