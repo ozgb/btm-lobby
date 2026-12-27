@@ -1,4 +1,4 @@
-//! Which relays are silent: the last thing sent or asked ran out of time. Such a relay is still
+//! Which relays are silent: a publish, or a question for what is only shown, ran out of time. Such a relay is still
 //! sent and asked everything, but not waited for once another has done its part.
 
 use std::collections::{HashMap, HashSet};
@@ -30,8 +30,11 @@ impl Heard {
             self.note(url, false);
         }
         for (url, why) in failed {
-            // the sdk's words for a relay that never said whether it took the event
-            self.note(url, why == "timeout");
+            // the sdk's words for a relay that never said whether it took the event. Any other
+            // failure may come without a word from the relay, so it changes nothing.
+            if why == "timeout" {
+                self.note(url, true);
+            }
         }
     }
 }

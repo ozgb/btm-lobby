@@ -3,7 +3,7 @@
 //! Everything returns owned `Send + 'static` values, and the streams subscribe lazily on
 //! first poll, so they can run in UI tasks and back long-lived UI subscriptions.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -787,7 +787,7 @@ impl LobbyClient {
         let filter = Filter::new()
             .kind(Kind::BlossomServerList)
             .authors(authors.iter().copied());
-        Ok(newest_by_author(self.shown(filter).await?)
+        Ok(newest_by_author(self.fetch(filter).await?)
             .into_iter()
             .map(|(pubkey, event)| {
                 let servers = event
@@ -1381,9 +1381,7 @@ impl LobbyClient {
     async fn shown(&self, filter: Filter) -> Result<Vec<Event>> {
         self.settled().await;
         let (mut loud, mut quiet) = (Vec::new(), Vec::new());
-        // one that isn't connected gives an empty answer at once, which is no answer
-        let mut connected = false;
-        for (url, relay) in self.client.relays().await {
+        for url in self.client.relays().await.into_keys() {
             let silent = self.heard.is_silent(&url);
             let (client, heard, filter) = (self.client.clone(), self.heard.clone(), filter.clone());
             // a task of its own, so that a silent relay that answers after all is heard
@@ -1392,42 +1390,52 @@ impl LobbyClient {
                 let target = ReqTarget::single(url.clone(), [filter]);
                 let found = client.fetch_events(target).timeout(FETCH_TIMEOUT).await;
                 if let Ok(events) = &found {
-                    let ran_out = events.is_empty() && started.elapsed() >= FETCH_TIMEOUT;
-                    heard.note(&url, ran_out);
+                    // an empty answer that came early says nothing: it may not be connected
+                    if !events.is_empty() {
+                        heard.note(&url, false);
+                    } else if started.elapsed() >= FETCH_TIMEOUT {
+                        heard.note(&url, true);
+                    }
                 }
                 found
             });
             if silent {
                 quiet.push(asked);
             } else {
-                connected |= relay.status().is_connected();
                 loud.push(asked);
             }
         }
         let mut found = futures::future::join_all(loud).await;
-        let answered = connected && found.iter().any(|a| matches!(a, Ok(Ok(_))));
-        let rest = futures::future::join_all(quiet);
+        // the sdk's answer is empty also for a relay that refused or isn't there
+        let answered = found
+            .iter()
+            .any(|a| matches!(a, Ok(Ok(events)) if !events.is_empty()));
         if answered {
-            let rest = tokio::time::timeout(SILENT_GRACE, rest).await;
+            let deadline = tokio::time::Instant::now() + SILENT_GRACE;
+            let quiet = quiet
+                .into_iter()
+                .map(|asked| tokio::time::timeout_at(deadline, asked));
+            let rest = futures::future::join_all(quiet).await;
             found.extend(rest.into_iter().flatten());
         } else {
-            found.extend(rest.await);
+            found.extend(futures::future::join_all(quiet).await);
         }
-        let mut events = HashMap::new();
+        // ordered as the sdk orders them, which settles two of the same second
+        let mut events = BTreeSet::new();
         let mut failed = None;
         let mut any = false;
         for answer in found.into_iter().flatten() {
             match answer {
                 Ok(answer) => {
                     any = true;
-                    events.extend(answer.into_iter().map(|e| (e.id, e)));
+                    events.extend(answer);
                 }
                 Err(why) => failed = Some(why),
             }
         }
         match failed {
             Some(why) if !any => Err(why.into()),
-            _ => Ok(events.into_values().collect()),
+            _ => Ok(events.into_iter().collect()),
         }
     }
 

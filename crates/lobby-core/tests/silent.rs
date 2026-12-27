@@ -70,7 +70,7 @@ impl Relay {
     }
 }
 
-async fn client(relays: [&Relay; 2]) -> LobbyClient {
+async fn client<const N: usize>(relays: [&Relay; N]) -> LobbyClient {
     let dir = tempfile::tempdir().unwrap();
     let me = Identity::load_or_create(dir.path()).unwrap();
     LobbyClient::connect(&me, &relays.map(|r| r.url.clone()))
@@ -138,6 +138,18 @@ async fn a_question_learns_of_a_silent_relay_too() {
     profile(&client, &good).await;
     assert!(profile(&client, &good).await < 2 * SECOND);
     assert!(publish(&client).await < 2 * SECOND);
+}
+
+#[tokio::test]
+async fn one_silent_relay_doesnt_lose_what_another_sent_in_time() {
+    let good = Relay::start(Some(Duration::ZERO)).await;
+    let back = Relay::start(None).await;
+    let mute = Relay::start(None).await;
+    let client = client([&good, &back, &mute]).await;
+    publish(&client).await;
+    *back.pace.lock().unwrap() = Some(Duration::ZERO);
+    // only the one that was silent has it
+    assert!(profile(&client, &back).await < 2 * SECOND);
 }
 
 #[tokio::test]
