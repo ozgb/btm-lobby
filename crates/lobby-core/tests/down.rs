@@ -555,16 +555,17 @@ async fn a_hindered_relay_doesnt_shorten_the_follow_list() {
     }
 }
 
+// Refusing would keep a new player from following anybody while one of the relays is down.
 #[tokio::test]
-async fn a_list_that_only_a_relay_without_an_answer_has_isnt_started_over() {
+async fn a_first_follow_waits_for_an_answer_that_never_comes_and_is_published() {
     for hindrance in HINDRANCES.into_iter().filter(|h| lost(*h)) {
-        let (good, other, client, me) = hindered(hindrance).await;
-        let tags = vec![Tag::public_key(Keys::generate().public_key())];
-        other.add(dated(EventKind::ContactList, "", tags, before_now(), &me));
-        let followed = client.follow(Keys::generate().public_key()).await;
-        assert!(followed.is_err(), "{hindrance:?}");
-        client.flush().await;
-        assert!(good.events().is_empty(), "{hindrance:?}");
+        let (good, other, client, _) = hindered(hindrance).await;
+        let first = Keys::generate().public_key();
+        let started = Instant::now();
+        client.follow(first).await.unwrap();
+        waited(started, hindrance);
+        let list = newest(&client, [&good, &other], EventKind::ContactList).await;
+        assert_eq!(list.tags.public_keys().collect::<Vec<_>>(), [first]);
     }
 }
 

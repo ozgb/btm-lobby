@@ -622,7 +622,7 @@ impl LobbyClient {
     /// The keys this player follows (kind 3). An error when no relay answered: an empty list
     /// would then be a guess.
     pub async fn follows(&self) -> Result<Vec<PublicKey>> {
-        let (list, _) = self.contact_list().await?;
+        let list = self.contact_list().await?;
         let mut seen = HashSet::new();
         Ok(list
             .map(|e| e.tags.public_keys().filter(|pk| seen.insert(*pk)).collect())
@@ -732,11 +732,7 @@ impl LobbyClient {
     /// Adds `pubkey` to the follow list, keeping everything else in it (other clients' tags
     /// and content). Refused when no relay answered, since the list could not be read.
     pub async fn follow(&self, pubkey: PublicKey) -> Result<()> {
-        let (list, complete) = self.contact_list().await?;
-        // the one whose answer is missing may have one, which this key alone would replace
-        if list.is_none() && !complete {
-            return Err(Error::ContactsUnavailable);
-        }
+        let list = self.contact_list().await?;
         if list
             .as_ref()
             .is_some_and(|e| e.tags.public_keys().any(|pk| pk == pubkey))
@@ -754,7 +750,7 @@ impl LobbyClient {
     /// Removes `pubkey` from the follow list, keeping everything else in it. Refused when no
     /// relay answered.
     pub async fn unfollow(&self, pubkey: PublicKey) -> Result<()> {
-        let (Some(list), _) = self.contact_list().await? else {
+        let Some(list) = self.contact_list().await? else {
             return Ok(());
         };
         let target = pubkey.to_hex();
@@ -795,9 +791,8 @@ impl LobbyClient {
 
     /// The relays' newest list, unless the one we last published or saw is newer (relays can
     /// lag or miss it, and publishing from a stale list would drop follows). With no relay
-    /// answering, "no list" can't be told from "couldn't ask", so that is an error. The bool is
-    /// whether every relay that was asked gave all it has.
-    async fn contact_list(&self) -> Result<(Option<Event>, bool)> {
+    /// answering, "no list" can't be told from "couldn't ask", so that is an error.
+    async fn contact_list(&self) -> Result<Option<Event>> {
         let me = self.public_key();
         let filter = Filter::new().kind(Kind::ContactList).author(me);
         // also when only shown: imported blocks are settled by it, and that is kept
@@ -816,7 +811,7 @@ impl LobbyClient {
             (a, b) => a.or(b),
         };
         cached.clone_from(&newest);
-        Ok((newest, answer.complete))
+        Ok(newest)
     }
 
     /// The mods published by `authors`, or by anyone when it is `None`: the newest listing of
