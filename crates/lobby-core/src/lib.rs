@@ -4,6 +4,7 @@ pub mod client;
 pub mod comments;
 pub mod dm;
 mod error;
+mod heard;
 pub mod identity;
 pub mod marks;
 pub mod mods;

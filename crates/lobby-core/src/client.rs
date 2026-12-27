@@ -3,7 +3,7 @@
 //! Everything returns owned `Send + 'static` values, and the streams subscribe lazily on
 //! first poll, so they can run in UI tasks and back long-lived UI subscriptions.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,6 +22,7 @@ use url::Url;
 use crate::comments::{CommentDetails, CommentList, CommentVote, ModComment, removal, removes};
 use crate::dm::Dm;
 use crate::error::{Error, Result};
+use crate::heard::Heard;
 use crate::identity::Identity;
 use crate::marks::{MarkChange, ModKey, ModMark, Subject, Vote, mod_mark_kind};
 use crate::mods::{
@@ -43,6 +44,8 @@ const CONNECT_WAIT: Duration = Duration::from_secs(5);
 const CONNECT_GRACE: Duration = Duration::from_secs(1);
 const CONNECT_POLL: Duration = Duration::from_millis(20);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long a silent relay gets for what is only shown, once the others are done.
+const SILENT_GRACE: Duration = Duration::from_millis(500);
 const SEEN_MAX: usize = 10_000;
 const AUTH_RETRIES: u32 = 5;
 const AUTH_RETRY_DELAY: Duration = Duration::from_millis(500);
@@ -127,6 +130,8 @@ pub struct LobbyClient {
     marks: Arc<tokio::sync::Mutex<HashMap<Subject, ModMark>>>,
     /// When the player last voted on each comment, held through a vote.
     comment_votes: Arc<tokio::sync::Mutex<HashMap<EventId, u64>>>,
+    /// Which relays are silent.
+    heard: Heard,
 }
 
 /// Until every relay is connected or `deadline` has passed, or, with a `grace`, that long after
@@ -188,6 +193,7 @@ impl LobbyClient {
             settle_by,
             keys: identity.keys().clone(),
             contacts: Arc::new(Mutex::new(None)),
+            heard: Heard::default(),
             profile: Arc::default(),
             profile_asked: Arc::default(),
             marks: Arc::default(),
@@ -388,7 +394,7 @@ impl LobbyClient {
         let filter = Filter::new()
             .kind(Kind::Metadata)
             .authors(pubkeys.iter().copied());
-        Ok(newest_by_author(self.fetch(filter).await?)
+        Ok(newest_by_author(self.shown(filter).await?)
             .into_iter()
             .filter_map(|(pubkey, event)| {
                 let meta = Metadata::from_json(&event.content).ok()?;
@@ -538,7 +544,7 @@ impl LobbyClient {
             .kind(Kind::ContactList)
             .pubkey(me)
             .limit(FOLLOWERS_MAX);
-        let events = self.fetch(tagged).await?;
+        let events = self.shown(tagged).await?;
         self.still_following(me, events).await
     }
 
@@ -582,7 +588,7 @@ impl LobbyClient {
         // A relay can keep a stale list that still names a key after an unfollow, so each
         // author's newest list on any relay decides.
         let lists = Filter::new().kind(Kind::ContactList).authors(authors);
-        events.extend(self.fetch(lists).await?);
+        events.extend(self.shown(lists).await?);
         Ok(followers_in(whom, events))
     }
 
@@ -1370,9 +1376,99 @@ impl LobbyClient {
             .collect())
     }
 
+    /// `fetch` for what is only shown, never written back nor taken to be whole: the sdk's fetch
+    /// from each relay on its own, so that a silent one needn't be waited for.
+    async fn shown(&self, filter: Filter) -> Result<Vec<Event>> {
+        self.settled().await;
+        let (mut loud, mut quiet) = (Vec::new(), Vec::new());
+        for url in self.client.relays().await.into_keys() {
+            let silent = self.heard.is_silent(&url);
+            let (client, heard, filter) = (self.client.clone(), self.heard.clone(), filter.clone());
+            // a task of its own, so that a silent relay that answers after all is heard
+            let asked = tokio::spawn(async move {
+                let started = tokio::time::Instant::now();
+                let target = ReqTarget::single(url.clone(), [filter]);
+                let found = client.fetch_events(target).timeout(FETCH_TIMEOUT).await;
+                if let Ok(events) = &found {
+                    // an empty answer that came early says nothing: it may not be connected
+                    if !events.is_empty() {
+                        heard.note(&url, false);
+                    } else if started.elapsed() >= FETCH_TIMEOUT {
+                        heard.note(&url, true);
+                    }
+                }
+                found
+            });
+            if silent {
+                quiet.push(asked);
+            } else {
+                loud.push(asked);
+            }
+        }
+        let mut found = futures::future::join_all(loud).await;
+        // the sdk's answer is empty also for a relay that refused or isn't there
+        let answered = found
+            .iter()
+            .any(|a| matches!(a, Ok(Ok(events)) if !events.is_empty()));
+        if answered {
+            let deadline = tokio::time::Instant::now() + SILENT_GRACE;
+            let quiet = quiet
+                .into_iter()
+                .map(|asked| tokio::time::timeout_at(deadline, asked));
+            let rest = futures::future::join_all(quiet).await;
+            found.extend(rest.into_iter().flatten());
+        } else {
+            found.extend(futures::future::join_all(quiet).await);
+        }
+        // ordered as the sdk orders them, which settles two of the same second
+        let mut events = BTreeSet::new();
+        let mut failed = None;
+        let mut any = false;
+        for answer in found.into_iter().flatten() {
+            match answer {
+                Ok(answer) => {
+                    any = true;
+                    events.extend(answer);
+                }
+                Err(why) => failed = Some(why),
+            }
+        }
+        match failed {
+            Some(why) if !any => Err(why.into()),
+            _ => Ok(events.into_iter().collect()),
+        }
+    }
+
+    /// Sends to every relay and waits for each, but not for a silent one once another has taken
+    /// the event.
     async fn publish(&self, event: &Event) -> Result<()> {
         self.settled().await;
-        let output = self.client.send_event(event).await?;
+        let relays = self.client.relays().await;
+        let (quiet, loud): (Vec<RelayUrl>, Vec<RelayUrl>) = relays
+            .into_keys()
+            .partition(|url| self.heard.is_silent(url));
+        let output = if quiet.is_empty() || loud.is_empty() {
+            let output = self.client.send_event(event).await?;
+            self.heard.sent(&output.success, &output.failed);
+            output
+        } else {
+            let (client, heard, later) = (self.client.clone(), self.heard.clone(), event.clone());
+            let rest = tokio::spawn(async move {
+                let output = client.send_event(&later).to(quiet).await?;
+                heard.sent(&output.success, &output.failed);
+                Ok::<_, nostr_sdk::error::Error>(output)
+            });
+            let mut output = self.client.send_event(event).to(loud).await?;
+            self.heard.sent(&output.success, &output.failed);
+            if output.success.is_empty()
+                && let Ok(rest) = rest.await
+            {
+                let rest = rest?;
+                output.success.extend(rest.success);
+                output.failed.extend(rest.failed);
+            }
+            output
+        };
         if output.success.is_empty() {
             let reasons: Vec<String> = output
                 .failed

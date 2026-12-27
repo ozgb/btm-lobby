@@ -26,6 +26,8 @@ Constants live in `lobby_core::protocol`. All JSON has `"v": 1`; an unknown `v` 
 
 Text another player wrote (seat and `join` names, titles, maps, chat, profile names) loses its control, format and bidi characters (`lobby_core::text`) and is cut to its limit when it is parsed: names 12 characters, titles and maps 64, chat 500, direct messages 1000, profile names 32. A direct message keeps its line ends and tabs, but no empty lines. The host cleans its own title, map and names the same way.
 
+A relay is silent from when it lets a publish, or a question for what is only shown, run out of time, until it takes an event or sends one for such a question. It is still sent every event and asked every question, but once the other relays are done it isn't waited for when publishing, if one of them took the event, and gets 500 ms more for what is only shown (profiles, followers). What is written back or has to be whole waits for it as for any relay.
+
 ### 2.1 Game listing: kind 30777 (addressable), signed by the host
 
 - Tags: `["d", <game id: 16 random lowercase hex digits>]`, `["t", "btm-lobby"]`, `["expiration", <now + 120 s>]` (NIP-40).
