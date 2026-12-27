@@ -1,0 +1,142 @@
+//! Relays that answer, stay silent or are slow, inside the test process.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures::{SinkExt, StreamExt};
+use nostr::prelude::{Event, Filter};
+use serde_json::{Value, json};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kind {
+    Good,
+    /// Connects and never answers.
+    Mute,
+    /// Answers each message after this long.
+    Lag(Duration),
+    /// Completes the connection after this long.
+    Late(Duration),
+    /// Sends what it has with this long between one event and the next.
+    Trickle(Duration),
+    /// Refuses what is published.
+    Deny,
+}
+
+pub struct Relay {
+    pub url: String,
+    kind: Arc<Mutex<Kind>>,
+    stored: Arc<Mutex<Vec<Event>>>,
+}
+
+impl Relay {
+    pub async fn start(kind: Kind) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let stored: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let events = stored.clone();
+        let kind = Arc::new(Mutex::new(kind));
+        let now = kind.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                tokio::spawn(serve(tcp, now.clone(), events.clone()));
+            }
+        });
+        Self { url, kind, stored }
+    }
+
+    /// An address nothing listens on.
+    pub async fn refusing() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        format!("ws://{}", listener.local_addr().unwrap())
+    }
+
+    /// From the next message on.
+    pub fn now(&self, kind: Kind) {
+        *self.kind.lock().unwrap() = kind;
+    }
+
+    pub fn events(&self) -> Vec<Event> {
+        self.stored.lock().unwrap().clone()
+    }
+
+    pub fn add(&self, event: Event) {
+        self.stored.lock().unwrap().push(event);
+    }
+}
+
+async fn serve(tcp: TcpStream, now: Arc<Mutex<Kind>>, stored: Arc<Mutex<Vec<Event>>>) {
+    let first = *now.lock().unwrap();
+    if let Kind::Late(wait) = first {
+        tokio::time::sleep(wait).await;
+    }
+    let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else {
+        return;
+    };
+    let (mut write, mut read) = ws.split();
+    let (answer, mut answers) = mpsc::unbounded_channel::<Value>();
+    tokio::spawn(async move {
+        while let Some(value) = answers.recv().await {
+            if write.send(Message::text(value.to_string())).await.is_err() {
+                break;
+            }
+        }
+    });
+    while let Some(Ok(message)) = read.next().await {
+        let Ok(text) = message.to_text() else {
+            continue;
+        };
+        let Ok(Value::Array(parts)) = serde_json::from_str(text) else {
+            continue;
+        };
+        let kind = *now.lock().unwrap();
+        if kind == Kind::Mute {
+            continue;
+        }
+        let (answer, stored) = (answer.clone(), stored.clone());
+        tokio::spawn(async move {
+            if let Kind::Lag(wait) = kind {
+                tokio::time::sleep(wait).await;
+            }
+            match parts[0].as_str() {
+                Some("REQ") => {
+                    let filters: Vec<Filter> = parts[2..]
+                        .iter()
+                        .filter_map(|f| serde_json::from_value(f.clone()).ok())
+                        .collect();
+                    let found: Vec<Value> = stored
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|e| filters.iter().any(|f| f.match_event(e, Default::default())))
+                        .map(|e| serde_json::from_str(&e.as_json()).unwrap())
+                        .collect();
+                    for (n, e) in found.into_iter().enumerate() {
+                        if let Kind::Trickle(wait) = kind
+                            && n > 0
+                        {
+                            tokio::time::sleep(wait).await;
+                        }
+                        let _ = answer.send(json!(["EVENT", parts[1], e]));
+                    }
+                    let _ = answer.send(json!(["EOSE", parts[1]]));
+                }
+                Some("EVENT") => {
+                    let Ok(event) = Event::from_json(parts[1].to_string()) else {
+                        return;
+                    };
+                    let id = event.id.to_hex();
+                    let ok = kind != Kind::Deny;
+                    if ok {
+                        stored.lock().unwrap().push(event);
+                    }
+                    let why = if ok { "" } else { "blocked: no" };
+                    let _ = answer.send(json!(["OK", id, ok, why]));
+                }
+                _ => {}
+            }
+        });
+    }
+}

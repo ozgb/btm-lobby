@@ -17,6 +17,7 @@ use nostr::prelude::{
 };
 use nostr_sdk::authenticator::SignerAuthenticator;
 use nostr_sdk::client::{Client, ClientNotification, ReqTarget};
+use nostr_sdk::relay::RelayStatus;
 use url::Url;
 
 use crate::comments::{CommentDetails, CommentList, CommentVote, ModComment, removal, removes};
@@ -43,6 +44,9 @@ const CONNECT_WAIT: Duration = Duration::from_secs(5);
 const CONNECT_GRACE: Duration = Duration::from_secs(1);
 const CONNECT_POLL: Duration = Duration::from_millis(20);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long a relay that is down, or said nothing the last time, is waited for once another has
+/// answered.
+const SILENT_GRACE: Duration = Duration::from_millis(500);
 const SEEN_MAX: usize = 10_000;
 const AUTH_RETRIES: u32 = 5;
 const AUTH_RETRY_DELAY: Duration = Duration::from_millis(500);
@@ -116,6 +120,13 @@ pub struct LobbyClient {
     client: Client,
     /// When the relays that were slow to connect are no longer waited for.
     settle_by: Instant,
+    /// The relays that said nothing to a question for as long as it was waited for. Taken off
+    /// as soon as they say something.
+    silent: Arc<Mutex<HashSet<RelayUrl>>>,
+    /// The silent ones that a question already given up on is still listening to.
+    listening: Arc<Mutex<HashSet<RelayUrl>>>,
+    /// How many relays are still being sent something.
+    sending: Arc<tokio::sync::watch::Sender<usize>>,
     keys: Keys,
     contacts: Arc<Mutex<Option<Event>>>,
     /// The player's own profile as last published, held through a change.
@@ -164,8 +175,8 @@ impl std::fmt::Debug for LobbyClient {
 impl LobbyClient {
     /// Adds the relays and connects. Waits for all of them, but once one has connected no more
     /// than a moment for the rest, so that a relay that is down doesn't hold the lobby up. Those
-    /// keep connecting: subscriptions reach them when they do, and everything else is asked or
-    /// published only once they have had their time (see `settled`).
+    /// keep connecting: subscriptions and what is published reach them when they do, and what
+    /// is asked once waits until they have had their time (see `settled`).
     pub async fn connect(identity: &Identity, relays: &[String]) -> Result<Self> {
         if relays.is_empty() {
             return Err(Error::NoRelays);
@@ -186,6 +197,9 @@ impl LobbyClient {
         Ok(Self {
             client,
             settle_by,
+            silent: Arc::default(),
+            listening: Arc::default(),
+            sending: Arc::default(),
             keys: identity.keys().clone(),
             contacts: Arc::new(Mutex::new(None)),
             profile: Arc::default(),
@@ -221,8 +235,15 @@ impl LobbyClient {
         relays
     }
 
-    /// Disconnects from every relay; streams end.
+    /// Until no relay is still being sent something: publishing returns once one has taken it.
+    pub async fn flush(&self) {
+        let _ = self.sending.subscribe().wait_for(|left| *left == 0).await;
+    }
+
+    /// Disconnects from every relay, once they have had what is on its way to them, or 5 s;
+    /// streams end.
     pub async fn shutdown(&self) {
+        let _ = tokio::time::timeout(CONNECT_WAIT, self.flush()).await;
         self.client.shutdown().await;
     }
 
@@ -421,7 +442,7 @@ impl LobbyClient {
         }
         let me = self.public_key();
         let filter = Filter::new().kind(Kind::Metadata).author(me);
-        let answer = self.query(filter, usize::MAX).await;
+        let answer = self.query_all(filter, usize::MAX).await;
         let old = answer
             .events
             .into_iter()
@@ -469,7 +490,9 @@ impl LobbyClient {
         if let Some(note) = kept.and_then(|json| users::read_note(json, &me)) {
             return Ok(note.as_json());
         }
-        let answer = self.query(Self::user_notes(&[me]), MODS_BYTES_MAX).await;
+        let answer = self
+            .query_all(Self::user_notes(&[me]), MODS_BYTES_MAX)
+            .await;
         let theirs = answer
             .events
             .into_iter()
@@ -524,7 +547,7 @@ impl LobbyClient {
     /// The keys this player follows (kind 3). An error when no relay answered: an empty list
     /// would then be a guess.
     pub async fn follows(&self) -> Result<Vec<PublicKey>> {
-        let list = self.contact_list().await?;
+        let list = self.contact_list(false).await?;
         let mut seen = HashSet::new();
         Ok(list
             .map(|e| e.tags.public_keys().filter(|pk| seen.insert(*pk)).collect())
@@ -589,7 +612,7 @@ impl LobbyClient {
     /// Adds `pubkey` to the follow list, keeping everything else in it (other clients' tags
     /// and content). Refused when no relay answered, since the list could not be read.
     pub async fn follow(&self, pubkey: PublicKey) -> Result<()> {
-        let list = self.contact_list().await?;
+        let list = self.contact_list(true).await?;
         if list
             .as_ref()
             .is_some_and(|e| e.tags.public_keys().any(|pk| pk == pubkey))
@@ -607,7 +630,7 @@ impl LobbyClient {
     /// Removes `pubkey` from the follow list, keeping everything else in it. Refused when no
     /// relay answered.
     pub async fn unfollow(&self, pubkey: PublicKey) -> Result<()> {
-        let Some(list) = self.contact_list().await? else {
+        let Some(list) = self.contact_list(true).await? else {
             return Ok(());
         };
         let target = pubkey.to_hex();
@@ -649,10 +672,15 @@ impl LobbyClient {
     // The relays' newest list, unless the one we last published or saw is newer (relays can
     // lag or miss it, and publishing from a stale list would drop follows). With no relay
     // answering, "no list" can't be told from "couldn't ask", so that is an error.
-    async fn contact_list(&self) -> Result<Option<Event>> {
+    /// `to_change`: the list is about to be replaced, so no relay is given up on early.
+    async fn contact_list(&self, to_change: bool) -> Result<Option<Event>> {
         let me = self.public_key();
         let filter = Filter::new().kind(Kind::ContactList).author(me);
-        let answer = self.query(filter, usize::MAX).await;
+        let answer = if to_change {
+            self.query_all(filter, usize::MAX).await
+        } else {
+            self.query(filter, usize::MAX).await
+        };
         let fetched = answer
             .events
             .into_iter()
@@ -805,9 +833,11 @@ impl LobbyClient {
         let now = Timestamp::now();
         // relays keep the listing with the later created_at, as with the follow list
         let listing_at = self
-            .fetch(filter)
-            .await?
+            .query_all(filter, usize::MAX)
+            .await
+            .events
             .iter()
+            .filter(|e| e.verify().is_ok())
             .map(|e| e.created_at + 1)
             .fold(now, Ord::max);
         let (version, listing) = draft.to_events(&self.keys, now, listing_at)?;
@@ -964,7 +994,8 @@ impl LobbyClient {
     async fn own_pack(&self, id: &str) -> Result<Option<PublishedPack>> {
         let me = self.public_key();
         let filter = Filter::new().kind(pack_kind()).author(me).identifier(id);
-        let (events, _) = self.ask_some(filter, MODS_BYTES_MAX).await?;
+        // it is about to be replaced, so no relay is given up on early
+        let (events, _) = some_of(self.query_all(filter, MODS_BYTES_MAX).await)?;
         let packs = events.iter().filter_map(PublishedPack::from_event);
         Ok(PublishedPack::newest(packs.filter(|p| p.author == me && p.id == id)).pop())
     }
@@ -1048,7 +1079,7 @@ impl LobbyClient {
                 ask = ask.until(t);
             }
             let target = ReqTarget::single(relay.clone(), [ask]);
-            let answer = self.query_at(target, MODS_BYTES_MAX).await;
+            let answer = self.query_at(target, MODS_BYTES_MAX, false).await;
             if page == 0 && !answer.answered && answer.events.is_empty() {
                 return None;
             }
@@ -1082,7 +1113,7 @@ impl LobbyClient {
             .kind(mod_mark_kind())
             .author(me)
             .identifier(of.address());
-        let answer = self.query(filter, usize::MAX).await;
+        let answer = self.query_all(filter, usize::MAX).await;
         let theirs = answer.events.iter().filter(|e| e.verify().is_ok());
         let all: Vec<ModMark> = theirs
             .filter_map(ModMark::from_event)
@@ -1267,28 +1298,51 @@ impl LobbyClient {
 
     /// Asks every connected relay once, waiting for each one's EOSE up to [`FETCH_TIMEOUT`], or
     /// until it has sent over `max` bytes. Relays send the newest events first.
+    ///
+    /// Once one has answered, those that are down or `silent` are waited for only
+    /// [`SILENT_GRACE`] more.
     async fn query(&self, filter: Filter, max: usize) -> Answer {
-        self.query_at(filter.into(), max).await
+        self.query_at(filter.into(), max, false).await
     }
 
-    async fn query_at(&self, target: ReqTarget<'_>, max: usize) -> Answer {
+    /// [`Self::query`] that gives no relay up early, for what is about to be replaced.
+    async fn query_all(&self, filter: Filter, max: usize) -> Answer {
+        self.query_at(filter.into(), max, true).await
+    }
+
+    async fn query_at(&self, target: ReqTarget<'_>, max: usize, all: bool) -> Answer {
         self.settled().await;
         let id = SubscriptionId::generate();
         // Listen before subscribing so nothing sent in between is missed.
         let mut notifications = self.client.notifications();
         // not the sdk's auto-close: `unsubscribe` leaves such a subscription running
-        let _guard = Unsubscribe {
+        let guard = Unsubscribe {
             client: self.client.clone(),
             id: id.clone(),
         };
-        let (mut waiting, refused): (HashSet<RelayUrl>, bool) =
+        let (mut waiting, refused, asked): (HashSet<RelayUrl>, bool, usize) =
             match self.client.subscribe(target).with_id(id.clone()).await {
-                Ok(output) => (
-                    output.success.into_keys().collect(),
-                    !output.failed.is_empty(),
-                ),
-                Err(_) => (HashSet::new(), true),
+                Ok(output) => {
+                    let asked = output.success.len() + output.failed.len();
+                    let refused = !output.failed.is_empty();
+                    (output.success.into_keys().collect(), refused, asked)
+                }
+                Err(_) => (HashSet::new(), true, 0),
             };
+        let relays = self.client.relays().await;
+        let down_or_silent = |url: &RelayUrl| {
+            self.silent.lock().expect("silent lock").contains(url)
+                || relays
+                    .get(url)
+                    .is_some_and(|r| r.status() == RelayStatus::Disconnected)
+        };
+        // when one relay is asked on its own, the others are asked beside it
+        let beside = asked == 1
+            && relays
+                .iter()
+                .any(|(url, r)| r.status().is_connected() && !down_or_silent(url));
+        let deadline = tokio::time::Instant::now() + FETCH_TIMEOUT;
+        let mut give_up = deadline;
         let mut answer = Answer {
             events: Vec::new(),
             answered: false,
@@ -1296,96 +1350,145 @@ impl LobbyClient {
             refused,
             most: 0,
         };
+        // those that have said anything since the question, about it or not
+        let mut heard: HashSet<RelayUrl> = HashSet::new();
         // bytes and events
         let mut received: HashMap<RelayUrl, (usize, usize)> = HashMap::new();
-        let _ = tokio::time::timeout(FETCH_TIMEOUT, async {
-            while !waiting.is_empty() {
-                let Some(n) = notifications.next().await else {
-                    break;
-                };
-                let ClientNotification::Message { relay_url, message } = n else {
-                    continue;
-                };
-                match *message {
-                    RelayMessage::Event {
-                        subscription_id,
-                        event,
-                    } if *subscription_id == id && waiting.contains(&relay_url) => {
-                        let received = received.entry(relay_url.clone()).or_default();
-                        received.0 += text_size(&event);
-                        received.1 += 1;
-                        answer.most = answer.most.max(received.1);
-                        answer.events.push(event.into_owned());
-                        if received.0 > max {
-                            answer.answered = true;
-                            answer.complete = false;
-                            waiting.remove(&relay_url);
-                            if let Ok(Some(relay)) = self.client.relay(&relay_url).await {
-                                let _ = relay.unsubscribe(&id).await;
-                            }
-                        }
-                    }
-                    RelayMessage::EndOfStoredEvents(subscription_id) if *subscription_id == id => {
+        while !waiting.is_empty() {
+            if !all
+                && give_up == deadline
+                && (answer.answered || beside)
+                && waiting.iter().all(down_or_silent)
+            {
+                give_up = deadline.min(tokio::time::Instant::now() + SILENT_GRACE);
+            }
+            let next = tokio::time::timeout_at(give_up, notifications.next()).await;
+            let Ok(Some(n)) = next else {
+                break;
+            };
+            let ClientNotification::Message { relay_url, message } = n else {
+                continue;
+            };
+            self.silent.lock().expect("silent lock").remove(&relay_url);
+            heard.insert(relay_url.clone());
+            if !about(&message, &id) {
+                continue;
+            }
+            // one that was thought silent is answering: it gets its whole time after all
+            if waiting.contains(&relay_url) {
+                give_up = deadline;
+            }
+            match *message {
+                RelayMessage::Event { event, .. } if waiting.contains(&relay_url) => {
+                    let received = received.entry(relay_url.clone()).or_default();
+                    received.0 += text_size(&event);
+                    received.1 += 1;
+                    answer.most = answer.most.max(received.1);
+                    answer.events.push(event.into_owned());
+                    if received.0 > max {
                         answer.answered = true;
-                        waiting.remove(&relay_url);
-                    }
-                    // the sdk subscribes again once it has authenticated
-                    RelayMessage::Closed {
-                        subscription_id,
-                        message,
-                    } if *subscription_id == id && !message.contains("auth-required") => {
                         answer.complete = false;
                         waiting.remove(&relay_url);
+                        if let Ok(Some(relay)) = self.client.relay(&relay_url).await {
+                            let _ = relay.unsubscribe(&id).await;
+                        }
                     }
-                    _ => {}
                 }
+                RelayMessage::EndOfStoredEvents(_) => {
+                    answer.answered = true;
+                    waiting.remove(&relay_url);
+                }
+                // the sdk subscribes again once it has authenticated
+                RelayMessage::Closed { message, .. } if !message.contains("auth-required") => {
+                    answer.complete = false;
+                    waiting.remove(&relay_url);
+                }
+                _ => {}
             }
-        })
-        .await;
+        }
         answer.complete &= waiting.is_empty();
+        // one that has said something is slow, not silent
+        waiting.retain(|url| !heard.contains(url));
+        if give_up == deadline {
+            self.silent.lock().expect("silent lock").extend(waiting);
+            return answer;
+        }
+        // Given up early: whether they say anything in time is still to be seen. One question
+        // at a time listens for that, as relays allow only so many to be open.
+        {
+            let mut listening = self.listening.lock().expect("listening lock");
+            waiting.retain(|url| listening.insert(url.clone()));
+        }
+        if !waiting.is_empty() {
+            let (silent, listening) = (self.silent.clone(), self.listening.clone());
+            tokio::spawn(async move {
+                let _guard = guard;
+                let mut quiet = waiting.clone();
+                let _ = tokio::time::timeout_at(deadline, async {
+                    while !quiet.is_empty() {
+                        let Some(n) = notifications.next().await else {
+                            break;
+                        };
+                        if let ClientNotification::Message { relay_url, .. } = n
+                            && quiet.remove(&relay_url)
+                        {
+                            silent.lock().expect("silent lock").remove(&relay_url);
+                        }
+                    }
+                })
+                .await;
+                silent.lock().expect("silent lock").extend(quiet);
+                let mut listening = listening.lock().expect("listening lock");
+                listening.retain(|url| !waiting.contains(url));
+            });
+        }
         answer
     }
 
     /// `fetch`, but an error when no relay answered, so that an empty list means there are none.
     /// The bool is whether a relay finished its answer. For `max` see [`Self::query`].
     async fn ask_some(&self, filter: Filter, max: usize) -> Result<(Vec<Event>, bool)> {
-        let answer = self.query(filter, max).await;
-        let mut seen = HashSet::new();
-        let mut events = answer.events;
-        events.retain(|e| seen.insert(e.id) && e.verify().is_ok());
-        if !answer.answered && events.is_empty() {
-            return Err(Error::NoAnswer);
-        }
-        Ok((events, answer.answered))
+        some_of(self.query(filter, max).await)
     }
 
+    /// What the relays have, which may be nothing when none answered.
     async fn fetch(&self, filter: Filter) -> Result<Vec<Event>> {
-        self.settled().await;
-        Ok(self
-            .client
-            .fetch_events(filter)
-            .timeout(FETCH_TIMEOUT)
-            .await?
-            .into_iter()
-            .collect())
+        let answer = self.query(filter, usize::MAX).await;
+        Ok(valid(answer.events))
     }
 
+    /// Returns as soon as one relay has taken the event. The others are still being sent it,
+    /// also those that are slow to connect or to answer.
     async fn publish(&self, event: &Event) -> Result<()> {
-        self.settled().await;
-        let output = self.client.send_event(event).await?;
-        if output.success.is_empty() {
-            let reasons: Vec<String> = output
-                .failed
-                .iter()
-                .map(|(url, why)| format!("{url}: {why}"))
-                .collect();
-            return Err(Error::NotPublished(if reasons.is_empty() {
-                "no relay connected".into()
-            } else {
-                reasons.join("; ")
-            }));
+        // with none connected yet, the time a relay has to take it shouldn't start
+        if !self.relays().await.iter().any(|r| r.connected) {
+            self.settled().await;
         }
-        Ok(())
+        let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+        for (url, relay) in self.client.relays().await {
+            let (tell, event) = (tell.clone(), event.clone());
+            let sending = self.sending.clone();
+            sending.send_modify(|left| *left += 1);
+            tokio::spawn(async move {
+                let sent = relay.send_event(&event).await.map(drop);
+                sending.send_modify(|left| *left -= 1);
+                let _ = tell.send(sent.map_err(|why| format!("{url}: {why}")));
+            });
+        }
+        drop(tell);
+        let mut reasons = Vec::new();
+        while let Some(sent) = told.recv().await {
+            match sent {
+                Ok(()) => return Ok(()),
+                Err(why) => reasons.push(why),
+            }
+        }
+        Err(Error::NotPublished(if reasons.is_empty() {
+            "no relay connected".into()
+        } else {
+            reasons.sort();
+            reasons.join("; ")
+        }))
     }
 
     fn updates<T, F>(&self, filter: Filter, mut parse: F) -> Updates<T>
@@ -1483,6 +1586,36 @@ struct Answer {
     most: usize,
 }
 
+/// Whether a relay's message is about the subscription `id`.
+fn about(message: &RelayMessage, id: &SubscriptionId) -> bool {
+    match message {
+        RelayMessage::Event {
+            subscription_id, ..
+        }
+        | RelayMessage::Closed {
+            subscription_id, ..
+        }
+        | RelayMessage::EndOfStoredEvents(subscription_id) => **subscription_id == *id,
+        _ => false,
+    }
+}
+
+/// The events that are signed as they say, each once.
+fn valid(mut events: Vec<Event>) -> Vec<Event> {
+    let mut seen = HashSet::new();
+    events.retain(|e| seen.insert(e.id) && e.verify().is_ok());
+    events
+}
+
+/// The events of an answer, or an error when there is none to tell that there are none.
+fn some_of(answer: Answer) -> Result<(Vec<Event>, bool)> {
+    let events = valid(answer.events);
+    if !answer.answered && events.is_empty() {
+        return Err(Error::NoAnswer);
+    }
+    Ok((events, answer.answered))
+}
+
 /// The comments on `of` among `events`, each once.
 fn comments_among<'a>(
     events: impl IntoIterator<Item = &'a Event>,
@@ -1524,7 +1657,8 @@ fn newest_by_author(events: impl IntoIterator<Item = Event>) -> HashMap<PublicKe
     let mut newest: HashMap<PublicKey, Event> = HashMap::new();
     for event in events {
         match newest.get(&event.pubkey) {
-            Some(old) if old.created_at >= event.created_at => {}
+            // of two from the same second the lower id counts (NIP-01), whichever came first
+            Some(old) if (old.created_at, event.id) >= (event.created_at, old.id) => {}
             _ => {
                 newest.insert(event.pubkey, event);
             }

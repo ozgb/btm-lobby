@@ -382,7 +382,13 @@ impl Services {
                 let s = self.clone();
                 Box::pin(async move {
                     // a room just left still has to be closed for the others
-                    let _ = tokio::time::timeout(LAST_WRITES, s.write(Vec::new())).await;
+                    let _ = tokio::time::timeout(LAST_WRITES, async {
+                        s.write(Vec::new()).await;
+                        if let Some(c) = s.client() {
+                            c.flush().await;
+                        }
+                    })
+                    .await;
                     let e = become_program(&program);
                     Some(Msg::Failed(format!("Could not restart the lobby: {e}")))
                 })
@@ -1043,7 +1049,8 @@ impl Services {
                 self.inner.hosted.lock().unwrap().take();
                 Box::pin(async move {
                     if let Some(c) = old {
-                        c.shutdown().await;
+                        // it may wait for a relay that doesn't answer
+                        tokio::spawn(async move { c.shutdown().await });
                     }
                     s.connect(generation, relays).await
                 })

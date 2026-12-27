@@ -20,7 +20,9 @@ MVP: internet play, friends, room chat, direct messages (2.6), mods (7). Not in 
 
 ## 2. Nostr protocol (lobby-core)
 
-**Connecting** waits for every relay, up to 5 s, but once one has connected only 1 s more, so that a relay that is down doesn't keep the list of games back. Subscriptions start then and reach the others as they connect. Whatever is asked or published once still waits for every relay until the 5 s are over, so that it goes to the same relays, and a list that replaces another isn't made without the one of a slower relay that connects within them.
+**Connecting** waits for every relay, up to 5 s, but once one has connected only 1 s more, so that a relay that is down doesn't keep the list of games back. Subscriptions start then and reach the others as they connect. Whatever is asked once still waits for every relay until the 5 s are over, so that it goes to the same relays, and a list that replaces another isn't made without the one of a slower relay that connects within them.
+
+**Relays that don't answer.** *Publishing* returns as soon as one relay has taken the event; the others are still being sent it, however slow, and it counts as sent only when one said so. Leaving the relays or restarting waits up to 5 s for those sends. A *question* waits up to 8 s for each relay's answer, and uses a slow one's. A relay that said nothing in that time is remembered as silent until it says something again. Once another has answered, a silent relay, or one that is disconnected, is waited for only 500 ms more: it is still asked, and listened to for the 8 s, so that one that is back is waited for again the next time. Reads that come before replacing a list (follow list, profile, marks, a published pack or mod listing) wait the full time for every relay.
 
 Constants live in `lobby_core::protocol`. All JSON has `"v": 1`; an unknown `v` or `type` is ignored.
 
