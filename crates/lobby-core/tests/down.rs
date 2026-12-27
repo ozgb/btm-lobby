@@ -5,7 +5,9 @@ mod standin;
 
 use std::time::{Duration, Instant};
 
-use lobby_core::protocol::{Body, Message, new_game_id};
+use lobby_core::dm::Dm;
+use lobby_core::protocol::{Body, ListingState, Message, new_game_id};
+use lobby_core::room::{Admit, Room, RoomSetup};
 use lobby_core::{Identity, LobbyClient};
 use nostr::prelude::{Event, EventBuilder, FinalizeEvent, Keys, Kind as EventKind, Tag, Timestamp};
 use standin::{Kind, Relay};
@@ -156,6 +158,149 @@ async fn a_list_that_replaces_another_waits_for_a_relay_that_was_silent() {
     quiet.now(Kind::Lag(2 * SECOND));
     client.follow(second).await.unwrap();
     assert_eq!(client.follows().await.unwrap(), [first, second]);
+}
+
+/// A client whose second relay has gone silent, with a profile asked for in vain.
+async fn with_silent(good: &Relay, quiet: &Relay) -> (LobbyClient, Identity) {
+    let (client, me) = client(&[&good.url, &quiet.url]).await;
+    let nobody = [Keys::generate().public_key()];
+    assert!(client.profiles(&nobody).await.unwrap().is_empty());
+    (client, me)
+}
+
+async fn found_at(client: &LobbyClient, quiet: &Relay) -> usize {
+    let other = Keys::generate();
+    quiet.add(profile(&other, "there"));
+    client.profiles(&[other.public_key()]).await.unwrap().len()
+}
+
+#[tokio::test]
+async fn a_relay_that_stirs_while_being_waited_for_gets_its_whole_time() {
+    let good = Relay::start(Kind::Good).await;
+    let quiet = Relay::start(Kind::Mute).await;
+    let (client, _) = with_silent(&good, &quiet).await;
+    quiet.now(Kind::Stirs(2 * SECOND));
+    assert_eq!(found_at(&client, &quiet).await, 1);
+}
+
+#[tokio::test]
+async fn a_relay_that_has_said_anything_since_is_silent_no_more() {
+    let good = Relay::start(Kind::Good).await;
+    let quiet = Relay::start(Kind::Mute).await;
+    let (client, _) = with_silent(&good, &quiet).await;
+    quiet.notice();
+    tokio::time::sleep(SECOND / 2).await;
+    quiet.now(Kind::Lag(2 * SECOND));
+    assert_eq!(found_at(&client, &quiet).await, 1);
+}
+
+#[tokio::test]
+async fn a_relay_that_only_wasnt_connected_is_not_silent() {
+    let good = Relay::start(Kind::Good).await;
+    let late = Relay::start(Kind::Late(14 * SECOND)).await;
+    let (client, _) = client(&[&good.url, &late.url]).await;
+    assert_eq!(found_at(&client, &late).await, 0);
+    let asked = Instant::now();
+    while client.relays().await.iter().any(|r| !r.connected) {
+        assert!(asked.elapsed() < 10 * SECOND);
+        tokio::time::sleep(SECOND / 10).await;
+    }
+    tokio::time::sleep(SECOND).await;
+    late.now(Kind::Lag(2 * SECOND));
+    assert_eq!(found_at(&client, &late).await, 1);
+}
+
+#[tokio::test]
+async fn a_relay_asked_on_its_own_isnt_given_up_before_another_has_answered() {
+    let good = Relay::start(Kind::Good).await;
+    let quiet = Relay::start(Kind::Good).await;
+    let (other, _) = client(&[&quiet.url]).await;
+    let (client, me) = client(&[&good.url, &quiet.url]).await;
+    // only the quiet one has the message
+    other
+        .send_dm(
+            &Dm::new(
+                other.public_key(),
+                me.public_key(),
+                "hi",
+                Timestamp::now().as_secs(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    quiet.now(Kind::Mute);
+    let nobody = [Keys::generate().public_key()];
+    client.profiles(&nobody).await.unwrap();
+    // after the other, and after the old 500 ms and both tries that would follow it
+    good.now(Kind::Lag(3 * SECOND));
+    quiet.now(Kind::Lag(3 * SECOND + SECOND / 5));
+    let (messages, _) = client.dm_history().await.unwrap();
+    assert_eq!(messages.len(), 1);
+}
+
+#[tokio::test]
+async fn the_list_of_followers_waits_for_every_relay() {
+    let good = Relay::start(Kind::Good).await;
+    let quiet = Relay::start(Kind::Mute).await;
+    let (client, me) = with_silent(&good, &quiet).await;
+    let follower = Keys::generate();
+    let list = EventBuilder::new(EventKind::ContactList, "")
+        .tags([Tag::public_key(me.public_key())])
+        .finalize(&follower)
+        .unwrap();
+    quiet.add(list);
+    quiet.now(Kind::Lag(2 * SECOND));
+    assert_eq!(client.followers().await.unwrap(), [follower.public_key()]);
+}
+
+#[tokio::test]
+async fn a_relay_that_repeats_itself_is_cut_off() {
+    let good = Relay::start(Kind::Good).await;
+    let loud = Relay::start(Kind::Repeats).await;
+    let other = Keys::generate();
+    let big = "n".repeat(60_000);
+    loud.add(profile(&other, &big));
+    let (client, _) = client(&[&good.url, &loud.url]).await;
+    let started = Instant::now();
+    let found = client.profiles(&[other.public_key()]).await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert!(started.elapsed() < 7 * SECOND, "{:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn each_listing_of_a_game_is_later_than_the_one_before() {
+    let relay = Relay::start(Kind::Good).await;
+    let (client, me) = client(&[&relay.url]).await;
+    let game = new_game_id();
+    let room = Room::new(
+        me.public_key(),
+        "host",
+        RoomSetup {
+            game: game.clone(),
+            title: "t".into(),
+            map: "Lava Run".into(),
+            commander_death: true,
+            mods: Vec::new(),
+            btm: "b".into(),
+            seats: 4,
+            invite: "INVITE".into(),
+            admit: Admit::Everyone,
+        },
+    )
+    .unwrap();
+    let mut content = room.listing();
+    for _ in 0..3 {
+        client.publish_listing(&game, &content).await.unwrap();
+    }
+    content.state = ListingState::Closed;
+    client.publish_listing(&game, &content).await.unwrap();
+    let dates: Vec<u64> = relay
+        .events()
+        .iter()
+        .map(|e| e.created_at.as_secs())
+        .collect();
+    assert!(dates.windows(2).all(|w| w[1] > w[0]), "{dates:?}");
 }
 
 #[tokio::test]

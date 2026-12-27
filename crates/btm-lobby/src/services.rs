@@ -105,6 +105,8 @@ struct Inner {
     btm_files: BtmFiles,
     mode: Mode,
     client: Mutex<Newest<LobbyClient>>,
+    /// Clients given up for a new one that may still be sending, a room's close for instance.
+    leaving: Mutex<Vec<LobbyClient>>,
     endpoint: Mutex<Newest<Endpoint>>,
     hosted: Mutex<Option<HostedListing>>,
     outbox: Mutex<VecDeque<Write>>,
@@ -253,6 +255,7 @@ impl Services {
                 btm_files,
                 mode,
                 client: Mutex::new(Newest::default()),
+                leaving: Mutex::default(),
                 endpoint: Mutex::new(Newest::default()),
                 hosted: Mutex::new(None),
                 outbox: Mutex::new(VecDeque::new()),
@@ -266,6 +269,13 @@ impl Services {
 
     fn client(&self) -> Option<LobbyClient> {
         self.inner.client.lock().unwrap().current().cloned()
+    }
+
+    /// Until no client is still sending: publishing returns once one relay has taken an event.
+    async fn sent(&self) {
+        let mut clients = self.inner.leaving.lock().unwrap().clone();
+        clients.extend(self.client());
+        futures::future::join_all(clients.iter().map(LobbyClient::flush)).await;
     }
 
     fn client_of(&self, generation: u64) -> Option<LobbyClient> {
@@ -384,9 +394,7 @@ impl Services {
                     // a room just left still has to be closed for the others
                     let _ = tokio::time::timeout(LAST_WRITES, async {
                         s.write(Vec::new()).await;
-                        if let Some(c) = s.client() {
-                            c.flush().await;
-                        }
+                        s.sent().await;
                     })
                     .await;
                     let e = become_program(&program);
@@ -1047,6 +1055,11 @@ impl Services {
                     (slot.next(), slot.take_any())
                 };
                 self.inner.hosted.lock().unwrap().take();
+                if let Some(c) = &old {
+                    let mut leaving = self.inner.leaving.lock().unwrap();
+                    leaving.retain(LobbyClient::is_sending);
+                    leaving.push(c.clone());
+                }
                 Box::pin(async move {
                     if let Some(c) = old {
                         // it may wait for a relay that doesn't answer
@@ -1337,7 +1350,11 @@ impl Services {
     /// `None` when a newer connect was asked for meanwhile: its result is the one that counts.
     /// Sends what is still to be sent and leaves the relays, also those still being connected to.
     pub async fn close(self) {
-        let _ = tokio::time::timeout(LAST_WRITES, self.write(Vec::new())).await;
+        let _ = tokio::time::timeout(LAST_WRITES, async {
+            self.write(Vec::new()).await;
+            self.sent().await;
+        })
+        .await;
         let old = {
             let mut slot = self.inner.client.lock().unwrap();
             slot.next();

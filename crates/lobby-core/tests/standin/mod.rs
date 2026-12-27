@@ -7,7 +7,7 @@ use futures::{SinkExt, StreamExt};
 use nostr::prelude::{Event, Filter};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tokio_tungstenite::tungstenite::Message;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -19,6 +19,10 @@ pub enum Kind {
     Lag(Duration),
     /// Completes the connection after this long.
     Late(Duration),
+    /// On a question, says something else after a fifth of a second and answers after this long.
+    Stirs(Duration),
+    /// Answers a question with its first event over and over, and never ends.
+    Repeats,
     /// Sends what it has with this long between one event and the next.
     Trickle(Duration),
     /// Refuses what is published.
@@ -29,6 +33,8 @@ pub struct Relay {
     pub url: String,
     kind: Arc<Mutex<Kind>>,
     stored: Arc<Mutex<Vec<Event>>>,
+    /// Said to every client that is connected.
+    notice: broadcast::Sender<()>,
 }
 
 impl Relay {
@@ -39,12 +45,19 @@ impl Relay {
         let events = stored.clone();
         let kind = Arc::new(Mutex::new(kind));
         let now = kind.clone();
+        let (notice, _) = broadcast::channel(8);
+        let notices = notice.clone();
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
-                tokio::spawn(serve(tcp, now.clone(), events.clone()));
+                tokio::spawn(serve(tcp, now.clone(), events.clone(), notices.subscribe()));
             }
         });
-        Self { url, kind, stored }
+        Self {
+            url,
+            kind,
+            stored,
+            notice,
+        }
     }
 
     /// An address nothing listens on.
@@ -58,6 +71,11 @@ impl Relay {
         *self.kind.lock().unwrap() = kind;
     }
 
+    /// Says something that no question asked for.
+    pub fn notice(&self) {
+        let _ = self.notice.send(());
+    }
+
     pub fn events(&self) -> Vec<Event> {
         self.stored.lock().unwrap().clone()
     }
@@ -67,7 +85,12 @@ impl Relay {
     }
 }
 
-async fn serve(tcp: TcpStream, now: Arc<Mutex<Kind>>, stored: Arc<Mutex<Vec<Event>>>) {
+async fn serve(
+    tcp: TcpStream,
+    now: Arc<Mutex<Kind>>,
+    stored: Arc<Mutex<Vec<Event>>>,
+    mut notices: broadcast::Receiver<()>,
+) {
     let first = *now.lock().unwrap();
     if let Kind::Late(wait) = first {
         tokio::time::sleep(wait).await;
@@ -77,6 +100,14 @@ async fn serve(tcp: TcpStream, now: Arc<Mutex<Kind>>, stored: Arc<Mutex<Vec<Even
     };
     let (mut write, mut read) = ws.split();
     let (answer, mut answers) = mpsc::unbounded_channel::<Value>();
+    let unasked = answer.clone();
+    tokio::spawn(async move {
+        while notices.recv().await.is_ok() {
+            if unasked.send(json!(["NOTICE", "still here"])).is_err() {
+                break;
+            }
+        }
+    });
     tokio::spawn(async move {
         while let Some(value) = answers.recv().await {
             if write.send(Message::text(value.to_string())).await.is_err() {
@@ -113,6 +144,24 @@ async fn serve(tcp: TcpStream, now: Arc<Mutex<Kind>>, stored: Arc<Mutex<Vec<Even
                         .filter(|e| filters.iter().any(|f| f.match_event(e, Default::default())))
                         .map(|e| serde_json::from_str(&e.as_json()).unwrap())
                         .collect();
+                    if let Kind::Stirs(wait) = kind {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        let _ = answer.send(json!(["NOTICE", "working"]));
+                        tokio::time::sleep(wait - Duration::from_millis(200)).await;
+                    }
+                    if kind == Kind::Repeats {
+                        // a few at a time, so that the channel doesn't fill the memory
+                        while let Some(e) = found.first() {
+                            for _ in 0..8 {
+                                let _ = answer.send(json!(["EVENT", parts[1], e]));
+                            }
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                            if answer.is_closed() {
+                                break;
+                            }
+                        }
+                        return;
+                    }
                     for (n, e) in found.into_iter().enumerate() {
                         if let Kind::Trickle(wait) = kind
                             && n > 0

@@ -39,4 +39,9 @@ windows-registry = "0.101"
 [dev-dependencies]
 btm-files = { git = "https://github.com/ozgb/btm", tag = "v0.2.0", features = ["write"] }
 iced_test = "0.14"
+# the stand-in relays of lobby-core's tests
+nostr = "0.45.11"
+serde_json = "1"
 tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.28"
