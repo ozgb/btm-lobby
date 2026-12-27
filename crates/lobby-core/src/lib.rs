@@ -8,6 +8,7 @@ mod heard;
 pub mod identity;
 pub mod marks;
 pub mod mods;
+mod outbox;
 pub mod packs;
 pub mod protocol;
 pub mod room;

@@ -25,6 +25,8 @@ pub enum Kind {
     Repeats,
     /// Closes every question until it is logged in, and refuses the login.
     WantsLogin,
+    /// Takes nothing published until it is logged in, which it lets happen a moment later.
+    HoldsBack,
     /// Closes the connection when asked something.
     Drops,
     /// Asks for a login, refuses it, and answers the question all the same, a moment later.
@@ -125,6 +127,7 @@ async fn serve(
             }
         }
     });
+    let mut held = false;
     while let Some(Ok(message)) = read.next().await {
         let Ok(text) = message.to_text() else {
             continue;
@@ -141,6 +144,24 @@ async fn serve(
             let _ = answer.send(json!(["AUTH", "who is it"]));
             let _ = answer.send(json!(["CLOSED", parts[1], "auth-required: log in"]));
             continue;
+        }
+        if kind == Kind::HoldsBack {
+            if parts[0] == "AUTH" {
+                let (answer, id) = (answer.clone(), parts[1]["id"].clone());
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let _ = answer.send(json!(["OK", id, true, ""]));
+                });
+                continue;
+            }
+            // the first only, so that one sent right after it would get in first
+            if parts[0] == "EVENT" && !held {
+                held = true;
+                let _ = answer.send(json!(["AUTH", "who is it"]));
+                let why = "auth-required: log in";
+                let _ = answer.send(json!(["OK", parts[1]["id"], false, why]));
+                continue;
+            }
         }
         if matches!(kind, Kind::RefusesLogin | Kind::WantsLogin) {
             if parts[0] == "AUTH" {

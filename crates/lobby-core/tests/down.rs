@@ -637,3 +637,32 @@ async fn a_shown_question_doesnt_wait_for_a_relay_that_refuses_the_login_it_want
         assert!(started.elapsed() < 3 * SECOND, "{call}");
     }
 }
+
+#[tokio::test]
+async fn an_event_held_back_for_a_login_isnt_overtaken_by_the_next() {
+    let good = Relay::start(Kind::Good).await;
+    let holds = Relay::start(Kind::HoldsBack).await;
+    let (client, _) = client(&[&good.url, &holds.url]).await;
+    let to = [(); 2].map(|()| Keys::generate().public_key());
+    for player in to {
+        let message = Message::new(
+            new_game_id(),
+            Body::Chat {
+                text: "hi".into(),
+                from: None,
+            },
+        );
+        client.send_to(&[player], &message).await.unwrap();
+    }
+    let asked = Instant::now();
+    while holds.events().len() < 2 {
+        assert!(asked.elapsed() < 5 * SECOND, "{:?}", holds.events());
+        tokio::time::sleep(SECOND / 20).await;
+    }
+    let arrived: Vec<_> = holds
+        .events()
+        .iter()
+        .flat_map(|e| e.tags.public_keys())
+        .collect();
+    assert_eq!(arrived, to);
+}

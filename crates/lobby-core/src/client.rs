@@ -31,6 +31,7 @@ use crate::mods::{
     Digest, MOD_TAG, ModDraft, ModListing, ModVersion, mod_listing_kind, mod_version_kind,
     source_url,
 };
+use crate::outbox::Outbox;
 use crate::packs::{PACK_TAG, PackContent, PackKey, PublishedPack, pack_kind, withdrawal};
 use crate::protocol::{
     CLOCK_SKEW, Incoming, LISTING_REPUBLISH, LISTING_TAG, LISTING_TTL, Listing, ListingContent,
@@ -129,8 +130,8 @@ pub struct LobbyClient {
     heard: Heard,
     /// The date of the last listing of each game.
     listed: Arc<Mutex<HashMap<String, u64>>>,
-    /// How many relays are still being sent something.
-    sending: Arc<watch::Sender<usize>>,
+    /// What is still being sent, in order for each relay.
+    outbox: Outbox,
     /// Set by [`LobbyClient::leave`].
     left: Arc<watch::Sender<bool>>,
     keys: Keys,
@@ -207,7 +208,7 @@ impl LobbyClient {
             settle_by,
             heard,
             listed: Arc::default(),
-            sending: Arc::default(),
+            outbox: Outbox::default(),
             left: Arc::default(),
             keys: identity.keys().clone(),
             contacts: Arc::new(Mutex::new(None)),
@@ -266,12 +267,12 @@ impl LobbyClient {
 
     /// Whether a relay is still being sent something.
     pub fn is_sending(&self) -> bool {
-        *self.sending.borrow() > 0
+        self.outbox.is_sending()
     }
 
     /// Until no relay is still being sent something: publishing returns once one has taken it.
     pub async fn flush(&self) {
-        let _ = self.sending.subscribe().wait_for(|left| *left == 0).await;
+        self.outbox.flush().await;
     }
 
     /// Disconnects from every relay, once they have had what is on its way to them, or 5 s;
@@ -1596,14 +1597,7 @@ impl LobbyClient {
         }
         let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
         for (url, relay) in self.client.relays().await {
-            let (tell, event) = (tell.clone(), event.clone());
-            let sending = self.sending.clone();
-            sending.send_modify(|left| *left += 1);
-            tokio::spawn(async move {
-                let sent = relay.send_event(&event).await.map(drop);
-                sending.send_modify(|left| *left -= 1);
-                let _ = tell.send(sent.map_err(|why| format!("{url}: {why}")));
-            });
+            self.outbox.send(url, relay, event.clone(), tell.clone());
         }
         drop(tell);
         let mut reasons = Vec::new();
