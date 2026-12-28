@@ -104,7 +104,7 @@ A guest sends `join` again every 5 s until the host answers, and gives up after 
 - The start settles it. The last `room` has `started` 1; from then on a guest's `ready` changes nothing, and its room page says that the match is starting in place of the button. A guest that took its `ready` back too late for the host to know can still leave.
 - Nothing starts a match over a guest that never readies up; the host can kick it.
 
-**Suggestions** (`btm_lobby::lobby::suggestions`). A seated guest can suggest a map, from the map picker, and a published mod, from the mods page, to the host until the start. Nothing changes until the host accepts.
+**Suggestions** (`btm_lobby::lobby::suggestions`). A seated guest can suggest a map, from the map picker, and a published mod, from the mods page that "Suggest a mod" under the room's rules and mods opens, to the host until the start. Nothing changes until the host accepts.
 
 - Each is a line in everyone's room chat, on a ground of its own, and the host's has a tick (accept) and a cross (dismiss) until it is answered. Such a line stays in the host's chat however much is said after it. An answered one stays as a line with a grey tick or cross for everyone, which the host tells with `answer`, until its guest suggests the same again, which moves the line to the end.
 - Accept sets the map, or adds the mod as "Add" on the mods page does: one that isn't installed goes through the download prompt (7.6) first, and keeps its buttons when that is cancelled. A map that the host's game and the room's mods don't have can't be accepted, and the line says why. A mod carries the marker of 7.5, and the line says when it takes the place of another version in the room.

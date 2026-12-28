@@ -470,20 +470,19 @@ fn room_header(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
         about = about.push(small(map_facts(m)));
     }
     about = about.push(map_missing_in_room(lobby, info.is_some()));
-    if host && !lobby.map_list().is_empty() {
-        about = about.push(quiet("Change map").on_press(Msg::OpenMapPicker));
-    }
-    about = about.push(quiet("Rules and mods").on_press(Msg::RoomRules(true)));
-    if lobby.can_edit_mods() {
-        about = about.push(quiet("Add mods").on_press(Msg::Tab(Tab::Mods)));
-    }
-    if lobby.can_suggest() {
-        let map = (!lobby.map_list().is_empty())
-            .then(|| quiet("Suggest a map").on_press(Msg::OpenMapPicker));
-        about = about
-            .push(map)
-            .push(quiet("Suggest mods").on_press(Msg::Tab(Tab::Mods)));
-    }
+    let label = if host {
+        Some("Change map")
+    } else {
+        lobby.can_suggest().then_some("Suggest a map")
+    };
+    let boxed = |label, on| button(label).style(button::outlined).on_press(on);
+    let choose = label
+        .filter(|_| !lobby.map_list().is_empty())
+        .map(|l| boxed(l, Msg::OpenMapPicker));
+    let buttons = row![]
+        .push(choose)
+        .push(boxed("Rules and mods", Msg::RoomRules(true)))
+        .spacing(GAP * 2.0);
 
     let unread = lobby.unread_dms();
     if unread > 0 {
@@ -491,10 +490,19 @@ fn room_header(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
         about = about.push(quiet(label).on_press(Msg::Tab(Tab::Messages)));
     }
 
+    let about: Element<'_, Msg> = if narrow {
+        column![about.wrap(), buttons].spacing(GAP).into()
+    } else {
+        row![container(about.wrap()).width(Fill), buttons]
+            .spacing(GAP * 2.0)
+            .align_y(Alignment::Center)
+            .into()
+    };
+
     let picture = info.filter(|_| !narrow).map(|m| map_picture(m, 64.0));
     let mut lines = column![
         top_line(lobby.room_title().to_string(), actions, narrow),
-        about.wrap(),
+        about,
     ]
     .spacing(4.0)
     .width(Fill);
@@ -3759,22 +3767,27 @@ fn room_mods(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
         .iter()
         .any(|r| !r.label.followed && !lobby.is_local(&r.label.digest));
     // above the list, so that they stay in place however many mods there are
-    let change = edit.then(|| {
+    let none = (count == 0).then(|| small("None yet"));
+    let change = if edit {
         let outdated = rows.iter().filter(|r| r.newer.is_some()).count();
         let update = update_all(outdated, ModMsg::Update(None));
         // the form is still there on the way back
         let browse = button("Browse mods")
             .style(button::outlined)
             .on_press(Msg::Tab(Tab::Mods));
-        row![]
-            .push(update)
-            .push(browse)
-            .push(packs::load_button(lobby))
-            .push((count == 0).then(|| small("None yet")))
-            .spacing(GAP * 2.0)
-            .align_y(Alignment::Center)
-            .wrap()
-    });
+        Some(
+            row![]
+                .push(update)
+                .push(browse)
+                .push(packs::load_button(lobby))
+                .push(none),
+        )
+    } else {
+        lobby
+            .can_suggest()
+            .then(|| row![quiet("Suggest a mod").on_press(Msg::Tab(Tab::Mods))].push(none))
+    };
+    let change = change.map(|c| c.spacing(GAP * 2.0).align_y(Alignment::Center).wrap());
     let save = packs::save_game(lobby);
     let controls = change.is_some() || save.is_some();
     col = col.push(controls.then(|| -> Element<'_, Msg> {

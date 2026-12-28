@@ -2227,11 +2227,32 @@ fn a_click_anywhere_on_a_unit_bans_it_or_allows_it_again() {
 }
 
 #[test]
+fn a_guest_suggests_a_mod_from_the_rules_and_mods() {
+    let mut pair = room(4);
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let press = |l: &Lobby| {
+        let mut ui = Simulator::with_size(iced::Settings::default(), WIDE, ui::view(l));
+        let found = ui.click("Suggest a mod").is_ok();
+        (found, ui.into_messages().collect::<Vec<Msg>>())
+    };
+    assert!(!press(&pair[1].0).0);
+    pass(&mut pair, 1, Msg::RoomRules(true));
+    let (_, sent) = press(&pair[1].0);
+    assert!(matches!(&sent[..], [Msg::Tab(Tab::Mods)]), "{sent:?}");
+    pass(&mut pair, 0, Msg::RoomRules(true));
+    assert!(!press(&pair[0].0).0);
+}
+
+#[test]
 #[ignore = "draws pictures"]
 fn shots_of_suggestions() {
     let mut pair = room(4);
-    let versions = mods(&mut pair[1].0);
     let phone = Size::new(360.0, 640.0);
+    pass(&mut pair, 1, Msg::RoomRules(true));
+    shot("suggest-rules", "Rust", WIDE, &pair[1].0);
+    shot("suggest-rules-narrow", "Frost", phone, &pair[1].0);
+    pass(&mut pair, 1, Msg::RoomRules(false));
+    let versions = mods(&mut pair[1].0);
     shot("suggest-mods", "Rust", WIDE, &pair[1].0);
     shot("suggest-mods-narrow", "Frost", phone, &pair[1].0);
     let make = |what| Msg::Suggestions(SuggestionMsg::Make(what));
@@ -2245,6 +2266,8 @@ fn shots_of_suggestions() {
     pass(&mut pair, 1, Msg::UseMap);
     shot("suggest-guest", "Rust", WIDE, &pair[1].0);
     shot("suggest-guest-narrow", "Frost", phone, &pair[1].0);
+    shot("change-map-host", "Rust", WIDE, &pair[0].0);
+    shot("change-map-host-narrow", "Frost", phone, &pair[0].0);
     for what in [
         Suggestion::Mod(versions[1].digest),
         Suggestion::Map("Somewhere Else".into()),
