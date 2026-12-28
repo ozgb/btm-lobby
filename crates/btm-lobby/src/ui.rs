@@ -44,13 +44,14 @@ use iced::widget::{
     Column, Text, column, container, image, mouse_area, opaque, responsive, row, scrollable, space,
     stack, text, themer, tooltip,
 };
-use iced::{Alignment, Border, Color, ContentFit, Element, Fill, Length, Size, Theme};
+use iced::{Alignment, Border, Color, ContentFit, Element, Fill, Length, Padding, Size, Theme};
 use lobby_core::PublicKey;
 use lobby_core::marks::Subject;
 use lobby_core::mods::{TOPICS_MAX, Topic};
 use lobby_core::protocol::ListingState;
 use lobby_core::protocol::{Build, Listing, MAP_MAX, MAX_TEAM, SeatKind, Side};
 use lobby_core::room::DECLINES_MAX;
+use lobby_core::settings::News;
 use lobby_net::{BtmLog, Outcome};
 
 use profile::person_link;
@@ -2495,16 +2496,44 @@ fn count_setting(lobby: &Lobby) -> Element<'static, Msg> {
 }
 
 fn notify_setting(lobby: &Lobby, narrow: bool) -> Option<Element<'static, Msg>> {
-    let setting = column![
-        checkbox(lobby.settings().notifications)
+    let is_on = lobby.settings().notifications;
+    let muted = &lobby.settings().muted_notifications;
+    let mut setting = column![
+        checkbox(is_on)
             .label("Notify me when I'm in another window")
             .on_toggle(Msg::Notifications),
-        small(
-            "Of messages, players who join or ask to, friends' new games, updates of your mods and new versions of btm. Not while you play."
-        ),
+        small("Not while you play."),
     ]
     .spacing(4.0);
-    crate::notify::WORKS.then(|| theme::field("Notifications", "", setting, narrow))
+    if is_on {
+        let kind = |news: &News| {
+            let news = *news;
+            checkbox(!muted.contains(&news))
+                .label(news_label(news))
+                .on_toggle(move |on| Msg::NotifyOf(news, on))
+                .into()
+        };
+        let in_each = News::ALL.len().div_ceil(if narrow { 1 } else { 2 });
+        let columns = News::ALL
+            .chunks(in_each)
+            .map(|some| column(some.iter().map(kind)).spacing(4.0).into());
+        let kinds = row(columns).spacing(GAP * 3.0);
+        setting = setting.push(container(kinds).padding(Padding::ZERO.top(4.0).left(PAD)));
+    }
+    crate::notify::WORKS.then(|| theme::list_field("Notifications", setting, narrow))
+}
+
+fn news_label(news: News) -> &'static str {
+    match news {
+        News::Message => "Messages",
+        News::Hosting => "Friends' new games",
+        News::Request => "Players who ask to join my game",
+        News::Joined => "Players who join my game",
+        News::Suggested => "Suggestions for my game",
+        News::Accepted => "A host lets me in",
+        News::ModUpdate => "Updates of my mods",
+        News::NewBtm => "New versions of btm",
+    }
 }
 
 fn settings(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {

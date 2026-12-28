@@ -47,7 +47,7 @@ use lobby_core::protocol::{
     Body, Incoming, Listing, ListingContent, ListingState, Message, Rgb, Seat, SeatComputer,
     SeatKind, Side, Suggestion,
 };
-use lobby_core::settings::BtmConfig;
+use lobby_core::settings::{BtmConfig, News};
 use lobby_core::{EventId, Identity, PublicKey, Settings};
 use lobby_net::{BtmLog, Ended, Outcome, Outside};
 
@@ -1485,6 +1485,8 @@ fn shots_of_people_mods_and_settings() {
     shot("publish", "Lagoon", WIDE, &l);
     l.update(Msg::Mods(ModMsg::ClosePublish));
     l.update(Msg::Tab(Tab::Settings));
+    l.update(Msg::NotifyOf(News::Joined, false));
+    l.update(Msg::NotifyOf(News::ModUpdate, false));
     shot("settings", "Frost", Size::new(860.0, 900.0), &l);
     shot("settings-narrow", "Rust", Size::new(360.0, 640.0), &l);
     let schema = r#"{"schema": 1, "settings": [
