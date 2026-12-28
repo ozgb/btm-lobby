@@ -209,6 +209,8 @@ pub enum ModMsg {
     /// Puts the newest version of a mod of the player's game in its place, or that of every mod
     /// that has one, after the download prompt when any isn't installed.
     Update(Option<Digest>),
+    /// Opens the download prompt for the newer version of every installed mod that has one.
+    UpdateInstalled,
     Remove(usize),
     MoveUp(usize),
     MoveDown(usize),
@@ -1439,6 +1441,14 @@ impl Lobby {
             .collect()
     }
 
+    fn update_installed(&mut self) -> Vec<Effect> {
+        let labels = self.mod_updates().iter().map(|u| &u.row.label);
+        let digests = labels.clone().map(|l| l.digest).collect();
+        let by = labels.filter_map(|l| Some((l.digest, l.author?)));
+        let by = by.collect();
+        self.open_prompt_by(digests, by)
+    }
+
     fn update_game(&mut self, only: Option<Digest>) -> Vec<Effect> {
         let mut found = self.game_updates();
         found.retain(|(old, _)| only.is_none_or(|d| d == *old));
@@ -2519,6 +2529,7 @@ impl Lobby {
                 return self.add_mod(d);
             }
             ModMsg::Update(only) => return self.update_game(only),
+            ModMsg::UpdateInstalled => return self.update_installed(),
             ModMsg::Choose(d, author) => return self.choose(d, author),
             ModMsg::Remove(i) => {
                 return self.edit_mods(|mods| {

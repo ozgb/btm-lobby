@@ -1580,6 +1580,7 @@ fn shots_of_mod_updates() {
     shot("games-mod-updates-narrow", "Frost", narrow, &l);
     l.update(Msg::Mods(ModMsg::ShowUpdates));
     shot("mods-updates", "Rust", WIDE, &l);
+    shot("mods-updates-narrow", "Frost", narrow, &l);
 
     let (mut l, listings, versions) = outdated_with(&["Hotkeys", "Christmas"]);
     l.update(Msg::OpenHostForm);
@@ -1689,6 +1690,9 @@ fn the_line_about_updates_opens_the_installed_mods() {
     let mut ui = Simulator::with_size(iced::Settings::default(), WIDE, ui::view(&l));
     assert!(ui.find("Mods (1)").is_ok());
     assert!(ui.find("Update to 1.3").is_ok());
+    ui.click("Update all (1)").unwrap();
+    let sent: Vec<Msg> = ui.into_messages().collect();
+    assert!(matches!(sent[..], [Msg::Mods(ModMsg::UpdateInstalled)]));
 }
 
 /// An error on a page can be taken with the mouse and copied.
