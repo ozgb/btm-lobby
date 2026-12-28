@@ -2465,6 +2465,42 @@ fn everyone_sees_what_became_of_a_suggestion() {
 }
 
 #[test]
+fn an_answer_is_only_for_those_who_had_asked_and_a_late_one_gets_its_own() {
+    let (mut r, host) = room(3);
+    let (a, _) = join(&mut r, "alice");
+    let me = key();
+    let joined = |r: &mut Room| {
+        let mut view = GuestView::new(GAME, host, me);
+        for o in r.handle(me, &join_body("me"), 0) {
+            view.handle(host, &o.message);
+        }
+        view
+    };
+    let mut view = joined(&mut r);
+    let map = |name: &str| Suggestion::Map(name.into());
+    r.handle(a, &suggest_map("Acid Pools"), 0);
+    let crossing = view.suggest(map("Acid Pools")).unwrap();
+    for o in r.dismiss_suggestion(&map("Acid Pools")) {
+        view.handle(host, &o.message);
+    }
+    assert_eq!(view.chat().last().unwrap().accepted, None);
+    r.handle(me, &crossing.message, 0);
+    assert_eq!(suggested(&r), [(me, map("Acid Pools"))]);
+    r.dismiss_suggestion(&map("Acid Pools"));
+
+    r.handle(me, &msg(Body::Leave { why: None }), 0);
+    let mut view = joined(&mut r);
+    for (name, accepted) in [("Acid Pools", false), ("Lava Run", true)] {
+        let again = view.suggest(map(name)).unwrap();
+        let out = r.handle(me, &again.message, 0);
+        assert_eq!((out.len(), &out[0].to[..]), (1, &[me][..]));
+        view.handle(host, &out[0].message);
+        assert_eq!(view.chat().last().unwrap().accepted, Some(accepted));
+    }
+    assert!(r.suggestions().is_empty());
+}
+
+#[test]
 fn a_suggestion_is_a_line_of_everyones_chat() {
     let (mut r, host) = room(3);
     let (a, _) = join(&mut r, "alice");

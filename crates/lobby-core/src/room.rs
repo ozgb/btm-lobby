@@ -475,15 +475,29 @@ impl Room {
         out
     }
 
+    /// What the host's answer to this guest is already.
+    fn answered(&self, from: &PublicKey, what: &Suggestion) -> Option<bool> {
+        if self.state != RoomState::Open {
+            return None;
+        }
+        if self.is_played(what) {
+            return Some(true);
+        }
+        let mut dismissed = self.dismissed.iter();
+        dismissed
+            .any(|s| s.by.contains(from) && is_same(&s.what, what))
+            .then_some(false)
+    }
+
     /// Notes in the chat what became of these, and tells the guests.
     fn answer(&mut self, gone: &[Suggested], accepted: bool) -> Vec<Outgoing> {
         let to = self.guest_keys();
         let mut out = Vec::new();
         for s in gone {
-            note_answer(&mut self.chat, &s.what, accepted);
+            note_answer(&mut self.chat, s, accepted);
             if !to.is_empty() {
-                let what = s.what.clone();
-                out.push(self.to(to.clone(), Body::Answer { what, accepted }));
+                let (what, by) = (s.what.clone(), s.by.clone());
+                out.push(self.to(to.clone(), Body::Answer { what, by, accepted }));
             }
         }
         out
@@ -1135,7 +1149,12 @@ impl Room {
             }
             Body::Suggest { what, .. } => {
                 if !self.suggest(from, what) {
-                    return Vec::new();
+                    // it may have crossed the answer, or come from a guest that joined anew
+                    let Some(accepted) = self.answered(&from, what) else {
+                        return Vec::new();
+                    };
+                    let (what, by) = (what.clone(), vec![from]);
+                    return vec![self.to(vec![from], Body::Answer { what, by, accepted })];
                 }
                 self.log(ChatLine::suggestion(from, what.clone()));
                 let body = Body::Suggest {
@@ -1500,10 +1519,11 @@ fn is_same(a: &Suggestion, b: &Suggestion) -> bool {
     }
 }
 
-/// Marks the lines that suggest this and have no answer yet.
-fn note_answer(chat: &mut VecDeque<ChatLine>, what: &Suggestion, accepted: bool) {
+/// Marks these guests' lines that suggest it and have no answer yet.
+fn note_answer(chat: &mut VecDeque<ChatLine>, of: &Suggested, accepted: bool) {
     for line in chat {
-        if line.accepted.is_none() && line.suggests.as_ref().is_some_and(|s| is_same(s, what)) {
+        let is_it = line.suggests.as_ref().is_some_and(|s| is_same(s, &of.what));
+        if is_it && line.accepted.is_none() && of.by.contains(&line.from) {
             line.accepted = Some(accepted);
         }
     }
@@ -1937,8 +1957,9 @@ impl GuestView {
                 let from = from.filter(|_| !is_empty)?;
                 self.hear(ChatLine::suggestion(from, what.clone()))
             }
-            Body::Answer { what, accepted } => {
-                note_answer(&mut self.chat, what, *accepted);
+            Body::Answer { what, by, accepted } => {
+                let (what, by) = (what.clone(), by.clone());
+                note_answer(&mut self.chat, &Suggested { by, what }, *accepted);
                 None
             }
             Body::Launch { lan } => {

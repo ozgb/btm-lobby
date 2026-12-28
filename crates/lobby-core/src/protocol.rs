@@ -398,10 +398,12 @@ pub enum Body {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<PublicKey>,
     },
-    /// What the host did with a suggestion, for all guests who made it.
+    /// What the host did with a suggestion.
     Answer {
         #[serde(flatten)]
         what: Suggestion,
+        /// The guests whose suggestion it was.
+        by: Vec<PublicKey>,
         #[serde(with = "bool01")]
         accepted: bool,
     },
@@ -1137,6 +1139,7 @@ mod tests {
             },
             Body::Answer {
                 what: Suggestion::Map("Lava Run".into()),
+                by: vec![crate::Identity::generate().public_key()],
                 accepted: true,
             },
             Body::Suggest {

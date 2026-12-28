@@ -58,7 +58,7 @@ Every message between lobbies is a rumor of kind 7790 (not 14, which is for dire
 | `mods_ready` | guest | `rev` | I have every file of the room's mods at that `mods_rev`, and my btm can play them (7.8). Sent for each `mods_rev`, and again every 20 s while seated, since a relay can lose it; not sent when the room has no mods; ignored from a key that isn't seated, and when `rev` isn't the room's current one |
 | `ready` | guest | `rev`, `on` (0 or 1), `seq` | I am ready to play, or no longer am, as asked with that `rev` in my seat (2.4). `seq` counts up with each change of mind. When `rev` isn't my seat's current one, `seq` isn't above the last that counted, or nothing changes, only the sender gets a `room` back |
 | `suggest` | guest | `map` (its name) or `mod` (its digest) | please play this (2.4). The host relays one it takes to the other guests (`from` field: the original pubkey) |
-| `answer` | host | `map` or `mod` as in `suggest`, `accepted` (0 or 1) | what became of a suggestion, sent to every seated guest (2.4) |
+| `answer` | host | `map` or `mod` as in `suggest`, `by` (the pubkeys of the guests who made it), `accepted` (0 or 1) | what became of a suggestion, sent to every seated guest (2.4) |
 | `leave` | guest | `why`? (at most 200 chars) | I left; `why` says why my btm never played, for the host to show |
 | `kick` | host | | you were removed |
 | `chat` | anyone | `text` (at most 500 chars) | room chat; the host relays a guest's chat to the other guests (`from` field: the original pubkey) |
@@ -106,7 +106,7 @@ A guest sends `join` again every 5 s until the host answers, and gives up after 
 - Each is a line in everyone's room chat, on a ground of its own, and the host's has a tick (accept) and a cross (dismiss) until it is answered. Such a line stays in the host's chat however much is said after it. An answered one stays as a line that says "Accepted" or "Dismissed" to everyone, which the host tells with `answer`, until its guest suggests the same again, which moves the line to the end.
 - Accept sets the map, or adds the mod as "Add" on the mods page does: one that isn't installed goes through the download prompt (7.6) first, and keeps its buttons when that is cancelled. A map that the host's game and the room's mods don't have can't be accepted, and the line says why. A mod carries the marker of 7.5, and the line says when it takes the place of another version in the room.
 - The host keeps each map and mod once, with all the guests who suggest it, and the last 5 of each guest. What the room plays already isn't added, and is accepted when the host chooses it in another way. A suggestion loses its buttons without an answer when the last of its guests leaves or is kicked, and all of them at the start.
-- A dismissed one from the same guests is dropped from then on, and their lobbies don't send it; another guest can still suggest it.
+- A dismissed one from the same guests isn't listed again; another guest can still suggest it. A `suggest` of what was dismissed or is played already gets an `answer` to its sender alone, as it may have crossed the first one or come from a guest that joined anew.
 
 btm's host seats any peer that presents the session secret, so when the host kicks a guest from an open room it makes a new secret, and the `room` that tells the guests left carries the new invite code; the kicked guest gets only `kick`. When the host's outside address moves, the new code goes out in a `room` too. A guest that leaves on its own was never denied a seat, so the secret stays.
 
