@@ -5,9 +5,9 @@ use std::collections::{HashMap, HashSet};
 use lobby_core::dm::{DM_MAX, Dm};
 use lobby_core::{EventId, PublicKey};
 
-use super::notify::News;
 use super::{BtmState, Connection, Effect, Lobby, Page, RelayState};
 use crate::dm_read::ReadIds;
+use lobby_core::settings::News;
 
 /// The most messages kept of one conversation, the newest.
 pub const TALK_MAX: usize = 200;

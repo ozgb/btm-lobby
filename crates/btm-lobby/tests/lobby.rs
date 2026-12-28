@@ -48,7 +48,7 @@ use lobby_core::protocol::{
     SeatKind, Side, Suggestion,
 };
 use lobby_core::room::DECLINES_MAX;
-use lobby_core::settings::BtmConfig;
+use lobby_core::settings::{BtmConfig, News};
 use lobby_core::{EventId, Identity, PublicKey, Settings};
 use lobby_net::{BtmLog, BtmVersion, Ended, ModSet, Outcome, Outside, Role};
 
@@ -9192,6 +9192,26 @@ fn a_friends_message_notifies_a_player_in_another_window() {
     assert_eq!(kinds(&l.update(Msg::Notifications(false))), ["save"]);
     let fx = arrives(&mut l, &dm(ann, me, "four", NOW + 90));
     assert_eq!(kinds(&fx), ["attention"]);
+}
+
+#[test]
+fn a_muted_kind_is_quiet_and_the_others_are_not() {
+    let (w, hk, _) = ask_under(JoinRule::Friends, false, false);
+    let open = w.get(&hk).games()[0].clone();
+    let (mut l, me) = caught_up(hk);
+    l.update(named(hk, "Ann"));
+    l.update(Msg::Focused(false));
+
+    let fx = l.update(Msg::NotifyOf(News::Message, false));
+    assert_eq!(kinds(&fx), ["save"]);
+    let fx = arrives(&mut l, &dm(hk, me, "one", NOW));
+    assert_eq!(kinds(&fx), ["attention"]);
+    let fx = l.update(Msg::Listing(open));
+    assert_eq!(notes(&fx), ["Ann is hosting a game"]);
+
+    l.update(Msg::NotifyOf(News::Message, true));
+    let fx = arrives(&mut l, &dm(hk, me, "two", NOW + 1));
+    assert_eq!(notes(&fx), ["Ann sent you a message"]);
 }
 
 #[test]

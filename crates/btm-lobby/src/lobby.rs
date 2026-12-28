@@ -17,7 +17,7 @@ use lobby_core::room::{
     Admit, ChatLine, GuestEvent, GuestStatus, GuestView, LaunchPlan, Near, Outgoing, PlayerKind,
     Room, RoomError, RoomSetup, RoomState, SeatChange,
 };
-use lobby_core::settings::{BtmConfig, Settings, check_relay_url, clean_name, run_dir};
+use lobby_core::settings::{BtmConfig, News, Settings, check_relay_url, clean_name, run_dir};
 use lobby_core::{Nsec, PublicKey};
 use lobby_net::{
     BtmLog, BtmVersion, Ended, GuestLaunch, HostLaunch, ModSet, Outcome, Outside, Role, Secret,
@@ -60,7 +60,6 @@ use dms::{DmEffect, DmMsg, Dms};
 use install::{InstallEffect, InstallMsg, Own};
 use links::{Link, LinkMsg};
 use mods::{ModEffect, ModMsg, Mods};
-use notify::News;
 use packs::{PackEffect, PackMsg, Packs};
 use profile::{ProfileEffect, ProfileMsg, Trail};
 use suggestions::SuggestionMsg;
@@ -352,6 +351,8 @@ pub enum Msg {
     /// Whether to say in public which mods the player downloads.
     CountDownloads(bool),
     Notifications(bool),
+    /// Whether to notify of this while notifications are on.
+    NotifyOf(News, bool),
     World(String),
     /// The pointer is over this game in the list.
     PointGame(String),
@@ -2090,6 +2091,15 @@ impl Lobby {
             }
             Msg::Notifications(on) => {
                 self.settings.notifications = on;
+                return vec![Effect::SaveSettings(self.settings.clone())];
+            }
+            Msg::NotifyOf(news, on) => {
+                let muted = &mut self.settings.muted_notifications;
+                if on {
+                    muted.remove(&news);
+                } else {
+                    muted.insert(news);
+                }
                 return vec![Effect::SaveSettings(self.settings.clone())];
             }
             Msg::World(name) => {

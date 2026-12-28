@@ -1,8 +1,10 @@
 //! The config directory and `settings.toml` (DESIGN section 1).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use serde::de::IntoDeserializer;
+use serde::de::value::Error as ValueError;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::PublicKey;
@@ -67,6 +69,34 @@ pub fn run_dir(config_dir: &Path, game: &str) -> Result<PathBuf> {
     Ok(config_dir.join(RUNS_DIR).join(game))
 }
 
+/// What a desktop notification can be about, each of which the player can mute (DESIGN 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum News {
+    Message,
+    Request,
+    Joined,
+    Suggested,
+    Accepted,
+    Hosting,
+    ModUpdate,
+    NewBtm,
+}
+
+impl News {
+    /// In the order the settings list them.
+    pub const ALL: [News; 8] = [
+        News::Message,
+        News::Hosting,
+        News::Request,
+        News::Joined,
+        News::Suggested,
+        News::Accepted,
+        News::ModUpdate,
+        News::NewBtm,
+    ];
+}
+
 /// The contents of `settings.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -92,6 +122,9 @@ pub struct Settings {
     pub count_downloads: bool,
     /// Desktop notifications while the player is in another window (DESIGN 5).
     pub notifications: bool,
+    /// What not to notify of while `notifications` is on.
+    #[serde(deserialize_with = "readable_news")]
+    pub muted_notifications: BTreeSet<News>,
     /// The player's own colours last used, the newest first; at most [`RECENT_COLORS_MAX`].
     #[serde(deserialize_with = "readable_colors")]
     pub recent_colors: Vec<Rgb>,
@@ -122,6 +155,18 @@ fn readable_mod_settings<'de, D: Deserializer<'de>>(
             let values = of.as_table()?.iter();
             let values = values.filter_map(|(n, v)| Some((n.clone(), v.as_str()?.to_string())));
             Some((name.clone(), values.collect()))
+        })
+        .collect())
+}
+
+/// Leaves out what this version doesn't notify of, as [`readable_colors`] does with colours.
+fn readable_news<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<BTreeSet<News>, D::Error> {
+    let list = toml::Value::deserialize(d)?;
+    let names = list.as_array().into_iter().flatten();
+    let names = names.filter_map(|n| n.as_str());
+    Ok(names
+        .filter_map(|n| {
+            News::deserialize(IntoDeserializer::<ValueError>::into_deserializer(n)).ok()
         })
         .collect())
 }
@@ -165,6 +210,7 @@ impl Default for Settings {
             world: String::new(),
             count_downloads: true,
             notifications: true,
+            muted_notifications: BTreeSet::new(),
             recent_colors: Vec::new(),
             blocked: Vec::new(),
             blocked_before_import: Vec::new(),
@@ -309,6 +355,7 @@ mod tests {
         s.world = "Frost".into();
         s.count_downloads = false;
         s.notifications = false;
+        s.muted_notifications = News::ALL.into();
         s.nsec_viewed = Some(crate::Identity::generate().public_key());
         s.note_color(Rgb([212, 255, 30]));
         s.set_mod_setting("Snow. Deep", "tracks", "0".into());
@@ -345,6 +392,16 @@ mod tests {
         assert_eq!(s.recent_colors, [Rgb([212, 255, 30]), Rgb([0, 0, 255])]);
         let s: Settings = toml::from_str("name = \"x\"\nrecent_colors = \"D4FF1E\"\n").unwrap();
         assert_eq!((s.name.as_str(), s.recent_colors), ("x", Vec::new()));
+    }
+
+    #[test]
+    fn an_unknown_muted_notification_is_left_out() {
+        let file = "name = \"x\"\nmuted_notifications = [\"new-btm\", \"weather\", 7]\n";
+        let s: Settings = toml::from_str(file).unwrap();
+        assert_eq!(s.name, "x");
+        assert_eq!(s.muted_notifications, [News::NewBtm].into());
+        let s: Settings = toml::from_str("name = \"x\"\nmuted_notifications = true\n").unwrap();
+        assert_eq!((s.name.as_str(), s.muted_notifications), ("x", [].into()));
     }
 
     #[test]
