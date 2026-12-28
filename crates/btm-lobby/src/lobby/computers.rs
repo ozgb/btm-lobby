@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::fmt;
 
 use lobby_core::mods::{Digest, RoomMod};
-use lobby_core::protocol::SeatComputer;
+use lobby_core::protocol::{Rgb, SeatComputer};
+use lobby_core::room::SeatChange;
 use lobby_core::text::clean_text;
 
 use super::{Effect, HostPhase, Lobby, Session};
@@ -213,7 +214,44 @@ impl Lobby {
         {
             return Vec::new();
         }
-        self.with_room(|r| r.set_computer(slot, computer))
+        let before = self.computer_colors();
+        let mut fx = self.with_room(|r| r.set_computer(slot, computer));
+        fx.extend(self.recolor_computers(&before));
+        fx
+    }
+
+    /// The colour that the AI of each seat comes with.
+    pub(super) fn computer_colors(&self) -> Vec<Option<Rgb>> {
+        let of = |c: &SeatComputer| {
+            let all = &self.installed_mod(&c.digest)?.manifest.computers;
+            all.iter().find(|o| o.name == c.name)?.color
+        };
+        let seats = self.seats().iter();
+        seats.map(|s| s.computer.as_ref().and_then(of)).collect()
+    }
+
+    /// Gives the seats whose AI is now one with another colour that colour, where nobody else has
+    /// it, and takes the colour of the AI before off the others.
+    pub(super) fn recolor_computers(&mut self, before: &[Option<Rgb>]) -> Vec<Effect> {
+        let mut fx = Vec::new();
+        for (i, (was, now)) in before.iter().zip(self.computer_colors()).enumerate() {
+            let Some(seat) = self.seats().get(i).filter(|_| *was != now) else {
+                continue;
+            };
+            let free =
+                now.filter(|c| self.takes_own_colors() && self.rgb_holder(seat.slot, *c).is_none());
+            let change = match free {
+                Some(rgb) => self.color_change(rgb),
+                None if seat.rgb.is_some() && seat.rgb == *was => SeatChange {
+                    color: Some(seat.color),
+                    ..SeatChange::default()
+                },
+                None => continue,
+            };
+            let slot = seat.slot;
+            fx.extend(self.with_room(|r| r.change_seat(slot, change)));
+        }
+        fx
     }
 
     /// For the AIs of seats whose mod isn't in `mods`, the version of it that is there and has an

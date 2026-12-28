@@ -721,6 +721,10 @@ fn shots_of_the_ais_of_mods() {
             "Long",
             r#"{"name": "long", "title": "Swarm that builds nothing but the smallest units it can find"}"#,
         ),
+        of(
+            "Dastardly Dan",
+            r#"{"name": "hard", "title": "Dastardly Dan (Hard)", "player": "Dan", "color": "4A1470"}"#,
+        ),
     ];
     let scan = || {
         Msg::Mods(ModMsg::Scanned(Ok(ModScan {
@@ -797,6 +801,18 @@ fn shots_of_the_ais_of_mods() {
     shot_after("seat-ai-long", "Rust", WIDE, &pair[0].0, open);
     shot("seat-ai-long-guest", "Rust", WIDE, &pair[1].0);
     shot("seat-ai-long-guest-narrow", "Frost", phone, &pair[1].0);
+
+    let token = match pair[0].0.session() {
+        Session::Host(h) => h.token,
+        s => panic!("{s:?}"),
+    };
+    pass(&mut pair, 0, Msg::OwnColors { token, takes: true });
+    pass(&mut pair, 0, Msg::Mods(ModMsg::Add(store[3].digest)));
+    choose(&mut pair, 2, 0, "hard");
+    shot("seat-ai-color-before", "Rust", WIDE, &pair[0].0);
+    choose(&mut pair, 2, 3, "hard");
+    shot("seat-ai-color", "Rust", WIDE, &pair[0].0);
+    shot("seat-ai-color-guest", "Rust", WIDE, &pair[1].0);
 }
 
 #[test]
