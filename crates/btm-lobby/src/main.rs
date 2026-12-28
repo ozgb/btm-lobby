@@ -149,7 +149,7 @@ fn update(app: &mut App, (of, msg): Tagged) -> Task<Tagged> {
         worlds::choose(name);
     }
     let imports = matches!(msg, Msg::Backup(BackupMsg::OpenImport));
-    let names = matches!(msg, Msg::Packs(PackMsg::SaveGame | PackMsg::Bookmark(_)));
+    let names = matches!(msg, Msg::Packs(PackMsg::PublishGame | PackMsg::Bookmark(_)));
     let mut effects = app.lobby.update(msg);
     let anew = effects
         .extract_if(.., |e| matches!(e, Effect::Reload(_)))

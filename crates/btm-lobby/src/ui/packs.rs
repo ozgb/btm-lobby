@@ -65,8 +65,8 @@ pub(super) fn modal(lobby: &Lobby) -> Option<Element<'_, Msg>> {
     let there = lobby.pack_of_that_name();
     let (title, label) = match (s.is_bookmark, there) {
         (true, _) => ("Bookmark mods", "Bookmark"),
-        (false, None) => ("Save as pack", "Save pack"),
-        (false, Some(_)) => ("Save as pack", "Replace pack"),
+        (false, None) => ("Publish mod pack", "Continue"),
+        (false, Some(_)) => ("Publish mod pack", "Replace and continue"),
     };
     let note = there.map(|p| {
         if s.is_bookmark {
@@ -80,12 +80,17 @@ pub(super) fn modal(lobby: &Lobby) -> Option<Element<'_, Msg>> {
         }
     });
     let save = (!s.name.trim().is_empty()).then(|| act(PackMsg::Save));
+    let held = held_by(&s.mods);
+    let says = if s.is_bookmark {
+        format!("Saves {held} on this computer, to load again later. Only you can see it.")
+    } else {
+        format!(
+            "Makes a mod pack of {held}. Next you can describe it and publish it for everyone. Nothing is published until then."
+        )
+    };
     let card = column![
         heading(title, theme::NAME),
-        text(format!(
-            "Saves {} as a mod pack, to load again later.",
-            held_by(&s.mods)
-        )),
+        text(says),
         text_input("Name for the mod pack", &s.name)
             .id(NAME_INPUT)
             .on_input(|v| act(PackMsg::Name(v)))
@@ -178,7 +183,7 @@ pub(super) fn load_button(lobby: &Lobby) -> Option<Element<'static, Msg>> {
     saved.then(|| quiet("Load pack").on_press(act(PackMsg::OpenLoader)).into())
 }
 
-/// Saving the game's mods, when it has any.
+/// Bookmarking or publishing the game's mods, when it has any.
 pub(super) fn save_game(lobby: &Lobby) -> Option<Element<'static, Msg>> {
     let mods = lobby.room_mods().filter(|m| !m.is_empty())?;
     let mark = match lobby.bookmarked(mods) {
@@ -186,8 +191,16 @@ pub(super) fn save_game(lobby: &Lobby) -> Option<Element<'static, Msg>> {
         Some(p) => theme::hint(theme::bookmarked("Bookmarked".into()), p.name.clone()),
         None => theme::bookmark(act(PackMsg::Bookmark(ModsOf::Game))),
     };
-    let save = quiet("Save as pack").on_press(act(PackMsg::SaveGame));
-    let line = row![mark, save].spacing(GAP * 2.0);
+    let is_public = lobby
+        .bookmarked(mods)
+        .is_some_and(|p| p.created_at.is_some() && !p.is_changed());
+    let publish = (!is_public).then(|| {
+        theme::hint(
+            quiet("Publish pack").on_press(act(PackMsg::PublishGame)),
+            "Share these mods with everyone, as a public mod pack",
+        )
+    });
+    let line = row![mark].push(publish).spacing(GAP * 2.0);
     Some(line.align_y(Alignment::Center).into())
 }
 
@@ -470,7 +483,7 @@ pub(super) fn list(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
         };
         col = col.push(empty(
             says,
-            "Press Bookmark next to the mods of a game to make one.",
+            "Press Bookmark next to the mods of a game to make a private one.",
             narrow,
         ));
     }
@@ -846,5 +859,10 @@ pub(super) fn form_header(f: &PackForm, narrow: bool) -> Element<'_, Msg> {
             .on_press_maybe(free(PackMsg::Publish))
             .into(),
     ];
-    top("Edit mod pack".into(), actions, narrow)
+    let title = if f.from.is_some() {
+        "Publish mod pack"
+    } else {
+        "Edit mod pack"
+    };
+    top(title.into(), actions, narrow)
 }

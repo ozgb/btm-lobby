@@ -1702,11 +1702,13 @@ fn shots_of_mod_updates() {
     let pack = Pack::named("Friday four-way", mods, &[]).unwrap();
     pass(&mut pair, 0, Msg::Packs(PackMsg::CloseSave));
     pass(&mut pair, 0, Msg::Packs(PackMsg::Saved(vec![pack], None)));
-    pass(&mut pair, 0, Msg::Packs(PackMsg::SaveGame));
-    shot("room-save-pack", "Rust", WIDE, &pair[0].0);
-    pass(&mut pair, 0, Msg::Packs(PackMsg::CloseSave));
+    pass(&mut pair, 0, Msg::Packs(PackMsg::PublishGame));
+    shot("room-publish-pack", "Rust", WIDE, &pair[0].0);
+    pass(&mut pair, 0, Msg::Packs(PackMsg::CloseForm));
     shot("room-bookmarked", "Rust", WIDE, &pair[0].0);
-    pass(&mut pair, 0, Msg::Packs(PackMsg::SaveGame));
+    pass(&mut pair, 0, Msg::Mods(ModMsg::Remove(1)));
+    pass(&mut pair, 0, Msg::Packs(PackMsg::PublishGame));
+    shot("room-publish-name", "Rust", WIDE, &pair[0].0);
     let name = "Friday four-way".to_string();
     pass(&mut pair, 0, Msg::Packs(PackMsg::Name(name)));
     shot("room-replace-pack", "Rust", WIDE, &pair[0].0);
