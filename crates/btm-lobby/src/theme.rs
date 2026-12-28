@@ -717,6 +717,31 @@ pub fn vote<'a, M: Clone + 'a>(
     hint(thumb, says)
 }
 
+/// The button that bookmarks a game's mods.
+pub fn bookmark<'a, M: Clone + 'a>(press: M) -> Element<'a, M> {
+    let color = worlds::world().text;
+    let button = iced::widget::button(bookmark_line(false, color, "Bookmark".into()))
+        .padding([4, 0])
+        .height(QUIET)
+        .style(button::secondary)
+        .on_press(press);
+    hint(button, "Keep these mods as a mod pack")
+}
+
+/// Stands in place of [`bookmark`] for mods that have one.
+pub fn bookmarked<'a, M: 'a>(says: String) -> Element<'a, M> {
+    bookmark_line(true, worlds::world().mark, says).into()
+}
+
+fn bookmark_line<'a, M: 'a>(full: bool, color: Color, says: String) -> Row<'a, M> {
+    row![
+        icon(Icon::Bookmark { full }, THUMB, color),
+        text(says).size(TEXT).wrapping(text::Wrapping::None),
+    ]
+    .spacing(6.0)
+    .align_y(Alignment::Center)
+}
+
 /// The thumbs that the player's circle gave, with how many; none for a count of zero.
 pub fn circle_votes<'a, M: 'a>(up: usize, down: usize) -> Option<Element<'a, M>> {
     let up = (up > 0).then(|| circle_vote(Vote::Up, up));
@@ -784,7 +809,10 @@ pub fn github_link<'a, M: Clone + 'a>(repo: String, press: M) -> Element<'a, M> 
 }
 
 /// Says this while the pointer is on `of`.
-pub fn hint<'a, M: 'a>(of: impl Into<Element<'a, M>>, says: &'static str) -> Element<'a, M> {
+pub fn hint<'a, M: 'a>(
+    of: impl Into<Element<'a, M>>,
+    says: impl text::IntoFragment<'a>,
+) -> Element<'a, M> {
     let says = container(small(says)).padding([4, 8]).style(note);
     tooltip(of, says, tooltip::Position::Bottom).into()
 }
@@ -807,6 +835,7 @@ enum Icon {
     Comment,
     Github,
     Thumb { vote: Vote, full: bool },
+    Bookmark { full: bool },
 }
 
 fn icon<'a, M: 'a>(icon: Icon, size: f32, color: Color) -> Element<'a, M> {
@@ -883,6 +912,14 @@ fn draw_icon(icon: Icon, side: usize, color: Color) -> Vec<u8> {
         [1.5, 9.8],
         [1.5, 2.0],
     ]];
+    const RIBBON: &[&[[f32; 2]]] = &[&[
+        [3.2, 1.6],
+        [10.8, 1.6],
+        [10.8, 12.4],
+        [7.0, 9.2],
+        [3.2, 12.4],
+        [3.2, 1.6],
+    ]];
     /// The hand, then its cuff.
     const THUMB_UP: &[&[[f32; 2]]] = &[
         &[
@@ -905,6 +942,7 @@ fn draw_icon(icon: Icon, side: usize, color: Color) -> Vec<u8> {
         Icon::Download => (DOWNLOAD, false, false),
         Icon::Comment => (BUBBLE, false, false),
         Icon::Github => (GITHUB, true, false),
+        Icon::Bookmark { full } => (RIBBON, full, false),
         Icon::Thumb { vote, full } => (THUMB_UP, full, vote == Vote::Down),
     };
     let [r, g, b, _] = color.into_rgba8();

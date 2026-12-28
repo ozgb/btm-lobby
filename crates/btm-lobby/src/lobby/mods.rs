@@ -140,8 +140,8 @@ pub enum ModEffect {
     LookUp {
         token: u64,
         digests: Vec<Digest>,
-        /// The key whose mod the player picked.
-        first: Option<PublicKey>,
+        /// The keys whose mods the player picked.
+        first: HashMap<Digest, PublicKey>,
         followed: Vec<PublicKey>,
         /// The player's own Blossom servers.
         blossom: Vec<String>,
@@ -206,6 +206,9 @@ pub enum ModMsg {
     /// picked from.
     Choose(Digest, Option<PublicKey>),
     Add(Digest),
+    /// Puts the newest version of a mod of the player's game in its place, or that of every mod
+    /// that has one, after the download prompt when any isn't installed.
+    Update(Option<Digest>),
     Remove(usize),
     MoveUp(usize),
     MoveDown(usize),
@@ -355,6 +358,8 @@ pub struct ModPrompt {
     add: Option<Digest>,
     /// The list, and its name, that takes the place of the game's mods once all of it is there.
     load: Option<(String, Vec<RoomMod>)>,
+    /// The mods of the game that newer versions take the place of once all of them are there.
+    update: Vec<(Digest, Digest)>,
     /// The mods are of a list, which says itself where each is from.
     listed: bool,
     pub stage: PromptStage,
@@ -592,6 +597,8 @@ pub struct SettingRow {
 pub struct RoomModRow {
     pub label: ModLabel,
     pub installed: bool,
+    /// The newest version, when this player can put it in this one's place.
+    pub newer: Option<ModLabel>,
     pub settings: Vec<SettingRow>,
 }
 
@@ -1013,9 +1020,9 @@ impl Lobby {
         let shown = |p: &&ModPrompt| match p.over.filter(|t| self.has_profile(*t)) {
             Some(token) => self.profile().is_some_and(|p| p.token == token),
             None => {
-                // a pack is also loaded in the form on the games page
+                // a pack is also loaded, and mods updated, in the form on the games page
                 matches!(self.page, Page::Mods | Page::Room)
-                    || self.page == Page::Games && p.load.is_some()
+                    || self.page == Page::Games && (p.load.is_some() || !p.update.is_empty())
             }
         };
         self.mods.prompt.as_ref().filter(shown)
@@ -1418,6 +1425,83 @@ impl Lobby {
         })
     }
 
+    /// The mods of the player's game that have a newer version, with that one.
+    fn game_updates(&self) -> Vec<(Digest, ModLabel)> {
+        if !self.can_edit_mods() {
+            return Vec::new();
+        }
+        let mods = self.room_mods().unwrap_or_default();
+        // a game can't have a mod twice
+        let mut taken: HashSet<Digest> = mods.iter().map(|m| m.digest).collect();
+        mods.iter()
+            .filter_map(|m| Some((m.digest, self.newer_version(&m.digest)?.clone())))
+            .filter(|(_, new)| taken.insert(new.digest))
+            .collect()
+    }
+
+    fn update_game(&mut self, only: Option<Digest>) -> Vec<Effect> {
+        let mut found = self.game_updates();
+        found.retain(|(old, _)| only.is_none_or(|d| d == *old));
+        let update: Vec<(Digest, Digest)> = found.iter().map(|(old, l)| (*old, l.digest)).collect();
+        found.retain(|(_, l)| self.installed_mod(&l.digest).is_none());
+        if found.is_empty() {
+            return self.replace_versions(&update);
+        }
+        let missing = found.iter().map(|(_, l)| l.digest).collect();
+        let by = found
+            .iter()
+            .filter_map(|(_, l)| Some((l.digest, l.author?)));
+        let fx = self.open_prompt_by(missing, by.collect());
+        if !fx.is_empty()
+            && let Some(p) = &mut self.mods.prompt
+        {
+            p.update = update;
+        }
+        fx
+    }
+
+    /// Puts the second of each two in the place of the first, with the settings it still takes.
+    fn replace_versions(&mut self, update: &[(Digest, Digest)]) -> Vec<Effect> {
+        let old_mods = self.room_mods().unwrap_or_default().to_vec();
+        let mut mods = old_mods.clone();
+        let mut left_out = Vec::new();
+        for (old, new) in update {
+            // the game's mods may have changed during the download
+            if mods.iter().any(|m| m.digest == *new) {
+                continue;
+            }
+            if let Some(m) = mods.iter_mut().find(|m| m.digest == *old) {
+                m.digest = *new;
+                left_out.extend(self.fit_settings(m));
+            }
+        }
+        let before = self.notice.take();
+        let fx = self.edit_all_mods(|all| *all = mods);
+        if self.notice.is_none() {
+            self.notice = if left_out.is_empty() || self.room_mods() == Some(&old_mods[..]) {
+                before
+            } else {
+                Some(format!(
+                    "These settings are at their defaults, as the newer version doesn't take the old ones: {}.",
+                    left_out.join(", ")
+                ))
+            };
+        }
+        fx
+    }
+
+    /// The version of a mod of the list that is here, when the list has a newer one.
+    pub fn installed_version(&self, r: &ModRow) -> Option<ModLabel> {
+        if r.offer != Offer::Update {
+            return None;
+        }
+        let versions = self.with_versions(&r.label.digest);
+        let mut here = self.mods.installed.iter();
+        // the newest copy is first
+        let m = here.find(|m| versions.contains(&m.digest))?;
+        Some(self.mod_label(&m.digest))
+    }
+
     /// Whether the room or the host form has another version of a mod of the list.
     pub fn has_other_version_in_game(&self, r: &ModRow) -> bool {
         self.version_in_game(&r.label.digest).is_some()
@@ -1442,6 +1526,7 @@ impl Lobby {
     pub fn room_mod_rows(&self) -> Vec<RoomModRow> {
         let mods = self.room_mods().unwrap_or_default();
         let single = self.is_single_form();
+        let mut newer: HashMap<Digest, ModLabel> = self.game_updates().into_iter().collect();
         mods.iter()
             .filter(|m| m.bans.is_empty())
             .map(|m| {
@@ -1453,6 +1538,7 @@ impl Lobby {
                 RoomModRow {
                     label: self.mod_label(&m.digest),
                     installed: known.is_some(),
+                    newer: newer.remove(&m.digest),
                     settings: settings
                         .chain(own.iter().map(|s| (s, &mine, !single)))
                         .map(|(s, values, own)| SettingRow {
@@ -1785,7 +1871,7 @@ impl Lobby {
         self.mods.drafts.clear();
         if let Some(p) = &mut self.mods.prompt {
             p.add = None;
-            if p.load.is_some() {
+            if p.load.is_some() || !p.update.is_empty() {
                 self.close_mod_prompt();
             }
         }
@@ -2003,6 +2089,19 @@ impl Lobby {
         digests: Vec<Digest>,
         first: Option<PublicKey>,
     ) -> Vec<Effect> {
+        let by = first
+            .iter()
+            .flat_map(|pk| digests.iter().map(|d| (*d, *pk)));
+        let by = by.collect();
+        self.open_prompt_by(digests, by)
+    }
+
+    /// `open_prompt` for mods as these keys publish them.
+    fn open_prompt_by(
+        &mut self,
+        digests: Vec<Digest>,
+        first: HashMap<Digest, PublicKey>,
+    ) -> Vec<Effect> {
         if self.mod_prompt().is_some() || digests.is_empty() {
             return Vec::new();
         }
@@ -2018,6 +2117,7 @@ impl Lobby {
             over: self.profile().map(|p| p.token),
             add: None,
             load: None,
+            update: Vec::new(),
             listed: false,
             stage: PromptStage::LookingUp,
             mods: Vec::new(),
@@ -2164,7 +2264,7 @@ impl Lobby {
             Err(e) => ModState::Failed(e),
         };
         let mut fx: Vec<Effect> = count.into_iter().collect();
-        let (mut add, mut load) = (None, None);
+        let (mut add, mut load, mut update) = (None, None, Vec::new());
         let (mut first, mut origin) = (None, None);
         if let Some(p) = self.mods.prompt.as_mut().filter(|p| p.token == token) {
             if let Some(m) = p.mods.iter_mut().find(|m| m.fetch.digest == digest) {
@@ -2184,6 +2284,7 @@ impl Lobby {
                 p.stage = PromptStage::Failed;
                 if !failed {
                     (add, load) = (p.add, p.load.take());
+                    update = std::mem::take(&mut p.update);
                     self.mods.prompt = None;
                 }
             }
@@ -2200,6 +2301,9 @@ impl Lobby {
         }
         if let Some((name, mods)) = load {
             fx.extend(self.put_mods(&name, &mods));
+        }
+        if !update.is_empty() {
+            fx.extend(self.replace_versions(&update));
         }
         fx
     }
@@ -2409,6 +2513,7 @@ impl Lobby {
             ModMsg::Add(d) => {
                 return self.add_mod(d);
             }
+            ModMsg::Update(only) => return self.update_game(only),
             ModMsg::Choose(d, author) => return self.choose(d, author),
             ModMsg::Remove(i) => {
                 return self.edit_mods(|mods| {

@@ -166,6 +166,20 @@ fn ask(
     ask_until(btm, args, from, timeout, &AtomicBool::new(false))
 }
 
+/// btm, to be started without a console window: Windows opens one for a console program that a
+/// program without a console starts.
+pub(crate) fn btm_command(btm: &Path) -> Command {
+    #[cfg_attr(not(windows), expect(unused_mut))]
+    let mut command = Command::new(btm);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// Runs btm and reads one of its streams; the other goes nowhere. Kills it once `cancel` is set.
 fn ask_until(
     btm: &Path,
@@ -181,7 +195,7 @@ fn ask_until(
             Stdio::null()
         }
     };
-    let mut command = Command::new(btm);
+    let mut command = btm_command(btm);
     command
         .args(args)
         .stdin(Stdio::null())

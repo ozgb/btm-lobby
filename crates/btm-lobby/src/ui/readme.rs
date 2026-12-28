@@ -106,7 +106,7 @@ fn head(lobby: &Lobby, m: Option<&ModRow>, narrow: bool) -> Element<'static, Msg
         let ask = ModMsg::AskWithdraw(Some(id));
         quiet("Take down").on_press(super::act(ask)).into()
     });
-    let actions = row![mod_actions(lobby, m)]
+    let actions = row![mod_actions(lobby, m, false)]
         .push(withdraw)
         .push(back)
         .spacing(GAP * 3.0)

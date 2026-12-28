@@ -92,11 +92,15 @@ pub enum PublishAnswer {
 /// What happens to the lobby's packs.
 #[derive(Debug, Clone)]
 pub enum PackMsg {
-    /// Text typed for the name of a pack to save.
-    Name(String),
-    /// Saves the game's mods as a pack of that name, after a question when it replaces one.
-    Save,
+    /// Asks for the name to save the game's mods under.
+    SaveGame,
+    /// Asks for the name to bookmark these mods under, with one filled in.
     Bookmark(ModsOf),
+    /// Text typed for that name.
+    Name(String),
+    /// Saves them as a pack of that name.
+    Save,
+    CloseSave,
     /// Loads a list in place of the game's mods, after a question when there are any.
     Pick(Source),
     Ask(Question),
@@ -190,8 +194,6 @@ pub enum ModsOf {
 pub enum Question {
     /// Loading it drops the game's mods.
     Load(Source),
-    /// Saving under the typed name drops what that pack has.
-    Replace,
     Delete(PackRef),
     /// Making the player's pack with this id private.
     Withdraw(String),
@@ -300,12 +302,22 @@ pub struct PackForm {
     pub picked: HashMap<Digest, EventId>,
 }
 
+/// Mods to save as a pack once they have a name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackToSave {
+    pub name: String,
+    /// A bookmark is always a new pack; the other kind replaces the player's pack of its name.
+    pub is_bookmark: bool,
+    pub mods: Vec<RoomMod>,
+    events: Events,
+}
+
 /// What the lobby knows about packs.
 #[derive(Debug, Default)]
 pub(super) struct Packs {
     saved: Vec<Pack>,
     recent: Vec<Recent>,
-    name: String,
+    saving: Option<PackToSave>,
     question: Option<Question>,
     /// The version each mod was installed as, or a loaded list names.
     origins: Events,
@@ -353,13 +365,14 @@ impl Lobby {
         &self.packs.recent
     }
 
-    pub fn pack_name(&self) -> &str {
-        &self.packs.name
+    /// What the player is naming, to save it as a pack.
+    pub fn pack_to_save(&self) -> Option<&PackToSave> {
+        self.packs.saving.as_ref()
     }
 
-    /// The saved pack that saving under the name typed replaces.
-    pub fn pack_to_replace(&self) -> Option<&Pack> {
-        packs::with_name(&self.packs.name, &self.packs.saved)
+    /// The player's saved pack that has the name typed.
+    pub fn pack_of_that_name(&self) -> Option<&Pack> {
+        packs::with_name(&self.packs.saving.as_ref()?.name, &self.packs.saved)
     }
 
     pub fn pack_question(&self) -> Option<&Question> {
@@ -432,7 +445,7 @@ impl Lobby {
         }
     }
 
-    fn bookmark(&mut self, of: &ModsOf) -> Vec<Effect> {
+    fn open_bookmark(&mut self, of: &ModsOf) {
         let listing = match of {
             ModsOf::Listing { game, host } => {
                 let mut games = self.games().into_iter();
@@ -445,10 +458,10 @@ impl Lobby {
             None => self.mods_of(of),
         };
         let Some((title, mods)) = found.filter(|(_, m)| !m.is_empty()) else {
-            return Vec::new();
+            return;
         };
         if self.bookmarked(mods).is_some() {
-            return Vec::new();
+            return;
         }
         let name = match clean_text(title, 64) {
             t if t.is_empty() => format!("Mods of {}", day(self.now)),
@@ -459,17 +472,12 @@ impl Lobby {
             ModsOf::Recent(i) => self.packs.recent.get(*i).map(|r| &r.events),
             _ => None,
         };
-        let events = self.events_of(mods, known);
-        let Some(mut pack) = Pack::new(&name, mods.to_vec(), &self.packs.saved) else {
-            return Vec::new();
-        };
-        pack.id = self.fresh_id(&pack.name);
-        pack.events = events;
-        self.notice = Some(format!("Saved as the mod pack {}.", pack.name));
-        vec![files(vec![PackChange::Save {
-            pack: Box::new(pack),
-            new: true,
-        }])]
+        self.packs.saving = Some(PackToSave {
+            name,
+            is_bookmark: true,
+            mods: mods.to_vec(),
+            events: self.events_of(mods, known),
+        });
     }
 
     /// The version event of each of these mods, as far as the lobby can tell whose it is.
@@ -504,22 +512,38 @@ impl Lobby {
         }
     }
 
-    fn save_typed(&mut self) -> Vec<Effect> {
+    fn open_save(&mut self) {
         let mods = self.room_mods().unwrap_or_default().to_vec();
-        if mods.is_empty() {
-            return Vec::new();
+        if !mods.is_empty() {
+            self.packs.saving = Some(PackToSave {
+                name: String::new(),
+                is_bookmark: false,
+                events: self.events_of(&mods, None),
+                mods,
+            });
         }
-        let old = self.pack_to_replace();
-        let new = old.is_none();
-        let events = self.events_of(&mods, None);
-        let Some(mut pack) = Pack::named(&self.packs.name, mods, &self.packs.saved) else {
+    }
+
+    fn save_named(&mut self) -> Vec<Effect> {
+        let Some(s) = &self.packs.saving else {
+            return Vec::new();
+        };
+        let new = s.is_bookmark || self.pack_of_that_name().is_none();
+        let make = if s.is_bookmark {
+            Pack::new
+        } else {
+            Pack::named
+        };
+        // a name of nothing that can be shown leaves the window open
+        let Some(mut pack) = make(&s.name, s.mods.clone(), &self.packs.saved) else {
             return Vec::new();
         };
         if new {
             pack.id = self.fresh_id(&pack.name);
         }
-        pack.events = events;
-        self.packs.name.clear();
+        pack.events = s.events.clone();
+        self.packs.saving = None;
+        self.notice = Some(format!("Saved as the mod pack {}.", pack.name));
         vec![files(vec![PackChange::Save {
             pack: Box::new(pack),
             new,
@@ -552,26 +576,34 @@ impl Lobby {
         self.open_prompt_for(missing, name, mods)
     }
 
+    /// Takes away the settings that the mod doesn't take, and says which of the room's those were.
+    pub(super) fn fit_settings(&self, m: &mut RoomMod) -> Vec<String> {
+        let mut left_out = Vec::new();
+        let Some(manifest) = self.installed_mod(&m.digest).map(|i| i.manifest.clone()) else {
+            return left_out;
+        };
+        // a pack made for playing alone has the settings that no room sends
+        let single = self.is_single_form();
+        let own = manifest.client_settings.iter().filter(|_| single);
+        let known: Vec<_> = manifest.settings.iter().chain(own).collect();
+        m.settings.retain(|name, value| {
+            let ok = known
+                .iter()
+                .any(|s| s.name == *name && s.kind.accepts(value));
+            if !ok && !manifest.client_settings.iter().any(|s| s.name == *name) {
+                left_out.push(format!("{name} of {}", manifest.name));
+            }
+            ok
+        });
+        left_out
+    }
+
     pub(super) fn put_mods(&mut self, name: &str, list: &[RoomMod]) -> Vec<Effect> {
         let single = self.is_single_form();
         let mut left_out = Vec::new();
         let mut mods: Vec<RoomMod> = list.iter().filter(|m| m.bans.is_empty()).cloned().collect();
         for m in &mut mods {
-            let Some(manifest) = self.installed_mod(&m.digest).map(|i| i.manifest.clone()) else {
-                continue;
-            };
-            // a pack made for playing alone has the settings that no room sends
-            let own = manifest.client_settings.iter().filter(|_| single);
-            let known: Vec<_> = manifest.settings.iter().chain(own).collect();
-            m.settings.retain(|name, value| {
-                let ok = known
-                    .iter()
-                    .any(|s| s.name == *name && s.kind.accepts(value));
-                if !ok && !manifest.client_settings.iter().any(|s| s.name == *name) {
-                    left_out.push(format!("{name} of {}", manifest.name));
-                }
-                ok
-            });
+            left_out.extend(self.fit_settings(m));
         }
         let bans = list.iter().flat_map(|m| m.bans.iter().cloned());
         let bans: BTreeSet<String> = bans.collect();
@@ -1511,7 +1543,6 @@ impl Lobby {
         };
         match question {
             Question::Load(s) => self.load_source(&s),
-            Question::Replace => self.save_typed(),
             Question::Withdraw(id) => self.withdraw(id, false),
             Question::Delete(at) => {
                 let public = self
@@ -1530,14 +1561,15 @@ impl Lobby {
 
     pub(super) fn update_packs(&mut self, msg: PackMsg) -> Vec<Effect> {
         match msg {
-            PackMsg::Name(s) => self.packs.name = s,
-            PackMsg::Save => {
-                if self.pack_to_replace().is_none() {
-                    return self.save_typed();
+            PackMsg::SaveGame => self.open_save(),
+            PackMsg::Bookmark(of) => self.open_bookmark(&of),
+            PackMsg::Name(name) => {
+                if let Some(s) = &mut self.packs.saving {
+                    s.name = name;
                 }
-                self.packs.question = Some(Question::Replace);
             }
-            PackMsg::Bookmark(of) => return self.bookmark(&of),
+            PackMsg::Save => return self.save_named(),
+            PackMsg::CloseSave => self.packs.saving = None,
             PackMsg::Pick(s) => {
                 if !self.can_edit_mods() {
                     return Vec::new();

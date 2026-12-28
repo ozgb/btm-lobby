@@ -1,5 +1,8 @@
 //! btm-lobby: internet play, friends and room chat for btm, over Nostr.
 
+// Windows would open a console window beside the lobby's own
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod notify;
 #[cfg(test)]
 mod shots;
@@ -18,6 +21,7 @@ use btm_lobby::lobby::comments::CommentMsg;
 use btm_lobby::lobby::dms::DmMsg;
 use btm_lobby::lobby::links::LinkMsg;
 use btm_lobby::lobby::mods::ModMsg;
+use btm_lobby::lobby::packs::PackMsg;
 use btm_lobby::services::BtmFiles;
 use btm_lobby::{Effect, Lobby, Msg, Services, Sub};
 use iced::widget::{operation, scrollable::RelativeOffset};
@@ -145,6 +149,7 @@ fn update(app: &mut App, (of, msg): Tagged) -> Task<Tagged> {
         worlds::choose(name);
     }
     let imports = matches!(msg, Msg::Backup(BackupMsg::OpenImport));
+    let names = matches!(msg, Msg::Packs(PackMsg::SaveGame | PackMsg::Bookmark(_)));
     let mut effects = app.lobby.update(msg);
     let anew = effects
         .extract_if(.., |e| matches!(e, Effect::Reload(_)))
@@ -155,6 +160,9 @@ fn update(app: &mut App, (of, msg): Tagged) -> Task<Tagged> {
     }
     if imports {
         task = Task::batch([task, operation::focus(ui::backup::INPUT)]);
+    }
+    if names {
+        task = Task::batch([task, operation::focus(ui::PACK_NAME)]);
     }
     if sent {
         // Pressing Send takes the focus from the input.
@@ -236,15 +244,51 @@ fn window_icon() -> Option<window::Icon> {
     None
 }
 
+/// Lets what is printed show in the terminal the lobby was typed in. Not for as long as the lobby
+/// runs: closing the terminal would end it too.
+#[cfg(windows)]
+fn use_terminal() -> bool {
+    use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    // SAFETY: takes no pointer
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) }.is_ok()
+}
+
+/// Says why the lobby can't start.
+#[cfg(windows)]
+fn say_failed(why: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::core::{HSTRING, w};
+    if use_terminal() {
+        eprintln!("btm-lobby: {why}");
+        return;
+    }
+    // SAFETY: both texts end in a zero and outlive the call
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(why),
+            w!("btm-lobby"),
+            MB_OK | MB_ICONERROR,
+        )
+    };
+}
+
+#[cfg(not(windows))]
+fn say_failed(why: &str) {
+    eprintln!("btm-lobby: {why}");
+}
+
 fn main() -> iced::Result {
     if std::env::args().nth(1).as_deref() == Some("--version") {
+        #[cfg(windows)]
+        use_terminal();
         println!("btm-lobby {}", env!("BTM_LOBBY_VERSION"));
         return Ok(());
     }
     let started = match boot() {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("btm-lobby: {e}");
+            say_failed(&e);
             std::process::exit(1);
         }
     };

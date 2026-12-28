@@ -1,11 +1,12 @@
 use crate::btm_log::{BtmLog, Recorder};
 use crate::error::{Error, io};
 use crate::invite::{Secret, invite_secret};
+use crate::version::btm_command;
 use std::ffi::OsString;
 use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, ExitStatus, Stdio};
 
 /// The file in the `--net-out` directory that says why btm ended (shown as it is, not parsed).
 pub const LOCKSTEP_FILE: &str = "lockstep.txt";
@@ -392,7 +393,7 @@ fn start(
         }
         _ => {}
     }
-    let mut command = Command::new(btm);
+    let mut command = btm_command(btm);
     command
         .args(&args)
         .args(extra_args(std::env::var(EXTRA_ARGS_ENV).ok().as_deref()))

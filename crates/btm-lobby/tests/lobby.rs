@@ -3599,8 +3599,17 @@ fn takes_mods(w: &mut World, pk: PublicKey) {
 
 /// The events of a mod `author` publishes, its listing and its version.
 fn published(author: &Identity, m: &InstalledMod, at: u64) -> (ModListing, ModVersion) {
+    published_as("keys", author, m, at)
+}
+
+fn published_as(
+    id: &str,
+    author: &Identity,
+    m: &InstalledMod,
+    at: u64,
+) -> (ModListing, ModVersion) {
     let draft = ModDraft {
-        mod_id: "keys".into(),
+        mod_id: id.into(),
         digest: m.digest,
         size: 1,
         name: m.manifest.name.clone(),
@@ -6571,7 +6580,9 @@ fn a_profile_shows_and_installs_the_persons_mods() {
 
     let install = Msg::Mods(ModMsg::Install(keys.digest, Some(ak)));
     let look_up = match &l.update(install.clone())[..] {
-        [Effect::Mods(ModEffect::LookUp { token, first, .. })] if *first == Some(ak) => *token,
+        [Effect::Mods(ModEffect::LookUp { token, first, .. })] if first.values().eq([&ak]) => {
+            *token
+        }
         other => panic!("{other:?}"),
     };
     assert!(l.mod_prompt().is_some());
@@ -7432,8 +7443,10 @@ fn a_pack_is_saved_from_a_room_and_loaded_into_it() {
     ] {
         w.send(hk, Msg::Mods(m));
     }
-    w.send(hk, Msg::Packs(PackMsg::Save));
     w.take(&hk);
+    w.send(hk, Msg::Packs(PackMsg::SaveGame));
+    w.send(hk, Msg::Packs(PackMsg::Save));
+    assert!(w.take(&hk).is_empty(), "it has no name yet");
     w.send(hk, Msg::Packs(PackMsg::Name("Friday".into())));
     w.send(hk, Msg::Packs(PackMsg::Save));
     let packs = packs_after(&w.take(&hk));
@@ -7441,11 +7454,21 @@ fn a_pack_is_saved_from_a_room_and_loaded_into_it() {
     assert_eq!(packs[0].mods, saved);
     let id = packs[0].id.clone();
     w.send(hk, Msg::Packs(PackMsg::Saved(packs, None)));
-    assert_eq!(w.get(&hk).pack_name(), "");
-    w.send(hk, Msg::Packs(PackMsg::Name("friday".into())));
-    assert!(w.get(&hk).pack_to_replace().is_some());
+    assert!(w.get(&hk).pack_to_save().is_none(), "the window closes");
 
     w.send(hk, Msg::Mods(ModMsg::Remove(1)));
+    w.send(hk, Msg::Packs(PackMsg::SaveGame));
+    w.send(hk, Msg::Packs(PackMsg::Name("friday".into())));
+    assert!(w.get(&hk).pack_of_that_name().is_some());
+    w.take(&hk);
+    w.send(hk, Msg::Packs(PackMsg::Save));
+    let replaced = packs_after(&w.take(&hk));
+    assert_eq!((&replaced[0].id, replaced[0].mods.len()), (&id, 1));
+    w.send(hk, Msg::Packs(PackMsg::SaveGame));
+    w.send(hk, Msg::Packs(PackMsg::CloseSave));
+    w.send(hk, Msg::Packs(PackMsg::Save));
+    assert!(w.take(&hk).is_empty(), "nothing after Cancel");
+
     w.send(hk, Msg::Packs(PackMsg::Pick(own(id.clone()))));
     assert_eq!(digests(w.get(&hk)), [cobs.digest], "asks first");
     w.send(hk, Msg::Packs(PackMsg::Answer(false)));
@@ -7753,11 +7776,16 @@ fn the_mods_of_a_match_are_kept_and_played_again_by_a_guest() {
     assert_eq!((r.title, r.host, &r.mods), (title.clone(), Some(hk), &mods));
     assert_eq!(guest.last_match_mods(), Some(&mods[..]));
 
-    does(guest, PackMsg::Bookmark(ModsOf::LastMatch));
-    assert_eq!(guest.packs()[0].name, title);
-    assert!(guest.bookmarked(&mods).is_some());
-    let again = guest.update(pack(PackMsg::Bookmark(ModsOf::LastMatch)));
-    assert!(again.is_empty(), "it is there already");
+    let there = Pack::named(&title, vec![RoomMod::new(Digest([9; 32]))], &[]).unwrap();
+    guest.update(pack(PackMsg::Saved(vec![there], None)));
+    guest.update(pack(PackMsg::Bookmark(ModsOf::LastMatch)));
+    assert_eq!(guest.pack_to_save().unwrap().name, title, "filled in");
+    does(guest, PackMsg::Save);
+    let bookmark = guest.bookmarked(&mods).unwrap();
+    assert_eq!(bookmark.name, format!("{title} 2"), "it replaces nothing");
+    assert_eq!(guest.packs().len(), 2);
+    guest.update(pack(PackMsg::Bookmark(ModsOf::LastMatch)));
+    assert!(guest.pack_to_save().is_none(), "it is there already");
 
     guest.update(pack(PackMsg::PlayAgain));
     assert_eq!(guest.page(), Page::Games);
@@ -8100,7 +8128,8 @@ fn a_mod_installed_for_a_pack_keeps_the_publisher_the_pack_names() {
     l.update(got(token, &keys));
     l.update(Msg::OpenHostForm);
     l.update(Msg::Mods(ModMsg::Add(keys.digest)));
-    does(&mut l, PackMsg::Bookmark(ModsOf::Game));
+    l.update(pack(PackMsg::Bookmark(ModsOf::Game)));
+    does(&mut l, PackMsg::Save);
     let mine = l.packs().iter().find(|p| p.by.is_none()).unwrap();
     assert_eq!(mine.events.get(&keys.digest), Some(&bobs.id));
 }
@@ -9840,4 +9869,200 @@ fn a_mod_on_a_profile_can_be_suggested() {
     let said = "You suggested Keys to the host.";
     assert_eq!(w.get(&gk).notice(), Some(said));
     assert!(kinds(&w.take(&gk)).contains(&"mod-find"));
+}
+
+/// A mod that has other settings than those of `a_mod`.
+fn without_fog(name: &str, version: &str) -> InstalledMod {
+    let json = format!(
+        r#"{{"format": 1, "name": "{name}", "version": "{version}", "parts": [], "settings": [
+            {{"name": "speed", "type": "int", "default": 5, "min": 1, "max": 9}}]}}"#
+    );
+    InstalledMod {
+        digest: sha256(json.as_bytes()),
+        manifest: Arc::new(btm_lobby::manifest::read_checked(json.as_bytes()).unwrap()),
+    }
+}
+
+/// What a lobby hears once `ann`, whom every relay says is their only publisher, has a newer
+/// version of each installed mod: `mods` has the id, the installed version and the new one.
+fn updates_by(ann: &Identity, mods: &[(&str, &InstalledMod, &InstalledMod)]) -> Vec<Msg> {
+    let old =
+        |(id, old, _): &(&str, &InstalledMod, &InstalledMod)| published_as(id, ann, old, NOW - 9).1;
+    let new = mods
+        .iter()
+        .map(|(id, _, new)| published_as(id, ann, new, NOW));
+    let (listings, versions): (Vec<_>, Vec<_>) = new.unzip();
+    let keys = mods.iter().map(|(id, ..)| ModKey {
+        author: ann.public_key(),
+        id: (*id).into(),
+    });
+    vec![
+        Msg::Follows(Ok(Vec::new())),
+        Msg::Mods(ModMsg::Publishers {
+            digests: mods.iter().map(|(_, m, _)| m.digest).collect(),
+            result: Ok((mods.iter().map(old).collect(), true)),
+        }),
+        Msg::Mods(ModMsg::Updates {
+            mods: keys.collect(),
+            result: Ok((listings, versions)),
+        }),
+    ]
+}
+
+/// The newest version each mod of the game can be updated to.
+fn newer_in_game(l: &Lobby) -> Vec<Option<Digest>> {
+    let rows = l.room_mod_rows().into_iter();
+    rows.map(|r| r.newer.map(|n| n.digest)).collect()
+}
+
+#[test]
+fn the_host_updates_all_mods_of_the_room_in_one_change() {
+    let (mut w, hk, gk) = seated();
+    let (ann, bob) = (Identity::generate(), Identity::generate());
+    let [keys, keys2] = ["1", "2"].map(|v| a_mod("Keys", v));
+    let [cobs, cobs2] = ["1", "2"].map(|v| a_mod("Cobs", v));
+    let other = a_mod("Other", "1");
+    w.send(hk, scanned(&[&keys, &other, &cobs]));
+    for m in [&keys, &other, &cobs] {
+        w.send(hk, Msg::Mods(ModMsg::Add(m.digest)));
+    }
+    w.send(hk, Msg::Mods(ModMsg::Set(0, "speed".into(), "7".into())));
+    // the room's change has the store read again
+    w.send(hk, scanned(&[&keys, &other, &cobs]));
+    let of_bob = updates_by(&bob, &[("cobs", &cobs, &cobs2)]);
+    for m in updates_by(&ann, &[("keys", &keys, &keys2)])
+        .into_iter()
+        .chain(of_bob)
+    {
+        w.send(hk, m.clone());
+        w.send(gk, m);
+    }
+    assert_eq!(
+        newer_in_game(w.get(&hk)),
+        [Some(keys2.digest), None, Some(cobs2.digest)]
+    );
+    assert_eq!(newer_in_game(w.get(&gk)), [None; 3], "only the host");
+    w.take(&gk);
+    w.send(gk, Msg::Mods(ModMsg::Update(None)));
+    assert!(w.take(&gk).is_empty());
+
+    let rev = |w: &World| match w.get(&hk).session() {
+        Session::Host(h) => h.room.as_ref().unwrap().mods_rev(),
+        s => panic!("{s:?}"),
+    };
+    let before = rev(&w);
+    w.take(&hk);
+    w.send(hk, Msg::Mods(ModMsg::Update(None)));
+    let token = match &w.take(&hk)[..] {
+        [
+            Effect::Mods(ModEffect::LookUp {
+                token,
+                digests,
+                first,
+                ..
+            }),
+        ] => {
+            assert_eq!(digests, &[keys2.digest, cobs2.digest]);
+            let by = [
+                (keys2.digest, ann.public_key()),
+                (cobs2.digest, bob.public_key()),
+            ];
+            assert_eq!(*first, HashMap::from(by));
+            *token
+        }
+        other => panic!("{other:?}"),
+    };
+    let found = [("keys", &ann, &keys2), ("cobs", &bob, &cobs2)]
+        .map(|(id, by, m)| fetch_of(m.digest, vec![published_as(id, by, m, NOW).1]));
+    let result = Ok(found.to_vec());
+    w.send(hk, Msg::Mods(ModMsg::LookedUp { token, result }));
+    w.send(hk, Msg::Mods(ModMsg::Confirm));
+    w.send(hk, got(token, &keys2));
+    assert_eq!(rev(&w), before, "not before all are there");
+    w.send(hk, got(token, &cobs2));
+    assert_eq!(rev(&w), before + 1);
+    let new = [keys2.digest, other.digest, cobs2.digest];
+    assert_eq!(digests(w.get(&hk)), new);
+    assert_eq!(digests(w.get(&gk)), new);
+    let mods = w.get(&hk).room_mods().unwrap();
+    assert_eq!(mods[0].settings["speed"], "7", "the settings stay");
+    assert_eq!(newer_in_game(w.get(&hk)), [None; 3]);
+}
+
+#[test]
+fn one_mod_of_the_form_is_updated_without_the_settings_it_lost() {
+    let ann = Identity::generate();
+    let (keys, keys2) = (a_mod("Keys", "1"), without_fog("Keys", "2"));
+    let [cobs, cobs2] = ["1", "2"].map(|v| a_mod("Cobs", v));
+    let (mut l, _) = ready("Me");
+    l.update(scanned(&[&keys, &cobs]));
+    for m in updates_by(&ann, &[("keys", &keys, &keys2), ("cobs", &cobs, &cobs2)]) {
+        l.update(m);
+    }
+    l.update(Msg::OpenHostForm);
+    l.update(Msg::Mods(ModMsg::Add(cobs.digest)));
+    l.update(Msg::Mods(ModMsg::Add(keys.digest)));
+    l.update(Msg::Mods(ModMsg::Set(1, "speed".into(), "7".into())));
+    l.update(Msg::Mods(ModMsg::Set(1, "fog".into(), "0".into())));
+
+    let token = looking_up(&l.update(Msg::Mods(ModMsg::Update(Some(keys.digest)))));
+    assert!(l.mod_prompt().is_some(), "on the page of the form");
+    l.update(Msg::Mods(ModMsg::ClosePrompt));
+    l.update(got(token, &keys2));
+    assert_eq!(digests(&l), [cobs.digest, keys.digest], "it was cancelled");
+
+    // it is here now, so there is nothing to ask
+    assert_eq!(newer_in_game(&l), [Some(cobs2.digest), Some(keys2.digest)]);
+    l.update(Msg::Mods(ModMsg::Update(Some(keys.digest))));
+    assert!(l.mod_prompt().is_none());
+    assert_eq!(digests(&l), [cobs.digest, keys2.digest]);
+    let settings = &l.room_mods().unwrap()[1].settings;
+    assert_eq!(settings.len(), 1);
+    assert_eq!(settings["speed"], "7");
+    assert!(l.notice().unwrap().contains("fog of Keys"));
+}
+
+#[test]
+fn an_update_goes_with_the_form_it_was_for() {
+    let ann = Identity::generate();
+    let [keys, keys2] = ["1", "2"].map(|v| a_mod("Keys", v));
+    let (mut l, _) = ready("Me");
+    l.update(scanned(&[&keys]));
+    for m in updates_by(&ann, &[("keys", &keys, &keys2)]) {
+        l.update(m);
+    }
+    l.update(Msg::OpenHostForm);
+    l.update(Msg::Mods(ModMsg::Add(keys.digest)));
+    let token = looking_up(&l.update(Msg::Mods(ModMsg::Update(None))));
+    confirm(&mut l, token, &keys2);
+    l.update(Msg::CloseHostForm);
+    l.update(Msg::OpenSinglePlayer);
+    l.update(Msg::Mods(ModMsg::Add(keys.digest)));
+    l.update(got(token, &keys2));
+    assert_eq!(digests(&l), [keys.digest], "another game");
+}
+
+#[test]
+fn an_installed_version_can_be_added_when_a_newer_one_is_listed() {
+    let ann = Identity::generate();
+    let [one, two] = ["1", "2"].map(|v| a_mod("Keys", v));
+    let (mut l, _) = follows_ann(&ann, &[(&one, NOW - 9)], 1);
+    let token = catalog_of(&l.update(Msg::Tab(Tab::Mods)));
+    let (listing, second) = published(&ann, &two, NOW);
+    let (_, first) = published(&ann, &one, NOW - 9);
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token,
+        result: Ok((vec![listing], vec![second, first])),
+    }));
+    l.update(Msg::Tab(Tab::Games));
+    l.update(Msg::OpenHostForm);
+    l.update(Msg::Tab(Tab::Mods));
+    let rows = l.mod_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].label.digest, two.digest);
+    let here = l.installed_version(&rows[0]).unwrap();
+    assert_eq!((here.digest, here.version.as_str()), (one.digest, "1"));
+    l.update(Msg::Mods(ModMsg::Add(here.digest)));
+    assert_eq!(digests(&l), [one.digest]);
+    assert!(l.has_other_version_in_game(&rows[0]));
 }

@@ -23,7 +23,7 @@ use btm_lobby::lobby::dms::{DmEffect, DmMsg};
 use btm_lobby::lobby::install::InstallMsg;
 use btm_lobby::lobby::links::LinkMsg;
 use btm_lobby::lobby::mods::{ModEffect, ModFilter, ModMsg, ModScan};
-use btm_lobby::lobby::packs::{PackEffect, PackMsg, Question, Source};
+use btm_lobby::lobby::packs::{ModsOf, PackEffect, PackMsg, Question, Source};
 use btm_lobby::lobby::profile::ProfileMsg;
 use btm_lobby::lobby::readme::ReadmeMsg;
 use btm_lobby::lobby::suggestions::SuggestionMsg;
@@ -514,7 +514,11 @@ fn discovered(pair: &mut [(Lobby, PublicKey); 2], at: usize, fx: &[Effect]) {
 /// A host and a guest in a room with `seats` seats, and one more player asking to join when
 /// `asking`.
 fn room(seats: usize) -> [(Lobby, PublicKey); 2] {
-    let mut pair = [lobby("Vesper"), lobby("Tessellate")];
+    room_of([lobby("Vesper"), lobby("Tessellate")], seats)
+}
+
+/// A room of the first of these lobbies with the second in it.
+fn room_of(mut pair: [(Lobby, PublicKey); 2], seats: usize) -> [(Lobby, PublicKey); 2] {
     let host = pair[0].1;
     pass(&mut pair, 0, Msg::OpenHostForm);
     for m in [
@@ -1375,6 +1379,11 @@ fn shots_of_people_mods_and_settings() {
 
 /// A lobby with one installed mod for each of `names`, all of which have a newer version.
 fn outdated(names: &[&str]) -> Lobby {
+    outdated_with(names).0
+}
+
+/// The same with what the relays have of those mods.
+fn outdated_with(names: &[&str]) -> (Lobby, Vec<ModListing>, Vec<ModVersion>) {
     let (mut l, _) = lobby("Vesper");
     let keys = Identity::generate();
     let mut store = Vec::new();
@@ -1429,9 +1438,9 @@ fn outdated(names: &[&str]) -> Lobby {
     });
     l.update(Msg::Mods(ModMsg::Updates {
         mods: asked.expect("a look for updates"),
-        result: Ok((listings, versions)),
+        result: Ok((listings.clone(), versions.clone())),
     }));
-    l
+    (l, listings, versions)
 }
 
 #[test]
@@ -1448,6 +1457,70 @@ fn shots_of_mod_updates() {
     shot("games-mod-updates-narrow", "Frost", narrow, &l);
     l.update(Msg::Mods(ModMsg::ShowUpdates));
     shot("mods-updates", "Rust", WIDE, &l);
+
+    let (mut l, listings, versions) = outdated_with(&["Hotkeys", "Christmas"]);
+    l.update(Msg::OpenHostForm);
+    let fx = l.update(Msg::Tab(Tab::Mods));
+    let token = fx.into_iter().find_map(|e| match e {
+        Effect::Mods(ModEffect::Catalog { token, .. }) => Some(token),
+        _ => None,
+    });
+    l.update(Msg::Mods(ModMsg::Catalog {
+        token: token.expect("a catalog query"),
+        result: Ok((listings, versions)),
+    }));
+    shot("mods-updates-for-game-narrow", "Frost", narrow, &l);
+    shot("mods-updates-for-game", "Rust", WIDE, &l);
+
+    let mut pair = room_of(
+        [
+            {
+                let l = outdated(&["Hotkeys", "Christmas", "Snowman"]);
+                let me = l.me();
+                (l, me)
+            },
+            lobby("Tessellate"),
+        ],
+        3,
+    );
+    let installed: Vec<Digest> = pair[0]
+        .0
+        .installed_mods()
+        .iter()
+        .map(|m| m.digest)
+        .collect();
+    for d in &installed[..2] {
+        pass(&mut pair, 0, Msg::Mods(ModMsg::Add(*d)));
+    }
+    pass(&mut pair, 0, Msg::RoomRules(true));
+    shot("room-mod-updates", "Rust", WIDE, &pair[0].0);
+    pass(&mut pair, 0, Msg::Packs(PackMsg::Bookmark(ModsOf::Game)));
+    shot("room-bookmark", "Rust", WIDE, &pair[0].0);
+    let mods = pair[0].0.room_mods().unwrap().to_vec();
+    let pack = Pack::named("Friday four-way", mods, &[]).unwrap();
+    pass(&mut pair, 0, Msg::Packs(PackMsg::CloseSave));
+    pass(&mut pair, 0, Msg::Packs(PackMsg::Saved(vec![pack], None)));
+    pass(&mut pair, 0, Msg::Packs(PackMsg::SaveGame));
+    shot("room-save-pack", "Rust", WIDE, &pair[0].0);
+    pass(&mut pair, 0, Msg::Packs(PackMsg::CloseSave));
+    shot("room-bookmarked", "Rust", WIDE, &pair[0].0);
+    pass(&mut pair, 0, Msg::Packs(PackMsg::SaveGame));
+    let name = "Friday four-way".to_string();
+    pass(&mut pair, 0, Msg::Packs(PackMsg::Name(name)));
+    shot("room-replace-pack", "Rust", WIDE, &pair[0].0);
+    shot(
+        "room-replace-pack-narrow",
+        "Frost",
+        Size::new(360.0, 640.0),
+        &pair[0].0,
+    );
+    pass(&mut pair, 0, Msg::Packs(PackMsg::CloseSave));
+    shot(
+        "room-mod-updates-narrow",
+        "Frost",
+        Size::new(360.0, 900.0),
+        &pair[0].0,
+    );
 }
 
 #[test]

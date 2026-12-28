@@ -64,6 +64,7 @@ const CHAT_SHOWN: usize = 60;
 const DIALOG: f32 = 520.0;
 pub const CHAT_INPUT: &str = "chat-input";
 pub const PAGE: &str = "page";
+pub const PACK_NAME: &str = packs::NAME_INPUT;
 /// The first run's name field, which has the focus from the start.
 pub const SETUP_NAME: &str = "setup-name";
 /// A window less wide than this stacks its rows.
@@ -288,6 +289,7 @@ fn window(lobby: &Lobby, size: Size) -> Element<'_, Msg> {
         }
     ]]
     .push(backup::modal(lobby))
+    .push(packs::modal(lobby))
     .push(links::modal(lobby))
     .into()
 }
@@ -546,7 +548,7 @@ fn rules(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
         let rule = join_rule_picker(h.join_rule, Msg::JoinRule);
         parts.push(theme::field("Who can join", "", rule, narrow));
     }
-    parts.push(theme::list_field("Mods", room_mods(lobby), narrow));
+    parts.push(theme::list_field("Mods", room_mods(lobby, narrow), narrow));
     parts.push(theme::field(
         "Banned units",
         "",
@@ -1136,7 +1138,7 @@ fn host_form<'a>(lobby: &'a Lobby, form: &'a HostForm, narrow: bool) -> Element<
             join_rule_picker(form.join_rule, Msg::HostJoinRule),
             narrow,
         ),
-        theme::list_field("Mods", room_mods(lobby), narrow),
+        theme::list_field("Mods", room_mods(lobby, narrow), narrow),
         theme::field("Banned units", "", banned_units(lobby), narrow),
         theme::field("btm version", "", btm_chooser(lobby, form), narrow),
     ]);
@@ -1157,7 +1159,7 @@ fn host_form<'a>(lobby: &'a Lobby, form: &'a HostForm, narrow: bool) -> Element<
 
 fn single_form<'a>(lobby: &'a Lobby, form: &'a HostForm, narrow: bool) -> Element<'a, Msg> {
     let fields = column![
-        theme::field("Mods", "", room_mods(lobby), narrow),
+        theme::field("Mods", "", room_mods(lobby, narrow), narrow),
         theme::field("btm version", "", btm_chooser(lobby, form), narrow),
     ]
     .spacing(PAD);
@@ -2982,7 +2984,7 @@ fn mod_row(lobby: &Lobby, r: ModRow, narrow: bool) -> Element<'static, Msg> {
     }
     row![info]
         .push((!narrow).then(|| quiet("Details").on_press(open)))
-        .push(mod_actions(lobby, &r))
+        .push(mod_actions(lobby, &r, narrow))
         .spacing(GAP * 3.0)
         .align_y(Alignment::Center)
         .into()
@@ -3031,9 +3033,9 @@ fn asked_to_uninstall(lobby: &Lobby, r: &ModRow) -> Option<Element<'static, Msg>
 
 /// What the player can do with a mod: put it in the game they are setting up, or else install
 /// and uninstall it.
-fn mod_actions(lobby: &Lobby, r: &ModRow) -> Element<'static, Msg> {
+fn mod_actions(lobby: &Lobby, r: &ModRow, narrow: bool) -> Element<'static, Msg> {
     if lobby.can_edit_mods() {
-        return game_action(lobby, r);
+        return game_action(lobby, r, narrow);
     }
     let install = act(ModMsg::Install(r.label.digest, r.label.author));
     let get: Element<'static, Msg> = match r.offer {
@@ -3092,7 +3094,7 @@ fn is_local(lobby: &Lobby, r: &ModRow) -> bool {
 }
 
 /// What a mod's row offers while the player chooses mods for a game.
-fn game_action(lobby: &Lobby, r: &ModRow) -> Element<'static, Msg> {
+fn game_action(lobby: &Lobby, r: &ModRow, narrow: bool) -> Element<'static, Msg> {
     if let Some(at) = lobby.place_in_game(r) {
         return row![
             text("Added").style(text::success),
@@ -3124,18 +3126,29 @@ fn game_action(lobby: &Lobby, r: &ModRow) -> Element<'static, Msg> {
         .align_y(Alignment::Center)
         .into();
     }
-    match r.offer {
-        Offer::Installed => button(text("Add").width(Fill).center())
-            .style(button::accept)
-            .width(ADD_WIDTH)
-            .on_press(choose)
-            .into(),
-        Offer::Install | Offer::Update => button(text("Install and add").width(Fill).center())
-            .style(button::outlined)
-            .width(ADD_WIDTH)
-            .on_press(choose)
-            .into(),
+    let here = lobby.installed_version(r).map(|l| {
+        let label = format!("Add {}", l.version);
+        quiet(label.trim_end().to_string()).on_press(act(ModMsg::Add(l.digest)))
+    });
+    let (label, style): (_, fn(&Theme, _) -> _) = match r.offer {
+        Offer::Installed => ("Add", button::accept),
+        Offer::Install | Offer::Update => ("Install and add", button::outlined),
+    };
+    let add = button(text(label).width(Fill).center())
+        .style(style)
+        .width(ADD_WIDTH)
+        .on_press(choose);
+    if narrow {
+        // beside each other they would leave the name no room
+        let both = column![].push(here).push(add).spacing(GAP);
+        return both.align_x(Alignment::Center).into();
     }
+    row![]
+        .push(here)
+        .push(add)
+        .spacing(GAP * 3.0)
+        .align_y(Alignment::Center)
+        .into()
 }
 
 /// The start of a mod's description, and all of it under the pointer.
@@ -3498,7 +3511,7 @@ impl fmt::Display for ModOpt {
 }
 
 /// The mods of the host form or the room, in load order.
-fn room_mods(lobby: &Lobby) -> Element<'_, Msg> {
+fn room_mods(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
     let edit = lobby.can_edit_mods();
     let rows = lobby.room_mod_rows();
     let mut col = column![].spacing(PAD);
@@ -3507,33 +3520,41 @@ fn room_mods(lobby: &Lobby) -> Element<'_, Msg> {
     let warn = rows
         .iter()
         .any(|r| !r.label.followed && !lobby.is_local(&r.label.digest));
-    let options: Vec<ModOpt> = lobby
-        .mods_to_add()
-        .into_iter()
-        .filter(|m| !rows.iter().any(|r| r.label.digest == m.digest))
-        .map(ModOpt)
-        .collect();
     // above the list, so that they stay in place however many mods there are
-    if edit {
-        // the form is still there on the way back
-        let browse = button("Browse mods").on_press(Msg::Tab(Tab::Mods));
-        let quick = (!options.is_empty()).then(|| {
-            pick_list(options, None::<ModOpt>, |o| act(ModMsg::Add(o.0.digest)))
-                .placeholder("Or add one you have")
-                .width(280)
+    let change = edit.then(|| {
+        let outdated = rows.iter().filter(|r| r.newer.is_some()).count();
+        let update = (outdated > 0).then(|| {
+            button(text(format!("Update all ({outdated})")))
+                .style(button::accept)
+                .on_press(act(ModMsg::Update(None)))
         });
-        let none = (count == 0 && quick.is_none()).then(|| small("None yet"));
-        col = col.push(
-            row![browse.style(button::accept)]
-                .push(quick)
-                .push(none)
-                .spacing(GAP * 2.0)
-                .align_y(Alignment::Center)
-                .wrap(),
-        );
-    }
+        // the form is still there on the way back
+        let browse = button("Browse mods")
+            .style(button::outlined)
+            .on_press(Msg::Tab(Tab::Mods));
+        row![]
+            .push(update)
+            .push(browse)
+            .push(packs::load_button(lobby))
+            .push((count == 0).then(|| small("None yet")))
+            .spacing(GAP * 2.0)
+            .align_y(Alignment::Center)
+            .wrap()
+    });
+    let save = packs::save_game(lobby);
+    let controls = change.is_some() || save.is_some();
+    col = col.push(controls.then(|| -> Element<'_, Msg> {
+        if narrow {
+            return column![].push(change).push(save).spacing(GAP).into();
+        }
+        row![container(column![].push(change)).width(Fill)]
+            .push(save)
+            .spacing(GAP * 2.0)
+            .align_y(Alignment::Center)
+            .into()
+    }));
     let packs = packs::game_packs(lobby, edit);
-    let controls = edit || packs.is_some();
+    let controls = controls || packs.is_some();
     let problem = lobby.room_mods_problem();
     col = col.push(packs);
     if controls && (count > 0 || problem.is_some()) {
@@ -3656,7 +3677,17 @@ fn room_mod_row(
             .push(step("Later", at + 1 < count, ModMsg::MoveDown(at)))
             .push(step("Remove", true, ModMsg::Remove(at)));
     }
-    let mut col = column![line, mod_author(lobby, &r.label)].spacing(4.0);
+    let update = r.newer.map(|new| {
+        let label = format!("Update to {}", new.version);
+        button(text(label.trim_end().to_string()))
+            .style(button::accept)
+            .on_press(act(ModMsg::Update(Some(r.label.digest))))
+    });
+    let about = row![mod_author(lobby, &r.label)]
+        .push(update)
+        .spacing(GAP * 2.0)
+        .align_y(Alignment::Center);
+    let mut col = column![line, about.wrap()].spacing(4.0);
     let (own, shared): (Vec<_>, Vec<_>) = r.settings.into_iter().partition(|s| s.own);
     for s in shared {
         col = col.push(mod_setting(at, s, edit));

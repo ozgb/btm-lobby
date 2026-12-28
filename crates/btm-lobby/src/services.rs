@@ -910,12 +910,12 @@ impl Services {
     async fn look_up(
         &self,
         digests: Vec<Digest>,
-        first: Option<PublicKey>,
+        first: HashMap<Digest, PublicKey>,
         followed: Vec<PublicKey>,
         blossom: Vec<String>,
     ) -> Result<Vec<ModFetch>, String> {
         let c = self.client().ok_or("not connected to a relay")?;
-        let asked: Vec<PublicKey> = followed.iter().copied().chain(first).collect();
+        let asked: Vec<PublicKey> = followed.iter().chain(first.values()).copied().collect();
         let (versions, _) = c
             .mod_versions(&digests, &asked)
             .await
@@ -928,7 +928,7 @@ impl Services {
                     ModFetch::new(
                         *d,
                         versions.clone(),
-                        first,
+                        first.get(d).copied(),
                         |pk| followed.contains(pk),
                         servers,
                         &own,
@@ -1476,15 +1476,11 @@ const FOLDERS_ENV: [&str; 4] = [
 /// Windows can't replace a process: this starts `program` and ends this one.
 #[cfg(windows)]
 fn become_program(program: &Path) -> std::io::Error {
-    use std::os::windows::process::CommandExt;
     use std::process::Stdio;
-    const CREATE_NEW_CONSOLE: u32 = 0x10;
 
     let mut command = std::process::Command::new(program);
-    // This copy's console may close as it ends, with every program in it. The new one gets its own,
-    // and nothing of the old.
+    // nothing of this copy's streams, which end with it
     command
-        .creation_flags(CREATE_NEW_CONSOLE)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
