@@ -172,10 +172,14 @@ pub fn tick<'a, M: Clone + 'a>(
     sign(Icon::Tick, color, button::accept, press, says)
 }
 
-/// The cross that turns something down, beside a [`tick`].
-pub fn cross<'a, M: Clone + 'a>(press: M, says: impl text::IntoFragment<'a>) -> Element<'a, M> {
-    let color = worlds::world().text;
-    sign(Icon::Cross, color, button::outlined, Some(press), says)
+/// The cross that turns something down, beside a [`tick`]; grey without `press` too.
+pub fn cross<'a, M: Clone + 'a>(
+    press: Option<M>,
+    says: impl text::IntoFragment<'a>,
+) -> Element<'a, M> {
+    let w = worlds::world();
+    let color = if press.is_some() { w.text } else { w.muted };
+    sign(Icon::Cross, color, button::outlined, press, says)
 }
 
 fn sign<'a, M: Clone + 'a>(
