@@ -280,7 +280,6 @@ fn window(lobby: &Lobby, size: Size) -> Element<'_, Msg> {
     stack![column![
         page,
         layers.width(Fill).height(Fill),
-        suggestions::stack(lobby, narrow),
         join_popup(lobby, narrow),
         if below == Page::Settings {
             space().into()
@@ -1851,7 +1850,16 @@ fn room(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
     let mut chat = column![].spacing(4.0);
     let lines = lobby.chat();
     let skip = lines.len().saturating_sub(CHAT_SHOWN);
-    for line in lines.into_iter().skip(skip) {
+    for (i, line) in lines.into_iter().enumerate() {
+        let suggestion = lobby.suggestion_row(&line);
+        // one that the host has to answer stays in view
+        if i < skip && !suggestion.as_ref().is_some_and(|s| s.is_waiting) {
+            continue;
+        }
+        if let Some(s) = suggestion {
+            chat = chat.push(suggestions::card(lobby, line.from, s, narrow));
+            continue;
+        }
         chat = chat.push(
             row![
                 person_link(

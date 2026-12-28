@@ -1980,6 +1980,9 @@ fn shots_of_suggestions() {
     });
     pass(&mut pair, 0, found);
     pair[0].0.update(Msg::Follows(Ok(vec![versions[1].author])));
-    shot("suggestions", "Rust", WIDE, &pair[0].0);
+    let tall = Size::new(WIDE.width, 900.0);
+    shot("suggestions", "Rust", tall, &pair[0].0);
+    shot("suggestions-guest", "Rust", tall, &pair[1].0);
+    let phone = Size::new(360.0, 1200.0);
     shot("suggestions-narrow", "Frost", phone, &pair[0].0);
 }

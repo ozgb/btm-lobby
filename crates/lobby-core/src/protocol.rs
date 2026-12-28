@@ -394,6 +394,9 @@ pub enum Body {
     Suggest {
         #[serde(flatten)]
         what: Suggestion,
+        /// The guest who made it, set by the host when it relays it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<PublicKey>,
     },
     /// The guest is ready to play, or no longer is, as asked with `rev` in its seat.
     Ready {
@@ -457,6 +460,7 @@ impl Body {
             Body::Chat { text, .. } => *text = clean_text(text, CHAT_MAX),
             Body::Suggest {
                 what: Suggestion::Map(map),
+                ..
             } => *map = clean_text(map, MAP_MAX),
             Body::Leave { why } => {
                 *why = why
@@ -1117,9 +1121,11 @@ mod tests {
             },
             Body::Suggest {
                 what: Suggestion::Map("Lava Run".into()),
+                from: None,
             },
             Body::Suggest {
                 what: Suggestion::Mod(crate::mods::Digest([7; 32])),
+                from: Some(crate::Identity::generate().public_key()),
             },
             Body::Ready {
                 rev: 2,
@@ -1182,11 +1188,12 @@ mod tests {
         };
         let map = Suggestion::Map("Lava Run".into());
         let got = suggest(",\"map\":\"Lava\u{202e} Run\"").unwrap();
-        assert_eq!(got, Body::Suggest { what: map });
+        let from = None;
+        assert_eq!(got, Body::Suggest { what: map, from });
         let digest = "07".repeat(32);
         let got = suggest(&format!(",\"mod\":\"{digest}\"")).unwrap();
         let what = Suggestion::Mod(crate::mods::Digest([7; 32]));
-        assert_eq!(got, Body::Suggest { what });
+        assert_eq!(got, Body::Suggest { what, from });
         for bad in ["", ",\"mod\":\"07\"", ",\"map\":3"] {
             assert!(suggest(bad).is_err(), "{bad}");
         }

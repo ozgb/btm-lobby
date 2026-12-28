@@ -2399,7 +2399,37 @@ fn the_plan_has_each_computers_ai() {
 
 fn suggest_map(name: &str) -> Message {
     let what = Suggestion::Map(name.into());
-    msg(Body::Suggest { what })
+    msg(Body::Suggest { what, from: None })
+}
+
+#[test]
+fn a_suggestion_is_a_line_of_everyones_chat() {
+    let (mut r, host) = room(3);
+    let (a, _) = join(&mut r, "alice");
+    let (b, _) = join(&mut r, "bob");
+    let what = Suggestion::Map("Acid Pools".into());
+    let out = r.handle(a, &suggest_map("Acid Pools"), 0);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].to, [b]);
+    let mut view = GuestView::new(GAME, host, b);
+    let Some(GuestEvent::Chat(heard)) = view.handle(host, &out[0].message) else {
+        panic!("not in the chat");
+    };
+    assert_eq!((heard.from, heard.suggests.as_ref()), (a, Some(&what)));
+    assert_eq!(view.chat().collect::<Vec<_>>(), [&heard]);
+    assert_eq!(r.chat().collect::<Vec<_>>(), [&heard]);
+    assert!(r.handle(a, &suggest_map("Acid Pools"), 0).is_empty());
+    assert_eq!(r.chat().count(), 1, "said once");
+
+    for i in 0..CHAT_LOG_MAX {
+        r.say(&format!("line {i}"));
+    }
+    assert_eq!(r.chat().count(), CHAT_LOG_MAX);
+    assert!(r.is_waiting(r.chat().next().unwrap()), "still to answer");
+    r.dismiss_suggestion(&what);
+    assert!(!r.is_waiting(&heard));
+    r.say("more");
+    assert!(r.chat().all(|l| l.suggests.is_none()));
 }
 
 /// What is suggested, with the first who did.
@@ -2433,12 +2463,13 @@ fn suggestions_wait_for_the_host_until_they_are_played_or_dismissed() {
     let map = |name: &str| Suggestion::Map(name.into());
     let the_mod = Suggestion::Mod(a_mod(1).digest);
     let seats = r.seats().to_vec();
-    assert!(r.handle(a, &suggest_map("Acid Pools"), 0).is_empty());
+    r.handle(a, &suggest_map("Acid Pools"), 0);
     r.handle(b, &suggest_map("acid pools"), 0);
     r.handle(
         b,
         &msg(Body::Suggest {
             what: the_mod.clone(),
+            from: None,
         }),
         0,
     );

@@ -3755,7 +3755,11 @@ impl Lobby {
                 self.page = Page::Match;
                 vec![Effect::StartGuest { token, launch }]
             }
-            GuestEvent::RoomChanged | GuestEvent::Chat(_) => Vec::new(),
+            GuestEvent::Chat(line) => match line.suggests {
+                Some(Suggestion::Mod(d)) => self.find([d]).into_iter().collect(),
+                _ => Vec::new(),
+            },
+            GuestEvent::RoomChanged => Vec::new(),
         }
     }
 

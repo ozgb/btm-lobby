@@ -1,10 +1,10 @@
 //! What guests suggest to the host: maps and mods (docs/DESIGN.md 2.4).
 
-use lobby_core::PublicKey;
 use lobby_core::protocol::Suggestion;
+use lobby_core::room::ChatLine;
 
 use super::mods::{ModLabel, ModRow};
-use super::{Effect, HostPhase, Lobby, Page, Session, send};
+use super::{Effect, Lobby, Session, send};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SuggestionMsg {
@@ -30,12 +30,13 @@ pub enum SuggestedItem {
     },
 }
 
+/// A suggestion in the room's chat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SuggestionRow {
-    /// The guests who want it, the first to say so first.
-    pub by: Vec<PublicKey>,
     pub what: Suggestion,
     pub item: SuggestedItem,
+    /// This player is the host, and has neither accepted nor dismissed it.
+    pub is_waiting: bool,
 }
 
 impl Lobby {
@@ -44,41 +45,32 @@ impl Lobby {
         matches!(&self.session, Session::Guest(g) if g.view.can_suggest())
     }
 
-    /// What the host is asked to play, oldest first. Only where the download prompt can open,
-    /// and not over a page that the host is choosing something on.
-    pub fn suggestion_rows(&self) -> Vec<SuggestionRow> {
-        let Session::Host(h) = &self.session else {
-            return Vec::new();
+    /// The suggestion in a line of the chat, when it is one.
+    pub fn suggestion_row(&self, line: &ChatLine) -> Option<SuggestionRow> {
+        let what = line.suggests.clone()?;
+        let is_waiting = match &self.session {
+            Session::Host(h) => h.room.as_ref().is_some_and(|r| r.is_waiting(line)),
+            _ => false,
         };
-        let Some(room) = h.room.as_ref().filter(|_| h.phase == HostPhase::Open) else {
-            return Vec::new();
-        };
-        let is_free = matches!(self.page_below(), Page::Room | Page::Mods)
-            && self.map_picker().is_none()
-            && self.color_picker().is_none()
-            && self.ban_picker().is_none()
-            && self.loader().is_none()
-            && self.mod_prompt().is_none();
-        if !is_free {
-            return Vec::new();
-        }
-        let rows = room.suggestions().iter().map(|s| SuggestionRow {
-            by: s.by.clone(),
-            what: s.what.clone(),
-            item: match &s.what {
-                Suggestion::Map(name) => SuggestedItem::Map {
-                    name: self
-                        .map_info(name)
-                        .map_or_else(|| name.clone(), |m| m.name.clone()),
-                    problem: self.suggested_map_problem(name),
-                },
-                Suggestion::Mod(d) => SuggestedItem::Mod {
-                    label: self.mod_label(d),
-                    replaces: self.version_in_game(d),
-                },
+        let item = match &what {
+            Suggestion::Map(name) => SuggestedItem::Map {
+                name: self
+                    .map_info(name)
+                    .map_or_else(|| name.clone(), |m| m.name.clone()),
+                problem: is_waiting
+                    .then(|| self.suggested_map_problem(name))
+                    .flatten(),
             },
-        });
-        rows.collect()
+            Suggestion::Mod(d) => SuggestedItem::Mod {
+                label: self.mod_label(d),
+                replaces: is_waiting.then(|| self.version_in_game(d)).flatten(),
+            },
+        };
+        Some(SuggestionRow {
+            what,
+            item,
+            is_waiting,
+        })
     }
 
     /// The versions a guest can suggest of a mod in the list: those that are published, as the host
@@ -139,12 +131,12 @@ impl Lobby {
                 (self.mod_label(d).name, mods.any(|m| m.digest == *d))
             }
         };
-        let Session::Guest(g) = &self.session else {
-            return Vec::new();
-        };
         if is_played {
             return self.fail(&format!("The room already has {name}."));
         }
+        let Session::Guest(g) = &mut self.session else {
+            return Vec::new();
+        };
         let Some(out) = g.view.suggest(what) else {
             return Vec::new();
         };
@@ -155,8 +147,9 @@ impl Lobby {
     /// The room takes a suggestion off its list once it plays it, so one whose download is
     /// cancelled stays there.
     fn accept_suggestion(&mut self, what: &Suggestion) -> Vec<Effect> {
-        let mut rows = self.suggestion_rows().into_iter();
-        let Some(row) = rows.find(|r| r.what == *what) else {
+        let lines = self.chat();
+        let mut rows = lines.iter().filter_map(|l| self.suggestion_row(l));
+        let Some(row) = rows.find(|r| r.is_waiting && r.what == *what) else {
             return Vec::new();
         };
         match row.item {

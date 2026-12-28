@@ -26,7 +26,7 @@ use btm_lobby::lobby::packs::{
 };
 use btm_lobby::lobby::profile::{Loaded, PROFILE_MODS_MAX, ProfileEffect, ProfileMsg};
 use btm_lobby::lobby::readme::{Body as ReadmeBody, ReadmeMsg};
-use btm_lobby::lobby::suggestions::{SuggestedItem, SuggestionMsg};
+use btm_lobby::lobby::suggestions::{SuggestedItem, SuggestionMsg, SuggestionRow};
 use btm_lobby::lobby::{
     BtmChoice, BtmSettingsState, BtmState, Connection, Effect, GameSearch, GuestPhase, HostPhase,
     JOIN_TRIES, JoinRule, Lobby, MapList, Msg, NOSTR_URL, NetInfo, Page, READY_RESEND, ReleaseList,
@@ -9666,9 +9666,15 @@ fn suggestion(m: SuggestionMsg) -> Msg {
     Msg::Suggestions(m)
 }
 
+fn suggestion_rows(l: &Lobby) -> Vec<SuggestionRow> {
+    let lines = l.chat();
+    lines.iter().filter_map(|c| l.suggestion_row(c)).collect()
+}
+
+/// What waits for the host in the chat.
 fn suggested(w: &World, pk: &PublicKey) -> Vec<Suggestion> {
-    let rows = w.get(pk).suggestion_rows().into_iter();
-    rows.map(|r| r.what).collect()
+    let rows = suggestion_rows(w.get(pk)).into_iter();
+    rows.filter(|r| r.is_waiting).map(|r| r.what).collect()
 }
 
 #[test]
@@ -9694,9 +9700,8 @@ fn a_guest_suggests_a_map_that_the_host_accepts_or_dismisses() {
     let [lava, acid] = ["Lava Run", "Acid Pools"].map(|m| Suggestion::Map(m.into()));
     assert_eq!(suggested(&w, &hk), [lava.clone(), acid.clone()]);
 
-    w.send(hk, Msg::OpenMapPicker);
-    assert!(suggested(&w, &hk).is_empty(), "the host is choosing");
-    w.send(hk, Msg::CloseMapPicker);
+    assert_eq!(suggestion_rows(w.get(&gk)).len(), 2, "the guest's own chat");
+    assert!(suggested(&w, &gk).is_empty(), "only the host answers");
 
     w.send(hk, suggestion(SuggestionMsg::Accept(acid.clone())));
     assert_eq!(w.get(&hk).room_map(), "Painted Desert");
@@ -9706,6 +9711,11 @@ fn a_guest_suggests_a_map_that_the_host_accepts_or_dismisses() {
     assert_eq!(suggested(&w, &hk), std::slice::from_ref(&acid));
     w.send(hk, suggestion(SuggestionMsg::Dismiss(acid)));
     assert!(suggested(&w, &hk).is_empty());
+    assert_eq!(
+        suggestion_rows(w.get(&hk)).len(),
+        2,
+        "they stay in the chat"
+    );
 
     w.send(gk, Msg::OpenMapPicker);
     w.send(gk, Msg::UseMap);
@@ -9726,7 +9736,6 @@ fn a_suggested_mod_is_downloaded_before_the_room_plays_it() {
     let accept = || suggestion(SuggestionMsg::Accept(what.clone()));
     w.send(hk, accept());
     assert!(w.get(&hk).mod_prompt().is_some());
-    assert!(suggested(&w, &hk).is_empty(), "the prompt is about it");
     w.send(hk, Msg::Mods(ModMsg::ClosePrompt));
     assert_eq!(
         suggested(&w, &hk),
@@ -9797,7 +9806,7 @@ fn another_version_of_a_mod_in_the_room_can_be_suggested_and_says_what_it_replac
 
     let what = Suggestion::Mod(new.digest);
     w.send(gk, suggestion(SuggestionMsg::Make(what.clone())));
-    let rows = w.get(&hk).suggestion_rows();
+    let rows = suggestion_rows(w.get(&hk));
     let SuggestedItem::Mod { replaces, .. } = &rows[0].item else {
         panic!("{rows:?}");
     };
