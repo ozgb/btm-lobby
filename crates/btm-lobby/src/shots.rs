@@ -905,6 +905,67 @@ fn shots_of_each_players_own_mod_settings() {
     shot("own-mod-settings-narrow", "Frost", phone, &pair[1].0);
 }
 
+/// A room whose host plays with the first of `mods`, which the guest doesn't have, with the list
+/// of its mods open for the guest.
+fn room_with_a_strangers_mod() -> ([(Lobby, PublicKey); 2], Digest) {
+    let mut pair = room(4);
+    let versions = mods(&mut pair[1].0);
+    let digest = versions[0].digest;
+    pass(&mut pair, 1, Msg::Tab(Tab::Room));
+    let json = br#"{"format": 1, "name": "Hotkeys", "version": "1.2", "parts": []}"#;
+    let hotkeys = InstalledMod {
+        digest,
+        manifest: Arc::new(read_checked(json).unwrap()),
+    };
+    let scan = ModScan {
+        number: 0,
+        store: "/store".into(),
+        mods: vec![hotkeys],
+        commanders: HashMap::new(),
+        downloaded: Default::default(),
+    };
+    pass(&mut pair, 0, Msg::Mods(ModMsg::Scanned(Ok(scan))));
+    pass(&mut pair, 0, Msg::Mods(ModMsg::Add(digest)));
+    for at in [0, 1] {
+        pass(&mut pair, at, Msg::RoomRules(true));
+    }
+    (pair, digest)
+}
+
+#[test]
+fn a_mod_of_a_room_opens_its_page_when_pressed() {
+    let (mut pair, digest) = room_with_a_strangers_mod();
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for at in [0, 1] {
+        let mut ui = Simulator::with_size(iced::Settings::default(), WIDE, ui::view(&pair[at].0));
+        ui.click("1. Hotkeys 1.2").unwrap();
+        let pressed: Vec<Msg> = ui.into_messages().collect();
+        for m in pressed {
+            pass(&mut pair, at, m);
+        }
+        let l = &pair[at].0;
+        let row = l.page_mod(l.page_readme().unwrap()).unwrap();
+        assert_eq!(row.label.digest, digest);
+    }
+}
+
+#[test]
+#[ignore = "draws pictures"]
+fn shots_of_a_mod_of_a_room() {
+    let (mut pair, digest) = room_with_a_strangers_mod();
+    let phone = Size::new(360.0, 640.0);
+    shot("room-mod-list-host", "Rust", WIDE, &pair[0].0);
+    shot("room-mod-list-guest", "Rust", WIDE, &pair[1].0);
+    let tall = Size::new(360.0, 900.0);
+    shot("room-mod-list-narrow", "Frost", tall, &pair[0].0);
+    let open = || Msg::Mods(ModMsg::Readme(ReadmeMsg::OpenGame(digest)));
+    pass(&mut pair, 1, open());
+    pass(&mut pair, 0, open());
+    shot("room-mod-page-guest", "Rust", WIDE, &pair[1].0);
+    shot("room-mod-page-host", "Lagoon", WIDE, &pair[0].0);
+    shot("room-mod-page-narrow", "Frost", phone, &pair[1].0);
+}
+
 #[test]
 fn a_colour_is_picked_from_its_list() {
     let pair = room(4);

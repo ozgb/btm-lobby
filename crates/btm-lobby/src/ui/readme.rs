@@ -54,6 +54,7 @@ pub(super) fn layer<'a>(
     match &r.body {
         Some(b) => about.push(framed(b)),
         None if shown.as_ref().is_some_and(|m| is_local(lobby, m)) => {}
+        None if r.is_asking => about.push(small("Asking the relays for its README…").into()),
         None => about.push(small("The lobby has no README for this mod.").into()),
     }
     let question = shown.as_ref().and_then(|m| {
@@ -165,7 +166,7 @@ fn facts(lobby: &Lobby, m: &ModRow, narrow: bool) -> Vec<Element<'static, Msg>> 
         version += &format!(", published {}", days_ago(days));
     }
     let mut lines = column![words(version)].spacing(2.0);
-    let others = lobby.other_versions(&m.label);
+    let others = lobby.earlier_versions(&m.label);
     if !others.is_empty() {
         lines = lines.push(selectable(small(format!("Before that: {}", some(others)))));
     }

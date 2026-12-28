@@ -159,6 +159,7 @@ fn kinds(fx: &[Effect]) -> Vec<&'static str> {
                 ModEffect::Find { .. } => "mod-find",
                 ModEffect::Publishers { .. } => "mod-publishers",
                 ModEffect::Updates(_) => "mod-updates",
+                ModEffect::Listing(_) => "mod-listing",
                 ModEffect::LookUp { .. } => "mod-look-up",
                 ModEffect::Run { .. } => "mod-run",
                 ModEffect::Uninstall(_) => "mod-uninstall",
@@ -4501,7 +4502,7 @@ fn a_mods_page_follows_what_happens_to_the_mod() {
     );
     assert_eq!(shown(&l).offer, Offer::Update);
     assert_eq!(l.published_days_ago(&rows[0].label), Some(3));
-    assert_eq!(l.other_versions(&rows[0].label), ["1"]);
+    assert_eq!(l.earlier_versions(&rows[0].label), ["1"]);
     l.update(scanned(&[&new, &build]));
     assert_eq!(shown(&l).offer, Offer::Installed);
     l.update(scanned(&[&build]));
@@ -4511,6 +4512,99 @@ fn a_mods_page_follows_what_happens_to_the_mod() {
     assert_eq!(shown(&l).label.digest, build.digest);
     l.update(scanned(&[]));
     assert!(l.page_readme().is_none(), "nothing is left of it");
+}
+
+#[test]
+fn a_mod_of_a_room_has_a_page_with_what_the_relays_say_of_that_version() {
+    let (mut w, hk, gk) = seated();
+    let (old, new) = (a_mod("Keys", "1"), a_mod("Keys", "2"));
+    let ann = Identity::generate();
+    let (_, before) = published(&ann, &old, NOW - 9);
+    let (listing, latest) = described(&ann, &new);
+    let of = ModKey::from(&listing);
+    w.send(hk, scanned(&[&old]));
+    w.send(hk, Msg::Mods(ModMsg::Add(old.digest)));
+    w.send(gk, scanned(&[&new]));
+    let open = || readme(ReadmeMsg::OpenGame(old.digest));
+    w.send(gk, open());
+    assert!(w.get(&gk).page_readme().is_none(), "the list isn't shown");
+
+    w.send(gk, Msg::RoomRules(true));
+    w.take(&gk);
+    w.send(gk, readme(ReadmeMsg::OpenGame(new.digest)));
+    assert!(w.get(&gk).page_readme().is_none(), "not a mod of the room");
+    w.send(gk, open());
+    let shown = |w: &World| {
+        let l = w.get(&gk);
+        l.page_mod(l.page_readme().unwrap()).unwrap()
+    };
+    assert_eq!(shown(&w).key, None);
+    assert!(w.take(&gk).is_empty(), "nobody is known to publish it");
+
+    w.send(gk, found(&old, &[&before]));
+    assert_eq!(shown(&w).key.as_ref(), Some(&of));
+    let asked = kinds(&w.take(&gk));
+    for kind in ["mod-comments", "mod-marks", "mod-listing"] {
+        assert_eq!(asked.iter().filter(|k| **k == kind).count(), 1, "{kind}");
+    }
+    assert!(w.get(&gk).page_readme().unwrap().is_asking);
+
+    let answer = |result| {
+        let of = of.clone();
+        Msg::Mods(ModMsg::Listing { of, result })
+    };
+    w.send(gk, answer(Err("no relay".into())));
+    let page = |w: &World| {
+        let r = w.get(&gk).page_readme().unwrap();
+        (r.is_asking, r.body.is_some())
+    };
+    assert_eq!(page(&w), (false, false));
+    let all = vec![before.clone(), latest];
+    w.send(gk, answer(Ok((vec![listing], all))));
+    assert_eq!(page(&w), (false, true));
+    let row = shown(&w);
+    assert_eq!((&row.label.version[..], row.offer), ("1", Offer::Install));
+    let none: [&str; 0] = [];
+    assert_eq!(
+        w.get(&gk).earlier_versions(&row.label),
+        none,
+        "2 came after it"
+    );
+
+    w.send(gk, open_profile(ann.public_key()));
+    w.send(gk, BACK);
+    assert!(w.get(&gk).page_readme().is_some());
+    w.take(&gk);
+    w.send(gk, open());
+    let again = kinds(&w.take(&gk));
+    assert!(!again.contains(&"mod-listing"), "it is known: {again:?}");
+    w.send(gk, Msg::RoomRules(false));
+    w.send(gk, Msg::RoomRules(true));
+    assert!(
+        w.get(&gk).page_readme().is_none(),
+        "it closed with the list"
+    );
+}
+
+#[test]
+fn a_mod_of_the_host_form_has_a_page_until_the_form_closes() {
+    let (mut l, _) = ready("Me");
+    let build = a_mod("Mine", "1");
+    l.update(scanned(&[&build]));
+    l.update(Msg::OpenHostForm);
+    l.update(Msg::Mods(ModMsg::Add(build.digest)));
+    l.update(found(&build, &[]));
+    let open = readme(ReadmeMsg::OpenGame(build.digest));
+    l.update(open.clone());
+    let row = l.page_mod(l.page_readme().unwrap()).unwrap();
+    assert_eq!(row.offer, Offer::Installed);
+    assert_eq!(l.place_in_game(&row), Some(0));
+    l.update(readme(ReadmeMsg::Close));
+    assert!(l.page_readme().is_none());
+    l.update(open);
+    l.update(Msg::CloseHostForm);
+    l.update(Msg::OpenHostForm);
+    assert!(l.page_readme().is_none());
 }
 
 #[test]

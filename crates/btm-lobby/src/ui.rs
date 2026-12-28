@@ -3771,7 +3771,7 @@ fn room_mods(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
         if i > 0 {
             col = col.push(theme::faint_rule());
         }
-        col = col.push(room_mod_row(lobby, i, count, r, edit));
+        col = col.push(room_mod_row(lobby, i, count, r, edit, narrow));
     }
     if warn {
         col = col.push(text(WARNING).style(text::warning));
@@ -3877,18 +3877,29 @@ fn room_mod_row(
     count: usize,
     r: RoomModRow,
     edit: bool,
+    narrow: bool,
 ) -> Element<'static, Msg> {
     let state = if r.installed {
         text("Downloaded").style(text::success)
     } else {
         text("Missing").style(text::danger)
     };
+    let open = act(ModMsg::Readme(ReadmeMsg::OpenGame(r.label.digest)));
+    let name = format!("{}. {}", at + 1, mod_title(&r.label));
+    let name = button(heading(name, theme::SECTION).width(Fill))
+        .padding([ROW_LIGHT, 0.0])
+        .width(Fill)
+        .style(button::row)
+        .on_press(open.clone());
+    // beside the buttons a narrow window would leave the name no room
+    let (above, name) = if narrow {
+        (Some(name), None)
+    } else {
+        (None, Some(name))
+    };
     let mut line = row![
-        heading(
-            format!("{}. {}", at + 1, mod_title(&r.label)),
-            theme::SECTION
-        )
-        .width(Fill),
+        name,
+        (!narrow).then(|| quiet("Details").on_press(open)),
         state,
     ]
     .spacing(GAP)
@@ -3908,7 +3919,7 @@ fn room_mod_row(
         .push(update)
         .spacing(GAP * 2.0)
         .align_y(Alignment::Center);
-    let mut col = column![line, about.wrap()].spacing(4.0);
+    let mut col = column![above, line, about.wrap()].spacing(4.0);
     let (own, shared): (Vec<_>, Vec<_>) = r.settings.into_iter().partition(|s| s.own);
     for s in shared {
         col = col.push(mod_setting(at, s, edit));

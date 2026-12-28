@@ -272,11 +272,7 @@ impl Lobby {
             u.retry.fail(self.now);
             return Vec::new();
         };
-        // a relay that was behind doesn't take back what another said before
-        let before = std::mem::take(&mut u.listings);
-        u.listings = ModListing::newest(before.into_iter().chain(listings));
-        u.learn(versions);
-        self.settle_updates();
+        self.learn_history(listings, versions);
 
         let mut came = Vec::new();
         for k in mods {
@@ -290,6 +286,16 @@ impl Lobby {
             }
         }
         self.notify_updates(&came).into_iter().collect()
+    }
+
+    /// Adds what the relays said of some mods to what is known.
+    pub(super) fn learn_history(&mut self, listings: Vec<ModListing>, versions: Vec<ModVersion>) {
+        let u = &mut self.updates;
+        // a relay that was behind doesn't take back what another said before
+        let before = std::mem::take(&mut u.listings);
+        u.listings = ModListing::newest(before.into_iter().chain(listings));
+        u.learn(versions);
+        self.settle_updates();
     }
 
     /// The mod list came, which can be newer than the last answer about the installed mods.
@@ -308,11 +314,7 @@ impl Lobby {
             .filter(|v| key_of(v).is_some_and(|k| keys.contains(&k)))
             .cloned()
             .collect();
-        let u = &mut self.updates;
-        let before = std::mem::take(&mut u.listings);
-        u.listings = ModListing::newest(before.into_iter().chain(listings));
-        u.learn(versions);
-        self.settle_updates();
+        self.learn_history(listings, versions);
     }
 
     /// When a mod's author first published a version. The same files can be published again

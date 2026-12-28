@@ -6,13 +6,13 @@ use std::ops::Range;
 
 use iced::widget::markdown::Content;
 use lobby_core::marks::{ModKey, Subject};
-use lobby_core::mods::ModVersion;
-use lobby_core::text::clean_lines;
+use lobby_core::mods::{DESCRIPTION_MAX, Digest, ModListing, ModVersion};
+use lobby_core::text::{clean_lines, clean_text};
 use pulldown_cmark::{Event, Options, Parser, Tag};
 
 use crate::fetch::github_repo;
 
-use super::mods::{ModLabel, ModRow, Offer};
+use super::mods::{ModEffect, ModLabel, ModRow, Offer};
 use super::{Effect, Lobby, Page};
 
 /// iced draws what is nested by recursion, so a README nested deeper could overflow the stack.
@@ -26,6 +26,8 @@ const STRUCK_MAX: usize = 200;
 pub enum ReadmeMsg {
     /// Shows the page of a mod of a list.
     Open(Box<ModRow>),
+    /// Shows the page of a mod of the room or the host form.
+    OpenGame(Digest),
     /// Shows the README of the mod in the publish form.
     Preview,
     Close,
@@ -54,6 +56,11 @@ pub struct Readme {
     row: Option<Box<ModRow>>,
     /// `None` when its author published none.
     pub body: Option<Body>,
+    /// The mod of the room or the host form it was opened for: that very version, over the list
+    /// of its mods.
+    game: Option<Digest>,
+    /// The relays are being asked for its listing, which has the README.
+    pub is_asking: bool,
 }
 
 impl Readme {
@@ -61,6 +68,8 @@ impl Readme {
         Self {
             body: row.readme.as_deref().map(Body::new),
             row: Some(row),
+            game: None,
+            is_asking: false,
         }
     }
 
@@ -68,6 +77,8 @@ impl Readme {
         Self {
             row: None,
             body: Some(Body::new(text)),
+            game: None,
+            is_asking: false,
         }
     }
 }
@@ -133,10 +144,131 @@ fn is_laid_out_easily(text: &str) -> bool {
 }
 
 impl Lobby {
-    /// The mod page open over the mods page.
+    /// The mod page open over the mods page, or over the mods of the room or the host form.
     pub fn page_readme(&self) -> Option<&Readme> {
         let readme = self.mods.readme.as_ref();
-        readme.filter(|_| self.page_below() == Page::Mods)
+        readme.filter(|r| match r.game {
+            Some(_) => self.shows_game_mods(),
+            None => self.page_below() == Page::Mods,
+        })
+    }
+
+    /// Whether the page, or the one a profile covers, lists the mods of the room or the host form.
+    fn shows_game_mods(&self) -> bool {
+        match self.page_below() {
+            Page::Room => self.is_rules_open(),
+            Page::Games => self.host_form().is_some(),
+            _ => false,
+        }
+    }
+
+    /// A mod of the room or the host form, as its page shows it.
+    fn game_mod(&self, d: &Digest) -> ModRow {
+        let label = self.mod_label(d);
+        let by_author = self
+            .known_versions()
+            .filter(|v| self.is_version_of(v, &label));
+        // the same files can be published under two ids, and taken down under one
+        let version = by_author.min_by_key(|v| (v.mod_id.is_none(), self.is_of_withdrawn(v)));
+        let key = version.and_then(|v| {
+            Some(ModKey {
+                author: v.author,
+                id: v.mod_id.clone()?,
+            })
+        });
+        let listing = key
+            .as_ref()
+            .and_then(|k| self.newest_listing(&k.author, &k.id));
+        let installed = self.installed_mod(d);
+        let description = match (version, installed) {
+            (Some(v), _) => v.description.clone(),
+            (None, Some(m)) => clean_text(&m.manifest.description, DESCRIPTION_MAX),
+            (None, None) => String::new(),
+        };
+        ModRow {
+            description,
+            topics: version.map(|v| v.topics.clone()).unwrap_or_default(),
+            offer: Offer::Install,
+            copies: installed
+                .filter(|_| version.is_none())
+                .map(|m| m.digest)
+                .into_iter()
+                .collect(),
+            readme: listing.and_then(|l| l.readme.clone()),
+            key,
+            label,
+        }
+    }
+
+    fn open_game_mod(&mut self, d: Digest) -> Vec<Effect> {
+        let mut mods = self.room_mods().unwrap_or_default().iter();
+        if !self.shows_game_mods() || !mods.any(|m| m.digest == d && m.bans.is_empty()) {
+            return Vec::new();
+        }
+        let row = Box::new(self.game_mod(&d));
+        let key = row.key.clone();
+        self.mods.withdrawing = None;
+        self.mods.readme = Some(Readme {
+            game: Some(d),
+            ..Readme::of(row)
+        });
+        key.map(|k| self.ask_about(k)).unwrap_or_default()
+    }
+
+    /// Asks the relays for what the open page of a game's mod lacks. The room only names files,
+    /// so unlike a mod of a list nothing of it may be here.
+    fn ask_about(&mut self, key: ModKey) -> Vec<Effect> {
+        let of = Subject::from(key.clone());
+        let mut fx = vec![self.ask_comments(of.clone())];
+        if self.tally(&of).is_none() {
+            fx.extend(self.ask_marks(vec![of]));
+        }
+        let is_known = self.newest_listing(&key.author, &key.id).is_some();
+        if let Some(r) = &mut self.mods.readme {
+            r.is_asking = !is_known;
+        }
+        if !is_known {
+            fx.push(Effect::Mods(ModEffect::Listing(key)));
+        }
+        fx
+    }
+
+    pub(super) fn got_listing(
+        &mut self,
+        of: &ModKey,
+        result: Result<(Vec<ModListing>, Vec<ModVersion>), String>,
+    ) {
+        if let Ok((listings, versions)) = result {
+            self.learn_history(listings, versions);
+        }
+        if let Some(r) = &mut self.mods.readme
+            && r.row.as_ref().and_then(|m| m.key.as_ref()) == Some(of)
+        {
+            r.is_asking = false;
+        }
+    }
+
+    /// Closes the page of a game's mod with the list it lies over, and else puts in what the
+    /// lobby has learned of the mod since.
+    pub(super) fn keep_game_page(&mut self) -> Vec<Effect> {
+        let shown = self.shows_game_mods();
+        self.mods.readme.take_if(|r| r.game.is_some() != shown);
+        let Some(d) = self.mods.readme.as_ref().and_then(|r| r.game) else {
+            return Vec::new();
+        };
+        let now = self.game_mod(&d);
+        let Some(r) = &mut self.mods.readme else {
+            return Vec::new();
+        };
+        let before = r.row.replace(Box::new(now.clone()));
+        let (key, readme) = before.map(|m| (m.key, m.readme)).unwrap_or_default();
+        if readme != now.readme {
+            r.body = now.readme.as_deref().map(Body::new);
+        }
+        match now.key {
+            Some(k) if key.as_ref() != Some(&k) => self.ask_about(k),
+            _ => Vec::new(),
+        }
     }
 
     /// The mod a page is of, as it is now: it may have been installed or its author followed since
@@ -154,7 +286,7 @@ impl Lobby {
         let mut versions = self.with_versions(&row.label.digest).into_iter();
         row.offer = if self.installed_mod(&row.label.digest).is_some() {
             Offer::Installed
-        } else if versions.any(|d| self.installed_mod(&d).is_some()) {
+        } else if r.game.is_none() && versions.any(|d| self.installed_mod(&d).is_some()) {
             Offer::Update
         } else {
             Offer::Install
@@ -184,15 +316,19 @@ impl Lobby {
         github_repo(published.max_by_key(|v| v.created_at)?)
     }
 
-    /// The other versions its author published, the newest first.
-    pub fn other_versions(&self, l: &ModLabel) -> Vec<String> {
-        let this = self.known_versions().find(|v| self.is_version_of(v, l));
-        let Some((author, Some(id))) = this.map(|v| (v.author, v.mod_id.as_deref())) else {
+    /// The versions its author published before this one, the newest first.
+    pub fn earlier_versions(&self, l: &ModLabel) -> Vec<String> {
+        let these = self.known_versions().filter(|v| self.is_version_of(v, l));
+        let Some(this) = these.max_by_key(|v| v.created_at) else {
+            return Vec::new();
+        };
+        let (author, Some(id)) = (this.author, this.mod_id.as_deref()) else {
             return Vec::new();
         };
         let mut all: Vec<&ModVersion> = self
             .known_versions()
             .filter(|v| v.author == author && v.mod_id.as_deref() == Some(id))
+            .filter(|v| v.created_at <= this.created_at)
             .collect();
         all.sort_by_key(|v| (Reverse(v.created_at), v.id));
         let mut out: Vec<String> = Vec::new();
@@ -235,6 +371,7 @@ impl Lobby {
     fn readme_place(&mut self) -> Option<&mut Option<Readme>> {
         match self.page {
             Page::Mods => Some(&mut self.mods.readme),
+            Page::Room | Page::Games if self.shows_game_mods() => Some(&mut self.mods.readme),
             Page::Profile => self.last_profile().map(|p| &mut p.readme),
             _ => None,
         }
@@ -250,6 +387,9 @@ impl Lobby {
     }
 
     pub(super) fn update_readme(&mut self, msg: ReadmeMsg) -> Vec<Effect> {
+        if let ReadmeMsg::OpenGame(d) = msg {
+            return self.open_game_mod(d);
+        }
         let opened = match &msg {
             ReadmeMsg::Open(row) => Some(Readme::of(row.clone())),
             ReadmeMsg::Preview => {
