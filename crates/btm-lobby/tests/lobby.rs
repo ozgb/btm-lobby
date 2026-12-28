@@ -4547,7 +4547,6 @@ fn a_mod_of_a_room_has_a_page_with_what_the_relays_say_of_that_version() {
     for kind in ["mod-comments", "mod-marks", "mod-listing"] {
         assert_eq!(asked.iter().filter(|k| **k == kind).count(), 1, "{kind}");
     }
-    assert!(w.get(&gk).page_readme().unwrap().is_asking);
 
     let answer = |result| {
         let of = of.clone();
@@ -4556,12 +4555,15 @@ fn a_mod_of_a_room_has_a_page_with_what_the_relays_say_of_that_version() {
     w.send(gk, answer(Err("no relay".into())));
     let page = |w: &World| {
         let r = w.get(&gk).page_readme().unwrap();
-        (r.is_asking, r.body.is_some())
+        (r.listing.clone(), r.body.is_some())
     };
-    assert_eq!(page(&w), (false, false));
+    assert_eq!(page(&w), (Loaded::Failed("no relay".into()), false));
+    w.send(gk, readme(ReadmeMsg::Reload));
+    assert_eq!(kinds(&w.take(&gk)), ["mod-listing"]);
+    assert_eq!(page(&w), (Loaded::Asking, false));
     let all = vec![before.clone(), latest];
     w.send(gk, answer(Ok((vec![listing], all))));
-    assert_eq!(page(&w), (false, true));
+    assert_eq!(page(&w), (Loaded::Ready(()), true));
     let row = shown(&w);
     assert_eq!((&row.label.version[..], row.offer), ("1", Offer::Install));
     let none: [&str; 0] = [];
@@ -4584,6 +4586,48 @@ fn a_mod_of_a_room_has_a_page_with_what_the_relays_say_of_that_version() {
         w.get(&gk).page_readme().is_none(),
         "it closed with the list"
     );
+
+    w.send(gk, open());
+    assert!(w.get(&gk).page_readme().is_some());
+    w.send(hk, Msg::Mods(ModMsg::Remove(0)));
+    assert!(
+        w.get(&gk).page_readme().is_none(),
+        "the game has it no more"
+    );
+}
+
+#[test]
+fn a_page_whose_mod_turns_out_to_be_anothers_stops_asking() {
+    let (mut l, _) = ready("Me");
+    let (ann, bob) = (Identity::generate(), Identity::generate());
+    let keys = a_mod("Keys", "1");
+    let (_, copy) = published(&bob, &keys, NOW - 9);
+    let (_, mut own) = published(&ann, &keys, NOW - 5);
+    own.mod_id = None;
+    l.update(scanned(&[&keys]));
+    l.update(Msg::OpenHostForm);
+    l.update(Msg::Mods(ModMsg::Add(keys.digest)));
+    l.update(found(&keys, &[&copy, &own]));
+    l.update(readme(ReadmeMsg::OpenGame(keys.digest)));
+    assert_eq!(l.page_readme().unwrap().listing, Loaded::Asking);
+    l.update(Msg::Follows(Ok(vec![ann.public_key()])));
+    let row = l.page_mod(l.page_readme().unwrap()).unwrap();
+    assert_eq!((row.label.author, row.key), (Some(ann.public_key()), None));
+    assert_eq!(l.page_readme().unwrap().listing, Loaded::Ready(()));
+}
+
+#[test]
+fn a_version_published_again_still_came_before_the_next() {
+    let (mut l, _) = ready("Me");
+    let ann = Identity::generate();
+    let (one, two) = (a_mod("Keys", "1"), a_mod("Keys", "2"));
+    let [first, next, again] =
+        [(&one, 9), (&two, 5), (&one, 1)].map(|(m, ago)| published(&ann, m, NOW - ago).1);
+    l.update(found(&one, &[&first, &again]));
+    l.update(found(&two, &[&next]));
+    let none: [&str; 0] = [];
+    assert_eq!(l.earlier_versions(&l.mod_label(&one.digest)), none);
+    assert_eq!(l.earlier_versions(&l.mod_label(&two.digest)), ["1"]);
 }
 
 #[test]

@@ -319,7 +319,7 @@ impl Lobby {
 
     /// When a mod's author first published a version. The same files can be published again
     /// later, to correct the listing or to go back to them.
-    fn first_published(&self, key: &ModKey, d: &Digest) -> Option<u64> {
+    pub(super) fn first_published(&self, key: &ModKey, d: &Digest) -> Option<u64> {
         let of = |v: &&ModVersion| v.digest == *d && key_of(v).as_ref() == Some(key);
         self.known_versions().filter(of).map(|v| v.created_at).min()
     }

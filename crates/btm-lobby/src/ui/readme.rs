@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use btm_lobby::lobby::links::LinkMsg;
 use btm_lobby::lobby::mods::{ModMsg, ModRow};
+use btm_lobby::lobby::profile::Loaded;
 use btm_lobby::lobby::readme::{Body, Readme, ReadmeMsg};
 use btm_lobby::lobby::{Lobby, Msg};
 use iced::widget::markdown::{self, HeadingLevel, Settings, Style, Text, Uri};
@@ -54,7 +55,19 @@ pub(super) fn layer<'a>(
     match &r.body {
         Some(b) => about.push(framed(b)),
         None if shown.as_ref().is_some_and(|m| is_local(lobby, m)) => {}
-        None if r.is_asking => about.push(small("Asking the relays for its README…").into()),
+        None if r.listing == Loaded::Asking => {
+            about.push(small("Asking the relays for its README…").into());
+        }
+        None if let Loaded::Failed(why) = &r.listing => about.push(
+            row![
+                selectable(text(format!("Could not read its README: {why}")).style(text::danger)),
+                quiet("Try again").on_press(act(ReadmeMsg::Reload)),
+            ]
+            .spacing(GAP)
+            .align_y(Alignment::Center)
+            .wrap()
+            .into(),
+        ),
         None => about.push(small("The lobby has no README for this mod.").into()),
     }
     let question = shown.as_ref().and_then(|m| {
