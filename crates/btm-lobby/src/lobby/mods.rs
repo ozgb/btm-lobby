@@ -2021,7 +2021,9 @@ impl Lobby {
             return fx;
         }
         let newer = self.newer_computers(&mods);
+        let colors = self.computer_colors();
         let mut fx = self.with_room(|r| r.replace_mods(mods, |c| newer.get(c).copied()));
+        fx.extend(self.recolor_computers(&colors));
         if self.room_mods() != Some(&before[..]) {
             fx.extend(self.room_mods_changed());
         }

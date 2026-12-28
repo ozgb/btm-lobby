@@ -2536,6 +2536,54 @@ fn the_host_chooses_the_ai_of_a_computers_seat() {
 }
 
 #[test]
+fn an_ai_brings_the_colour_of_its_seat() {
+    // `ai_mod` puts each title in quotes, so a title can bring the colour along
+    let purple = Rgb([0x4a, 0x14, 0x70]);
+    let ais = [
+        ("easy", r#"Dan (Easy)", "color": "4A1470"#),
+        ("hard", r#"Dan (Hard)", "color": "4A1470"#),
+        ("plain", "Plain"),
+    ];
+    let dan = ai_mod("Dan", "1", &ais, "");
+    let (mut w, hk, gk) = with_ai_mods(&[&dan]);
+    let seat = |w: &World, i: usize| {
+        let seat = w.get(&hk).seats()[i].clone();
+        assert_eq!(w.get(&gk).seats()[i], seat);
+        (seat.color, seat.rgb)
+    };
+    let (own, _) = seat(&w, 2);
+    w.send(hk, Msg::SeatComputer(2, ai_of(&dan, "hard")));
+    assert_eq!(seat(&w, 2), (own, None), "btm shows only the game's");
+    w.send(hk, Msg::SeatComputer(2, None));
+
+    takes_own_colors(&mut w, hk);
+    w.send(hk, Msg::SeatComputer(2, ai_of(&dan, "hard")));
+    assert_eq!(seat(&w, 2), (own, Some(purple)));
+    w.send(hk, Msg::SeatComputer(2, ai_of(&dan, "plain")));
+    assert_eq!(seat(&w, 2), (own, None), "and it goes with the AI");
+
+    // one player only has a colour, so the second Dan keeps its own
+    w.send(hk, Msg::SeatComputer(2, ai_of(&dan, "hard")));
+    w.send(hk, Msg::AddSeat);
+    w.send(hk, Msg::AddComputer(3));
+    w.send(hk, Msg::SeatComputer(3, ai_of(&dan, "easy")));
+    assert_eq!(seat(&w, 3).1, None);
+
+    // the host's own choice stays
+    let orange = Rgb([255, 128, 0]);
+    w.send(hk, Msg::OpenColorPicker(2));
+    w.send(hk, Msg::UseColor(orange));
+    w.send(hk, Msg::SeatComputer(2, ai_of(&dan, "easy")));
+    assert_eq!(seat(&w, 2).1, Some(orange));
+
+    w.send(hk, Msg::SeatComputer(3, None));
+    w.send(hk, Msg::SeatComputer(3, ai_of(&dan, "easy")));
+    assert_eq!(seat(&w, 3).1, Some(purple));
+    w.send(hk, Msg::Mods(ModMsg::Remove(0)));
+    assert_eq!([seat(&w, 2).1, seat(&w, 3).1], [Some(orange), None]);
+}
+
+#[test]
 fn there_is_no_choice_of_ai_without_such_a_mod_or_btm() {
     let raider = ai_mod("Raider", "1", &[("easy", "Easy")], "");
     let (mut w, hk, _) = with_ai_mods(&[&a_mod("Speed", "1")]);

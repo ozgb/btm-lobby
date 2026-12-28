@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 use json::{Json, JsonError};
 use lobby_core::mods::{DESCRIPTION_MAX, Digest, is_computer_name};
+use lobby_core::protocol::Rgb;
 
 /// The hook points of the `hooks` group, version 1.3 (`specs/hooks.md`, sections 3.5 and 4.9): name, id, the range of the
 /// subject, and whether the subject has custom keys.
@@ -145,6 +146,8 @@ pub struct Computer {
     pub name: String,
     /// What players see; it can be all spaces.
     pub title: String,
+    /// The colour its seat starts with.
+    pub color: Option<Rgb>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -514,6 +517,12 @@ fn check(v: &Json) -> Result<Manifest, String> {
         }
         for (i, x) in list.iter().enumerate() {
             let c = computer(&format!("computers[{i}]"), x)?;
+            // a btm that knows `computers` need not know these, and then refuses the mod
+            for (key, whole) in [("player", "computers.player"), ("color", "computers.color")] {
+                if has_key(x, key) && !m.keys.iter().any(|k| k == whole) {
+                    m.keys.push(whole.to_string());
+                }
+            }
             if m.computers.iter().any(|e| e.name == c.name) {
                 return Err(format!(
                     "key computers[{i}].name repeats the name {}",
@@ -877,8 +886,12 @@ fn is_change_name(s: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
+fn has_key(v: &Json, key: &str) -> bool {
+    matches!(v, Json::Obj(fields) if fields.iter().any(|(k, _)| k == key))
+}
+
 fn computer(at: &str, v: &Json) -> Result<Computer, String> {
-    let o = Obj::new(at, v, &["name", "title"])?;
+    let o = Obj::new(at, v, &["name", "title", "player", "color"])?;
     let name = o.str_of("name", o.need("name")?)?;
     if !is_computer_name(name) {
         return Err(format!(
@@ -891,9 +904,29 @@ fn computer(at: &str, v: &Json) -> Result<Computer, String> {
             "key {at}.title is not 1 to 64 bytes from 0x20 to 0x7e"
         ));
     }
+    if let Some(p) = o.get("player") {
+        let player = o.str_of("player", p)?;
+        if !(1..=20).contains(&player.len())
+            || !player.bytes().all(|b| (0x20..=0x7e).contains(&b))
+            || player.trim() != player
+        {
+            return Err(format!(
+                "key {at}.player is not 1 to 20 bytes from 0x20 to 0x7e with no space at its ends"
+            ));
+        }
+    }
+    let color = match o.get("color") {
+        Some(c) => {
+            let hex = o.str_of("color", c)?;
+            let rgb = hex.parse().ok().filter(|_| hex.len() == 6);
+            Some(rgb.ok_or_else(|| format!("key {at}.color is not six hex digits"))?)
+        }
+        None => None,
+    };
     Ok(Computer {
         name: name.to_string(),
         title: title.to_string(),
+        color,
     })
 }
 
@@ -1362,6 +1395,16 @@ mod tests {
         let shown: Vec<_> = m.computers.iter().map(|c| (&*c.name, &*c.title)).collect();
         assert_eq!(shown, [("easy", "Raider (Easy)"), ("2_b-c", " ")]);
         assert!(!m.changes_computers());
+        assert!(!m.keys.iter().any(|k| k.contains('.')), "{:?}", m.keys);
+        let m = of(
+            r#"[{"name": "a", "title": "A", "player": "Dan", "color": "4a1470"},
+            {"name": "b", "title": "B", "player": "Dan"}]"#,
+        )
+        .unwrap();
+        let colors: Vec<_> = m.computers.iter().map(|c| c.color).collect();
+        assert_eq!(colors, [Some(Rgb([0x4a, 0x14, 0x70])), None]);
+        let later: Vec<_> = m.keys.iter().filter(|k| k.contains('.')).collect();
+        assert_eq!(later, ["computers.player", "computers.color"]);
 
         let many = |n: usize| {
             let all: Vec<String> = (0..n)
@@ -1372,6 +1415,7 @@ mod tests {
         assert_eq!(of(&many(16)).unwrap().computers.len(), 16);
         let one =
             |name: &str, title: &str| format!(r#"[{{"name": "{name}", "title": "{title}"}}]"#);
+        let more = |more: &str| format!(r#"[{{"name": "a", "title": "A", {more}}}]"#);
         let (long_name, long_title) = ("a".repeat(33), "a".repeat(65));
         of(&one(&long_name[1..], &long_title[1..])).unwrap();
         for (list, why) in [
@@ -1390,6 +1434,16 @@ mod tests {
             (r#"[{"name": "a"}]"#.into(), "computers[0].title is missing"),
             (r#"[{"title": "a"}]"#.into(), "computers[0].name is missing"),
             (r#"[{"name": 1, "title": "a"}]"#.into(), "not a string"),
+            (more(r#""player": """#), "computers[0].player"),
+            (more(r#""player": " Dan""#), "computers[0].player"),
+            (more(r#""player": "Dän""#), "computers[0].player"),
+            (
+                more(r#""player": "123456789012345678901""#),
+                "computers[0].player",
+            ),
+            (more(r##""color": "#4a1470""##), "computers[0].color"),
+            (more(r#""color": "+4a147""#), "computers[0].color"),
+            (more(r#""color": 5"#), "computers[0].color"),
             (
                 r#"[{"name": "a", "title": "a", "level": 1}]"#.into(),
                 "computers[0].level is not a key",
