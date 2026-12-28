@@ -1420,9 +1420,15 @@ impl Lobby {
 
     /// Whether the room or the host form has another version of a mod of the list.
     pub fn has_other_version_in_game(&self, r: &ModRow) -> bool {
-        let versions = self.with_versions(&r.label.digest);
+        self.version_in_game(&r.label.digest).is_some()
+    }
+
+    /// The other version of a mod that the room or the host form has.
+    pub(super) fn version_in_game(&self, d: &Digest) -> Option<ModLabel> {
+        let versions = self.with_versions(d);
         let mut mods = self.room_mods().unwrap_or_default().iter();
-        mods.any(|m| m.digest != r.label.digest && versions.contains(&m.digest))
+        let other = mods.find(|m| m.digest != *d && versions.contains(&m.digest))?;
+        Some(self.mod_label(&other.digest))
     }
 
     /// Where a mod of the list is among those of the room or the host form.

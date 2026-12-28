@@ -47,7 +47,7 @@ use iced::{Alignment, Border, Color, ContentFit, Element, Fill, Length, Size, Th
 use lobby_core::PublicKey;
 use lobby_core::marks::Subject;
 use lobby_core::mods::{TOPICS_MAX, Topic};
-use lobby_core::protocol::{Build, Listing, MAP_MAX, MAX_TEAM, SeatKind, Side, Suggestion};
+use lobby_core::protocol::{Build, Listing, MAP_MAX, MAX_TEAM, SeatKind, Side};
 use lobby_core::room::DECLINES_MAX;
 use lobby_net::{BtmLog, Outcome};
 
@@ -3047,23 +3047,35 @@ fn mod_actions(lobby: &Lobby, r: &ModRow) -> Element<'static, Msg> {
         };
         quiet(label).on_press(act(ModMsg::AskUninstall(Some(r.label.digest))))
     });
-    // the host could download only one that is published
-    let suggest = (lobby.can_suggest() && r.label.author.is_some()).then(|| {
-        if lobby.place_in_game(r).is_some() {
-            return Element::from(small("In the room"));
-        }
-        let what = Suggestion::Mod(r.label.digest);
-        button("Suggest")
-            .style(button::outlined)
-            .on_press(suggestions::suggest(what))
-            .into()
-    });
     row![get]
         .push(ask)
-        .push(suggest)
+        .push(suggest_action(lobby, r))
         .spacing(GAP * 3.0)
         .align_y(Alignment::Center)
         .into()
+}
+
+/// What a guest can suggest of a mod's row.
+fn suggest_action(lobby: &Lobby, r: &ModRow) -> Option<Element<'static, Msg>> {
+    let mut versions = lobby.versions_to_suggest(r);
+    if versions.len() > 1 {
+        let versions: Vec<ModOpt> = versions.into_iter().map(ModOpt).collect();
+        let list = pick_list(versions, None::<ModOpt>, |o| {
+            suggestions::suggest(o.0.digest)
+        });
+        return Some(list.placeholder("Suggest").width(ADD_WIDTH).into());
+    }
+    if let Some(l) = versions.pop() {
+        let label = if r.copies.len() > 1 {
+            format!("Suggest {}", l.version)
+        } else {
+            "Suggest".into()
+        };
+        let suggest = button(text(label)).style(button::outlined);
+        return Some(suggest.on_press(suggestions::suggest(l.digest)).into());
+    }
+    let is_in_room = lobby.can_suggest() && lobby.place_in_game(r).is_some();
+    is_in_room.then(|| small("In the room").into())
 }
 
 /// Whether every copy a row stands for is one that nobody publishes.

@@ -3590,7 +3590,7 @@ impl Lobby {
                 let out = room.handle(m.sender, &m.message, now);
                 let suggested = room.suggestions().last().cloned().filter(|s| {
                     let is_new = matches!(m.message.body, Body::Suggest { .. });
-                    is_new && last.as_ref() != Some(s)
+                    is_new && last.as_ref().is_none_or(|l| l.what != s.what)
                 });
                 let new_request = !was_requesting && room.is_requesting(&m.sender);
                 let has_joined = !was_guest && room.guest(&m.sender).is_some();

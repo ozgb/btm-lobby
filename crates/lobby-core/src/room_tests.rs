@@ -2402,9 +2402,27 @@ fn suggest_map(name: &str) -> Message {
     msg(Body::Suggest { what })
 }
 
+/// What is suggested, with the first who did.
 fn suggested(room: &Room) -> Vec<(PublicKey, Suggestion)> {
     let all = room.suggestions().iter();
-    all.map(|s| (s.from, s.what.clone())).collect()
+    all.map(|s| (s.by[0], s.what.clone())).collect()
+}
+
+#[test]
+fn a_suggestion_stays_while_one_of_its_guests_does() {
+    let (mut r, _) = room(3);
+    let (a, _) = join(&mut r, "alice");
+    let (b, _) = join(&mut r, "bob");
+    for from in [a, b, b] {
+        r.handle(from, &suggest_map("Acid Pools"), 0);
+    }
+    assert_eq!(r.suggestions().len(), 1);
+    assert_eq!(r.suggestions()[0].by, [a, b]);
+    r.handle(a, &msg(Body::Leave { why: None }), 0);
+    assert_eq!(r.suggestions()[0].by, [b]);
+    r.dismiss_suggestion(&Suggestion::Map("Acid Pools".into()));
+    r.handle(b, &suggest_map("Acid Pools"), 0);
+    assert!(r.suggestions().is_empty());
 }
 
 #[test]

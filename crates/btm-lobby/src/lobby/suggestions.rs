@@ -3,7 +3,7 @@
 use lobby_core::PublicKey;
 use lobby_core::protocol::Suggestion;
 
-use super::mods::ModLabel;
+use super::mods::{ModLabel, ModRow};
 use super::{Effect, HostPhase, Lobby, Page, Session, send};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,12 +23,17 @@ pub enum SuggestedItem {
         /// Why the host can't choose it.
         problem: Option<String>,
     },
-    Mod(ModLabel),
+    Mod {
+        label: ModLabel,
+        /// The version of it in the room, which it would take the place of.
+        replaces: Option<ModLabel>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SuggestionRow {
-    pub from: PublicKey,
+    /// The guests who want it, the first to say so first.
+    pub by: Vec<PublicKey>,
     pub what: Suggestion,
     pub item: SuggestedItem,
 }
@@ -58,7 +63,7 @@ impl Lobby {
             return Vec::new();
         }
         let rows = room.suggestions().iter().map(|s| SuggestionRow {
-            from: s.from,
+            by: s.by.clone(),
             what: s.what.clone(),
             item: match &s.what {
                 Suggestion::Map(name) => SuggestedItem::Map {
@@ -67,10 +72,33 @@ impl Lobby {
                         .map_or_else(|| name.clone(), |m| m.name.clone()),
                     problem: self.suggested_map_problem(name),
                 },
-                Suggestion::Mod(d) => SuggestedItem::Mod(self.mod_label(d)),
+                Suggestion::Mod(d) => SuggestedItem::Mod {
+                    label: self.mod_label(d),
+                    replaces: self.version_in_game(d),
+                },
             },
         });
         rows.collect()
+    }
+
+    /// The versions a guest can suggest of a mod in the list: those that are published, as the host
+    /// could download no other, and not in the room.
+    pub fn versions_to_suggest(&self, r: &ModRow) -> Vec<ModLabel> {
+        if !self.can_suggest() {
+            return Vec::new();
+        }
+        let copies = if r.copies.is_empty() {
+            std::slice::from_ref(&r.label.digest)
+        } else {
+            &r.copies
+        };
+        let mods = self.room_mods().unwrap_or_default();
+        copies
+            .iter()
+            .filter(|d| !mods.iter().any(|m| m.digest == **d))
+            .map(|d| self.mod_label(d))
+            .filter(|l| l.author.is_some())
+            .collect()
     }
 
     fn suggested_map_problem(&self, name: &str) -> Option<String> {
@@ -91,10 +119,15 @@ impl Lobby {
         match msg {
             SuggestionMsg::Make(what) => self.suggest(what),
             SuggestionMsg::Accept(what) => self.accept_suggestion(&what),
-            SuggestionMsg::Dismiss(what) => self.with_room(|r| {
-                r.dismiss_suggestion(&what);
-                Ok(Vec::new())
-            }),
+            SuggestionMsg::Dismiss(what) => {
+                // not `with_room`, which would undo what the host is typing as the map
+                if let Session::Host(h) = &mut self.session
+                    && let Some(room) = &mut h.room
+                {
+                    room.dismiss_suggestion(&what);
+                }
+                Vec::new()
+            }
         }
     }
 
@@ -131,7 +164,7 @@ impl Lobby {
                 problem: Some(why), ..
             } => self.fail(&why),
             SuggestedItem::Map { name, .. } => self.with_room(|r| r.set_map(&name)),
-            SuggestedItem::Mod(label) => self.choose(label.digest, label.author),
+            SuggestedItem::Mod { label, .. } => self.choose(label.digest, label.author),
         }
     }
 }

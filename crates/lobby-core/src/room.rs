@@ -159,7 +159,8 @@ pub struct Request {
 /// What a guest would like to play, waiting for the host to do it or dismiss it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Suggested {
-    pub from: PublicKey,
+    /// The guests who want it, the first to say so first; never empty.
+    pub by: Vec<PublicKey>,
     pub what: Suggestion,
 }
 
@@ -269,7 +270,7 @@ pub struct Room {
     admit: Admit,
     requests: VecDeque<Request>,
     suggestions: Vec<Suggested>,
-    /// What the host turned down, which the same guest can't put before it again.
+    /// What the host turned down, which the same guests can't put before it again.
     dismissed: Vec<Suggested>,
     state: RoomState,
     seq: u64,
@@ -433,34 +434,51 @@ impl Room {
         &self.suggestions
     }
 
-    /// Takes a suggestion off the list, and keeps its guest from making it again.
+    /// Takes a suggestion off the list, and keeps its guests from making it again.
     pub fn dismiss_suggestion(&mut self, what: &Suggestion) {
         let gone = self.suggestions.extract_if(.., |s| s.what == *what);
         self.dismissed.extend(gone);
     }
 
     fn suggest(&mut self, from: PublicKey, what: &Suggestion) {
-        let has = |list: &[Suggested], by: Option<PublicKey>| {
-            list.iter()
-                .any(|s| by.is_none_or(|pk| s.from == pk) && is_same(&s.what, what))
-        };
         let is_empty = matches!(what, Suggestion::Map(m) if m.is_empty());
+        let mut dismissed = self.dismissed.iter();
         if self.state != RoomState::Open
             || is_empty
             || self.is_played(what)
-            || has(&self.suggestions, None)
-            || has(&self.dismissed, Some(from))
+            || dismissed.any(|s| s.by.contains(&from) && is_same(&s.what, what))
         {
             return;
         }
-        let mut own = self.suggestions.iter().filter(|s| s.from == from);
-        if own.clone().count() >= SUGGESTIONS_MAX
-            && let Some(oldest) = own.next().cloned()
+        let known = |s: &Suggested| is_same(&s.what, what);
+        if self
+            .suggestions
+            .iter()
+            .any(|s| known(s) && s.by.contains(&from))
         {
-            self.suggestions.retain(|s| *s != oldest);
+            return;
         }
-        let what = what.clone();
-        self.suggestions.push(Suggested { from, what });
+        let own = |s: &Suggested| s.by.contains(&from);
+        if self.suggestions.iter().filter(|s| own(s)).count() >= SUGGESTIONS_MAX
+            && let Some(oldest) = self.suggestions.iter().position(own)
+        {
+            self.suggestions[oldest].by.retain(|pk| *pk != from);
+            self.suggestions.retain(|s| !s.by.is_empty());
+        }
+        match self.suggestions.iter_mut().find(|s| known(s)) {
+            Some(s) => s.by.push(from),
+            None => self.suggestions.push(Suggested {
+                by: vec![from],
+                what: what.clone(),
+            }),
+        }
+    }
+
+    fn forget_suggestions_of(&mut self, pubkey: &PublicKey) {
+        for s in &mut self.suggestions {
+            s.by.retain(|pk| pk != pubkey);
+        }
+        self.suggestions.retain(|s| !s.by.is_empty());
     }
 
     fn is_played(&self, what: &Suggestion) -> bool {
@@ -1296,10 +1314,10 @@ impl Room {
     }
 
     fn clear_seat(&mut self, i: usize) {
-        let seat = &mut self.seats[i];
-        if let Some(pk) = seat.pubkey {
-            self.suggestions.retain(|s| s.from != pk);
+        if let Some(pk) = self.seats[i].pubkey {
+            self.forget_suggestions_of(&pk);
         }
+        let seat = &mut self.seats[i];
         seat.kind = SeatKind::Open;
         seat.name = None;
         seat.pubkey = None;

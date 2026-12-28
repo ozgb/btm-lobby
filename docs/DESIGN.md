@@ -103,9 +103,9 @@ A guest sends `join` again every 5 s until the host answers, and gives up after 
 **Suggestions** (`btm_lobby::lobby::suggestions`). A seated guest can suggest a map, from the map picker, and a published mod, from the mods page, to the host until the start. Nothing changes until the host accepts.
 
 - The host sees them stacked below the room and the mods page, the oldest first and 3 at once (1 in a narrow window), each with Accept and Dismiss. They are hidden while the host picks something or the download prompt is open.
-- Accept sets the map, or adds the mod as "Add" on the mods page does: one that isn't installed goes through the download prompt (7.6) first, and stays on the list when that is cancelled. A map that the host's game and the room's mods don't have can't be accepted, and the card says why. A mod carries the marker of 7.5.
-- The host keeps each map and mod once, whoever suggests it, and the last 5 of each guest. What the room plays already isn't added, and goes from the list when the host chooses it in another way. A guest's suggestions go when it leaves or is kicked, and all of them at the start.
-- A guest isn't told of a dismissal. The same one from the same guest is dropped from then on; another guest can still suggest it.
+- Accept sets the map, or adds the mod as "Add" on the mods page does: one that isn't installed goes through the download prompt (7.6) first, and stays on the list when that is cancelled. A map that the host's game and the room's mods don't have can't be accepted, and the card says why. A mod carries the marker of 7.5, and the card says when it takes the place of another version in the room.
+- The host keeps each map and mod once, with all the guests who suggest it, and the last 5 of each guest. What the room plays already isn't added, and goes from the list when the host chooses it in another way. A suggestion goes when the last of its guests leaves or is kicked, and all of them at the start.
+- A guest isn't told of a dismissal. The same one from the same guests is dropped from then on; another guest can still suggest it.
 
 btm's host seats any peer that presents the session secret, so when the host kicks a guest from an open room it makes a new secret, and the `room` that tells the guests left carries the new invite code; the kicked guest gets only `kick`. When the host's outside address moves, the new code goes out in a `room` too. A guest that leaves on its own was never denied a seat, so the secret stays.
 

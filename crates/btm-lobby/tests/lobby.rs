@@ -26,7 +26,7 @@ use btm_lobby::lobby::packs::{
 };
 use btm_lobby::lobby::profile::{Loaded, PROFILE_MODS_MAX, ProfileEffect, ProfileMsg};
 use btm_lobby::lobby::readme::{Body as ReadmeBody, ReadmeMsg};
-use btm_lobby::lobby::suggestions::SuggestionMsg;
+use btm_lobby::lobby::suggestions::{SuggestedItem, SuggestionMsg};
 use btm_lobby::lobby::{
     BtmChoice, BtmSettingsState, BtmState, Connection, Effect, GameSearch, GuestPhase, HostPhase,
     JOIN_TRIES, JoinRule, Lobby, MapList, Msg, NOSTR_URL, NetInfo, Page, READY_RESEND, ReleaseList,
@@ -9744,4 +9744,65 @@ fn a_suggested_mod_is_downloaded_before_the_room_plays_it() {
     w.send(hk, got(token, &keys));
     assert_eq!(w.get(&gk).room_mods().unwrap()[0].digest, keys.digest);
     assert!(suggested(&w, &hk).is_empty());
+}
+
+#[test]
+fn dismissing_a_suggestion_keeps_the_map_being_typed() {
+    let (mut w, hk, gk) = seated();
+    let what = Suggestion::Map("Acid Pools".into());
+    w.send(gk, suggestion(SuggestionMsg::Make(what.clone())));
+    w.send(hk, Msg::MapDraft("Painted Des".into()));
+    w.send(hk, suggestion(SuggestionMsg::Dismiss(what)));
+    assert!(suggested(&w, &hk).is_empty());
+    match w.get(&hk).session() {
+        Session::Host(h) => assert_eq!(h.map_draft, "Painted Des"),
+        s => panic!("{s:?}"),
+    }
+}
+
+#[test]
+fn another_version_of_a_mod_in_the_room_can_be_suggested_and_says_what_it_replaces() {
+    let (mut w, hk, gk) = seated();
+    let author = Identity::generate();
+    let [old, new] = ["1", "2"].map(|v| a_mod("Keys", v));
+    let versions = [&old, &new].map(|m| published(&author, m, NOW).1);
+    for pk in [hk, gk] {
+        w.send(pk, scanned(&[&old, &new]));
+        w.send(
+            pk,
+            Msg::Mods(ModMsg::Found {
+                digests: vec![old.digest, new.digest],
+                versions: versions.to_vec(),
+            }),
+        );
+    }
+    let mut row = ModRow {
+        label: w.get(&gk).mod_label(&old.digest),
+        key: None,
+        description: String::new(),
+        topics: Vec::new(),
+        offer: Offer::Installed,
+        copies: vec![old.digest, new.digest],
+        readme: None,
+    };
+    let offered = |w: &World, row: &ModRow| -> Vec<Digest> {
+        let all = w.get(&gk).versions_to_suggest(row).into_iter();
+        all.map(|l| l.digest).collect()
+    };
+    assert_eq!(offered(&w, &row), [old.digest, new.digest]);
+    w.send(hk, Msg::Mods(ModMsg::Add(old.digest)));
+    assert_eq!(offered(&w, &row), [new.digest]);
+    row.copies.clear();
+    assert!(offered(&w, &row).is_empty(), "the room has it");
+
+    let what = Suggestion::Mod(new.digest);
+    w.send(gk, suggestion(SuggestionMsg::Make(what.clone())));
+    let rows = w.get(&hk).suggestion_rows();
+    let SuggestedItem::Mod { replaces, .. } = &rows[0].item else {
+        panic!("{rows:?}");
+    };
+    assert_eq!(replaces.as_ref().unwrap().digest, old.digest);
+    w.send(hk, suggestion(SuggestionMsg::Accept(what)));
+    let mods = w.get(&gk).room_mods().unwrap();
+    assert_eq!((mods.len(), mods[0].digest), (1, new.digest));
 }
