@@ -19,7 +19,7 @@ use lobby_core::protocol::ListingContent;
 use lobby_core::room::Outgoing;
 use lobby_core::settings::{BtmConfig, LOGS_DIR, VERSIONS_DIR};
 use lobby_core::{EventId, Identity, LobbyClient, PublicKey};
-use lobby_net::{Endpoint, ModSet, Mode, PortMapping, Running, SingleLaunch};
+use lobby_net::{Endpoint, ModSet, Mode, PortMapping, Role, Running, SingleLaunch};
 
 use crate::btm_config;
 use crate::builds::{self, Release};
@@ -28,6 +28,7 @@ use crate::fetch::{Fetcher, MODS_AT_ONCE, ModFetch, each_at_once};
 use crate::find_game::{self, Places};
 use crate::install::{self, Layout};
 use crate::interfaces::{self, Interfaces};
+use crate::lobby::RejoinEffect;
 use crate::lobby::backup::BackupMsg;
 use crate::lobby::bans::BanMsg;
 use crate::lobby::comments::CommentMsg;
@@ -39,6 +40,7 @@ use crate::lobby::profile::{ProfileEffect, ProfileMsg};
 use crate::lobby::{Effect, Msg, NetInfo, Sub};
 use crate::opened;
 use crate::packs::{self, Credit};
+use crate::rejoin;
 use crate::store::Store;
 
 /// How long the host punches towards its guests before starting btm.
@@ -1141,35 +1143,52 @@ impl Services {
                 let c = s.client()?;
                 Some(Msg::Relays(c.relays().await))
             }),
-            Effect::OpenEndpoint { token, role } => {
-                self.inner.endpoint.lock().unwrap().want(token);
-                Box::pin(async move {
-                    let mode = s.inner.mode.clone();
-                    let result = blocking(move || {
-                        let mut ep = Endpoint::bind(None, mode).map_err(|e| e.to_string())?;
-                        let outside = ep.discover(role).map_err(|e| e.to_string())?;
-                        Ok((ep, outside))
-                    })
-                    .await;
-                    let result = match result {
-                        Ok((ep, outside)) => {
-                            let net = NetInfo {
-                                port: ep.port(),
-                                outside,
-                                lan: lobby_net::lan_address(),
-                                loopback: ep.is_loopback(),
-                            };
-                            let unwanted = s.inner.endpoint.lock().unwrap().offer(token, ep);
-                            if let Some(ep) = unwanted {
-                                let _ = tokio::task::spawn_blocking(move || drop(ep)).await;
-                            }
-                            Ok(net)
-                        }
-                        Err(e) => Err(e),
-                    };
-                    Some(Msg::Discovered { token, result })
-                })
+            Effect::OpenEndpoint { token, role } => self.open_endpoint(token, role, None),
+            Effect::ReopenEndpoint { token, port } => {
+                self.open_endpoint(token, Role::Guest, Some(port))
             }
+            Effect::AskMatchFlags { token, program } => Box::pin(async move {
+                let (rejoin, watch) = blocking(move || {
+                    let rejoin = lobby_net::btm_takes_rejoin(&program).unwrap_or(false);
+                    let watch = lobby_net::btm_takes_watch(&program).unwrap_or(false);
+                    Ok((rejoin, watch))
+                })
+                .await
+                .unwrap_or((false, false));
+                Some(Msg::MatchFlags {
+                    token,
+                    rejoin,
+                    watch,
+                })
+            }),
+            Effect::TellBtm(lines) => {
+                let running = self.inner.btm.lock().unwrap().clone();
+                if let Some(running) = running {
+                    let running = running.lock().unwrap();
+                    for line in &lines {
+                        running.tell(line);
+                    }
+                }
+                nothing()
+            }
+            // here and now, so that a later one can't overtake it
+            Effect::Rejoin(effect) => match effect {
+                RejoinEffect::Load { config_dir, now } => done(Msg::RejoinLoaded(
+                    rejoin::load(&config_dir, now).map(Box::new),
+                )),
+                RejoinEffect::Save(saved) => match rejoin::save(&saved) {
+                    Ok(()) => nothing(),
+                    Err(e) => done(Msg::Failed(format!(
+                        "Could not keep the way back into the match: {e}"
+                    ))),
+                },
+                RejoinEffect::Remove(dir) => match rejoin::remove(&dir) {
+                    Ok(()) => nothing(),
+                    Err(e) => done(Msg::Failed(format!(
+                        "Could not remove what is kept of the match: {e}"
+                    ))),
+                },
+            },
             Effect::AskOwnColors { token, program } => Box::pin(async move {
                 let takes = blocking(move || {
                     lobby_net::btm_takes_own_colors(&program).map_err(|e| e.to_string())
@@ -1402,6 +1421,38 @@ impl Services {
             c.shutdown().await;
         }
         msg
+    }
+
+    /// Binds `port`, any free one with `None`, and learns its address from outside.
+    fn open_endpoint(&self, token: u64, role: Role, port: Option<u16>) -> Pending {
+        let s = self.clone();
+        self.inner.endpoint.lock().unwrap().want(token);
+        Box::pin(async move {
+            let mode = s.inner.mode.clone();
+            let result = blocking(move || {
+                let mut ep = Endpoint::bind(port, mode).map_err(|e| e.to_string())?;
+                let outside = ep.discover(role).map_err(|e| e.to_string())?;
+                Ok((ep, outside))
+            })
+            .await;
+            let result = match result {
+                Ok((ep, outside)) => {
+                    let net = NetInfo {
+                        port: ep.port(),
+                        outside,
+                        lan: lobby_net::lan_address(),
+                        loopback: ep.is_loopback(),
+                    };
+                    let unwanted = s.inner.endpoint.lock().unwrap().offer(token, ep);
+                    if let Some(ep) = unwanted {
+                        let _ = tokio::task::spawn_blocking(move || drop(ep)).await;
+                    }
+                    Ok(net)
+                }
+                Err(e) => Err(e),
+            };
+            Some(Msg::Discovered { token, result })
+        })
     }
 
     fn take_endpoint(&self, token: u64) -> Option<Endpoint> {

@@ -21,10 +21,11 @@ pub use error::Error;
 pub use invite::{Secret, invite_addr, invite_code, lan_invite};
 pub use launch::{
     Computer, EXTRA_ARGS_ENV, Ended, GuestLaunch, HostLaunch, LOCKSTEP_FILE, ModArg, ModSet,
-    Outcome, Running, Seat, Side, SingleLaunch,
+    Outcome, REJOIN_FILE, REJOIN_SECS_MAX, Running, Seat, Side, SingleLaunch, WATCH_DELAY_MAX,
+    WATCHERS_MAX, Watchers, rejoin_secs,
 };
 pub use portmap::{PortMapping, Router};
 pub use version::{
-    BtmVersion, btm_check_mods, btm_config_schema, btm_mods, btm_takes_own_colors, btm_version,
-    version_text,
+    BtmVersion, btm_check_mods, btm_config_schema, btm_mods, btm_takes_own_colors,
+    btm_takes_rejoin, btm_takes_watch, btm_version, version_text,
 };

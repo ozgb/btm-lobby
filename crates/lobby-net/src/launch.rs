@@ -3,13 +3,25 @@ use crate::error::{Error, io};
 use crate::invite::{Secret, invite_secret};
 use crate::version::btm_command;
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ExitStatus, Stdio};
+use std::sync::mpsc::SyncSender;
 
 /// The file in the `--net-out` directory that says why btm ended (shown as it is, not parsed).
 pub const LOCKSTEP_FILE: &str = "lockstep.txt";
+/// The file in a guest's `--net-out` directory that says it may come back into the match. Its
+/// last line is the ticket, which the lobby never reads.
+pub const REJOIN_FILE: &str = "rejoin.txt";
+/// The longest time a seat is kept, as `--rejoin-secs` allows.
+pub const REJOIN_SECS_MAX: u32 = 3600;
+/// The most `--watchers` allows.
+pub const WATCHERS_MAX: u32 = 8;
+/// The longest `--watch-delay`, in seconds.
+pub const WATCH_DELAY_MAX: u32 = 600;
+/// Lines written to btm's stdin that wait for it to read them; more are dropped.
+const STDIN_QUEUE: usize = 32;
 /// Development knob, not part of the contract: whitespace-separated arguments appended to btm's command line.
 pub const EXTRA_ARGS_ENV: &str = "BTM_LOBBY_EXTRA_ARGS";
 
@@ -131,10 +143,23 @@ pub struct HostLaunch {
     pub mods: ModSet,
     pub name: String,
     pub net_out: PathBuf,
+    /// `--rejoin-secs`, how long a dropped player's seat is kept, 0 for not at all; `None` for a
+    /// btm that doesn't know the flag.
+    pub rejoin_secs: Option<u32>,
+    /// `--watchers` and `--watch-delay`, when people may watch the match.
+    pub watch: Option<Watchers>,
+}
+
+/// How many may watch a host's match, and how far behind the players.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Watchers {
+    pub max: u32,
+    /// Seconds.
+    pub delay: u32,
 }
 
 /// A guest's btm (docs/DESIGN.md 3.2). The invite code goes to btm's stdin, which is closed after it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuestLaunch {
     /// `btm-playtest`.
     pub btm: PathBuf,
@@ -145,6 +170,10 @@ pub struct GuestLaunch {
     pub name: String,
     pub net_out: PathBuf,
     pub invite: String,
+    /// `--rejoin`: back into the match that `net_out` has the ticket of.
+    pub rejoin: bool,
+    /// `--watch`: watches the match, with no seat, so `slot` isn't passed.
+    pub watch: bool,
 }
 
 /// A btm that opens its own menus, for playing alone (docs/DESIGN.md 3.9).
@@ -283,6 +312,21 @@ impl HostLaunch {
             "--net-out".into(),
             self.net_out.clone().into(),
         ]);
+        if let Some(secs) = self.rejoin_secs {
+            if secs > REJOIN_SECS_MAX {
+                return Err(bad(format!("a seat is kept at most {REJOIN_SECS_MAX} s")));
+            }
+            a.extend(["--rejoin-secs".into(), secs.to_string().into()]);
+        }
+        if let Some(w) = self.watch {
+            if w.max > WATCHERS_MAX || w.delay > WATCH_DELAY_MAX {
+                return Err(bad(format!(
+                    "at most {WATCHERS_MAX} watch, at most {WATCH_DELAY_MAX} s behind"
+                )));
+            }
+            a.extend(["--watchers".into(), w.max.to_string().into()]);
+            a.extend(["--watch-delay".into(), w.delay.to_string().into()]);
+        }
         a.extend(self.mods.args()?);
         Ok(a)
     }
@@ -296,7 +340,10 @@ impl HostLaunch {
             logs,
             vec![self.secret.hex()],
             Some(&self.secret.hex()),
-            true,
+            Start {
+                keep_stdin: true,
+                keep_rejoin: true,
+            },
         )
     }
 }
@@ -312,17 +359,28 @@ impl GuestLaunch {
             "--game".into(),
             self.game_dir.clone().into(),
             "--join".into(),
+        ];
+        if self.watch {
+            a.push("--watch".into());
+        }
+        a.extend([
             "--port".into(),
             self.port.to_string().into(),
             "--no-stun".into(),
-            "--slot".into(),
-            self.slot.to_string().into(),
+        ]);
+        if !self.watch {
+            a.extend(["--slot".into(), self.slot.to_string().into()]);
+        }
+        a.extend([
             "--name".into(),
             self.name.clone().into(),
             "--net-out".into(),
             self.net_out.clone().into(),
-        ];
+        ]);
         a.extend(self.mods.args()?);
+        if self.rejoin {
+            a.push("--rejoin".into());
+        }
         Ok(a)
     }
 
@@ -339,7 +397,10 @@ impl GuestLaunch {
             logs,
             secrets,
             Some(self.invite.trim()),
-            false,
+            Start {
+                keep_stdin: false,
+                keep_rejoin: self.rejoin,
+            },
         )
     }
 }
@@ -367,9 +428,52 @@ impl SingleLaunch {
             logs,
             secrets,
             None,
-            false,
+            Start {
+                keep_stdin: false,
+                keep_rejoin: false,
+            },
         )
     }
+}
+
+/// What `start` keeps.
+struct Start {
+    /// btm's stdin stays open while it runs, to take more lines.
+    keep_stdin: bool,
+    /// The `rejoin.txt` of an earlier run is this one's too.
+    keep_rejoin: bool,
+}
+
+/// How long a guest's seat is kept, by the `rejoin.txt` in `net_out`: `None` when there is none,
+/// or it isn't one this lobby knows. Only the first three lines are read, never the ticket.
+pub fn rejoin_secs(net_out: &Path) -> Option<u32> {
+    // the three lines are a few dozen bytes: more than this is not the file btm writes
+    let file = std::fs::File::open(net_out.join(REJOIN_FILE)).ok()?;
+    let mut lines = BufReader::new(file.take(128)).lines();
+    if lines.next()?.ok()? != "btm-rejoin 1" {
+        return None;
+    }
+    let number = |line: String, key: &str| line.strip_prefix(key)?.trim().parse::<u32>().ok();
+    number(lines.next()?.ok()?, "slot ")?;
+    let secs = number(lines.next()?.ok()?, "secs ")?;
+    (secs > 0).then(|| secs.min(REJOIN_SECS_MAX))
+}
+
+/// Writes the lines it is sent to btm's stdin, so that a btm that reads none holds up nobody.
+fn feed(mut stdin: ChildStdin) -> SyncSender<String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(STDIN_QUEUE);
+    std::thread::spawn(move || {
+        for line in rx {
+            if let Err(e) = stdin
+                .write_all(format!("{line}\n").as_bytes())
+                .and_then(|_| stdin.flush())
+            {
+                log::warn!("cannot write btm's stdin: {e}");
+                break;
+            }
+        }
+    });
+    tx
 }
 
 fn start(
@@ -379,7 +483,7 @@ fn start(
     logs: &Path,
     secrets: Vec<String>,
     first_line: Option<&str>,
-    keep_stdin: bool,
+    how: Start,
 ) -> Result<Running, Error> {
     std::fs::create_dir_all(net_out)
         .map_err(|e| io(format_args!("cannot make {}", net_out.display()), e))?;
@@ -392,6 +496,9 @@ fn start(
             ));
         }
         _ => {}
+    }
+    if !how.keep_rejoin {
+        let _ = std::fs::remove_file(net_out.join(REJOIN_FILE));
     }
     let mut command = btm_command(btm);
     command
@@ -434,7 +541,7 @@ fn start(
     }
     Ok(Running {
         child,
-        stdin: if keep_stdin { stdin } else { None },
+        stdin: stdin.filter(|_| how.keep_stdin).map(feed),
         net_out: net_out.to_path_buf(),
         recorder,
         killed: false,
@@ -497,13 +604,15 @@ pub struct Ended {
     pub lockstep: Option<String>,
     /// None when it could not be saved.
     pub log: Option<BtmLog>,
+    /// From `<net-out>/rejoin.txt`: how long this player's seat is kept, when it may come back.
+    pub rejoin: Option<u32>,
 }
 
 /// A running btm. Dropping it leaves btm running.
 #[derive(Debug)]
 pub struct Running {
     child: Child,
-    stdin: Option<ChildStdin>,
+    stdin: Option<SyncSender<String>>,
     net_out: PathBuf,
     recorder: Option<Recorder>,
     killed: bool,
@@ -517,6 +626,19 @@ impl Running {
 
     pub fn net_out(&self) -> &Path {
         &self.net_out
+    }
+
+    /// Writes a line to the stdin of a btm that keeps it open. A line it has no room for, or no
+    /// longer reads, is lost.
+    pub fn tell(&self, line: &str) {
+        if line.chars().any(char::is_control) {
+            return;
+        }
+        if let Some(tx) = &self.stdin
+            && tx.try_send(line.to_string()).is_err()
+        {
+            log::warn!("btm doesn't read what the lobby writes to it");
+        }
     }
 
     /// How btm ended, or None while it runs. Does not block. Brings btm's log up to date.
@@ -583,6 +705,7 @@ impl Running {
             code,
             lockstep,
             log,
+            rejoin: rejoin_secs(&self.net_out),
         };
         self.ended = Some(e.clone());
         e
@@ -622,6 +745,8 @@ mod tests {
             mods: ModSet::default(),
             name: "oscar".into(),
             net_out: "/runs/abc".into(),
+            rejoin_secs: None,
+            watch: None,
         }
     }
 
@@ -752,6 +877,44 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_seat_is_given_to_a_btm_that_knows_of_one() {
+        let mut h = host();
+        for secs in [0, 300] {
+            h.rejoin_secs = Some(secs);
+            let a = strs(h.args().unwrap());
+            let at = a.iter().position(|w| w == "--rejoin-secs").unwrap();
+            assert_eq!(a[at + 1], secs.to_string());
+        }
+        h.rejoin_secs = Some(REJOIN_SECS_MAX + 1);
+        assert!(h.args().is_err());
+    }
+
+    #[test]
+    fn only_the_first_three_lines_of_rejoin_txt_count() {
+        let dir = std::env::temp_dir().join(format!("lobby-net-rejoin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let read = |text: &str| {
+            std::fs::write(dir.join(REJOIN_FILE), text).unwrap();
+            rejoin_secs(&dir)
+        };
+        let ok = "btm-rejoin 1\nslot 2\nsecs 120\nticket 00ff\n";
+        assert_eq!(read(ok), Some(120));
+        assert_eq!(read(&ok.replace('\n', "\r\n")), Some(120));
+        assert_eq!(read(&ok.replace("120", "99999")), Some(REJOIN_SECS_MAX));
+        for bad in [
+            "",
+            "btm-rejoin 2\nslot 2\nsecs 120\n",
+            "btm-rejoin 1\nsecs 120\n",
+            "btm-rejoin 1\nslot 2\nsecs 0\n",
+            "btm-rejoin 1\nslot 2\nsecs x\n",
+        ] {
+            assert_eq!(read(bad), None, "{bad:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(rejoin_secs(&dir), None);
+    }
+
+    #[test]
     fn the_guest_arguments_are_the_contract() {
         let g = GuestLaunch {
             btm: "btm-playtest".into(),
@@ -762,8 +925,25 @@ mod tests {
             name: "guest".into(),
             net_out: "/runs/x".into(),
             invite: "BTM-0000".into(),
+            rejoin: false,
+            watch: false,
         };
         assert_eq!(strs(g.args().unwrap()), "--game /games/ta --join --port 51000 --no-stun --slot 2 --name guest --net-out /runs/x".split(' ').collect::<Vec<_>>());
+        let mut back = g.clone();
+        let mut watching = back.clone();
+        watching.watch = true;
+        let a: Vec<String> = watching
+            .args()
+            .unwrap()
+            .iter()
+            .map(|w| w.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(a[2..4], ["--join", "--watch"]);
+        assert!(!a.contains(&"--slot".to_string()));
+        back.rejoin = true;
+        let a = strs(back.args().unwrap());
+        assert_eq!(a.last().map(String::as_str), Some("--rejoin"));
+        assert_eq!(a[..a.len() - 1], strs(g.args().unwrap()));
         let mut g2 = g.clone();
         g2.slot = 10;
         assert!(g2.args().is_err());

@@ -1738,7 +1738,8 @@ async fn republish(client: LobbyClient, game: String, content: Arc<Mutex<Listing
     loop {
         ticks.tick().await;
         let current = content.lock().expect("listing lock").clone();
-        if current.state == ListingState::Open {
+        // a running match stays listed for as long as it can be watched
+        if current.state == ListingState::Open || current.watch {
             let _ = client.publish_listing(&game, &current).await;
         }
     }

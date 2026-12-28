@@ -10,8 +10,8 @@ use nostr::prelude::PublicKey;
 use crate::mods::{Digest, RoomMod, check_room_mods, is_computer_name};
 use crate::protocol::{
     Body, CHAT_MAX, ListingContent, ListingState, MAP_MAX, MAX_COLOR, MAX_SEATS, MAX_TEAM,
-    MIN_SEATS, Message, RefuseReason, Rgb, Seat, SeatComputer, SeatKind, SeatReady, Side,
-    TITLE_MAX,
+    MIN_SEATS, Message, REJOIN_MAX, RefuseReason, Rgb, Seat, SeatComputer, SeatKind, SeatReady,
+    Side, TITLE_MAX, WATCH_DELAY_MAX,
 };
 use crate::settings::clean_name;
 use crate::text::clean_text;
@@ -25,6 +25,8 @@ pub const SENDER_BURST: u32 = 10;
 const SENDERS_MAX: usize = 256;
 /// Join requests a room keeps; past this the oldest goes, unanswered.
 pub const REQUESTS_MAX: usize = 20;
+/// Keys a room lets watch; btm itself lets fewer watch at once.
+pub const WATCHERS_MAX: usize = 32;
 /// Declines that refuse a key for the rest of the room; before that it may ask again, so
 /// one misclick doesn't shut a player out.
 pub const DECLINES_MAX: u8 = 3;
@@ -237,6 +239,15 @@ pub struct Near {
     pub lan: SocketAddrV4,
 }
 
+/// The outside address a seated guest of a started match has just sent, and the one on its own
+/// network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Heard {
+    pub from: PublicKey,
+    pub addr: SocketAddrV4,
+    pub lan: Option<SocketAddrV4>,
+}
+
 /// The host's room.
 #[derive(Debug, Clone)]
 pub struct Room {
@@ -250,6 +261,15 @@ pub struct Room {
     /// The last `rev` that a seat's `ready` was given.
     ready_rev: u64,
     own_colors: bool,
+    /// How long a dropped player's seat is kept, in seconds; `None` when the room's btm can't.
+    rejoin_secs: Option<u32>,
+    /// The last address heard since the start, until it is taken.
+    heard: Option<Heard>,
+    /// Who may watch the match, and how many seconds behind.
+    watch: Option<(Admit, u32)>,
+    watchers: HashSet<PublicKey>,
+    /// Seated keys that have asked to watch the match, so their lobby is in it no more.
+    seated_asked: HashSet<PublicKey>,
     btm: String,
     invite: String,
     seats: Vec<Seat>,
@@ -303,6 +323,11 @@ impl Room {
             mods_rev: 0,
             ready_rev: 0,
             own_colors: false,
+            rejoin_secs: None,
+            heard: None,
+            watch: None,
+            watchers: HashSet::new(),
+            seated_asked: HashSet::new(),
             btm: setup.btm,
             invite: setup.invite,
             seats,
@@ -369,6 +394,65 @@ impl Room {
             }
         }
         Ok(self.room_to_all())
+    }
+
+    pub fn rejoin_secs(&self) -> Option<u32> {
+        self.rejoin_secs
+    }
+
+    /// Says how long a dropped player's seat is kept, 0 for not at all; a new room says nothing.
+    pub fn set_rejoin_secs(&mut self, secs: Option<u32>) -> Result<Vec<Outgoing>, RoomError> {
+        self.require_open()?;
+        let secs = secs.map(|s| s.min(REJOIN_MAX));
+        if secs == self.rejoin_secs {
+            return Ok(Vec::new());
+        }
+        self.rejoin_secs = secs;
+        Ok(self.room_to_all())
+    }
+
+    /// How far behind the players the match may be watched, `None` when it may not.
+    pub fn watch_delay(&self) -> Option<u32> {
+        self.watch.as_ref().map(|(_, delay)| *delay)
+    }
+
+    /// Says who may watch the match and how far behind; a new room lets nobody.
+    pub fn set_watch(&mut self, watch: Option<(Admit, u32)>) -> Result<Vec<Outgoing>, RoomError> {
+        self.require_open()?;
+        let before = self.watch_delay();
+        self.watch = watch.map(|(admit, delay)| (admit, delay.min(WATCH_DELAY_MAX)));
+        if self.watch_delay() == before {
+            return Ok(Vec::new());
+        }
+        Ok(self.room_to_all())
+    }
+
+    /// Changes who may watch, as the follow lists change; also while the match runs.
+    pub fn set_watch_admit(&mut self, admit: Admit) {
+        if let Some((rule, _)) = &mut self.watch {
+            *rule = admit;
+        }
+    }
+
+    pub fn is_watching(&self, pubkey: &PublicKey) -> bool {
+        self.watchers.contains(pubkey)
+    }
+
+    /// Whether a `leave` from this key is only a watcher's: it takes no seat and stops nothing.
+    pub fn leaves_as_watcher(&self, pubkey: &PublicKey) -> bool {
+        self.watchers.contains(pubkey) || self.seated_asked.contains(pubkey)
+    }
+
+    /// The `launch` of one watcher, whose btm may start now.
+    pub fn watcher_launch(&self, to: PublicKey, lan: Option<SocketAddrV4>) -> Outgoing {
+        let lan = lan.map(|a| a.to_string());
+        self.to(vec![to], Body::Launch { lan })
+    }
+
+    /// The address of a seated guest or a watcher that the last message to [`Room::handle`] brought after the
+    /// start: btm is to hear of it, as the guest may be on its way back.
+    pub fn take_heard(&mut self) -> Option<Heard> {
+        self.heard.take()
     }
 
     pub fn state(&self) -> RoomState {
@@ -479,6 +563,7 @@ impl Room {
                 RoomState::Started => ListingState::Started,
                 RoomState::Closed => ListingState::Closed,
             },
+            watch: self.state == RoomState::Started && self.watch.is_some(),
         }
     }
 
@@ -792,6 +877,7 @@ impl Room {
     /// Answers this and any later `join` from a key with `declined`. A seated guest stays.
     pub fn bar(&mut self, pubkey: &PublicKey) -> Vec<Outgoing> {
         self.kicked.entry(*pubkey).or_insert(RefuseReason::Declined);
+        self.watchers.remove(pubkey);
         if !self.is_requesting(pubkey) {
             return Vec::new();
         }
@@ -889,6 +975,12 @@ impl Room {
         self.state = RoomState::Closed;
         let mut to = self.guest_keys();
         to.extend(self.take_requesters());
+        let watching: Vec<PublicKey> = self
+            .watchers
+            .drain()
+            .filter(|pk| !to.contains(pk))
+            .collect();
+        to.extend(watching);
         if to.is_empty() {
             Vec::new()
         } else {
@@ -912,6 +1004,32 @@ impl Room {
                 return Vec::new();
             }
             return self.join(from, name, btm, *can_ready);
+        }
+        if let Body::Watch { .. } = &message.body {
+            if !self.allow(from, now) {
+                return Vec::new();
+            }
+            return self.watch_request(from);
+        }
+        // a watcher has no seat, and its going takes nobody's
+        if self.watchers.contains(&from) {
+            match &message.body {
+                Body::Leave { .. } => {
+                    self.watchers.remove(&from);
+                    return Vec::new();
+                }
+                Body::Addr { addr, lan } if self.seat_of(&from).is_none() => {
+                    if self.allow(from, now)
+                        && is_punch_addr(addr)
+                        && let Ok(addr) = addr.parse()
+                    {
+                        let lan = lan.as_deref().and_then(|a| a.parse().ok());
+                        self.heard = Some(Heard { from, addr, lan });
+                    }
+                    return Vec::new();
+                }
+                _ => {}
+            }
         }
         let Some(i) = self.seat_of(&from) else {
             if matches!(message.body, Body::Leave { .. }) {
@@ -956,6 +1074,15 @@ impl Room {
                 {
                     g.addr = Some(addr.clone());
                     g.lan = lan.as_deref().and_then(|a| a.parse().ok());
+                    if self.state == RoomState::Started
+                        && let Ok(addr) = addr.parse()
+                    {
+                        self.heard = Some(Heard {
+                            from,
+                            addr,
+                            lan: g.lan,
+                        });
+                    }
                 }
                 Vec::new()
             }
@@ -987,6 +1114,9 @@ impl Room {
                     self.room_to(vec![from])
                 }
             }
+            // a player who was dropped and then asked to watch: the `leave` of that is no
+            // player's, and the others play on
+            Body::Leave { .. } if self.seated_asked.contains(&from) => Vec::new(),
             Body::Leave { .. } => {
                 self.guests.remove(&from);
                 self.clear_seat(i);
@@ -1015,6 +1145,46 @@ impl Room {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// The answer to a `watch`: the invite goes only to a key the host's rule lets in.
+    fn watch_request(&mut self, from: PublicKey) -> Vec<Outgoing> {
+        let refuse = |room: &Self, reason| vec![room.to(vec![from], Body::Refuse { reason })];
+        if let Some(reason) = self.kicked.get(&from) {
+            return refuse(self, *reason);
+        }
+        match self.state {
+            RoomState::Started => {}
+            RoomState::Open => return refuse(self, RefuseReason::Other),
+            RoomState::Closed => return vec![self.to(vec![from], Body::Closed)],
+        }
+        // noted also when refused: a `leave` may follow either way
+        if self.seat_of(&from).is_some() {
+            self.seated_asked.insert(from);
+        }
+        let declined = self.declines.contains_key(&from);
+        let Some((admit, delay)) = &self.watch else {
+            return refuse(self, RefuseReason::Declined);
+        };
+        if declined || !admit.lets_in(&from) {
+            return refuse(self, RefuseReason::Declined);
+        }
+        let delay = *delay;
+        if self.watchers.len() >= WATCHERS_MAX && !self.watchers.contains(&from) {
+            return refuse(self, RefuseReason::Full);
+        }
+        self.watchers.insert(from);
+        vec![self.to(
+            vec![from],
+            Body::Watching {
+                invite: self.invite.clone(),
+                map: self.map.clone(),
+                commander_death: self.commander_death,
+                mods: Some(self.mods.clone()),
+                mods_rev: self.mods_rev,
+                delay,
+            },
+        )]
     }
 
     fn join(&mut self, from: PublicKey, name: &str, btm: &str, can_ready: bool) -> Vec<Outgoing> {
@@ -1301,6 +1471,8 @@ impl Room {
             mods_rev: self.mods_rev,
             started: self.state == RoomState::Started,
             own_colors: self.own_colors,
+            rejoin: self.rejoin_secs,
+            watch: self.watch_delay(),
         };
         vec![self.to(to, body)]
     }
@@ -1361,6 +1533,8 @@ pub enum GuestStatus {
     Closed,
     Launched,
     Left,
+    /// The host let this player watch, and `launch` is still to come.
+    Watching,
 }
 
 /// What a message from the host meant, for the guest's UI.
@@ -1375,6 +1549,8 @@ pub enum GuestEvent {
     RoomChanged,
     Kicked,
     Chat(ChatLine),
+    /// The host let this player watch.
+    Watching,
     /// Start btm now, as guest in `slot` with `invite`.
     Launch {
         slot: u8,
@@ -1407,6 +1583,11 @@ pub struct GuestView {
     /// The host has started the match, and `launch` is on its way.
     started: bool,
     own_colors: bool,
+    rejoin_secs: Option<u32>,
+    /// How far behind the match is watched: by others, or by this player.
+    watch_delay: Option<u32>,
+    /// This player asked to watch, and has no seat.
+    watching: bool,
     /// The host asked again after this guest said it was ready.
     ready_undone: bool,
     seq: u64,
@@ -1435,10 +1616,68 @@ impl GuestView {
             },
             started: false,
             own_colors: false,
+            rejoin_secs: None,
+            watch_delay: None,
+            watching: false,
             ready_undone: false,
             seq: 0,
             chat: VecDeque::new(),
         }
+    }
+
+    /// The view of a match this guest was dropped from and is on its way back into: it has no
+    /// seats, since no `room` comes again.
+    pub fn returning(
+        game: impl Into<String>,
+        host: PublicKey,
+        me: PublicKey,
+        invite: String,
+    ) -> Self {
+        let mut view = Self::new(game, host, me);
+        view.status = GuestStatus::Launched;
+        view.invite = Some(invite);
+        view
+    }
+
+    /// How long a player who drops out of the match can come back for, in seconds, 0 when they
+    /// can't; `None` when the host hasn't said.
+    pub fn rejoin_secs(&self) -> Option<u32> {
+        self.rejoin_secs
+    }
+
+    /// How far behind the players the match may be watched, in seconds; `None` when it may not,
+    /// or the host hasn't said.
+    pub fn watch_delay(&self) -> Option<u32> {
+        self.watch_delay
+    }
+
+    /// Whether this player is here to watch.
+    pub fn is_watching(&self) -> bool {
+        self.watching
+    }
+
+    /// Notes that this player is here to watch, before there is anything to send.
+    pub fn set_watching(&mut self) {
+        self.watching = true;
+    }
+
+    /// The `watch` to send; (re)sending it is safe.
+    pub fn watch(&mut self, name: &str, btm: &str) -> Outgoing {
+        self.watching = true;
+        self.status = GuestStatus::Joining;
+        self.to_host(Body::Watch {
+            name: clean_name(name),
+            btm: btm.to_string(),
+        })
+    }
+
+    /// Notes that a watcher has the mods, which nobody is told; true the first time.
+    pub fn set_watch_mods_ready(&mut self) -> bool {
+        let first = self.status == GuestStatus::Watching && self.mods_ready != Some(self.mods_rev);
+        if first {
+            self.mods_ready = Some(self.mods_rev);
+        }
+        first
     }
 
     /// A view seeded with a listing's seats and map until the first `room` comes.
@@ -1605,9 +1844,15 @@ impl GuestView {
     }
 
     /// My outside address, and mine on the host's network if I may be on it, which the host
-    /// gets only once it has seated me.
+    /// gets only once it has seated me. A watcher's goes once it has the mods, since the host
+    /// answers it with `launch`.
     pub fn set_addr(&self, addr: &str, lan: Option<SocketAddrV4>) -> Option<Outgoing> {
-        (self.status == GuestStatus::Seated).then(|| {
+        let ready = match self.status {
+            GuestStatus::Seated => true,
+            GuestStatus::Watching => self.is_mods_ready(),
+            _ => false,
+        };
+        ready.then(|| {
             self.to_host(Body::Addr {
                 addr: addr.to_string(),
                 lan: lan.map(|a| a.to_string()),
@@ -1682,7 +1927,12 @@ impl GuestView {
                 mods_rev,
                 started,
                 own_colors,
+                rejoin,
+                watch,
             } => {
+                if self.watching {
+                    return None;
+                }
                 if *seq != 0 && *seq <= self.seq {
                     return None;
                 }
@@ -1694,6 +1944,8 @@ impl GuestView {
                 self.mods_rev = *mods_rev;
                 self.started = *started;
                 self.own_colors = *own_colors;
+                self.rejoin_secs = *rejoin;
+                self.watch_delay = *watch;
                 if let Some(theirs) = self.my_seat().and_then(|s| s.ready) {
                     let anew = theirs.rev != self.ready.rev;
                     self.ready_undone |= anew && self.ready.on;
@@ -1722,11 +1974,33 @@ impl GuestView {
                 self.log(line.from, line.text.clone());
                 Some(GuestEvent::Chat(line))
             }
-            Body::Launch { lan } => {
-                if self.status != GuestStatus::Seated {
+            Body::Watching {
+                invite,
+                map,
+                commander_death,
+                mods,
+                mods_rev,
+                delay,
+            } => {
+                if !self.watching || !asking {
                     return None;
                 }
-                let slot = self.my_slot()?;
+                self.status = GuestStatus::Watching;
+                self.invite = Some(invite.clone());
+                self.map.clone_from(map);
+                self.commander_death = *commander_death;
+                self.mods.clone_from(mods);
+                self.mods_rev = *mods_rev;
+                self.watch_delay = Some(*delay);
+                Some(GuestEvent::Watching)
+            }
+            Body::Launch { lan } => {
+                let slot = match self.status {
+                    GuestStatus::Seated => self.my_slot()?,
+                    // btm gives a watcher no slot
+                    GuestStatus::Watching => 0,
+                    _ => return None,
+                };
                 let invite = self.invite.clone()?;
                 self.status = GuestStatus::Launched;
                 Some(GuestEvent::Launch {

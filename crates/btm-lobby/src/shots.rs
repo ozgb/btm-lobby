@@ -286,6 +286,7 @@ fn game(n: u64, host: PublicKey, title: &str, map: &str, seats: [usize; 2], btm:
         created_at: NOW - n,
         expires_at: Some(NOW + 120),
         content: ListingContent {
+            watch: false,
             title: title.into(),
             map: map.into(),
             commander_death: false,
@@ -1113,6 +1114,7 @@ fn shots_of_a_room_and_its_match() {
                 errors: code as usize,
                 warnings: 0,
             }),
+            rejoin: None,
         }))
     };
     pass(&mut pair, 0, ended(Outcome::Desync, 4));
@@ -1134,6 +1136,111 @@ fn shots_of_a_room_and_its_match() {
         pass(&mut pair, 0, Msg::AddComputer(slot));
     }
     shot("room-ten", "Eclipse", WIDE, &pair[0].0);
+}
+
+#[test]
+#[ignore = "draws pictures"]
+fn shots_of_coming_back_into_a_match() {
+    let mut pair = room(3);
+    let token = match pair[0].0.session() {
+        Session::Host(h) => h.token,
+        s => panic!("{s:?}"),
+    };
+    let flags = Msg::MatchFlags {
+        token,
+        rejoin: true,
+        watch: false,
+    };
+    pass(&mut pair, 0, flags);
+    pass(&mut pair, 0, Msg::RoomRules(true));
+    pass(&mut pair, 1, Msg::RoomRules(true));
+    shot("rejoin-room-rules-host", "Rust", WIDE, &pair[0].0);
+    shot("rejoin-room-rules-guest", "Rust", WIDE, &pair[1].0);
+    pass(&mut pair, 1, Msg::Ready(true));
+    pass(&mut pair, 0, Msg::Start);
+    pass(&mut pair, 0, Msg::BtmStarted(Ok(())));
+    pass(&mut pair, 1, Msg::BtmStarted(Ok(())));
+    let dropped = Msg::BtmEnded(Ok(Ended {
+        outcome: Outcome::ConnectionLost,
+        code: Some(3),
+        lockstep: Some("the connection to the host was lost\n".into()),
+        log: None,
+        rejoin: Some(300),
+    }));
+    pass(&mut pair, 1, dropped);
+    pass(&mut pair, 1, Msg::Tick(NOW + 28));
+    shot("rejoin-outcome", "Rust", WIDE, &pair[1].0);
+    let narrow = Size::new(360.0, 640.0);
+    shot("rejoin-outcome-narrow", "Rust", narrow, &pair[1].0);
+    pass(&mut pair, 1, Msg::CloseOutcome);
+    let host = pair[0].1;
+    let (game, content) = match pair[0].0.session() {
+        Session::Host(h) => {
+            let room = h.room.as_ref().expect("a room");
+            (room.game().to_string(), room.listing())
+        }
+        s => panic!("{s:?}"),
+    };
+    let listing = Listing {
+        game,
+        host,
+        created_at: NOW + 28,
+        expires_at: Some(NOW + 148),
+        content,
+    };
+    pass(&mut pair, 1, Msg::Listing(listing));
+    shot("rejoin-games", "Lagoon", WIDE, &pair[1].0);
+}
+
+#[test]
+#[ignore = "draws pictures"]
+fn shots_of_watching_a_match() {
+    let mut pair = room(3);
+    let token = match pair[0].0.session() {
+        Session::Host(h) => h.token,
+        s => panic!("{s:?}"),
+    };
+    let flags = Msg::MatchFlags {
+        token,
+        rejoin: true,
+        watch: true,
+    };
+    pass(&mut pair, 0, flags);
+    pass(&mut pair, 0, Msg::WatchOn(true));
+    pass(&mut pair, 0, Msg::WatchWho(JoinRule::Everyone));
+    pass(&mut pair, 0, Msg::RoomRules(true));
+    pass(&mut pair, 1, Msg::RoomRules(true));
+    shot("watch-room-rules-host", "Rust", WIDE, &pair[0].0);
+    shot("watch-room-rules-guest", "Rust", WIDE, &pair[1].0);
+    pass(&mut pair, 1, Msg::Ready(true));
+    pass(&mut pair, 0, Msg::Start);
+    pass(&mut pair, 0, Msg::BtmStarted(Ok(())));
+    // the host's lobby and one that only watches, in place of the guest's
+    let [hosting, _] = pair;
+    let mut pair = [hosting, lobby("Onlooker")];
+    let host = pair[0].1;
+    let (game, content) = match pair[0].0.session() {
+        Session::Host(h) => {
+            let room = h.room.as_ref().expect("a room");
+            (room.game().to_string(), room.listing())
+        }
+        s => panic!("{s:?}"),
+    };
+    let listing = Listing {
+        game: game.clone(),
+        host,
+        created_at: NOW,
+        expires_at: Some(NOW + 120),
+        content,
+    };
+    pass(&mut pair, 1, Msg::Listing(listing));
+    shot("watch-games", "Lagoon", WIDE, &pair[1].0);
+    let narrow = Size::new(360.0, 640.0);
+    shot("watch-games-narrow", "Lagoon", narrow, &pair[1].0);
+    let fx = pass(&mut pair, 1, Msg::Watch { game, host });
+    discovered(&mut pair, 1, &fx);
+    pass(&mut pair, 1, Msg::BtmStarted(Ok(())));
+    shot("watch-room", "Ember", WIDE, &pair[1].0);
 }
 
 #[test]
