@@ -85,6 +85,9 @@ pub enum ModEffect {
     },
     /// Asks the relays for every version of these mods; answered by `ModMsg::Updates`.
     Updates(Vec<ModKey>),
+    /// Asks the relays for the listing and the versions of a mod whose page is open; answered by
+    /// `ModMsg::Listing`.
+    Listing(ModKey),
     /// Asks the relays who published these; answered by `ModMsg::Found`.
     Find {
         digests: Vec<Digest>,
@@ -269,6 +272,10 @@ pub enum ModMsg {
     },
     Updates {
         mods: Vec<ModKey>,
+        result: Result<(Vec<ModListing>, Vec<ModVersion>), String>,
+    },
+    Listing {
+        of: ModKey,
         result: Result<(Vec<ModListing>, Vec<ModVersion>), String>,
     },
     LookedUp {
@@ -598,6 +605,7 @@ pub struct SettingRow {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoomModRow {
     pub label: ModLabel,
+    pub description: String,
     pub installed: bool,
     /// The newest version, when this player can put it in this one's place.
     pub newer: Option<ModLabel>,
@@ -637,7 +645,7 @@ pub(super) struct Mods {
     publish: Option<PublishForm>,
     /// The list shows in place of the form, which keeps what was typed.
     publish_aside: bool,
-    /// The mod page open over the mods page.
+    /// The mod page open over the mods page, or over the mods of the room or the host form.
     pub(super) readme: Option<Readme>,
     drafts: HashMap<(Digest, String), String>,
     /// The number of the newest scan heard of.
@@ -924,7 +932,7 @@ impl Lobby {
     }
 
     /// The newest listing the lobby has heard of for a mod.
-    fn newest_listing(&self, author: &PublicKey, id: &str) -> Option<&ModListing> {
+    pub(super) fn newest_listing(&self, author: &PublicKey, id: &str) -> Option<&ModListing> {
         let known = self.mods.listings.iter().chain(&self.updates.listings);
         known
             .filter(|l| l.author == *author && l.mod_id == id)
@@ -1548,8 +1556,10 @@ impl Lobby {
                 let own = known.map_or(&[][..], |k| &k.manifest.client_settings);
                 let mine = known.map_or_else(BTreeMap::new, |k| self.client_values(m, &k.manifest));
                 let settings = settings.iter().map(|s| (s, &m.settings, false));
+                let label = self.mod_label(&m.digest);
                 RoomModRow {
-                    label: self.mod_label(&m.digest),
+                    description: self.game_description(&label),
+                    label,
                     installed: known.is_some(),
                     newer: newer.remove(&m.digest),
                     settings: settings
@@ -2735,6 +2745,7 @@ impl Lobby {
             ModMsg::Found { digests, versions } => return self.found_versions(digests, versions),
             ModMsg::Publishers { digests, result } => return self.got_publishers(digests, result),
             ModMsg::Updates { mods, result } => return self.got_updates(mods, result),
+            ModMsg::Listing { of, result } => self.got_listing(&of, result),
             ModMsg::LookedUp { token, result } => return self.looked_up(token, result),
             ModMsg::Progress {
                 token,
