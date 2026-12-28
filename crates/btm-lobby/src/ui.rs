@@ -3016,7 +3016,13 @@ fn mods(lobby: &Lobby, narrow: bool, height: f32) -> Element<'_, Msg> {
     }
     let mut col = column![]
         .push(choosing.then(|| chosen_mods(lobby, narrow)))
-        .push((!choosing).then(|| strip(packs::switch(lobby), narrow).padding([4.0, 0.0])))
+        .push((!choosing).then(|| {
+            let update = update_all(lobby.mod_updates().len(), ModMsg::UpdateInstalled);
+            let line = row![container(packs::switch(lobby)).width(Fill)]
+                .push(update)
+                .align_y(Alignment::Center);
+            strip(line, narrow).padding([4.0, 0.0])
+        }))
         .push(strip(mod_filter(lobby, narrow), narrow).padding([4.0, 0.0]));
     if let Some(e) = lobby.mods_problem() {
         let says = selectable(text(e).style(text::danger));
@@ -3241,9 +3247,7 @@ fn mod_actions(lobby: &Lobby, r: &ModRow, narrow: bool) -> Element<'static, Msg>
     let get: Element<'static, Msg> = match r.offer {
         Offer::Installed => small("Installed").into(),
         Offer::Install => quiet("Install").on_press(install).into(),
-        Offer::Update => quiet(format!("Update to {}", r.label.version))
-            .on_press(install)
-            .into(),
+        Offer::Update => update_button(&r.label.version, install),
     };
     let ask = (r.offer != Offer::Install).then(|| {
         let several = match r.copies.len() {
@@ -3257,6 +3261,11 @@ fn mod_actions(lobby: &Lobby, r: &ModRow, narrow: bool) -> Element<'static, Msg>
         };
         quiet(label).on_press(act(ModMsg::AskUninstall(Some(r.label.digest))))
     });
+    if narrow && r.offer == Offer::Update {
+        // beside each other they would leave the name no room
+        let all = column![get].push(ask).push(suggest_action(lobby, r));
+        return all.spacing(GAP).align_x(Alignment::Center).into();
+    }
     row![get]
         .push(ask)
         .push(suggest_action(lobby, r))
@@ -3723,11 +3732,7 @@ fn room_mods(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
     // above the list, so that they stay in place however many mods there are
     let change = edit.then(|| {
         let outdated = rows.iter().filter(|r| r.newer.is_some()).count();
-        let update = (outdated > 0).then(|| {
-            button(text(format!("Update all ({outdated})")))
-                .style(button::accept)
-                .on_press(act(ModMsg::Update(None)))
-        });
+        let update = update_all(outdated, ModMsg::Update(None));
         // the form is still there on the way back
         let browse = button("Browse mods")
             .style(button::outlined)
@@ -3848,6 +3853,24 @@ fn conflict(c: &Conflict, names: &[String], edit: bool) -> Element<'static, Msg>
     }
 }
 
+fn update_button(version: &str, press: Msg) -> Element<'static, Msg> {
+    let label = format!("Update to {version}");
+    button(text(label.trim_end().to_string()))
+        .style(button::accept)
+        .on_press(press)
+        .into()
+}
+
+/// The button that updates every mod of a list, when `outdated` of them have a newer version.
+fn update_all(outdated: usize, press: ModMsg) -> Option<Element<'static, Msg>> {
+    (outdated > 0).then(|| {
+        button(text(format!("Update all ({outdated})")))
+            .style(button::accept)
+            .on_press(act(press))
+            .into()
+    })
+}
+
 fn room_mod_row(
     lobby: &Lobby,
     at: usize,
@@ -3878,10 +3901,8 @@ fn room_mod_row(
             .push(step("Remove", true, ModMsg::Remove(at)));
     }
     let update = r.newer.map(|new| {
-        let label = format!("Update to {}", new.version);
-        button(text(label.trim_end().to_string()))
-            .style(button::accept)
-            .on_press(act(ModMsg::Update(Some(r.label.digest))))
+        let update = act(ModMsg::Update(Some(r.label.digest)));
+        update_button(&new.version, update)
     });
     let about = row![mod_author(lobby, &r.label)]
         .push(update)

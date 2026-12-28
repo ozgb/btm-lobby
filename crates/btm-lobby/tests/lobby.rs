@@ -10420,6 +10420,63 @@ fn the_host_updates_all_mods_of_the_room_in_one_change() {
 }
 
 #[test]
+fn all_installed_mods_are_updated_through_one_prompt() {
+    let (ann, bob) = (Identity::generate(), Identity::generate());
+    let [keys, keys2] = ["1", "2"].map(|v| a_mod("Keys", v));
+    let [cobs, cobs2] = ["1", "2"].map(|v| a_mod("Cobs", v));
+    let other = a_mod("Other", "1");
+    let (mut l, _) = ready("Me");
+    l.update(scanned(&[&keys, &other, &cobs]));
+    let of_bob = updates_by(&bob, &[("cobs", &cobs, &cobs2)]);
+    for m in updates_by(&ann, &[("keys", &keys, &keys2)])
+        .into_iter()
+        .chain(of_bob)
+    {
+        l.update(m);
+    }
+    l.update(Msg::Tab(Tab::Mods));
+    match &l.update(Msg::Mods(ModMsg::UpdateInstalled))[..] {
+        [Effect::Mods(ModEffect::LookUp { digests, first, .. })] => {
+            assert_eq!(digests, &[cobs2.digest, keys2.digest]);
+            let by = [
+                (keys2.digest, ann.public_key()),
+                (cobs2.digest, bob.public_key()),
+            ];
+            assert_eq!(*first, HashMap::from(by));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(l.mod_prompt().is_some());
+    l.update(Msg::Mods(ModMsg::ClosePrompt));
+
+    l.update(scanned(&[&keys, &keys2, &other, &cobs, &cobs2]));
+    assert!(l.mod_updates().is_empty());
+    assert!(l.update(Msg::Mods(ModMsg::UpdateInstalled)).is_empty());
+}
+
+#[test]
+fn mods_with_the_same_newer_files_are_updated_once() {
+    let (ann, bob) = (Identity::generate(), Identity::generate());
+    let (keys, cobs) = (a_mod("Keys", "1"), a_mod("Cobs", "1"));
+    let new = a_mod("Both", "2");
+    let (mut l, _) = ready("Me");
+    l.update(scanned(&[&keys, &cobs]));
+    let of_bob = updates_by(&bob, &[("cobs", &cobs, &new)]);
+    for m in updates_by(&ann, &[("keys", &keys, &new)])
+        .into_iter()
+        .chain(of_bob)
+    {
+        l.update(m);
+    }
+    assert_eq!(l.mod_updates().len(), 2);
+    l.update(Msg::Tab(Tab::Mods));
+    match &l.update(Msg::Mods(ModMsg::UpdateInstalled))[..] {
+        [Effect::Mods(ModEffect::LookUp { digests, .. })] => assert_eq!(digests, &[new.digest]),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn one_mod_of_the_form_is_updated_without_the_settings_it_lost() {
     let ann = Identity::generate();
     let (keys, keys2) = (a_mod("Keys", "1"), without_fog("Keys", "2"));
