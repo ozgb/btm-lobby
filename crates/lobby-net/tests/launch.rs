@@ -2,10 +2,10 @@
 //! first line of its stdin in the `--net-out` directory and exits with the code in `<net-out>/fake-exit`.
 use lobby_net::{
     EXTRA_ARGS_ENV, Error, GuestLaunch, HostLaunch, LOCKSTEP_FILE, LOGS_KEPT, ModArg, ModSet,
-    Outcome, Seat, Secret, Side, btm_check_mods, btm_config_schema, btm_mods, btm_takes_own_colors,
-    btm_version,
+    Outcome, REJOIN_FILE, Seat, Secret, Side, btm_check_mods, btm_config_schema, btm_mods,
+    btm_takes_own_colors, btm_takes_rejoin, btm_version,
 };
-use std::io::{BufRead, Read};
+use std::io::BufRead;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -43,13 +43,17 @@ fn main() {
         println!("{{\"ok\": false}}");
         std::process::exit(1);
     }
+    if args.first().is_some_and(|a| a == "--rejoin-secs") {
+        eprintln!("btm-playtest: --rejoin-secs is for --host");
+        std::process::exit(1);
+    }
     if let Some(at) = args.iter().position(|a| a == "--net-out") {
         fake_btm(&args, Path::new(&args[at + 1]));
     }
     // the argv checks below compare against the contract alone
     // SAFETY: no other thread runs yet.
     unsafe { std::env::remove_var(EXTRA_ARGS_ENV) };
-    let tests: [(&str, fn()); 9] = [
+    let tests: [(&str, fn()); 11] = [
         (
             "a_host_gets_its_arguments_and_the_secret",
             a_host_gets_its_arguments_and_the_secret,
@@ -61,6 +65,11 @@ fn main() {
         (
             "a_guest_gets_the_code_and_then_the_end_of_stdin",
             a_guest_gets_the_code_and_then_the_end_of_stdin,
+        ),
+        ("a_running_host_is_told_lines", a_running_host_is_told_lines),
+        (
+            "only_a_return_keeps_rejoin_txt",
+            only_a_return_keeps_rejoin_txt,
         ),
         (
             "an_old_lockstep_file_is_not_shown",
@@ -114,8 +123,10 @@ fn fake_btm(args: &[String], out: &Path) -> ! {
         std::process::abort();
     }
     if out.join("fake-wait-stdin").exists() {
-        let mut rest = String::new();
-        let _ = lock.read_to_string(&mut rest);
+        let mut line = String::new();
+        while lock.read_line(&mut line).is_ok_and(|n| n > 0) {
+            std::fs::write(out.join("rest.txt"), &line).unwrap();
+        }
     }
     if let Ok(t) = std::fs::read_to_string(out.join("fake-lockstep")) {
         std::fs::write(out.join(LOCKSTEP_FILE), t).unwrap();
@@ -176,6 +187,8 @@ fn host(net_out: PathBuf) -> HostLaunch {
         mods: Default::default(),
         name: "host".into(),
         net_out,
+        rejoin_secs: None,
+        watch: None,
     }
 }
 
@@ -189,6 +202,8 @@ fn guest(net_out: PathBuf) -> GuestLaunch {
         name: "guest".into(),
         net_out,
         invite: " BTM-AAAA-BBBB \n".into(),
+        rejoin: false,
+        watch: false,
     }
 }
 
@@ -247,6 +262,40 @@ fn the_host_keeps_btms_stdin_open_until_it_is_killed() {
     let e = r.kill().unwrap();
     assert_eq!(e.outcome, Outcome::Stopped);
     assert_eq!(e.lockstep, None);
+}
+
+fn a_running_host_is_told_lines() {
+    let out = scratch("host-told");
+    std::fs::write(out.join("fake-wait-stdin"), "").unwrap();
+    let mut r = host(out.clone()).spawn(&logs()).unwrap();
+    r.tell("BTM-1111");
+    r.tell("two\nlines");
+    r.tell("BTM-2222");
+    let began = std::time::Instant::now();
+    while std::fs::read_to_string(out.join("rest.txt")).unwrap_or_default()
+        != "BTM-1111\nBTM-2222\n"
+    {
+        assert!(began.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    r.kill().unwrap();
+}
+
+fn only_a_return_keeps_rejoin_txt() {
+    let out = scratch("rejoin");
+    let file = out.join(REJOIN_FILE);
+    let text = "btm-rejoin 1\nslot 1\nsecs 300\nticket 00ff\n";
+    std::fs::write(&file, text).unwrap();
+    let mut back = guest(out.clone());
+    back.rejoin = true;
+    std::fs::write(out.join("fake-exit"), "3").unwrap();
+    let e = back.spawn(&logs()).unwrap().wait().unwrap();
+    assert_eq!(e.rejoin, Some(300));
+    assert!(file.exists());
+    // a join of its own starts without the ticket of an earlier match
+    let e = guest(out.clone()).spawn(&logs()).unwrap().wait().unwrap();
+    assert_eq!(e.rejoin, None);
+    assert!(!file.exists());
 }
 
 fn a_guest_gets_the_code_and_then_the_end_of_stdin() {
@@ -411,6 +460,7 @@ fn the_version_is_read_from_btm() {
     assert_eq!(btm_mods(&me()).unwrap(), Some("{}\n".into()));
     assert!(btm_mods(Path::new("/nonexistent/btm-playtest")).is_err());
     assert!(btm_takes_own_colors(&me()).unwrap());
+    assert!(btm_takes_rejoin(&me()).unwrap());
     assert!(btm_takes_own_colors(Path::new("/nonexistent/btm-playtest")).is_err());
     let check = |store: &str| {
         let mods = vec![ModArg {

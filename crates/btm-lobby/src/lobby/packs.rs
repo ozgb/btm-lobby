@@ -657,6 +657,10 @@ impl Lobby {
     /// Keeps the mods of the match that just ended, when it was played.
     pub(super) fn note_match(&mut self, result: &Result<Ended, String>) -> Option<Effect> {
         self.packs.last = None;
+        // a match only watched isn't one this player played
+        if self.is_watching() {
+            return None;
+        }
         let mut recent = if self.playing_alone {
             self.packs.playing.take()?
         } else {

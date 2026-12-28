@@ -22,6 +22,7 @@ pub mod maps;
 pub mod opened;
 pub mod originals;
 pub mod packs;
+pub mod rejoin;
 pub mod services;
 pub mod store;
 pub mod units;

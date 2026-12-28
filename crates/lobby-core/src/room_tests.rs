@@ -327,6 +327,8 @@ fn host_only_messages_from_guests_are_dropped() {
             started: false,
             own_colors: false,
             suggest: false,
+            rejoin: None,
+            watch: None,
         },
     ] {
         assert!(r.handle(a, &msg(body), 0).is_empty());
@@ -1041,6 +1043,8 @@ fn guest_ignores_strangers_and_stale_rooms() {
             started: false,
             own_colors: false,
             suggest: false,
+            rejoin: None,
+            watch: None,
         })
     };
     assert_eq!(
@@ -1345,6 +1349,8 @@ fn an_accept_that_a_room_overtook_keeps_the_newer_invite() {
         started: false,
         own_colors: false,
         suggest: false,
+        rejoin: None,
+        watch: None,
     });
     assert_eq!(g.handle(host, &room), Some(GuestEvent::RoomChanged));
     let accept = msg(Body::Accept {
@@ -1950,6 +1956,8 @@ fn a_guest_is_not_asked_by_an_older_host() {
         started: false,
         own_colors: false,
         suggest: false,
+        rejoin: None,
+        watch: None,
     });
     view.handle(host, &room);
     assert!(!view.is_ready_asked());
@@ -2632,4 +2640,156 @@ fn a_guest_suggests_only_to_a_host_that_takes_it_and_before_the_start() {
         view.handle(host, &o.message);
     }
     assert_eq!(view.suggest(what), None);
+}
+
+#[test]
+fn the_room_says_how_long_a_seat_is_kept() {
+    let (mut room, host) = room(2);
+    let (guest, _) = join(&mut room, "a");
+    let out = room.set_rejoin_secs(Some(120)).unwrap();
+    assert!(matches!(
+        bodies_to(&out, &guest)[..],
+        [Body::Room {
+            rejoin: Some(120),
+            ..
+        }]
+    ));
+    assert!(room.set_rejoin_secs(Some(120)).unwrap().is_empty());
+    let mut view = GuestView::new(room.game(), host, guest);
+    assert_eq!(view.rejoin_secs(), None);
+    view.handle(host, &out[0].message);
+    assert_eq!(view.rejoin_secs(), Some(120));
+    room.set_rejoin_secs(Some(u32::MAX)).unwrap();
+    assert_eq!(room.rejoin_secs(), Some(3600));
+}
+
+#[test]
+fn only_a_seated_guests_address_is_heard_after_the_start() {
+    let (mut room, _) = room(2);
+    let (guest, _) = join(&mut room, "a");
+    send_addr(&mut room, guest);
+    assert_eq!(room.take_heard(), None, "not before the start");
+    get_ready(&mut room, guest);
+    room.start().unwrap();
+    send_addr(&mut room, key());
+    assert_eq!(room.take_heard(), None, "a stranger");
+    send_addr(&mut room, guest);
+    assert_eq!(room.take_heard().map(|h| h.from), Some(guest));
+    assert_eq!(room.take_heard(), None);
+    // the sender limit holds here too
+    let heard = (0..SENDER_BURST * 2)
+        .filter(|_| {
+            send_addr(&mut room, guest);
+            room.take_heard().is_some()
+        })
+        .count();
+    assert!(heard < SENDER_BURST as usize);
+}
+
+fn watch() -> Message {
+    msg(Body::Watch {
+        name: "w".into(),
+        btm: BTM.into(),
+    })
+}
+
+#[test]
+fn only_the_hosts_rule_lets_a_watcher_have_the_invite() {
+    let (mut room, _) = room(2);
+    let friend = key();
+    let admit = Admit::Keys([friend].into_iter().collect());
+    let (guest, _) = join(&mut room, "a");
+    let refused = |out: &[Outgoing], to| match bodies_to(out, &to)[..] {
+        [Body::Refuse { reason }] => reason,
+        ref b => panic!("{b:?}"),
+    };
+    room.set_watch(Some((admit, 120))).unwrap();
+    let out = room.handle(friend, &watch(), 0);
+    assert_eq!(refused(&out, friend), RefuseReason::Other, "not started");
+    assert!(!room.listing().watch);
+    get_ready(&mut room, guest);
+    room.start().unwrap();
+    assert!(room.listing().watch);
+    let stranger = key();
+    let out = room.handle(stranger, &watch(), 0);
+    assert_eq!(refused(&out, stranger), RefuseReason::Declined);
+    assert!(!room.is_watching(&stranger));
+    send_addr(&mut room, stranger);
+    assert_eq!(room.take_heard(), None);
+    let out = room.handle(friend, &watch(), 0);
+    assert!(matches!(
+        bodies_to(&out, &friend)[..],
+        [Body::Watching { delay: 120, .. }]
+    ));
+    send_addr(&mut room, friend);
+    assert_eq!(room.take_heard().map(|h| h.from), Some(friend));
+    // its going takes no seat, and it isn't told of the end after it
+    assert!(
+        room.handle(friend, &msg(Body::Leave { why: None }), 0)
+            .is_empty()
+    );
+    assert!(!room.is_watching(&friend));
+    room.handle(friend, &watch(), 0);
+    let told = room.close();
+    assert_eq!(bodies_to(&told, &friend), [Body::Closed]);
+}
+
+#[test]
+fn a_watcher_asks_and_is_told_when_to_start() {
+    let (mut room, host) = room(2);
+    let me = key();
+    let (guest, _) = join(&mut room, "a");
+    room.set_watch(Some((Admit::Everyone, 0))).unwrap();
+    get_ready(&mut room, guest);
+    room.start().unwrap();
+    let mut view = GuestView::new(GAME, host, me);
+    let asked = view.watch("Wren", BTM);
+    let out = room.handle(me, &asked.message, 0);
+    assert_eq!(out[0].to, [me]);
+    assert_eq!(
+        view.handle(host, &out[0].message),
+        Some(GuestEvent::Watching)
+    );
+    assert!(view.set_watch_mods_ready());
+    assert!(!view.set_watch_mods_ready());
+    assert!(view.set_addr(ADDR, None).is_some());
+    let launch = room.watcher_launch(me, None);
+    assert!(matches!(
+        view.handle(host, &launch.message),
+        Some(GuestEvent::Launch { slot: 0, .. })
+    ));
+}
+
+#[test]
+fn a_dropped_player_who_asks_to_watch_leaves_no_seat_by_leaving() {
+    let (mut room, _) = room(2);
+    let (guest, _) = join(&mut room, "a");
+    get_ready(&mut room, guest);
+    room.start().unwrap();
+    let out = room.handle(guest, &watch(), 0);
+    assert!(matches!(bodies_to(&out, &guest)[..], [Body::Refuse { .. }]));
+    assert!(room.leaves_as_watcher(&guest));
+    let out = room.handle(guest, &msg(Body::Leave { why: None }), 0);
+    assert!(out.is_empty());
+    assert!(room.guest(&guest).is_some());
+}
+
+#[test]
+fn a_watcher_without_the_mods_sends_no_address() {
+    let host = key();
+    let mut view = GuestView::new(GAME, host, key());
+    view.watch("Wren", BTM);
+    let watching = msg(Body::Watching {
+        invite: "BTM-0000".into(),
+        map: "Lava Run".into(),
+        commander_death: false,
+        mods: Some(vec![RoomMod::new(Digest([7; 32]))]),
+        mods_rev: 1,
+        delay: 0,
+    });
+    assert_eq!(view.handle(host, &watching), Some(GuestEvent::Watching));
+    // an address that moves while the mods download must not have the host send `launch`
+    assert!(view.set_addr("198.51.100.4:5000", None).is_none());
+    assert!(view.set_watch_mods_ready());
+    assert!(view.set_addr("198.51.100.4:5000", None).is_some());
 }

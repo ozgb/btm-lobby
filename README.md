@@ -1,6 +1,6 @@
 # btm-lobby
 
-The lobby program for [btm](https://github.com/ozgb/btm): internet play, friends, lobby chat and direct messages over Nostr. It sets up a match and then starts `btm-playtest` with it. LAN play doesn't need the lobby. It also starts btm for single player, with the build, mods and mod settings you pick.
+The lobby program for [btm](https://github.com/ozgb/btm): internet play, friends, lobby chat and direct messages over Nostr. It sets up a match and then starts `btm-playtest` with it. A player who drops out of a match can come back into it for as long as the host's room allows (a room rule, 5 minutes by default). A host can also let people watch a running match, behind by a delay (off by default). LAN play doesn't need the lobby. It also starts btm for single player, with the build, mods and mod settings you pick.
 
 Design: [#1](https://github.com/ozgb/btm-lobby/issues/1) and [docs/DESIGN.md](docs/DESIGN.md).
 

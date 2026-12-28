@@ -1962,6 +1962,9 @@ impl Lobby {
         if self.room_mods_problem().is_some() {
             return Vec::new();
         }
+        if self.is_watching() {
+            return self.watch_ready();
+        }
         let Session::Guest(g) = &mut self.session else {
             return Vec::new();
         };
