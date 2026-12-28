@@ -331,6 +331,15 @@ pub enum RefuseReason {
     Other,
 }
 
+/// What a guest can suggest to the host, one of them in each message.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Suggestion {
+    /// By its name.
+    Map(String),
+    Mod(Digest),
+}
+
 /// The `type`-specific part of a message (2.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -377,6 +386,14 @@ pub enum Body {
         /// The room's btm can show seats in an `rgb`, so the host takes one in a `seat`.
         #[serde(default, with = "bool01")]
         own_colors: bool,
+        /// The host's lobby takes a `suggest`; one from before it would drop it unseen.
+        #[serde(default, with = "bool01")]
+        suggest: bool,
+    },
+    /// The guest would like the host to play this.
+    Suggest {
+        #[serde(flatten)]
+        what: Suggestion,
     },
     /// The guest is ready to play, or no longer is, as asked with `rev` in its seat.
     Ready {
@@ -438,6 +455,9 @@ impl Body {
                 *map = clean_text(map, MAP_MAX);
             }
             Body::Chat { text, .. } => *text = clean_text(text, CHAT_MAX),
+            Body::Suggest {
+                what: Suggestion::Map(map),
+            } => *map = clean_text(map, MAP_MAX),
             Body::Leave { why } => {
                 *why = why
                     .take()
@@ -464,6 +484,7 @@ const TYPES: &[&str] = &[
     "closed",
     "mods_ready",
     "ready",
+    "suggest",
 ];
 
 /// One message between lobbies.
@@ -1080,6 +1101,7 @@ mod tests {
                 mods_rev: 0,
                 started: false,
                 own_colors: false,
+                suggest: false,
             },
             Body::Room {
                 seats: vec![],
@@ -1091,6 +1113,13 @@ mod tests {
                 mods_rev: 0,
                 started: true,
                 own_colors: true,
+                suggest: true,
+            },
+            Body::Suggest {
+                what: Suggestion::Map("Lava Run".into()),
+            },
+            Body::Suggest {
+                what: Suggestion::Mod(crate::mods::Digest([7; 32])),
             },
             Body::Ready {
                 rev: 2,
@@ -1146,6 +1175,24 @@ mod tests {
     }
 
     #[test]
+    fn a_suggestion_is_a_map_or_a_mod() {
+        let suggest = |field: &str| {
+            let json = format!(r#"{{"v":1,"type":"suggest","game":"{G}"{field}}}"#);
+            Message::from_json(&json).map(|m| m.unwrap().body)
+        };
+        let map = Suggestion::Map("Lava Run".into());
+        let got = suggest(",\"map\":\"Lava\u{202e} Run\"").unwrap();
+        assert_eq!(got, Body::Suggest { what: map });
+        let digest = "07".repeat(32);
+        let got = suggest(&format!(",\"mod\":\"{digest}\"")).unwrap();
+        let what = Suggestion::Mod(crate::mods::Digest([7; 32]));
+        assert_eq!(got, Body::Suggest { what });
+        for bad in ["", ",\"mod\":\"07\"", ",\"map\":3"] {
+            assert!(suggest(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn message_wire_names() {
         let json = Message::new(G, Body::Leave { why: None }).to_json();
         assert_eq!(json, r#"{"v":1,"game":"0123456789abcdef","type":"leave"}"#);
@@ -1196,6 +1243,7 @@ mod tests {
             Message::from_json(old).unwrap().unwrap().body,
             Body::Room {
                 own_colors: false,
+                suggest: false,
                 ..
             }
         ));
@@ -1640,6 +1688,7 @@ mod tests {
             mods_rev: 0,
             started: false,
             own_colors: false,
+            suggest: false,
         }) {
             Body::Room { seats, map, .. } => {
                 assert_eq!(seats[1].name.as_deref(), Some("xy"));
@@ -1663,6 +1712,7 @@ mod tests {
             mods_rev: 0,
             started: false,
             own_colors: false,
+            suggest: false,
         };
         assert!(Message::from_json(&Message::new(G, body).to_json()).is_err());
         let mut c = content();

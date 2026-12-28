@@ -11,7 +11,7 @@ use crate::mods::{Digest, RoomMod, check_room_mods, is_computer_name};
 use crate::protocol::{
     Body, CHAT_MAX, ListingContent, ListingState, MAP_MAX, MAX_COLOR, MAX_SEATS, MAX_TEAM,
     MIN_SEATS, Message, RefuseReason, Rgb, Seat, SeatComputer, SeatKind, SeatReady, Side,
-    TITLE_MAX,
+    Suggestion, TITLE_MAX,
 };
 use crate::settings::clean_name;
 use crate::text::clean_text;
@@ -28,6 +28,8 @@ pub const REQUESTS_MAX: usize = 20;
 /// Declines that refuse a key for the rest of the room; before that it may ask again, so
 /// one misclick doesn't shut a player out.
 pub const DECLINES_MAX: u8 = 3;
+/// Suggestions a room keeps of one guest; past this its oldest goes.
+pub const SUGGESTIONS_MAX: usize = 5;
 const DEFAULT_NAME: &str = "Player";
 const AI_NAME: &str = "AI";
 
@@ -154,6 +156,13 @@ pub struct Request {
     pub declined: u8,
 }
 
+/// What a guest would like to play, waiting for the host to do it or dismiss it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Suggested {
+    pub from: PublicKey,
+    pub what: Suggestion,
+}
+
 /// How a room starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoomSetup {
@@ -259,6 +268,9 @@ pub struct Room {
     declines: HashMap<PublicKey, u8>,
     admit: Admit,
     requests: VecDeque<Request>,
+    suggestions: Vec<Suggested>,
+    /// What the host turned down, which the same guest can't put before it again.
+    dismissed: Vec<Suggested>,
     state: RoomState,
     seq: u64,
     chat: VecDeque<ChatLine>,
@@ -311,6 +323,8 @@ impl Room {
             declines: HashMap::new(),
             admit: setup.admit,
             requests: VecDeque::new(),
+            suggestions: Vec::new(),
+            dismissed: Vec::new(),
             state: RoomState::Open,
             seq: 0,
             chat: VecDeque::new(),
@@ -414,6 +428,54 @@ impl Room {
         self.requests.iter().any(|r| r.pubkey == *pubkey)
     }
 
+    /// What guests suggest, oldest first, each map and mod once.
+    pub fn suggestions(&self) -> &[Suggested] {
+        &self.suggestions
+    }
+
+    /// Takes a suggestion off the list, and keeps its guest from making it again.
+    pub fn dismiss_suggestion(&mut self, what: &Suggestion) {
+        let gone = self.suggestions.extract_if(.., |s| s.what == *what);
+        self.dismissed.extend(gone);
+    }
+
+    fn suggest(&mut self, from: PublicKey, what: &Suggestion) {
+        let has = |list: &[Suggested], by: Option<PublicKey>| {
+            list.iter()
+                .any(|s| by.is_none_or(|pk| s.from == pk) && is_same(&s.what, what))
+        };
+        let is_empty = matches!(what, Suggestion::Map(m) if m.is_empty());
+        if self.state != RoomState::Open
+            || is_empty
+            || self.is_played(what)
+            || has(&self.suggestions, None)
+            || has(&self.dismissed, Some(from))
+        {
+            return;
+        }
+        let mut own = self.suggestions.iter().filter(|s| s.from == from);
+        if own.clone().count() >= SUGGESTIONS_MAX
+            && let Some(oldest) = own.next().cloned()
+        {
+            self.suggestions.retain(|s| *s != oldest);
+        }
+        let what = what.clone();
+        self.suggestions.push(Suggested { from, what });
+    }
+
+    fn is_played(&self, what: &Suggestion) -> bool {
+        match what {
+            Suggestion::Map(m) => m.eq_ignore_ascii_case(&self.map),
+            Suggestion::Mod(d) => self.has_mod(d),
+        }
+    }
+
+    fn drop_played_suggestions(&mut self) {
+        let mut all = std::mem::take(&mut self.suggestions);
+        all.retain(|s| !self.is_played(&s.what));
+        self.suggestions = all;
+    }
+
     /// Seated guests that haven't sent a usable address yet, in slot order.
     pub fn guests_without_addr(&self) -> Vec<PublicKey> {
         self.guests()
@@ -505,6 +567,7 @@ impl Room {
         let map = clean_text(map, MAP_MAX);
         if map != self.map {
             self.map = map;
+            self.drop_played_suggestions();
             self.ask_ready_again();
         }
         Ok(self.room_to_all())
@@ -551,6 +614,7 @@ impl Room {
             self.seats[i].computer = kept.map(|digest| SeatComputer { digest, ..c });
         }
         self.mods_rev += 1;
+        self.drop_played_suggestions();
         self.ask_ready_again();
         Ok(self.room_to_all())
     }
@@ -810,6 +874,7 @@ impl Room {
             seat.slot = i as u8;
         }
         self.state = RoomState::Started;
+        self.suggestions.clear();
         let players = self
             .seats
             .iter()
@@ -921,7 +986,11 @@ impl Room {
         };
         let limited = matches!(
             message.body,
-            Body::Seat { .. } | Body::Addr { .. } | Body::Chat { .. } | Body::Ready { .. }
+            Body::Seat { .. }
+                | Body::Addr { .. }
+                | Body::Chat { .. }
+                | Body::Ready { .. }
+                | Body::Suggest { .. }
         );
         if limited && !self.allow(from, now) {
             return Vec::new();
@@ -986,6 +1055,10 @@ impl Room {
                     // too late or said before: the answer is how things stand
                     self.room_to(vec![from])
                 }
+            }
+            Body::Suggest { what } => {
+                self.suggest(from, what);
+                Vec::new()
             }
             Body::Leave { .. } => {
                 self.guests.remove(&from);
@@ -1224,6 +1297,9 @@ impl Room {
 
     fn clear_seat(&mut self, i: usize) {
         let seat = &mut self.seats[i];
+        if let Some(pk) = seat.pubkey {
+            self.suggestions.retain(|s| s.from != pk);
+        }
         seat.kind = SeatKind::Open;
         seat.name = None;
         seat.pubkey = None;
@@ -1301,6 +1377,7 @@ impl Room {
             mods_rev: self.mods_rev,
             started: self.state == RoomState::Started,
             own_colors: self.own_colors,
+            suggest: true,
         };
         vec![self.to(to, body)]
     }
@@ -1326,6 +1403,13 @@ fn open_seat(slot: usize) -> Seat {
         team: 0,
         computer: None,
         ready: None,
+    }
+}
+
+fn is_same(a: &Suggestion, b: &Suggestion) -> bool {
+    match (a, b) {
+        (Suggestion::Map(a), Suggestion::Map(b)) => a.eq_ignore_ascii_case(b),
+        _ => a == b,
     }
 }
 
@@ -1407,6 +1491,7 @@ pub struct GuestView {
     /// The host has started the match, and `launch` is on its way.
     started: bool,
     own_colors: bool,
+    takes_suggestions: bool,
     /// The host asked again after this guest said it was ready.
     ready_undone: bool,
     seq: u64,
@@ -1435,6 +1520,7 @@ impl GuestView {
             },
             started: false,
             own_colors: false,
+            takes_suggestions: false,
             ready_undone: false,
             seq: 0,
             chat: VecDeque::new(),
@@ -1522,6 +1608,17 @@ impl GuestView {
     /// Whether the host takes an `rgb` for a seat.
     pub fn takes_own_colors(&self) -> bool {
         self.own_colors
+    }
+
+    /// Whether the host would see a suggestion now.
+    pub fn can_suggest(&self) -> bool {
+        self.status == GuestStatus::Seated && self.takes_suggestions && !self.started
+    }
+
+    /// Asks the host to play a map or a mod.
+    pub fn suggest(&self, what: Suggestion) -> Option<Outgoing> {
+        self.can_suggest()
+            .then(|| self.to_host(Body::Suggest { what }))
     }
 
     /// Whether this guest has said it is ready for the room as it is now.
@@ -1682,6 +1779,7 @@ impl GuestView {
                 mods_rev,
                 started,
                 own_colors,
+                suggest,
             } => {
                 if *seq != 0 && *seq <= self.seq {
                     return None;
@@ -1694,6 +1792,7 @@ impl GuestView {
                 self.mods_rev = *mods_rev;
                 self.started = *started;
                 self.own_colors = *own_colors;
+                self.takes_suggestions = *suggest;
                 if let Some(theirs) = self.my_seat().and_then(|s| s.ready) {
                     let anew = theirs.rev != self.ready.rev;
                     self.ready_undone |= anew && self.ready.on;

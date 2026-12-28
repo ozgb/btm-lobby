@@ -9,6 +9,7 @@ mod packs;
 mod profile;
 mod readme;
 mod selectable;
+mod suggestions;
 mod swatches;
 
 use std::collections::BTreeMap;
@@ -46,7 +47,7 @@ use iced::{Alignment, Border, Color, ContentFit, Element, Fill, Length, Size, Th
 use lobby_core::PublicKey;
 use lobby_core::marks::Subject;
 use lobby_core::mods::{TOPICS_MAX, Topic};
-use lobby_core::protocol::{Build, Listing, MAP_MAX, MAX_TEAM, SeatKind, Side};
+use lobby_core::protocol::{Build, Listing, MAP_MAX, MAX_TEAM, SeatKind, Side, Suggestion};
 use lobby_core::room::DECLINES_MAX;
 use lobby_net::{BtmLog, Outcome};
 
@@ -279,6 +280,7 @@ fn window(lobby: &Lobby, size: Size) -> Element<'_, Msg> {
     stack![column![
         page,
         layers.width(Fill).height(Fill),
+        suggestions::stack(lobby, narrow),
         join_popup(lobby, narrow),
         if below == Page::Settings {
             space().into()
@@ -469,6 +471,13 @@ fn room_header(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
     about = about.push(quiet("Rules and mods").on_press(Msg::RoomRules(true)));
     if lobby.can_edit_mods() {
         about = about.push(quiet("Add mods").on_press(Msg::Tab(Tab::Mods)));
+    }
+    if lobby.can_suggest() {
+        let map = (!lobby.map_list().is_empty())
+            .then(|| quiet("Suggest a map").on_press(Msg::OpenMapPicker));
+        about = about
+            .push(map)
+            .push(quiet("Suggest mods").on_press(Msg::Tab(Tab::Mods)));
     }
 
     let unread = lobby.unread_dms();
@@ -695,6 +704,8 @@ fn header(lobby: &Lobby, width: f32) -> Element<'_, Msg> {
                 let done = button(label).on_press(Msg::Tab(to));
                 let title = if lobby.can_edit_mods() {
                     "Add mods to your game"
+                } else if lobby.can_suggest() {
+                    "Suggest mods to the host"
                 } else {
                     "Mods"
                 };
@@ -720,7 +731,12 @@ fn header(lobby: &Lobby, width: f32) -> Element<'_, Msg> {
                     back("Reload maps", Msg::ReloadMaps),
                     back("Cancel", Msg::CloseMapPicker),
                 ];
-                return top("Choose a map".into(), actions, narrow);
+                let title = if lobby.can_suggest() {
+                    "Suggest a map to the host"
+                } else {
+                    "Choose a map"
+                };
+                return top(title.into(), actions, narrow);
             }
             Page::Games | Page::Room if let Some(p) = lobby.ban_picker() => {
                 let actions = vec![
@@ -1489,8 +1505,12 @@ fn map_picker<'a>(lobby: &'a Lobby, p: &'a MapPicker, narrow: bool) -> Element<'
                     .style(text::danger)
                 }))
                 .width(Fill),
-                button("Use this map")
-                    .on_press_maybe(m.room_problem().is_none().then_some(Msg::UseMap)),
+                button(if lobby.can_suggest() {
+                    "Suggest this map"
+                } else {
+                    "Use this map"
+                })
+                .on_press_maybe(m.room_problem().is_none().then_some(Msg::UseMap)),
             ]
             .spacing(GAP * 3.0)
             .align_y(Alignment::Center),
@@ -3027,8 +3047,20 @@ fn mod_actions(lobby: &Lobby, r: &ModRow) -> Element<'static, Msg> {
         };
         quiet(label).on_press(act(ModMsg::AskUninstall(Some(r.label.digest))))
     });
+    // the host could download only one that is published
+    let suggest = (lobby.can_suggest() && r.label.author.is_some()).then(|| {
+        if lobby.place_in_game(r).is_some() {
+            return Element::from(small("In the room"));
+        }
+        let what = Suggestion::Mod(r.label.digest);
+        button("Suggest")
+            .style(button::outlined)
+            .on_press(suggestions::suggest(what))
+            .into()
+    });
     row![get]
         .push(ask)
+        .push(suggest)
         .spacing(GAP * 3.0)
         .align_y(Alignment::Center)
         .into()

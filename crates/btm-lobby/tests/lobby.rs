@@ -26,6 +26,7 @@ use btm_lobby::lobby::packs::{
 };
 use btm_lobby::lobby::profile::{Loaded, PROFILE_MODS_MAX, ProfileEffect, ProfileMsg};
 use btm_lobby::lobby::readme::{Body as ReadmeBody, ReadmeMsg};
+use btm_lobby::lobby::suggestions::SuggestionMsg;
 use btm_lobby::lobby::{
     BtmChoice, BtmSettingsState, BtmState, Connection, Effect, GameSearch, GuestPhase, HostPhase,
     JOIN_TRIES, JoinRule, Lobby, MapList, Msg, NOSTR_URL, NetInfo, Page, READY_RESEND, ReleaseList,
@@ -43,7 +44,7 @@ use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, Ro
 use lobby_core::packs::{PackBody, PackKey, PublishedPack};
 use lobby_core::protocol::{
     Body, Build, Incoming, Listing, ListingContent, ListingState, Message, Rgb, SeatComputer,
-    SeatKind, Side,
+    SeatKind, Side, Suggestion,
 };
 use lobby_core::room::DECLINES_MAX;
 use lobby_core::settings::BtmConfig;
@@ -797,9 +798,13 @@ fn the_map_picker_sets_the_host_forms_map() {
 fn the_map_picker_changes_the_rooms_map() {
     let (mut w, hk, gk) = seated();
     w.send(hk, maps_loaded(&["Lava Run", "Painted Desert"]));
+    w.send(gk, maps_loaded(&["Lava Run", "Painted Desert"]));
     w.send(gk, Msg::OpenMapPicker);
-    assert!(
-        w.get(&gk).map_picker().is_none(),
+    w.send(gk, Msg::PickMap("Lava Run".into()));
+    w.send(gk, Msg::UseMap);
+    assert_eq!(
+        w.get(&hk).room_map(),
+        "Painted Desert",
         "a guest doesn't set the map"
     );
 
@@ -2960,6 +2965,7 @@ fn a_guest_does_not_start_btm_with_an_invite_it_cannot_read() {
             mods_rev: 0,
             started: false,
             own_colors: false,
+            suggest: false,
         }),
     );
     w.take(&gk);
@@ -9654,4 +9660,88 @@ fn the_mods_page_doesnt_put_off_reading_the_follows() {
     l.update(Msg::Tab(Tab::Mods));
     let fx = l.update(Msg::Tick(NOW + 5 * 60));
     assert!(kinds(&fx).contains(&"follows"), "{fx:?}");
+}
+
+fn suggestion(m: SuggestionMsg) -> Msg {
+    Msg::Suggestions(m)
+}
+
+fn suggested(w: &World, pk: &PublicKey) -> Vec<Suggestion> {
+    let rows = w.get(pk).suggestion_rows().into_iter();
+    rows.map(|r| r.what).collect()
+}
+
+#[test]
+fn a_guest_suggests_a_map_that_the_host_accepts_or_dismisses() {
+    let (mut w, hk, gk) = seated();
+    let all = ["Acid Pools", "Lava Run", "Painted Desert"];
+    w.send(hk, maps_loaded(&all[1..]));
+    w.send(gk, maps_loaded(&all));
+    w.send(hk, Msg::Focused(false));
+    for name in ["Lava Run", "Acid Pools"] {
+        w.send(gk, Msg::OpenMapPicker);
+        assert!(w.get(&gk).map_picker().is_some());
+        w.send(gk, Msg::PickMap(name.into()));
+        w.send(gk, Msg::UseMap);
+        assert!(w.get(&gk).map_picker().is_none());
+        let said = format!("You suggested {name} to the host.");
+        assert_eq!(w.get(&gk).notice(), Some(said.as_str()));
+    }
+    let fx = w.take(&hk);
+    let said = format!("{} suggests something to play", short_npub(&gk));
+    assert_eq!(notes(&fx), [said], "not one for each");
+    assert_eq!(kinds(&fx), ["notify"], "nothing goes out");
+    let [lava, acid] = ["Lava Run", "Acid Pools"].map(|m| Suggestion::Map(m.into()));
+    assert_eq!(suggested(&w, &hk), [lava.clone(), acid.clone()]);
+
+    w.send(hk, Msg::OpenMapPicker);
+    assert!(suggested(&w, &hk).is_empty(), "the host is choosing");
+    w.send(hk, Msg::CloseMapPicker);
+
+    w.send(hk, suggestion(SuggestionMsg::Accept(acid.clone())));
+    assert_eq!(w.get(&hk).room_map(), "Painted Desert");
+    assert!(w.get(&hk).notice().unwrap().contains("Acid Pools"));
+    w.send(hk, suggestion(SuggestionMsg::Accept(lava)));
+    assert_eq!(w.get(&gk).room_map(), "Lava Run");
+    assert_eq!(suggested(&w, &hk), std::slice::from_ref(&acid));
+    w.send(hk, suggestion(SuggestionMsg::Dismiss(acid)));
+    assert!(suggested(&w, &hk).is_empty());
+
+    w.send(gk, Msg::OpenMapPicker);
+    w.send(gk, Msg::UseMap);
+    let said = "The room already has Lava Run.";
+    assert_eq!(w.get(&gk).notice(), Some(said));
+}
+
+#[test]
+fn a_suggested_mod_is_downloaded_before_the_room_plays_it() {
+    let (mut w, hk, gk) = seated();
+    let keys = a_mod("Keys", "1");
+    let what = Suggestion::Mod(keys.digest);
+    w.send(gk, suggestion(SuggestionMsg::Make(what.clone())));
+    let fx = w.take(&hk);
+    assert_eq!(kinds(&fx), ["mod-find"], "who publishes it");
+    assert_eq!(suggested(&w, &hk), std::slice::from_ref(&what));
+
+    let accept = || suggestion(SuggestionMsg::Accept(what.clone()));
+    w.send(hk, accept());
+    assert!(w.get(&hk).mod_prompt().is_some());
+    assert!(suggested(&w, &hk).is_empty(), "the prompt is about it");
+    w.send(hk, Msg::Mods(ModMsg::ClosePrompt));
+    assert_eq!(
+        suggested(&w, &hk),
+        std::slice::from_ref(&what),
+        "asked again"
+    );
+
+    w.take(&hk);
+    w.send(hk, accept());
+    let token = looking_up(&w.take(&hk));
+    let (_, version) = published(&Identity::generate(), &keys, NOW);
+    let result = Ok(vec![fetch_of(keys.digest, vec![version])]);
+    w.send(hk, Msg::Mods(ModMsg::LookedUp { token, result }));
+    w.send(hk, Msg::Mods(ModMsg::Confirm));
+    w.send(hk, got(token, &keys));
+    assert_eq!(w.get(&gk).room_mods().unwrap()[0].digest, keys.digest);
+    assert!(suggested(&w, &hk).is_empty());
 }

@@ -26,6 +26,7 @@ use btm_lobby::lobby::mods::{ModEffect, ModFilter, ModMsg, ModScan};
 use btm_lobby::lobby::packs::{PackEffect, PackMsg, Question, Source};
 use btm_lobby::lobby::profile::ProfileMsg;
 use btm_lobby::lobby::readme::ReadmeMsg;
+use btm_lobby::lobby::suggestions::SuggestionMsg;
 use btm_lobby::lobby::{JoinRule, NetInfo, Session, Tab};
 use btm_lobby::manifest::read_checked;
 use btm_lobby::maps::{MapInfo, MapSource, Picture};
@@ -44,7 +45,7 @@ use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, Ro
 use lobby_core::packs::{PackBody, PackContent, PackKey, PublishedPack};
 use lobby_core::protocol::{
     Body, Incoming, Listing, ListingContent, ListingState, Message, Rgb, Seat, SeatComputer,
-    SeatKind, Side,
+    SeatKind, Side, Suggestion,
 };
 use lobby_core::settings::BtmConfig;
 use lobby_core::{EventId, Identity, PublicKey, Settings};
@@ -1945,4 +1946,40 @@ fn a_click_anywhere_on_a_unit_bans_it_or_allows_it_again() {
             "{at}: {said:?}"
         );
     }
+}
+
+#[test]
+#[ignore = "draws pictures"]
+fn shots_of_suggestions() {
+    let mut pair = room(4);
+    let versions = mods(&mut pair[1].0);
+    let phone = Size::new(360.0, 640.0);
+    shot("suggest-mods", "Rust", WIDE, &pair[1].0);
+    shot("suggest-mods-narrow", "Frost", phone, &pair[1].0);
+    let make = |what| Msg::Suggestions(SuggestionMsg::Make(what));
+    pass(&mut pair, 1, Msg::Tab(Tab::Room));
+    pass(&mut pair, 1, Msg::OpenMapPicker);
+    let current = pair[1].0.room_map().to_string();
+    let other = pair[1].0.map_list().iter().find(|m| m.name != current);
+    let other = other.unwrap().name.clone();
+    pass(&mut pair, 1, Msg::PickMap(other));
+    shot("suggest-map", "Rust", WIDE, &pair[1].0);
+    pass(&mut pair, 1, Msg::UseMap);
+    shot("suggest-guest", "Rust", WIDE, &pair[1].0);
+    shot("suggest-guest-narrow", "Frost", phone, &pair[1].0);
+    for what in [
+        Suggestion::Mod(versions[1].digest),
+        Suggestion::Map("Somewhere Else".into()),
+        Suggestion::Mod(versions[0].digest),
+    ] {
+        pass(&mut pair, 1, make(what));
+    }
+    let found = Msg::Mods(ModMsg::Found {
+        digests: versions[..2].iter().map(|v| v.digest).collect(),
+        versions: versions[..2].to_vec(),
+    });
+    pass(&mut pair, 0, found);
+    pair[0].0.update(Msg::Follows(Ok(vec![versions[1].author])));
+    shot("suggestions", "Rust", WIDE, &pair[0].0);
+    shot("suggestions-narrow", "Frost", phone, &pair[0].0);
 }

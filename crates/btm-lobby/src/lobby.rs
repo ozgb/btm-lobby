@@ -10,8 +10,8 @@ use lobby_core::identity::{npub, parse_public_key};
 use lobby_core::marks::Subject;
 use lobby_core::mods::{Digest, RoomMod};
 use lobby_core::protocol::{
-    Build, Incoming, Listing, ListingBoard, ListingContent, MAX_SEATS, MIN_SEATS, RefuseReason,
-    Rgb, Seat, SeatComputer, SeatKind, SeatReady, Side, new_game_id,
+    Body, Build, Incoming, Listing, ListingBoard, ListingContent, MAX_SEATS, MIN_SEATS,
+    RefuseReason, Rgb, Seat, SeatComputer, SeatKind, SeatReady, Side, Suggestion, new_game_id,
 };
 use lobby_core::room::{
     Admit, ChatLine, GuestEvent, GuestStatus, GuestView, LaunchPlan, Near, Outgoing, PlayerKind,
@@ -45,6 +45,7 @@ mod notify;
 pub mod packs;
 pub mod profile;
 pub mod readme;
+pub mod suggestions;
 pub mod updates;
 mod users;
 
@@ -58,6 +59,7 @@ use mods::{ModEffect, ModMsg, Mods};
 use notify::News;
 use packs::{PackEffect, PackMsg, Packs};
 use profile::{ProfileEffect, ProfileMsg, Trail};
+use suggestions::SuggestionMsg;
 
 /// Seconds between `join`s while the host hasn't answered.
 pub const JOIN_RESEND: u64 = 5;
@@ -306,6 +308,7 @@ pub enum Msg {
     Profile(ProfileMsg),
     Dms(DmMsg),
     Bans(BanMsg),
+    Suggestions(SuggestionMsg),
     Backup(BackupMsg),
     Install(InstallMsg),
     ShowPrereleases(bool),
@@ -390,7 +393,7 @@ pub enum Msg {
     MapFilter(String),
     /// Shows a map's details in the picker.
     PickMap(String),
-    /// Makes the picked map the game's.
+    /// Makes the picked map the game's, or suggests it to the host of a room.
     UseMap,
     ReloadMaps,
     CommanderDeath(bool),
@@ -594,7 +597,7 @@ pub enum BtmSettingsState {
     Failed(String),
 }
 
-/// The map picker, open over the host form or the hosted room.
+/// The map picker, open over the host form or the room, where a guest picks one to suggest.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MapPicker {
     pub filter: String,
@@ -1222,7 +1225,7 @@ impl Lobby {
         let open = match &self.session {
             Session::Host(h) => h.room.is_some() && h.phase == HostPhase::Open,
             Session::None => self.host_form.is_some() && self.page == Page::Games,
-            Session::Guest(_) => false,
+            Session::Guest(_) => self.can_suggest(),
         };
         self.map_picker.as_ref().filter(|_| open)
     }
@@ -1977,6 +1980,7 @@ impl Lobby {
             Msg::Profile(m) => return self.update_profile(m),
             Msg::Dms(m) => return self.update_dms(m),
             Msg::Bans(m) => return self.update_bans(m),
+            Msg::Suggestions(m) => return self.update_suggestions(m),
             Msg::Backup(m) => return self.update_backup(m),
             Msg::Install(m) => return self.update_install(m),
             Msg::CountDownloads(on) => {
@@ -2188,7 +2192,9 @@ impl Lobby {
             Msg::OpenMapPicker => {
                 let current = match &self.session {
                     Session::Host(h) => h.room.as_ref().map(|r| r.map().to_string()),
-                    _ => self.host_form.as_ref().map(|f| f.map.clone()),
+                    Session::Guest(_) if !self.can_suggest() => return Vec::new(),
+                    Session::Guest(g) => Some(g.view.map().to_string()),
+                    Session::None => self.host_form.as_ref().map(|f| f.map.clone()),
                 };
                 self.map_picker = Some(MapPicker {
                     filter: String::new(),
@@ -2517,6 +2523,9 @@ impl Lobby {
             return self.fail(why);
         }
         self.map_picker = None;
+        if matches!(self.session, Session::Guest(_)) {
+            return self.suggest(Suggestion::Map(name));
+        }
         if matches!(&self.session, Session::Host(h) if h.room.is_some()) {
             return self.with_room(|r| r.set_map(&name));
         }
@@ -3569,9 +3578,7 @@ impl Lobby {
                 }
                 // btm has no timeout of its own while waiting for players
                 let left = match (&m.message.body, room.guest(&m.sender)) {
-                    (lobby_core::protocol::Body::Leave { why }, Some(g))
-                        if m.message.game == room.game() =>
-                    {
+                    (Body::Leave { why }, Some(g)) if m.message.game == room.game() => {
                         Some((g.name.clone(), why.clone()))
                     }
                     _ => None,
@@ -3579,7 +3586,12 @@ impl Lobby {
                 let was_requesting = room.is_requesting(&m.sender);
                 let was_guest = room.guest(&m.sender).is_some();
                 let before = room.listing();
+                let last = room.suggestions().last().cloned();
                 let out = room.handle(m.sender, &m.message, now);
+                let suggested = room.suggestions().last().cloned().filter(|s| {
+                    let is_new = matches!(m.message.body, Body::Suggest { .. });
+                    is_new && last.as_ref() != Some(s)
+                });
                 let new_request = !was_requesting && room.is_requesting(&m.sender);
                 let has_joined = !was_guest && room.guest(&m.sender).is_some();
                 let mut fx = host_changes(h.room.as_ref(), before, out);
@@ -3599,6 +3611,12 @@ impl Lobby {
                 }
                 if has_joined {
                     fx.extend(self.notify(m.sender, News::Joined));
+                }
+                if let Some(s) = suggested {
+                    fx.extend(self.notify(m.sender, News::Suggested));
+                    if let Suggestion::Mod(d) = s.what {
+                        fx.extend(self.find([d]));
+                    }
                 }
                 fx
             }

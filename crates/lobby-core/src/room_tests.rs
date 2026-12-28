@@ -326,6 +326,7 @@ fn host_only_messages_from_guests_are_dropped() {
             mods_rev: 0,
             started: false,
             own_colors: false,
+            suggest: false,
         },
     ] {
         assert!(r.handle(a, &msg(body), 0).is_empty());
@@ -1039,6 +1040,7 @@ fn guest_ignores_strangers_and_stale_rooms() {
             mods_rev: 0,
             started: false,
             own_colors: false,
+            suggest: false,
         })
     };
     assert_eq!(
@@ -1342,6 +1344,7 @@ fn an_accept_that_a_room_overtook_keeps_the_newer_invite() {
         mods_rev: 0,
         started: false,
         own_colors: false,
+        suggest: false,
     });
     assert_eq!(g.handle(host, &room), Some(GuestEvent::RoomChanged));
     let accept = msg(Body::Accept {
@@ -1946,6 +1949,7 @@ fn a_guest_is_not_asked_by_an_older_host() {
         mods_rev: 0,
         started: false,
         own_colors: false,
+        suggest: false,
     });
     view.handle(host, &room);
     assert!(!view.is_ready_asked());
@@ -2212,6 +2216,7 @@ fn own_colours_need_a_btm_that_shows_them() {
         bodies_to(&out, &a)[..],
         [Body::Room {
             own_colors: true,
+            suggest: true,
             ..
         }]
     ));
@@ -2390,4 +2395,94 @@ fn the_plan_has_each_computers_ai() {
     let of: Vec<_> = plan.players.iter().map(|p| p.computer.clone()).collect();
     assert_eq!(of, [None, None, ai_of(1, "hard")], "open seats are dropped");
     assert_eq!(r.set_computer(1, None).unwrap_err(), RoomError::NotOpen);
+}
+
+fn suggest_map(name: &str) -> Message {
+    let what = Suggestion::Map(name.into());
+    msg(Body::Suggest { what })
+}
+
+fn suggested(room: &Room) -> Vec<(PublicKey, Suggestion)> {
+    let all = room.suggestions().iter();
+    all.map(|s| (s.from, s.what.clone())).collect()
+}
+
+#[test]
+fn suggestions_wait_for_the_host_until_they_are_played_or_dismissed() {
+    let (mut r, _) = room(3);
+    let (a, _) = join(&mut r, "alice");
+    let (b, _) = join(&mut r, "bob");
+    let map = |name: &str| Suggestion::Map(name.into());
+    let the_mod = Suggestion::Mod(a_mod(1).digest);
+    let seats = r.seats().to_vec();
+    assert!(r.handle(a, &suggest_map("Acid Pools"), 0).is_empty());
+    r.handle(b, &suggest_map("acid pools"), 0);
+    r.handle(
+        b,
+        &msg(Body::Suggest {
+            what: the_mod.clone(),
+        }),
+        0,
+    );
+    r.handle(a, &suggest_map("Lava Run"), 0);
+    r.handle(a, &suggest_map(""), 0);
+    r.handle(key(), &suggest_map("Elsewhere"), 0);
+    assert_eq!(
+        suggested(&r),
+        [(a, map("Acid Pools")), (b, the_mod.clone())],
+        "each once, and not what is played already or a stranger's"
+    );
+    assert_eq!((r.map(), r.seats()), ("Lava Run", &seats[..]));
+
+    r.set_mods(vec![a_mod(1)]).unwrap();
+    assert_eq!(suggested(&r), [(a, map("Acid Pools"))]);
+    r.set_map("Acid Pools").unwrap();
+    assert!(suggested(&r).is_empty());
+
+    r.handle(a, &suggest_map("Elsewhere"), 60);
+    r.dismiss_suggestion(&map("Elsewhere"));
+    r.handle(a, &suggest_map("elsewhere"), 60);
+    assert!(suggested(&r).is_empty(), "the host said no to alice");
+    r.handle(b, &suggest_map("Elsewhere"), 60);
+    assert_eq!(suggested(&r), [(b, map("Elsewhere"))]);
+}
+
+#[test]
+fn a_guest_keeps_only_its_newest_suggestions_and_takes_them_along() {
+    let (mut r, _) = room(3);
+    let (a, _) = join(&mut r, "alice");
+    let (b, _) = join(&mut r, "bob");
+    r.handle(b, &suggest_map("Bob's"), 0);
+    for i in 0..=SUGGESTIONS_MAX {
+        r.handle(a, &suggest_map(&format!("Map {i}")), 60 + i as u64);
+    }
+    assert_eq!(r.suggestions().len(), SUGGESTIONS_MAX + 1);
+    assert_eq!(r.suggestions()[1].what, Suggestion::Map("Map 1".into()));
+    r.handle(a, &msg(Body::Leave { why: None }), 90);
+    assert_eq!(r.suggestions().len(), 1);
+    r.kick(&b, None).unwrap();
+    assert!(r.suggestions().is_empty());
+}
+
+#[test]
+fn a_guest_suggests_only_to_a_host_that_takes_it_and_before_the_start() {
+    let (mut r, host) = room(2);
+    let me = key();
+    let mut view = GuestView::new(GAME, host, me);
+    let what = Suggestion::Map("Acid Pools".into());
+    assert_eq!(view.suggest(what.clone()), None);
+    for o in r.handle(me, &join_body("me"), 0) {
+        view.handle(host, &o.message);
+    }
+    let out = view.suggest(what.clone()).unwrap();
+    assert_eq!(out.to, [host]);
+    r.handle(me, &out.message, 0);
+    assert_eq!(suggested(&r), [(me, what.clone())]);
+    get_ready(&mut r, me);
+    let (_, out) = r.start().unwrap();
+    assert!(r.suggestions().is_empty());
+    for o in out {
+        view.handle(host, &o.message);
+    }
+    assert_eq!(view.suggest(what), None);
 }

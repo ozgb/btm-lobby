@@ -1385,7 +1385,7 @@ impl Lobby {
     }
 
     /// Puts a mod in the player's game, after the download prompt when it isn't installed.
-    fn choose(&mut self, d: Digest, author: Option<PublicKey>) -> Vec<Effect> {
+    pub(super) fn choose(&mut self, d: Digest, author: Option<PublicKey>) -> Vec<Effect> {
         if !self.can_edit_mods() {
             return Vec::new();
         }
