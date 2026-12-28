@@ -92,8 +92,7 @@ pub enum PublishAnswer {
 /// What happens to the lobby's packs.
 #[derive(Debug, Clone)]
 pub enum PackMsg {
-    /// Opens the form that publishes the game's mods, after asking for a name when none of the
-    /// player's packs has them.
+    /// Asks for the name to publish the game's mods under; the form to publish them comes next.
     PublishGame,
     /// Asks for the name to bookmark these mods under, with one filled in.
     Bookmark(ModsOf),
@@ -337,6 +336,8 @@ pub(super) struct Packs {
     saved: Vec<Pack>,
     recent: Vec<Recent>,
     saving: Option<PackToSave>,
+    /// The id and mods of the pack whose form opens once it is saved.
+    publish_next: Option<(String, Vec<RoomMod>)>,
     question: Option<Question>,
     /// The version each mod was installed as, or a loaded list names.
     origins: Events,
@@ -539,11 +540,12 @@ impl Lobby {
         if self.packs.form.as_ref().is_some_and(|f| f.is_publishing) {
             return self.fail("Another mod pack is still being published.");
         }
-        if let Some(p) = self.bookmarked(&mods).cloned() {
-            return self.open_form_from_game(&p);
-        }
+        let name = match (self.public_pack_with(&mods), self.bookmarked(&mods)) {
+            (None, Some(p)) => p.name.clone(),
+            _ => String::new(),
+        };
         self.packs.saving = Some(PackToSave {
-            name: String::new(),
+            name,
             is_bookmark: false,
             events: self.events_of(&mods, None),
             mods,
@@ -551,15 +553,63 @@ impl Lobby {
         Vec::new()
     }
 
+    /// The player's pack with exactly these mods that others can see as it is.
+    pub fn public_pack_with(&self, mods: &[RoomMod]) -> Option<&Pack> {
+        let mut own = self.packs.saved.iter().filter(|p| p.by.is_none());
+        own.find(|p| p.mods == mods && p.created_at.is_some() && !p.is_changed())
+    }
+
+    /// Where the game is whose mods can be published, unless a match has taken its place.
+    fn game_tab(&self) -> Option<Tab> {
+        if !self.tabs().contains(&Tab::Mods) {
+            return None;
+        }
+        if self.is_in_session() {
+            return Some(Tab::Room);
+        }
+        self.host_form.is_some().then_some(Tab::Games)
+    }
+
+    /// Whether the form is for the mods of the game that is open.
+    pub fn publishes_game(&self) -> bool {
+        let form = self.packs.form.as_ref();
+        form.is_some_and(|f| f.from.is_some() && f.from == self.game_tab())
+    }
+
+    /// The form would come up over the mods of the next game.
+    pub(super) fn drop_form_of_past_game(&mut self) {
+        let now = self.game_tab();
+        self.packs
+            .form
+            .take_if(|f| !f.is_publishing && f.from.is_some() && f.from != now);
+    }
+
     /// Shows the form over the mods page, which lists mods and not packs while a game is open.
     fn open_form_from_game(&mut self, p: &Pack) -> Vec<Effect> {
-        let from = if self.is_in_session() {
-            Tab::Room
-        } else {
-            Tab::Games
-        };
-        self.packs.form = Some(PackForm::new(p, Some(from)));
+        let from = self.game_tab();
+        if from.is_none() {
+            self.notice = Some(format!(
+                "Saved as the mod pack {}, but not published. You can publish it under Mod packs on the mods page.",
+                p.name
+            ));
+            return Vec::new();
+        }
+        self.packs.form = Some(PackForm::new(p, from));
         self.open_tab(Tab::Mods)
+    }
+
+    /// Opens the form once the pack to publish is saved with the game's mods.
+    fn publish_saved(&mut self) -> Vec<Effect> {
+        let Some((id, mods)) = &self.packs.publish_next else {
+            return Vec::new();
+        };
+        let saved = self.saved_pack(&PackRef::own(id));
+        // another change may have been written first
+        let Some(p) = saved.filter(|p| p.mods == *mods).cloned() else {
+            return Vec::new();
+        };
+        self.packs.publish_next = None;
+        self.open_form_from_game(&p)
     }
 
     /// Goes back to the game whose mods the form had, unless the player has left the form's page.
@@ -575,6 +625,11 @@ impl Lobby {
             return Vec::new();
         };
         let is_bookmark = s.is_bookmark;
+        let there = self.pack_of_that_name().filter(|p| p.mods == s.mods);
+        if let Some(p) = there.filter(|_| !is_bookmark).cloned() {
+            self.packs.saving = None;
+            return self.open_form_from_game(&p);
+        }
         let new = is_bookmark || self.pack_of_that_name().is_none();
         let make = if is_bookmark { Pack::new } else { Pack::named };
         // a name of nothing that can be shown leaves the window open
@@ -586,21 +641,18 @@ impl Lobby {
         }
         pack.events = s.events.clone();
         self.packs.saving = None;
-        let next = if is_bookmark {
+        if is_bookmark {
             self.notice = Some(format!(
                 "Bookmarked as {}. Only you can see it, under Mod packs on the mods page.",
                 pack.name
             ));
-            Vec::new()
         } else {
-            self.open_form_from_game(&pack)
-        };
-        let mut fx = vec![files(vec![PackChange::Save {
+            self.packs.publish_next = Some((pack.id.clone(), pack.mods.clone()));
+        }
+        vec![files(vec![PackChange::Save {
             pack: Box::new(pack),
             new,
-        }])];
-        fx.extend(next);
-        fx
+        }])]
     }
 
     fn load_source(&mut self, s: &Source) -> Vec<Effect> {
@@ -1731,7 +1783,12 @@ impl Lobby {
             PackMsg::Saved(all, problem) => {
                 self.packs.saved = all;
                 if let Some(e) = problem {
+                    self.packs.publish_next = None;
                     return self.fail(&format!("Mod packs: {e}"));
+                }
+                let next = self.publish_saved();
+                if !next.is_empty() {
+                    return next;
                 }
                 let open = self.open_pack();
                 let open = open.map(|r| (r.at, r.state != PackState::Private));

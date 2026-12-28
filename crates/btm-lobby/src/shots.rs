@@ -1703,6 +1703,7 @@ fn shots_of_mod_updates() {
     pass(&mut pair, 0, Msg::Packs(PackMsg::CloseSave));
     pass(&mut pair, 0, Msg::Packs(PackMsg::Saved(vec![pack], None)));
     pass(&mut pair, 0, Msg::Packs(PackMsg::PublishGame));
+    pass(&mut pair, 0, Msg::Packs(PackMsg::Save));
     shot("room-publish-pack", "Rust", WIDE, &pair[0].0);
     pass(&mut pair, 0, Msg::Packs(PackMsg::CloseForm));
     shot("room-bookmarked", "Rust", WIDE, &pair[0].0);
