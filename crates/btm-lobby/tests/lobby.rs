@@ -9815,3 +9815,29 @@ fn another_version_of_a_mod_in_the_room_can_be_suggested_and_says_what_it_replac
     let mods = w.get(&gk).room_mods().unwrap();
     assert_eq!((mods.len(), mods[0].digest), (1, new.digest));
 }
+
+#[test]
+fn a_mod_on_a_profile_can_be_suggested() {
+    let (mut w, _, gk) = seated();
+    let ann = Identity::generate();
+    let keys = a_mod("Keys", "1");
+    let (listing, version) = published(&ann, &keys, NOW);
+    w.send(gk, open_profile(ann.public_key()));
+    let token = profile_token(w.get(&gk));
+    let result = Ok((vec![listing], vec![version]));
+    w.send(gk, Msg::Profile(ProfileMsg::Mods { token, result }));
+    let l = w.get(&gk);
+    let Loaded::Ready(mods) = &l.profile().unwrap().mods else {
+        panic!("no mods");
+    };
+    let row = l.profile_mods(l.profile().unwrap(), mods).0.remove(0);
+    let offered = l.versions_to_suggest(&row);
+    assert_eq!(offered.len(), 1);
+    assert_eq!(offered[0].author, Some(ann.public_key()));
+    w.take(&gk);
+    let what = Suggestion::Mod(keys.digest);
+    w.send(gk, suggestion(SuggestionMsg::Make(what)));
+    let said = "You suggested Keys to the host.";
+    assert_eq!(w.get(&gk).notice(), Some(said));
+    assert!(kinds(&w.take(&gk)).contains(&"mod-find"));
+}

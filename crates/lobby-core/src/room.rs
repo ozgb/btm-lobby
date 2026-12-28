@@ -464,7 +464,7 @@ impl Room {
 
     /// Takes a suggestion off the list, and keeps its guests from making it again.
     pub fn dismiss_suggestion(&mut self, what: &Suggestion) {
-        let gone = self.suggestions.extract_if(.., |s| s.what == *what);
+        let gone = self.suggestions.extract_if(.., |s| is_same(&s.what, what));
         self.dismissed.extend(gone);
     }
 
@@ -1400,6 +1400,7 @@ impl Room {
 
     /// The oldest line goes when the log is full, but none that the host still has to answer.
     fn log(&mut self, line: ChatLine) {
+        drop_repeated(&mut self.chat, &line);
         if self.chat.len() == CHAT_LOG_MAX {
             let oldest = self.chat.iter().position(|l| !self.is_waiting(l));
             self.chat.remove(oldest.unwrap_or(0));
@@ -1468,6 +1469,17 @@ fn is_same(a: &Suggestion, b: &Suggestion) -> bool {
         (Suggestion::Map(a), Suggestion::Map(b)) => a.eq_ignore_ascii_case(b),
         _ => a == b,
     }
+}
+
+/// Drops a guest's earlier line for what `line` suggests again, so that each has one line.
+fn drop_repeated(chat: &mut VecDeque<ChatLine>, line: &ChatLine) {
+    let Some(what) = &line.suggests else {
+        return;
+    };
+    chat.retain(|l| {
+        let is_repeated = l.suggests.as_ref().is_some_and(|s| is_same(s, what));
+        l.from != line.from || !is_repeated
+    });
 }
 
 fn name_or_default(name: &str) -> String {
@@ -1677,11 +1689,7 @@ impl GuestView {
         if !self.can_suggest() {
             return None;
         }
-        // the host takes the same one from a guest only once
-        let line = ChatLine::suggestion(self.me, what.clone());
-        if !self.chat.contains(&line) {
-            self.log(line);
-        }
+        self.log(ChatLine::suggestion(self.me, what.clone()));
         Some(self.to_host(Body::Suggest { what, from: None }))
     }
 
@@ -1914,6 +1922,7 @@ impl GuestView {
     }
 
     fn log(&mut self, line: ChatLine) {
+        drop_repeated(&mut self.chat, &line);
         if self.chat.len() == CHAT_LOG_MAX {
             self.chat.pop_front();
         }

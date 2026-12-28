@@ -88,8 +88,12 @@ impl Lobby {
         copies
             .iter()
             .filter(|d| !mods.iter().any(|m| m.digest == **d))
-            .map(|d| self.mod_label(d))
-            .filter(|l| l.author.is_some())
+            // a row of a profile or of an update knows its author where `mod_label` may not
+            .map(|d| match *d == r.label.digest {
+                true => r.label.clone(),
+                false => self.mod_label(d),
+            })
+            .filter(|l| l.author.is_some() || self.known_versions().any(|v| v.digest == l.digest))
             .collect()
     }
 
@@ -128,8 +132,21 @@ impl Lobby {
             Suggestion::Map(m) => (m.clone(), m.eq_ignore_ascii_case(self.room_map())),
             Suggestion::Mod(d) => {
                 let mut mods = self.room_mods().unwrap_or_default().iter();
-                (self.mod_label(d).name, mods.any(|m| m.digest == *d))
+                let label = self.mod_label(d);
+                let mut known = self.known_versions();
+                let name = match known.find(|v| v.digest == *d) {
+                    Some(v) if label.author.is_none() && self.installed_mod(d).is_none() => {
+                        v.shown_name()
+                    }
+                    _ => label.name,
+                };
+                (name, mods.any(|m| m.digest == *d))
             }
+        };
+        // so that the chat can name it
+        let find = match &what {
+            Suggestion::Mod(d) => self.find([*d]),
+            Suggestion::Map(_) => None,
         };
         if is_played {
             return self.fail(&format!("The room already has {name}."));
@@ -141,7 +158,9 @@ impl Lobby {
             return Vec::new();
         };
         self.notice = Some(format!("You suggested {name} to the host."));
-        send(vec![out])
+        let mut fx = send(vec![out]);
+        fx.extend(find);
+        fx
     }
 
     /// The room takes a suggestion off its list once it plays it, so one whose download is

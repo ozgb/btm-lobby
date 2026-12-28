@@ -2403,6 +2403,26 @@ fn suggest_map(name: &str) -> Message {
 }
 
 #[test]
+fn a_suggestion_made_again_has_one_line_and_any_spelling_dismisses_it() {
+    let (mut r, _) = room(3);
+    let (a, _) = join(&mut r, "alice");
+    let (b, _) = join(&mut r, "bob");
+    r.handle(a, &suggest_map("Acid Pools"), 0);
+    r.set_map("Acid Pools").unwrap();
+    r.set_map("Lava Run").unwrap();
+    assert!(!r.is_waiting(r.chat().next().unwrap()), "it was played");
+    r.say("again?");
+    r.handle(a, &suggest_map("Acid Pools"), 0);
+    let from: Vec<PublicKey> = r.chat().map(|l| l.from).collect();
+    assert_eq!(from, [r.host(), a]);
+
+    r.handle(b, &suggest_map("acid pools"), 0);
+    assert_eq!(r.chat().filter(|l| r.is_waiting(l)).count(), 2);
+    r.dismiss_suggestion(&Suggestion::Map("acid pools".into()));
+    assert!(r.chat().all(|l| !r.is_waiting(l)));
+}
+
+#[test]
 fn a_suggestion_is_a_line_of_everyones_chat() {
     let (mut r, host) = room(3);
     let (a, _) = join(&mut r, "alice");
