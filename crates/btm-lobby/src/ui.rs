@@ -1859,7 +1859,7 @@ fn room(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
             continue;
         }
         if let Some(s) = suggestion {
-            chat = chat.push(suggestions::card(lobby, line.from, s, narrow));
+            chat = chat.push(suggestions::card(lobby, line.from, s));
             continue;
         }
         chat = chat.push(

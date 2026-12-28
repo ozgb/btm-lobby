@@ -9762,6 +9762,14 @@ fn a_suggested_mod_is_downloaded_before_the_room_plays_it() {
     assert_eq!(kinds(&fx), ["mod-find"], "who publishes it");
     assert_eq!(suggested(&w, &hk), std::slice::from_ref(&what));
 
+    let row = suggestion_rows(w.get(&hk)).remove(0);
+    assert!(matches!(
+        row.item,
+        SuggestedItem::Mod {
+            is_missing: true,
+            ..
+        }
+    ));
     let accept = || suggestion(SuggestionMsg::Accept(what.clone()));
     w.send(hk, accept());
     assert!(w.get(&hk).mod_prompt().is_some());

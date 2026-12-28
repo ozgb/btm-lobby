@@ -27,6 +27,8 @@ pub enum SuggestedItem {
         label: ModLabel,
         /// The version of it in the room, which it would take the place of.
         replaces: Option<ModLabel>,
+        /// The host has to download it first, which accepting it asks about.
+        is_missing: bool,
     },
 }
 
@@ -64,6 +66,7 @@ impl Lobby {
             Suggestion::Mod(d) => SuggestedItem::Mod {
                 label: self.mod_label(d),
                 replaces: is_waiting.then(|| self.version_in_game(d)).flatten(),
+                is_missing: is_waiting && self.installed_mod(d).is_none(),
             },
         };
         Some(SuggestionRow {
