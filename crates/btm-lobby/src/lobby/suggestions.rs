@@ -39,6 +39,8 @@ pub struct SuggestionRow {
     pub item: SuggestedItem,
     /// This player is the host, and has neither accepted nor dismissed it.
     pub is_waiting: bool,
+    /// What the host did with it, once it did.
+    pub accepted: Option<bool>,
 }
 
 impl Lobby {
@@ -73,6 +75,7 @@ impl Lobby {
             what,
             item,
             is_waiting,
+            accepted: line.accepted,
         })
     }
 
@@ -123,7 +126,7 @@ impl Lobby {
                 if let Session::Host(h) = &mut self.session
                     && let Some(room) = &mut h.room
                 {
-                    room.dismiss_suggestion(&what);
+                    return send(room.dismiss_suggestion(&what));
                 }
                 Vec::new()
             }
@@ -157,6 +160,9 @@ impl Lobby {
         let Session::Guest(g) = &mut self.session else {
             return Vec::new();
         };
+        if g.view.is_dismissed(&what) {
+            return self.fail(&format!("The host has dismissed {name}."));
+        }
         let Some(out) = g.view.suggest(what) else {
             return Vec::new();
         };

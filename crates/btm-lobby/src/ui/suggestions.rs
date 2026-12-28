@@ -72,6 +72,8 @@ pub fn card(lobby: &Lobby, from: PublicKey, r: SuggestionRow) -> Element<'static
             accepts.unwrap_or("You can't play this map"),
         );
         line = line.push(row![theme::cross(dismiss, "Dismiss"), tick].spacing(GAP));
+    } else if let Some(accepted) = r.accepted {
+        line = line.push(small(if accepted { "Accepted" } else { "Dismissed" }));
     }
     container(theme::panel(line, r.is_waiting))
         .padding([4.0, 0.0])

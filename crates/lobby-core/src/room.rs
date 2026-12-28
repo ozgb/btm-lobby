@@ -46,6 +46,8 @@ pub struct ChatLine {
     /// Empty for a suggestion.
     pub text: String,
     pub suggests: Option<Suggestion>,
+    /// What the host did with the suggestion, once it did.
+    pub accepted: Option<bool>,
 }
 
 impl ChatLine {
@@ -54,6 +56,7 @@ impl ChatLine {
             from,
             text,
             suggests: None,
+            accepted: None,
         }
     }
 
@@ -62,6 +65,7 @@ impl ChatLine {
             from,
             text: String::new(),
             suggests: Some(what),
+            accepted: None,
         }
     }
 }
@@ -463,9 +467,26 @@ impl Room {
     }
 
     /// Takes a suggestion off the list, and keeps its guests from making it again.
-    pub fn dismiss_suggestion(&mut self, what: &Suggestion) {
+    pub fn dismiss_suggestion(&mut self, what: &Suggestion) -> Vec<Outgoing> {
         let gone = self.suggestions.extract_if(.., |s| is_same(&s.what, what));
+        let gone: Vec<Suggested> = gone.collect();
+        let out = self.answer(&gone, false);
         self.dismissed.extend(gone);
+        out
+    }
+
+    /// Notes in the chat what became of these, and tells the guests.
+    fn answer(&mut self, gone: &[Suggested], accepted: bool) -> Vec<Outgoing> {
+        let to = self.guest_keys();
+        let mut out = Vec::new();
+        for s in gone {
+            note_answer(&mut self.chat, &s.what, accepted);
+            if !to.is_empty() {
+                let what = s.what.clone();
+                out.push(self.to(to.clone(), Body::Answer { what, accepted }));
+            }
+        }
+        out
     }
 
     /// Whether it is one that this guest didn't have on the list, and may put there.
@@ -518,10 +539,13 @@ impl Room {
         }
     }
 
-    fn drop_played_suggestions(&mut self) {
-        let mut all = std::mem::take(&mut self.suggestions);
-        all.retain(|s| !self.is_played(&s.what));
-        self.suggestions = all;
+    /// What the room plays now is accepted, also when the host chose it in another way.
+    fn accept_played_suggestions(&mut self) -> Vec<Outgoing> {
+        let all = std::mem::take(&mut self.suggestions);
+        let (played, rest) = all.into_iter().partition(|s| self.is_played(&s.what));
+        self.suggestions = rest;
+        let played: Vec<Suggested> = played;
+        self.answer(&played, true)
     }
 
     /// Seated guests that haven't sent a usable address yet, in slot order.
@@ -613,12 +637,15 @@ impl Room {
     pub fn set_map(&mut self, map: &str) -> Result<Vec<Outgoing>, RoomError> {
         self.require_open()?;
         let map = clean_text(map, MAP_MAX);
+        let mut answers = Vec::new();
         if map != self.map {
             self.map = map;
-            self.drop_played_suggestions();
+            answers = self.accept_played_suggestions();
             self.ask_ready_again();
         }
-        Ok(self.room_to_all())
+        let mut out = self.room_to_all();
+        out.extend(answers);
+        Ok(out)
     }
 
     pub fn set_commander_death(&mut self, on: bool) -> Result<Vec<Outgoing>, RoomError> {
@@ -662,9 +689,11 @@ impl Room {
             self.seats[i].computer = kept.map(|digest| SeatComputer { digest, ..c });
         }
         self.mods_rev += 1;
-        self.drop_played_suggestions();
+        let answers = self.accept_played_suggestions();
         self.ask_ready_again();
-        Ok(self.room_to_all())
+        let mut out = self.room_to_all();
+        out.extend(answers);
+        Ok(out)
     }
 
     /// The match is another one now, so nobody has agreed to it yet. A `ready` still on its way
@@ -1471,6 +1500,15 @@ fn is_same(a: &Suggestion, b: &Suggestion) -> bool {
     }
 }
 
+/// Marks the lines that suggest this and have no answer yet.
+fn note_answer(chat: &mut VecDeque<ChatLine>, what: &Suggestion, accepted: bool) {
+    for line in chat {
+        if line.accepted.is_none() && line.suggests.as_ref().is_some_and(|s| is_same(s, what)) {
+            line.accepted = Some(accepted);
+        }
+    }
+}
+
 /// Drops a guest's earlier line for what `line` suggests again, so that each has one line.
 fn drop_repeated(chat: &mut VecDeque<ChatLine>, line: &ChatLine) {
     let Some(what) = &line.suggests else {
@@ -1684,9 +1722,17 @@ impl GuestView {
         self.status == GuestStatus::Seated && self.takes_suggestions && !self.started
     }
 
+    /// Whether the host dismissed this guest's own suggestion of it, and so takes no other.
+    pub fn is_dismissed(&self, what: &Suggestion) -> bool {
+        self.chat.iter().any(|l| {
+            let is_it = l.suggests.as_ref().is_some_and(|s| is_same(s, what));
+            is_it && l.from == self.me && l.accepted == Some(false)
+        })
+    }
+
     /// Asks the host to play a map or a mod.
     pub fn suggest(&mut self, what: Suggestion) -> Option<Outgoing> {
-        if !self.can_suggest() {
+        if !self.can_suggest() || self.is_dismissed(&what) {
             return None;
         }
         self.log(ChatLine::suggestion(self.me, what.clone()));
@@ -1890,6 +1936,10 @@ impl GuestView {
                 let is_empty = matches!(what, Suggestion::Map(m) if m.is_empty());
                 let from = from.filter(|_| !is_empty)?;
                 self.hear(ChatLine::suggestion(from, what.clone()))
+            }
+            Body::Answer { what, accepted } => {
+                note_answer(&mut self.chat, what, *accepted);
+                None
             }
             Body::Launch { lan } => {
                 if self.status != GuestStatus::Seated {

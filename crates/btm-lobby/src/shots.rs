@@ -2035,7 +2035,7 @@ fn shots_of_suggestions() {
     let current = pair[1].0.room_map().to_string();
     let other = pair[1].0.map_list().iter().find(|m| m.name != current);
     let other = other.unwrap().name.clone();
-    pass(&mut pair, 1, Msg::PickMap(other));
+    pass(&mut pair, 1, Msg::PickMap(other.clone()));
     shot("suggest-map", "Rust", WIDE, &pair[1].0);
     pass(&mut pair, 1, Msg::UseMap);
     shot("suggest-guest", "Rust", WIDE, &pair[1].0);
@@ -2053,6 +2053,8 @@ fn shots_of_suggestions() {
     });
     pass(&mut pair, 0, found);
     pair[0].0.update(Msg::Follows(Ok(vec![versions[1].author])));
+    let accept = |name: &str| Msg::Suggestions(SuggestionMsg::Accept(Suggestion::Map(name.into())));
+    pass(&mut pair, 0, accept(&other));
     let dismissed = Suggestion::Map("Somewhere Else".into());
     pass(
         &mut pair,

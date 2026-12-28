@@ -398,6 +398,13 @@ pub enum Body {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<PublicKey>,
     },
+    /// What the host did with a suggestion, for all guests who made it.
+    Answer {
+        #[serde(flatten)]
+        what: Suggestion,
+        #[serde(with = "bool01")]
+        accepted: bool,
+    },
     /// The guest is ready to play, or no longer is, as asked with `rev` in its seat.
     Ready {
         rev: u64,
@@ -461,6 +468,10 @@ impl Body {
             Body::Suggest {
                 what: Suggestion::Map(map),
                 ..
+            }
+            | Body::Answer {
+                what: Suggestion::Map(map),
+                ..
             } => *map = clean_text(map, MAP_MAX),
             Body::Leave { why } => {
                 *why = why
@@ -489,6 +500,7 @@ const TYPES: &[&str] = &[
     "mods_ready",
     "ready",
     "suggest",
+    "answer",
 ];
 
 /// One message between lobbies.
@@ -1122,6 +1134,10 @@ mod tests {
             Body::Suggest {
                 what: Suggestion::Map("Lava Run".into()),
                 from: None,
+            },
+            Body::Answer {
+                what: Suggestion::Map("Lava Run".into()),
+                accepted: true,
             },
             Body::Suggest {
                 what: Suggestion::Mod(crate::mods::Digest([7; 32])),

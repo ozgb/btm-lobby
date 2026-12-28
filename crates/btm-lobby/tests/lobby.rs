@@ -9740,11 +9740,16 @@ fn a_guest_suggests_a_map_that_the_host_accepts_or_dismisses() {
     assert_eq!(suggested(&w, &hk), std::slice::from_ref(&acid));
     w.send(hk, suggestion(SuggestionMsg::Dismiss(acid)));
     assert!(suggested(&w, &hk).is_empty());
-    assert_eq!(
-        suggestion_rows(w.get(&hk)).len(),
-        2,
-        "they stay in the chat"
-    );
+    for pk in [hk, gk] {
+        let rows = suggestion_rows(w.get(&pk));
+        let answers: Vec<Option<bool>> = rows.iter().map(|r| r.accepted).collect();
+        assert_eq!(answers, [Some(true), Some(false)], "they stay in the chat");
+    }
+    w.send(gk, Msg::OpenMapPicker);
+    w.send(gk, Msg::PickMap("Acid Pools".into()));
+    w.send(gk, Msg::UseMap);
+    let said = "The host has dismissed Acid Pools.";
+    assert_eq!(w.get(&gk).notice(), Some(said));
 
     w.send(gk, Msg::OpenMapPicker);
     w.send(gk, Msg::UseMap);

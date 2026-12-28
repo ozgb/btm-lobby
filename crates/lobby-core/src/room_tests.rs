@@ -2423,6 +2423,48 @@ fn a_suggestion_made_again_has_one_line_and_any_spelling_dismisses_it() {
 }
 
 #[test]
+fn everyone_sees_what_became_of_a_suggestion() {
+    let (mut r, host) = room(3);
+    let (a, _) = join(&mut r, "alice");
+    let me = key();
+    let mut view = GuestView::new(GAME, host, me);
+    for o in r.handle(me, &join_body("me"), 0) {
+        view.handle(host, &o.message);
+    }
+    fn tell(view: &mut GuestView, host: PublicKey, out: &[Outgoing]) {
+        for o in out {
+            view.handle(host, &o.message);
+        }
+    }
+    let map = |name: &str| Suggestion::Map(name.into());
+    for name in ["Acid Pools", "Elsewhere"] {
+        let out = r.handle(a, &suggest_map(name), 0);
+        tell(&mut view, host, &out);
+        let mine = view.suggest(map(name)).unwrap();
+        r.handle(me, &mine.message, 0);
+    }
+    let answers =
+        |lines: Vec<&ChatLine>| -> Vec<Option<bool>> { lines.iter().map(|l| l.accepted).collect() };
+    assert_eq!(answers(view.chat().collect()), [None; 4]);
+
+    let out = r.set_map("Acid Pools").unwrap();
+    tell(&mut view, host, &out);
+    let out = r.dismiss_suggestion(&map("elsewhere"));
+    assert_eq!(out[0].to, [a, me]);
+    tell(&mut view, host, &out);
+    let told = [Some(true), Some(true), Some(false), Some(false)];
+    assert_eq!(answers(view.chat().collect()), told);
+    assert_eq!(answers(r.chat().collect()), told);
+
+    assert!(view.is_dismissed(&map("Elsewhere")));
+    assert_eq!(view.suggest(map("Elsewhere")), None);
+    let out = r.set_map("Lava Run").unwrap();
+    tell(&mut view, host, &out);
+    assert!(view.suggest(map("Acid Pools")).is_some());
+    assert_eq!(view.chat().last().unwrap().accepted, None, "asked anew");
+}
+
+#[test]
 fn a_suggestion_is_a_line_of_everyones_chat() {
     let (mut r, host) = room(3);
     let (a, _) = join(&mut r, "alice");
