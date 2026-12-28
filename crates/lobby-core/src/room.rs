@@ -11,7 +11,7 @@ use crate::mods::{Digest, RoomMod, check_room_mods, is_computer_name};
 use crate::protocol::{
     Body, CHAT_MAX, ListingContent, ListingState, MAP_MAX, MAX_COLOR, MAX_SEATS, MAX_TEAM,
     MIN_SEATS, Message, REJOIN_MAX, RefuseReason, Rgb, Seat, SeatComputer, SeatKind, SeatReady,
-    Side, TITLE_MAX, WATCH_DELAY_MAX,
+    Side, Suggestion, TITLE_MAX, WATCH_DELAY_MAX,
 };
 use crate::settings::clean_name;
 use crate::text::clean_text;
@@ -30,6 +30,8 @@ pub const WATCHERS_MAX: usize = 32;
 /// Declines that refuse a key for the rest of the room; before that it may ask again, so
 /// one misclick doesn't shut a player out.
 pub const DECLINES_MAX: u8 = 3;
+/// Suggestions a room keeps of one guest; past this its oldest goes.
+pub const SUGGESTIONS_MAX: usize = 5;
 const DEFAULT_NAME: &str = "Player";
 const AI_NAME: &str = "AI";
 
@@ -43,7 +45,31 @@ pub struct Outgoing {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatLine {
     pub from: PublicKey,
+    /// Empty for a suggestion.
     pub text: String,
+    pub suggests: Option<Suggestion>,
+    /// What the host did with the suggestion, once it did.
+    pub accepted: Option<bool>,
+}
+
+impl ChatLine {
+    fn text(from: PublicKey, text: String) -> Self {
+        Self {
+            from,
+            text,
+            suggests: None,
+            accepted: None,
+        }
+    }
+
+    fn suggestion(from: PublicKey, what: Suggestion) -> Self {
+        Self {
+            from,
+            text: String::new(),
+            suggests: Some(what),
+            accepted: None,
+        }
+    }
 }
 
 /// A change to one seat; `None` leaves that field as it is, but a `color` alone takes the
@@ -154,6 +180,14 @@ pub struct Request {
     pub can_ready: bool,
     /// Times the host has declined this key in this room.
     pub declined: u8,
+}
+
+/// What a guest would like to play, waiting for the host to do it or dismiss it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Suggested {
+    /// The guests who want it, the first to say so first; never empty.
+    pub by: Vec<PublicKey>,
+    pub what: Suggestion,
 }
 
 /// How a room starts.
@@ -279,6 +313,9 @@ pub struct Room {
     declines: HashMap<PublicKey, u8>,
     admit: Admit,
     requests: VecDeque<Request>,
+    suggestions: Vec<Suggested>,
+    /// What the host turned down, which the same guests can't put before it again.
+    dismissed: Vec<Suggested>,
     state: RoomState,
     seq: u64,
     chat: VecDeque<ChatLine>,
@@ -336,6 +373,8 @@ impl Room {
             declines: HashMap::new(),
             admit: setup.admit,
             requests: VecDeque::new(),
+            suggestions: Vec::new(),
+            dismissed: Vec::new(),
             state: RoomState::Open,
             seq: 0,
             chat: VecDeque::new(),
@@ -498,6 +537,115 @@ impl Room {
         self.requests.iter().any(|r| r.pubkey == *pubkey)
     }
 
+    /// What guests suggest, oldest first, each map and mod once.
+    pub fn suggestions(&self) -> &[Suggested] {
+        &self.suggestions
+    }
+
+    /// Whether a line of the chat is a suggestion that waits for the host.
+    pub fn is_waiting(&self, line: &ChatLine) -> bool {
+        line.suggests.as_ref().is_some_and(|what| {
+            let mut all = self.suggestions.iter();
+            all.any(|s| s.by.contains(&line.from) && is_same(&s.what, what))
+        })
+    }
+
+    /// Takes a suggestion off the list, and keeps its guests from making it again.
+    pub fn dismiss_suggestion(&mut self, what: &Suggestion) -> Vec<Outgoing> {
+        let gone = self.suggestions.extract_if(.., |s| is_same(&s.what, what));
+        let gone: Vec<Suggested> = gone.collect();
+        let out = self.answer(&gone, false);
+        self.dismissed.extend(gone);
+        out
+    }
+
+    /// What the host's answer to this guest is already.
+    fn answered(&self, from: &PublicKey, what: &Suggestion) -> Option<bool> {
+        if self.state != RoomState::Open {
+            return None;
+        }
+        if self.is_played(what) {
+            return Some(true);
+        }
+        let mut dismissed = self.dismissed.iter();
+        dismissed
+            .any(|s| s.by.contains(from) && is_same(&s.what, what))
+            .then_some(false)
+    }
+
+    /// Notes in the chat what became of these, and tells the guests.
+    fn answer(&mut self, gone: &[Suggested], accepted: bool) -> Vec<Outgoing> {
+        let to = self.guest_keys();
+        let mut out = Vec::new();
+        for s in gone {
+            note_answer(&mut self.chat, s, accepted);
+            if !to.is_empty() {
+                let (what, by) = (s.what.clone(), s.by.clone());
+                out.push(self.to(to.clone(), Body::Answer { what, by, accepted }));
+            }
+        }
+        out
+    }
+
+    /// Whether it is one that this guest didn't have on the list, and may put there.
+    fn suggest(&mut self, from: PublicKey, what: &Suggestion) -> bool {
+        let is_empty = matches!(what, Suggestion::Map(m) if m.is_empty());
+        let mut dismissed = self.dismissed.iter();
+        if self.state != RoomState::Open
+            || is_empty
+            || self.is_played(what)
+            || dismissed.any(|s| s.by.contains(&from) && is_same(&s.what, what))
+        {
+            return false;
+        }
+        let known = |s: &Suggested| is_same(&s.what, what);
+        if self
+            .suggestions
+            .iter()
+            .any(|s| known(s) && s.by.contains(&from))
+        {
+            return false;
+        }
+        let own = |s: &Suggested| s.by.contains(&from);
+        if self.suggestions.iter().filter(|s| own(s)).count() >= SUGGESTIONS_MAX
+            && let Some(oldest) = self.suggestions.iter().position(own)
+        {
+            self.suggestions[oldest].by.retain(|pk| *pk != from);
+            self.suggestions.retain(|s| !s.by.is_empty());
+        }
+        match self.suggestions.iter_mut().find(|s| known(s)) {
+            Some(s) => s.by.push(from),
+            None => self.suggestions.push(Suggested {
+                by: vec![from],
+                what: what.clone(),
+            }),
+        }
+        true
+    }
+
+    fn forget_suggestions_of(&mut self, pubkey: &PublicKey) {
+        for s in &mut self.suggestions {
+            s.by.retain(|pk| pk != pubkey);
+        }
+        self.suggestions.retain(|s| !s.by.is_empty());
+    }
+
+    fn is_played(&self, what: &Suggestion) -> bool {
+        match what {
+            Suggestion::Map(m) => m.eq_ignore_ascii_case(&self.map),
+            Suggestion::Mod(d) => self.has_mod(d),
+        }
+    }
+
+    /// What the room plays now is accepted, also when the host chose it in another way.
+    fn accept_played_suggestions(&mut self) -> Vec<Outgoing> {
+        let all = std::mem::take(&mut self.suggestions);
+        let (played, rest) = all.into_iter().partition(|s| self.is_played(&s.what));
+        self.suggestions = rest;
+        let played: Vec<Suggested> = played;
+        self.answer(&played, true)
+    }
+
     /// Seated guests that haven't sent a usable address yet, in slot order.
     pub fn guests_without_addr(&self) -> Vec<PublicKey> {
         self.guests()
@@ -588,11 +736,15 @@ impl Room {
     pub fn set_map(&mut self, map: &str) -> Result<Vec<Outgoing>, RoomError> {
         self.require_open()?;
         let map = clean_text(map, MAP_MAX);
+        let mut answers = Vec::new();
         if map != self.map {
             self.map = map;
+            answers = self.accept_played_suggestions();
             self.ask_ready_again();
         }
-        Ok(self.room_to_all())
+        let mut out = self.room_to_all();
+        out.extend(answers);
+        Ok(out)
     }
 
     pub fn set_commander_death(&mut self, on: bool) -> Result<Vec<Outgoing>, RoomError> {
@@ -636,8 +788,11 @@ impl Room {
             self.seats[i].computer = kept.map(|digest| SeatComputer { digest, ..c });
         }
         self.mods_rev += 1;
+        let answers = self.accept_played_suggestions();
         self.ask_ready_again();
-        Ok(self.room_to_all())
+        let mut out = self.room_to_all();
+        out.extend(answers);
+        Ok(out)
     }
 
     /// The match is another one now, so nobody has agreed to it yet. A `ready` still on its way
@@ -797,7 +952,7 @@ impl Room {
         let Some(text) = clean_chat(text) else {
             return Vec::new();
         };
-        self.log(self.host, text.clone());
+        self.log(ChatLine::text(self.host, text.clone()));
         let to = self.guest_keys();
         if to.is_empty() {
             return Vec::new();
@@ -896,6 +1051,7 @@ impl Room {
             seat.slot = i as u8;
         }
         self.state = RoomState::Started;
+        self.suggestions.clear();
         let players = self
             .seats
             .iter()
@@ -1039,7 +1195,11 @@ impl Room {
         };
         let limited = matches!(
             message.body,
-            Body::Seat { .. } | Body::Addr { .. } | Body::Chat { .. } | Body::Ready { .. }
+            Body::Seat { .. }
+                | Body::Addr { .. }
+                | Body::Chat { .. }
+                | Body::Ready { .. }
+                | Body::Suggest { .. }
         );
         if limited && !self.allow(from, now) {
             return Vec::new();
@@ -1114,6 +1274,22 @@ impl Room {
                     self.room_to(vec![from])
                 }
             }
+            Body::Suggest { what, .. } => {
+                if !self.suggest(from, what) {
+                    // it may have crossed the answer, or come from a guest that joined anew
+                    let Some(accepted) = self.answered(&from, what) else {
+                        return Vec::new();
+                    };
+                    let (what, by) = (what.clone(), vec![from]);
+                    return vec![self.to(vec![from], Body::Answer { what, by, accepted })];
+                }
+                self.log(ChatLine::suggestion(from, what.clone()));
+                let body = Body::Suggest {
+                    what: what.clone(),
+                    from: Some(from),
+                };
+                self.relay(from, body)
+            }
             // a player who was dropped and then asked to watch: the `leave` of that is no
             // player's, and the others play on
             Body::Leave { .. } if self.seated_asked.contains(&from) => Vec::new(),
@@ -1126,25 +1302,25 @@ impl Room {
                 let Some(text) = clean_chat(text) else {
                     return Vec::new();
                 };
-                self.log(from, text.clone());
-                let to: Vec<PublicKey> = self
-                    .guest_keys()
-                    .into_iter()
-                    .filter(|k| *k != from)
-                    .collect();
-                if to.is_empty() {
-                    return Vec::new();
-                }
-                vec![self.to(
-                    to,
-                    Body::Chat {
-                        text,
-                        from: Some(from),
-                    },
-                )]
+                self.log(ChatLine::text(from, text.clone()));
+                let body = Body::Chat {
+                    text,
+                    from: Some(from),
+                };
+                self.relay(from, body)
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Passes on what a guest said to the other guests.
+    fn relay(&self, from: PublicKey, body: Body) -> Vec<Outgoing> {
+        let mut to = self.guest_keys();
+        to.retain(|k| *k != from);
+        if to.is_empty() {
+            return Vec::new();
+        }
+        vec![self.to(to, body)]
     }
 
     /// The answer to a `watch`: the invite goes only to a key the host's rule lets in.
@@ -1393,6 +1569,9 @@ impl Room {
     }
 
     fn clear_seat(&mut self, i: usize) {
+        if let Some(pk) = self.seats[i].pubkey {
+            self.forget_suggestions_of(&pk);
+        }
         let seat = &mut self.seats[i];
         seat.kind = SeatKind::Open;
         seat.name = None;
@@ -1437,11 +1616,14 @@ impl Room {
         }
     }
 
-    fn log(&mut self, from: PublicKey, text: String) {
+    /// The oldest line goes when the log is full, but none that the host still has to answer.
+    fn log(&mut self, line: ChatLine) {
+        drop_repeated(&mut self.chat, &line);
         if self.chat.len() == CHAT_LOG_MAX {
-            self.chat.pop_front();
+            let oldest = self.chat.iter().position(|l| !self.is_waiting(l));
+            self.chat.remove(oldest.unwrap_or(0));
         }
-        self.chat.push_back(ChatLine { from, text });
+        self.chat.push_back(line);
     }
 
     fn to(&self, to: Vec<PublicKey>, body: Body) -> Outgoing {
@@ -1471,6 +1653,7 @@ impl Room {
             mods_rev: self.mods_rev,
             started: self.state == RoomState::Started,
             own_colors: self.own_colors,
+            suggest: true,
             rejoin: self.rejoin_secs,
             watch: self.watch_delay(),
         };
@@ -1499,6 +1682,34 @@ fn open_seat(slot: usize) -> Seat {
         computer: None,
         ready: None,
     }
+}
+
+fn is_same(a: &Suggestion, b: &Suggestion) -> bool {
+    match (a, b) {
+        (Suggestion::Map(a), Suggestion::Map(b)) => a.eq_ignore_ascii_case(b),
+        _ => a == b,
+    }
+}
+
+/// Marks these guests' lines that suggest it and have no answer yet.
+fn note_answer(chat: &mut VecDeque<ChatLine>, of: &Suggested, accepted: bool) {
+    for line in chat {
+        let is_it = line.suggests.as_ref().is_some_and(|s| is_same(s, &of.what));
+        if is_it && line.accepted.is_none() && of.by.contains(&line.from) {
+            line.accepted = Some(accepted);
+        }
+    }
+}
+
+/// Drops a guest's earlier line for what `line` suggests again, so that each has one line.
+fn drop_repeated(chat: &mut VecDeque<ChatLine>, line: &ChatLine) {
+    let Some(what) = &line.suggests else {
+        return;
+    };
+    chat.retain(|l| {
+        let is_repeated = l.suggests.as_ref().is_some_and(|s| is_same(s, what));
+        l.from != line.from || !is_repeated
+    });
 }
 
 fn name_or_default(name: &str) -> String {
@@ -1583,6 +1794,7 @@ pub struct GuestView {
     /// The host has started the match, and `launch` is on its way.
     started: bool,
     own_colors: bool,
+    takes_suggestions: bool,
     rejoin_secs: Option<u32>,
     /// How far behind the match is watched: by others, or by this player.
     watch_delay: Option<u32>,
@@ -1616,6 +1828,7 @@ impl GuestView {
             },
             started: false,
             own_colors: false,
+            takes_suggestions: false,
             rejoin_secs: None,
             watch_delay: None,
             watching: false,
@@ -1763,6 +1976,28 @@ impl GuestView {
         self.own_colors
     }
 
+    /// Whether the host would see a suggestion now.
+    pub fn can_suggest(&self) -> bool {
+        self.status == GuestStatus::Seated && self.takes_suggestions && !self.started
+    }
+
+    /// Whether the host dismissed this guest's own suggestion of it, and so takes no other.
+    pub fn is_dismissed(&self, what: &Suggestion) -> bool {
+        self.chat.iter().any(|l| {
+            let is_it = l.suggests.as_ref().is_some_and(|s| is_same(s, what));
+            is_it && l.from == self.me && l.accepted == Some(false)
+        })
+    }
+
+    /// Asks the host to play a map or a mod.
+    pub fn suggest(&mut self, what: Suggestion) -> Option<Outgoing> {
+        if !self.can_suggest() || self.is_dismissed(&what) {
+            return None;
+        }
+        self.log(ChatLine::suggestion(self.me, what.clone()));
+        Some(self.to_host(Body::Suggest { what, from: None }))
+    }
+
     /// Whether this guest has said it is ready for the room as it is now.
     pub fn is_ready(&self) -> bool {
         self.ready.on
@@ -1866,7 +2101,7 @@ impl GuestView {
             return None;
         }
         let text = clean_chat(text)?;
-        self.log(self.me, text.clone());
+        self.log(ChatLine::text(self.me, text.clone()));
         Some(self.to_host(Body::Chat { text, from: None }))
     }
 
@@ -1927,6 +2162,7 @@ impl GuestView {
                 mods_rev,
                 started,
                 own_colors,
+                suggest,
                 rejoin,
                 watch,
             } => {
@@ -1944,6 +2180,7 @@ impl GuestView {
                 self.mods_rev = *mods_rev;
                 self.started = *started;
                 self.own_colors = *own_colors;
+                self.takes_suggestions = *suggest;
                 self.rejoin_secs = *rejoin;
                 self.watch_delay = *watch;
                 if let Some(theirs) = self.my_seat().and_then(|s| s.ready) {
@@ -1964,15 +2201,18 @@ impl GuestView {
                 Some(GuestEvent::Kicked)
             }
             Body::Chat { text, from } => {
-                let line = ChatLine {
-                    from: from.unwrap_or(self.host),
-                    text: clean_chat(text)?,
-                };
-                if line.from == self.me {
-                    return None;
-                }
-                self.log(line.from, line.text.clone());
-                Some(GuestEvent::Chat(line))
+                let line = ChatLine::text(from.unwrap_or(self.host), clean_chat(text)?);
+                self.hear(line)
+            }
+            Body::Suggest { what, from } => {
+                let is_empty = matches!(what, Suggestion::Map(m) if m.is_empty());
+                let from = from.filter(|_| !is_empty)?;
+                self.hear(ChatLine::suggestion(from, what.clone()))
+            }
+            Body::Answer { what, by, accepted } => {
+                let (what, by) = (what.clone(), by.clone());
+                note_answer(&mut self.chat, &Suggested { by, what }, *accepted);
+                None
             }
             Body::Watching {
                 invite,
@@ -2017,11 +2257,21 @@ impl GuestView {
         }
     }
 
-    fn log(&mut self, from: PublicKey, text: String) {
+    /// Takes in what another player said.
+    fn hear(&mut self, line: ChatLine) -> Option<GuestEvent> {
+        if line.from == self.me {
+            return None;
+        }
+        self.log(line.clone());
+        Some(GuestEvent::Chat(line))
+    }
+
+    fn log(&mut self, line: ChatLine) {
+        drop_repeated(&mut self.chat, &line);
         if self.chat.len() == CHAT_LOG_MAX {
             self.chat.pop_front();
         }
-        self.chat.push_back(ChatLine { from, text });
+        self.chat.push_back(line);
     }
 
     fn to_host(&self, body: Body) -> Outgoing {

@@ -14,6 +14,7 @@ pub(super) enum News {
     Message,
     Request,
     Joined,
+    Suggested,
     Accepted,
     Hosting,
 }
@@ -48,7 +49,8 @@ impl Lobby {
         }
         let now = self.now;
         self.notified.retain(|_, at| now < *at + GAP);
-        let is_strangers = matches!(news, News::Request | News::Joined) && !self.is_friend(&who);
+        let is_strangers =
+            matches!(news, News::Request | News::Joined | News::Suggested) && !self.is_friend(&who);
         let key = ((!is_strangers).then_some(who), news);
         if self.notified.contains_key(&key) {
             return None;
@@ -60,6 +62,7 @@ impl Lobby {
             News::Message => format!("{name} sent you a message"),
             News::Request => format!("{name} asks to join your game"),
             News::Joined => format!("{name} joined your game"),
+            News::Suggested => format!("{name} suggests something to play"),
             News::Accepted => format!("{name} let you into the game"),
             News::Hosting => format!("{name} is hosting a game"),
         }))

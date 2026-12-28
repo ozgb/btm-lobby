@@ -160,6 +160,42 @@ pub fn button<'a, M: Clone + 'a>(content: impl Into<Element<'a, M>>) -> Button<'
         .style(button::primary)
 }
 
+/// The tick that accepts something, which is grey without `press`; `says` what it does.
+pub fn tick<'a, M: Clone + 'a>(
+    press: Option<M>,
+    says: impl text::IntoFragment<'a>,
+) -> Element<'a, M> {
+    let color = match press {
+        Some(_) => worlds::theme().extended_palette().success.base.text,
+        None => worlds::world().muted,
+    };
+    sign(Icon::Tick, color, button::accept, press, says)
+}
+
+/// The cross that turns something down, beside a [`tick`]; grey without `press` too.
+pub fn cross<'a, M: Clone + 'a>(
+    press: Option<M>,
+    says: impl text::IntoFragment<'a>,
+) -> Element<'a, M> {
+    let w = worlds::world();
+    let color = if press.is_some() { w.text } else { w.muted };
+    sign(Icon::Cross, color, button::outlined, press, says)
+}
+
+fn sign<'a, M: Clone + 'a>(
+    of: Icon,
+    color: Color,
+    style: fn(&Theme, button::Status) -> button::Style,
+    press: Option<M>,
+    says: impl text::IntoFragment<'a>,
+) -> Element<'a, M> {
+    let button = iced::widget::button(icon(of, THUMB, color))
+        .padding(7)
+        .style(style)
+        .on_press_maybe(press);
+    hint(button, says)
+}
+
 /// Underlined words to press.
 pub fn quiet<'a, M: Clone + 'a>(label: impl text::IntoFragment<'a>) -> Button<'a, M> {
     iced::widget::button(text(label).size(TEXT).wrapping(text::Wrapping::None))
@@ -466,6 +502,28 @@ pub fn light<'a, M: 'a>(content: impl Into<Element<'a, M>>, narrow: bool) -> Ele
             }
         });
     themer(Some(worlds::light_theme()), face).into()
+}
+
+/// One item among lines of text, on a ground of its own. The bar at its side is bright while the
+/// item `waits` for the player.
+pub fn panel<'a, M: 'a>(content: impl Into<Element<'a, M>>, waits: bool) -> Element<'a, M> {
+    let face = container(content)
+        .padding([GAP, PAD])
+        .width(Fill)
+        .style(|theme: &Theme| {
+            container::background(theme.extended_palette().background.weak.color)
+        });
+    container(face)
+        .padding(iced::Padding::ZERO.left(4))
+        .style(move |theme: &Theme| {
+            let p = theme.extended_palette();
+            container::background(if waits {
+                p.success.base.color
+            } else {
+                p.background.strong.color
+            })
+        })
+        .into()
 }
 
 /// A named row of a form or a page: the name on the left, or on top in a narrow window.
@@ -836,6 +894,8 @@ enum Icon {
     Github,
     Thumb { vote: Vote, full: bool },
     Bookmark { full: bool },
+    Tick,
+    Cross,
 }
 
 fn icon<'a, M: 'a>(icon: Icon, size: f32, color: Color) -> Element<'a, M> {
@@ -848,7 +908,7 @@ fn icon<'a, M: 'a>(icon: Icon, size: f32, color: Color) -> Element<'a, M> {
 /// The icon in this colour. Those made last are kept, as a new handle is a new upload.
 fn icon_handle(icon: Icon, size: f32, color: Color) -> Handle {
     /// More than the icons of one world.
-    const KEPT: usize = 16;
+    const KEPT: usize = 24;
     type Made = (Icon, usize, Color, Handle);
     thread_local! {
         static LAST: RefCell<Vec<Made>> = const { RefCell::new(Vec::new()) };
@@ -920,6 +980,8 @@ fn draw_icon(icon: Icon, side: usize, color: Color) -> Vec<u8> {
         [3.2, 12.4],
         [3.2, 1.6],
     ]];
+    const TICK: &[&[[f32; 2]]] = &[&[[2.0, 7.6], [5.4, 11.0], [12.0, 3.4]]];
+    const CROSS: &[&[[f32; 2]]] = &[&[[2.8, 2.8], [11.2, 11.2]], &[[11.2, 2.8], [2.8, 11.2]]];
     /// The hand, then its cuff.
     const THUMB_UP: &[&[[f32; 2]]] = &[
         &[
@@ -944,6 +1006,8 @@ fn draw_icon(icon: Icon, side: usize, color: Color) -> Vec<u8> {
         Icon::Github => (GITHUB, true, false),
         Icon::Bookmark { full } => (RIBBON, full, false),
         Icon::Thumb { vote, full } => (THUMB_UP, full, vote == Vote::Down),
+        Icon::Tick => (TICK, false, false),
+        Icon::Cross => (CROSS, false, false),
     };
     let [r, g, b, _] = color.into_rgba8();
     let scale = side as f32 / ICON;
@@ -1028,6 +1092,23 @@ mod tests {
                     let c = tag.relative_contrast(light);
                     assert!(c >= 3.0, "a tag in {theme}: {c:.2}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_panels_words_are_readable() {
+        for w in &WORLDS {
+            let [theme, _] = themes(w);
+            let p = theme.extended_palette();
+            for (what, color) in [
+                ("text", p.background.base.text),
+                ("muted", p.secondary.base.color),
+                ("bad", p.danger.base.color),
+                ("a warning", p.warning.base.color),
+            ] {
+                let on = p.background.weak.color;
+                readable(&format!("{what} in {theme}"), color, on);
             }
         }
     }

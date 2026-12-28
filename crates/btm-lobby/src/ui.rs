@@ -9,6 +9,7 @@ mod packs;
 mod profile;
 mod readme;
 mod selectable;
+mod suggestions;
 mod swatches;
 
 use std::collections::BTreeMap;
@@ -475,6 +476,13 @@ fn room_header(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
     if lobby.can_edit_mods() {
         about = about.push(quiet("Add mods").on_press(Msg::Tab(Tab::Mods)));
     }
+    if lobby.can_suggest() {
+        let map = (!lobby.map_list().is_empty())
+            .then(|| quiet("Suggest a map").on_press(Msg::OpenMapPicker));
+        about = about
+            .push(map)
+            .push(quiet("Suggest mods").on_press(Msg::Tab(Tab::Mods)));
+    }
 
     let unread = lobby.unread_dms();
     if unread > 0 {
@@ -846,6 +854,8 @@ fn header(lobby: &Lobby, width: f32) -> Element<'_, Msg> {
                 let done = button(label).on_press(Msg::Tab(to));
                 let title = if lobby.can_edit_mods() {
                     "Add mods to your game"
+                } else if lobby.can_suggest() {
+                    "Suggest mods to the host"
                 } else {
                     "Mods"
                 };
@@ -876,7 +886,12 @@ fn header(lobby: &Lobby, width: f32) -> Element<'_, Msg> {
                     back("Reload maps", Msg::ReloadMaps),
                     back("Cancel", Msg::CloseMapPicker),
                 ];
-                return top("Choose a map".into(), actions, narrow);
+                let title = if lobby.can_suggest() {
+                    "Suggest a map to the host"
+                } else {
+                    "Choose a map"
+                };
+                return top(title.into(), actions, narrow);
             }
             Page::Games | Page::Room if let Some(p) = lobby.ban_picker() => {
                 let actions = vec![
@@ -1651,8 +1666,12 @@ fn map_picker<'a>(lobby: &'a Lobby, p: &'a MapPicker, narrow: bool) -> Element<'
                     .style(text::danger)
                 }))
                 .width(Fill),
-                button("Use this map")
-                    .on_press_maybe(m.room_problem().is_none().then_some(Msg::UseMap)),
+                button(if lobby.can_suggest() {
+                    "Suggest this map"
+                } else {
+                    "Use this map"
+                })
+                .on_press_maybe(m.room_problem().is_none().then_some(Msg::UseMap)),
             ]
             .spacing(GAP * 3.0)
             .align_y(Alignment::Center),
@@ -2009,7 +2028,16 @@ fn room(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
     let mut chat = column![].spacing(4.0);
     let lines = lobby.chat();
     let skip = lines.len().saturating_sub(CHAT_SHOWN);
-    for line in lines.into_iter().skip(skip) {
+    for (i, line) in lines.into_iter().enumerate() {
+        let suggestion = lobby.suggestion_row(&line);
+        // one that the host has to answer stays in view
+        if i < skip && !suggestion.as_ref().is_some_and(|s| s.is_waiting) {
+            continue;
+        }
+        if let Some(s) = suggestion {
+            chat = chat.push(suggestions::card(lobby, line.from, s));
+            continue;
+        }
         chat = chat.push(
             row![
                 person_link(
@@ -3231,9 +3259,33 @@ fn mod_actions(lobby: &Lobby, r: &ModRow, narrow: bool) -> Element<'static, Msg>
     });
     row![get]
         .push(ask)
+        .push(suggest_action(lobby, r))
         .spacing(GAP * 3.0)
         .align_y(Alignment::Center)
         .into()
+}
+
+/// What a guest can suggest of a mod's row.
+fn suggest_action(lobby: &Lobby, r: &ModRow) -> Option<Element<'static, Msg>> {
+    let mut versions = lobby.versions_to_suggest(r);
+    if versions.len() > 1 {
+        let versions: Vec<ModOpt> = versions.into_iter().map(ModOpt).collect();
+        let list = pick_list(versions, None::<ModOpt>, |o| {
+            suggestions::suggest(o.0.digest)
+        });
+        return Some(list.placeholder("Suggest").width(ADD_WIDTH).into());
+    }
+    if let Some(l) = versions.pop() {
+        let label = if r.copies.len() > 1 {
+            format!("Suggest {}", l.version)
+        } else {
+            "Suggest".into()
+        };
+        let suggest = button(text(label)).style(button::outlined);
+        return Some(suggest.on_press(suggestions::suggest(l.digest)).into());
+    }
+    let is_in_room = lobby.can_suggest() && lobby.place_in_game(r).is_some();
+    is_in_room.then(|| small("In the room").into())
 }
 
 /// Whether every copy a row stands for is one that nobody publishes.
