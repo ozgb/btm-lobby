@@ -10455,6 +10455,28 @@ fn all_installed_mods_are_updated_through_one_prompt() {
 }
 
 #[test]
+fn mods_with_the_same_newer_files_are_updated_once() {
+    let (ann, bob) = (Identity::generate(), Identity::generate());
+    let (keys, cobs) = (a_mod("Keys", "1"), a_mod("Cobs", "1"));
+    let new = a_mod("Both", "2");
+    let (mut l, _) = ready("Me");
+    l.update(scanned(&[&keys, &cobs]));
+    let of_bob = updates_by(&bob, &[("cobs", &cobs, &new)]);
+    for m in updates_by(&ann, &[("keys", &keys, &new)])
+        .into_iter()
+        .chain(of_bob)
+    {
+        l.update(m);
+    }
+    assert_eq!(l.mod_updates().len(), 2);
+    l.update(Msg::Tab(Tab::Mods));
+    match &l.update(Msg::Mods(ModMsg::UpdateInstalled))[..] {
+        [Effect::Mods(ModEffect::LookUp { digests, .. })] => assert_eq!(digests, &[new.digest]),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn one_mod_of_the_form_is_updated_without_the_settings_it_lost() {
     let ann = Identity::generate();
     let (keys, keys2) = (a_mod("Keys", "1"), without_fog("Keys", "2"));
