@@ -905,27 +905,34 @@ fn shots_of_each_players_own_mod_settings() {
     shot("own-mod-settings-narrow", "Frost", phone, &pair[1].0);
 }
 
-/// A room whose host plays with the first of `mods`, which the guest doesn't have, with the list
-/// of its mods open for the guest.
+/// A room whose host plays with the first two of `mods`, which the guest doesn't have, with the
+/// list of its mods open for both. Gives the first.
 fn room_with_a_strangers_mod() -> ([(Lobby, PublicKey); 2], Digest) {
     let mut pair = room(4);
     let versions = mods(&mut pair[1].0);
     let digest = versions[0].digest;
     pass(&mut pair, 1, Msg::Tab(Tab::Room));
-    let json = br#"{"format": 1, "name": "Hotkeys", "version": "1.2", "parts": []}"#;
-    let hotkeys = InstalledMod {
-        digest,
-        manifest: Arc::new(read_checked(json).unwrap()),
-    };
+    let here = versions[..2].iter().map(|v| {
+        let json = format!(
+            r#"{{"format": 1, "name": "{}", "version": "1.2", "description": "{}", "parts": []}}"#,
+            v.name, v.description
+        );
+        InstalledMod {
+            digest: v.digest,
+            manifest: Arc::new(read_checked(json.as_bytes()).unwrap()),
+        }
+    });
     let scan = ModScan {
         number: 0,
         store: "/store".into(),
-        mods: vec![hotkeys],
+        mods: here.collect(),
         commanders: HashMap::new(),
         downloaded: Default::default(),
     };
     pass(&mut pair, 0, Msg::Mods(ModMsg::Scanned(Ok(scan))));
-    pass(&mut pair, 0, Msg::Mods(ModMsg::Add(digest)));
+    for v in &versions[..2] {
+        pass(&mut pair, 0, Msg::Mods(ModMsg::Add(v.digest)));
+    }
     for at in [0, 1] {
         pass(&mut pair, at, Msg::RoomRules(true));
     }
@@ -956,6 +963,14 @@ fn shots_of_a_mod_of_a_room() {
     let phone = Size::new(360.0, 640.0);
     shot("room-mod-list-host", "Rust", WIDE, &pair[0].0);
     shot("room-mod-list-guest", "Rust", WIDE, &pair[1].0);
+    let on_the_long_one = Some(Point::new(300.0, 411.0));
+    shot_with(
+        "room-mod-list-hover",
+        "Rust",
+        WIDE,
+        &pair[1].0,
+        on_the_long_one,
+    );
     let tall = Size::new(360.0, 900.0);
     shot("room-mod-list-narrow", "Frost", tall, &pair[0].0);
     let open = || Msg::Mods(ModMsg::Readme(ReadmeMsg::OpenGame(digest)));

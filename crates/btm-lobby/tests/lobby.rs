@@ -4543,6 +4543,9 @@ fn a_mod_of_a_room_has_a_page_with_what_the_relays_say_of_that_version() {
 
     w.send(gk, found(&old, &[&before]));
     assert_eq!(shown(&w).key.as_ref(), Some(&of));
+    let says = &w.get(&gk).room_mod_rows()[0].description;
+    assert!(!says.is_empty());
+    assert_eq!(*says, before.description);
     let asked = kinds(&w.take(&gk));
     for kind in ["mod-comments", "mod-marks", "mod-listing"] {
         assert_eq!(asked.iter().filter(|k| **k == kind).count(), 1, "{kind}");

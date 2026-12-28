@@ -3919,7 +3919,9 @@ fn room_mod_row(
         .push(update)
         .spacing(GAP * 2.0)
         .align_y(Alignment::Center);
-    let mut col = column![above, line, about.wrap()].spacing(4.0);
+    let says =
+        (!r.description.is_empty()).then(|| container(description(r.description)).clip(true));
+    let mut col = column![above, line, about.wrap(), says].spacing(4.0);
     let (own, shared): (Vec<_>, Vec<_>) = r.settings.into_iter().partition(|s| s.own);
     for s in shared {
         col = col.push(mod_setting(at, s, edit));

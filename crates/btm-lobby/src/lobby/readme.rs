@@ -165,14 +165,26 @@ impl Lobby {
         }
     }
 
+    /// What the author of a mod of the room or the host form published it as.
+    fn published_as(&self, l: &ModLabel) -> Option<&ModVersion> {
+        let by_author = self.known_versions().filter(|v| self.is_version_of(v, l));
+        // the same files can be published under two ids, and taken down under one
+        by_author.min_by_key(|v| (v.mod_id.is_none(), self.is_of_withdrawn(v)))
+    }
+
+    /// The description of a mod of the room or the host form, empty when none is known.
+    pub(super) fn game_description(&self, l: &ModLabel) -> String {
+        match (self.published_as(l), self.installed_mod(&l.digest)) {
+            (Some(v), _) => v.description.clone(),
+            (None, Some(m)) => clean_text(&m.manifest.description, DESCRIPTION_MAX),
+            (None, None) => String::new(),
+        }
+    }
+
     /// A mod of the room or the host form, as its page shows it.
     fn game_mod(&self, d: &Digest) -> ModRow {
         let label = self.mod_label(d);
-        let by_author = self
-            .known_versions()
-            .filter(|v| self.is_version_of(v, &label));
-        // the same files can be published under two ids, and taken down under one
-        let version = by_author.min_by_key(|v| (v.mod_id.is_none(), self.is_of_withdrawn(v)));
+        let version = self.published_as(&label);
         let key = version.and_then(|v| {
             Some(ModKey {
                 author: v.author,
@@ -183,13 +195,8 @@ impl Lobby {
             .as_ref()
             .and_then(|k| self.newest_listing(&k.author, &k.id));
         let installed = self.installed_mod(d);
-        let description = match (version, installed) {
-            (Some(v), _) => v.description.clone(),
-            (None, Some(m)) => clean_text(&m.manifest.description, DESCRIPTION_MAX),
-            (None, None) => String::new(),
-        };
         ModRow {
-            description,
+            description: self.game_description(&label),
             topics: version.map(|v| v.topics.clone()).unwrap_or_default(),
             offer: Offer::Install,
             copies: installed

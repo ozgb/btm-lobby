@@ -605,6 +605,7 @@ pub struct SettingRow {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoomModRow {
     pub label: ModLabel,
+    pub description: String,
     pub installed: bool,
     /// The newest version, when this player can put it in this one's place.
     pub newer: Option<ModLabel>,
@@ -1555,8 +1556,10 @@ impl Lobby {
                 let own = known.map_or(&[][..], |k| &k.manifest.client_settings);
                 let mine = known.map_or_else(BTreeMap::new, |k| self.client_values(m, &k.manifest));
                 let settings = settings.iter().map(|s| (s, &m.settings, false));
+                let label = self.mod_label(&m.digest);
                 RoomModRow {
-                    label: self.mod_label(&m.digest),
+                    description: self.game_description(&label),
+                    label,
                     installed: known.is_some(),
                     newer: newer.remove(&m.digest),
                     settings: settings
