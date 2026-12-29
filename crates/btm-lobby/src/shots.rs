@@ -44,8 +44,8 @@ use lobby_core::marks::{MarkChange, ModMark, Subject, Vote};
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, RoomMod, Topic};
 use lobby_core::packs::{PackBody, PackContent, PackKey, PublishedPack};
 use lobby_core::protocol::{
-    Body, Incoming, Listing, ListingContent, ListingState, Message, Rgb, Seat, SeatComputer,
-    SeatKind, Side, Suggestion,
+    Body, Incoming, Listing, ListingContent, ListingState, MatchOptions, Message, Rgb, Seat,
+    SeatComputer, SeatKind, Side, Sight, Suggestion,
 };
 use lobby_core::settings::{BtmConfig, News};
 use lobby_core::{EventId, Identity, PublicKey, Settings};
@@ -55,6 +55,8 @@ use crate::{theme, ui, worlds};
 
 const NOW: u64 = 1_800_000_000;
 const WIDE: Size = Size::new(860.0, 640.0);
+/// Room for the whole page of a room's rules and mods.
+const RULES: Size = Size::new(860.0, 1100.0);
 
 /// Has the lobby ask whether to install the first `n` of `versions`.
 fn ask_to_install(l: &mut Lobby, versions: &[ModVersion], n: usize) {
@@ -291,6 +293,7 @@ fn game(n: u64, host: PublicKey, title: &str, map: &str, seats: [usize; 2], btm:
             title: title.into(),
             map: map.into(),
             commander_death: false,
+            options: Default::default(),
             ask: n != 1,
             btm: btm.into(),
             seats: seats.collect(),
@@ -944,7 +947,7 @@ fn a_mod_of_a_room_opens_its_page_when_pressed() {
     let (mut pair, digest) = room_with_a_strangers_mod();
     let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     for at in [0, 1] {
-        let mut ui = Simulator::with_size(iced::Settings::default(), WIDE, ui::view(&pair[at].0));
+        let mut ui = Simulator::with_size(iced::Settings::default(), RULES, ui::view(&pair[at].0));
         ui.click("1. Hotkeys 1.2").unwrap();
         let pressed: Vec<Msg> = ui.into_messages().collect();
         for m in pressed {
@@ -961,17 +964,17 @@ fn a_mod_of_a_room_opens_its_page_when_pressed() {
 fn shots_of_a_mod_of_a_room() {
     let (mut pair, digest) = room_with_a_strangers_mod();
     let phone = Size::new(360.0, 640.0);
-    shot("room-mod-list-host", "Rust", WIDE, &pair[0].0);
-    shot("room-mod-list-guest", "Rust", WIDE, &pair[1].0);
-    let on_the_long_one = Some(Point::new(300.0, 411.0));
+    shot("room-mod-list-host", "Rust", RULES, &pair[0].0);
+    shot("room-mod-list-guest", "Rust", RULES, &pair[1].0);
+    let on_the_long_one = Some(Point::new(300.0, 699.0));
     shot_with(
         "room-mod-list-hover",
         "Rust",
-        WIDE,
+        RULES,
         &pair[1].0,
         on_the_long_one,
     );
-    let tall = Size::new(360.0, 900.0);
+    let tall = Size::new(360.0, 1500.0);
     shot("room-mod-list-narrow", "Frost", tall, &pair[0].0);
     let open = || Msg::Mods(ModMsg::Readme(ReadmeMsg::OpenGame(digest)));
     pass(&mut pair, 1, open());
@@ -1243,6 +1246,7 @@ fn shots_of_coming_back_into_a_match() {
         token,
         rejoin: true,
         watch: false,
+        options: true,
     };
     pass(&mut pair, 0, flags);
     pass(&mut pair, 0, Msg::RoomRules(true));
@@ -1287,6 +1291,38 @@ fn shots_of_coming_back_into_a_match() {
 
 #[test]
 #[ignore = "draws pictures"]
+fn shots_of_match_options() {
+    let mut pair = room(3);
+    let token = match pair[0].0.session() {
+        Session::Host(h) => h.token,
+        s => panic!("{s:?}"),
+    };
+    let flags = |options| Msg::MatchFlags {
+        token,
+        rejoin: true,
+        watch: true,
+        options,
+    };
+    pass(&mut pair, 0, Msg::RoomRules(true));
+    pass(&mut pair, 1, Msg::RoomRules(true));
+    pass(&mut pair, 0, flags(false));
+    shot("options-old-btm", "Rust", RULES, &pair[0].0);
+    pass(&mut pair, 0, flags(true));
+    let options = MatchOptions {
+        mapped: true,
+        sight: Sight::Circular,
+        metal: 5000,
+        ..MatchOptions::default()
+    };
+    pass(&mut pair, 0, Msg::MatchOptions(options));
+    shot("options-host", "Rust", RULES, &pair[0].0);
+    shot("options-guest", "Rust", RULES, &pair[1].0);
+    let narrow = Size::new(360.0, 1400.0);
+    shot("options-narrow", "Rust", narrow, &pair[0].0);
+}
+
+#[test]
+#[ignore = "draws pictures"]
 fn shots_of_watching_a_match() {
     let mut pair = room(3);
     let token = match pair[0].0.session() {
@@ -1297,6 +1333,7 @@ fn shots_of_watching_a_match() {
         token,
         rejoin: true,
         watch: true,
+        options: true,
     };
     pass(&mut pair, 0, flags);
     pass(&mut pair, 0, Msg::WatchOn(true));

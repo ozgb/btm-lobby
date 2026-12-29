@@ -147,6 +147,12 @@ pub fn btm_takes_watch(btm: &Path) -> Result<bool, Error> {
     knows_flag(btm, "--watchers", "0")
 }
 
+/// Whether btm knows `--mapping`, and with it the other flags of [`MatchOptions`](crate::MatchOptions).
+/// Blocks up to 10 s.
+pub fn btm_takes_match_options(btm: &Path) -> Result<bool, Error> {
+    knows_flag(btm, "--mapping", "mapped")
+}
+
 /// Whether btm knows a host's flag: without `--host` none is started, and one that doesn't know
 /// it says `unknown argument`.
 fn knows_flag(btm: &Path, flag: &str, value: &str) -> Result<bool, Error> {

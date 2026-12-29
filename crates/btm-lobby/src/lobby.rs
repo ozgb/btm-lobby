@@ -10,8 +10,9 @@ use lobby_core::identity::{npub, parse_public_key};
 use lobby_core::marks::Subject;
 use lobby_core::mods::{Digest, RoomMod};
 use lobby_core::protocol::{
-    Body, Build, Incoming, Listing, ListingBoard, ListingContent, MAX_SEATS, MIN_SEATS,
-    RefuseReason, Rgb, Seat, SeatComputer, SeatKind, SeatReady, Side, Suggestion, new_game_id,
+    Body, Build, Difficulty, Incoming, Listing, ListingBoard, ListingContent, MAX_SEATS, MIN_SEATS,
+    MatchOptions, RefuseReason, Rgb, Seat, SeatComputer, SeatKind, SeatReady, Side, Sight,
+    Suggestion, new_game_id,
 };
 use lobby_core::room::{
     Admit, ChatLine, GuestEvent, GuestStatus, GuestView, LaunchPlan, Near, Outgoing, PlayerKind,
@@ -434,6 +435,7 @@ pub enum Msg {
     UseMap,
     ReloadMaps,
     CommanderDeath(bool),
+    MatchOptions(MatchOptions),
     /// Tells the host that this guest is ready, or no longer is.
     Ready(bool),
     Start,
@@ -491,6 +493,7 @@ pub enum Msg {
         token: u64,
         rejoin: bool,
         watch: bool,
+        options: bool,
     },
     /// How long the room keeps a dropped player's seat, in seconds; 0 for not at all.
     RejoinSecs(u32),
@@ -830,6 +833,8 @@ pub struct HostSession {
     pub watch_delay: u32,
     /// Whether `build` can be watched, once it has said so.
     pub takes_watch: bool,
+    /// Whether `build` can play with other match options, once it has said.
+    pub takes_options: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1604,6 +1609,27 @@ impl Lobby {
         }
     }
 
+    pub fn room_options(&self) -> MatchOptions {
+        match &self.session {
+            Session::Host(h) => h.room.as_ref().map(Room::options).unwrap_or_default(),
+            Session::Guest(g) => g.view.options(),
+            Session::None => MatchOptions::default(),
+        }
+    }
+
+    /// Whether this player chooses the match options.
+    pub fn can_set_options(&self) -> bool {
+        matches!(&self.session, Session::Host(h)
+            if h.phase == HostPhase::Open && h.takes_options == Some(true))
+    }
+
+    fn set_match_options(&mut self, options: MatchOptions) -> Vec<Effect> {
+        if !self.can_set_options() {
+            return Vec::new();
+        }
+        self.with_room(|r| r.set_options(options))
+    }
+
     pub fn room_title(&self) -> &str {
         match &self.session {
             Session::Host(h) => h.room.as_ref().map(|r| r.title()).unwrap_or(&h.form.title),
@@ -2338,6 +2364,7 @@ impl Lobby {
                 self.mod_maps = ModMapList::default();
                 return self.load_maps().into_iter().collect();
             }
+            Msg::MatchOptions(options) => return self.set_match_options(options),
             Msg::CommanderDeath(on) => return self.with_room(|r| r.set_commander_death(on)),
             Msg::Ready(on) => return self.ready_up(on),
             Msg::Start => return self.start(),
@@ -2522,7 +2549,8 @@ impl Lobby {
                 token,
                 rejoin,
                 watch,
-            } => return self.match_flags(token, rejoin, watch),
+                options,
+            } => return self.match_flags(token, rejoin, watch, options),
             Msg::RejoinSecs(secs) => return self.set_rejoin_secs(secs),
             Msg::Rejoin => return self.rejoin_match(),
             Msg::RejoinLoaded(offer) => return self.rejoin_loaded(offer.map(|o| *o)),
@@ -3196,6 +3224,7 @@ impl Lobby {
             watch_who: JoinRule::Friends,
             watch_delay: DEFAULT_WATCH_DELAY,
             takes_watch: false,
+            takes_options: None,
         }));
         fx.extend(self.end_rejoin());
         self.host_form = None;
@@ -3710,6 +3739,7 @@ impl Lobby {
         let token = h.token;
         let mut launch = launch;
         launch.rejoin_secs = h.takes_rejoin.then_some(h.rejoin_secs);
+        launch.options = (h.takes_options == Some(true)).then(|| btm_options(&plan.options));
         launch.watch = (h.takes_watch && h.watch_on).then_some(Watchers {
             max: WATCHERS_MAX,
             delay: h.watch_delay,
@@ -4372,10 +4402,30 @@ fn host_launch(
             })
             .collect(),
         commander_death: plan.commander_death,
+        options: None,
         mods,
         name: clean_name(&name),
         net_out,
         rejoin_secs: None,
+    }
+}
+
+fn btm_options(o: &MatchOptions) -> lobby_net::MatchOptions {
+    lobby_net::MatchOptions {
+        random_starts: o.random_starts,
+        mapped: o.mapped,
+        sight: match o.sight {
+            Sight::True => lobby_net::Sight::True,
+            Sight::Circular => lobby_net::Sight::Circular,
+            Sight::Permanent => lobby_net::Sight::Permanent,
+        },
+        difficulty: match o.difficulty {
+            Difficulty::Easy => lobby_net::Difficulty::Easy,
+            Difficulty::Medium => lobby_net::Difficulty::Medium,
+            Difficulty::Hard => lobby_net::Difficulty::Hard,
+        },
+        metal: o.metal,
+        energy: o.energy,
     }
 }
 

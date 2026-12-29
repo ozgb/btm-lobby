@@ -200,6 +200,78 @@ pub enum ListingState {
     Closed,
 }
 
+/// What units see of the land around them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Sight {
+    /// Hills block it.
+    #[default]
+    True,
+    /// Hills don't block it.
+    Circular,
+    /// All the land that has been explored stays in sight.
+    Permanent,
+}
+
+/// How well btm's own computer players play.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Difficulty {
+    Easy,
+    #[default]
+    Medium,
+    Hard,
+}
+
+/// The least and the most metal or energy that players can start with, as btm allows.
+pub const RESOURCES_MIN: u32 = 200;
+pub const RESOURCES_MAX: u32 = 10_000;
+
+/// The game's own match options, beside the commander's death. The default is what btm plays
+/// when it is told nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MatchOptions {
+    /// Players start at random places, not at the one of their seat.
+    #[serde(with = "bool01")]
+    pub random_starts: bool,
+    /// The land can be seen from the start, not only once it is explored.
+    #[serde(with = "bool01")]
+    pub mapped: bool,
+    pub sight: Sight,
+    pub difficulty: Difficulty,
+    pub metal: u32,
+    pub energy: u32,
+}
+
+impl Default for MatchOptions {
+    fn default() -> Self {
+        Self {
+            random_starts: false,
+            mapped: false,
+            sight: Sight::default(),
+            difficulty: Difficulty::default(),
+            metal: 1000,
+            energy: 1000,
+        }
+    }
+}
+
+impl MatchOptions {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// With metal and energy that btm takes.
+    pub fn clamped(self) -> Self {
+        Self {
+            metal: self.metal.clamp(RESOURCES_MIN, RESOURCES_MAX),
+            energy: self.energy.clamp(RESOURCES_MIN, RESOURCES_MAX),
+            ..self
+        }
+    }
+}
+
 /// The content of a listing (2.1), without `v`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListingContent {
@@ -207,6 +279,8 @@ pub struct ListingContent {
     pub map: String,
     #[serde(with = "bool01")]
     pub commander_death: bool,
+    #[serde(default, skip_serializing_if = "MatchOptions::is_default")]
+    pub options: MatchOptions,
     /// Some keys must ask the host before they get a seat.
     #[serde(default, with = "bool01")]
     pub ask: bool,
@@ -285,6 +359,7 @@ impl Listing {
         }
         content.title = clean_text(&content.title, TITLE_MAX);
         content.map = clean_text(&content.map, MAP_MAX);
+        content.options = content.options.clamped();
         clean_seat_names(&mut content.seats);
         Ok(Some(Listing {
             game: game.to_string(),
@@ -374,6 +449,8 @@ pub enum Body {
         map: String,
         #[serde(with = "bool01")]
         commander_death: bool,
+        #[serde(default, skip_serializing_if = "MatchOptions::is_default")]
+        options: MatchOptions,
         /// Counts up with every `room` the host sends, so a late older one is ignored.
         #[serde(default)]
         seq: u64,
@@ -508,10 +585,12 @@ impl Body {
             Body::Room {
                 seats,
                 map,
+                options,
                 rejoin,
                 watch,
                 ..
             } => {
+                *options = options.clamped();
                 *watch = watch.map(|secs| secs.min(WATCH_DELAY_MAX));
                 *rejoin = rejoin.map(|secs| secs.min(REJOIN_MAX));
                 clean_seat_names(seats);
@@ -964,6 +1043,7 @@ mod tests {
             title: "Friday 1v1".into(),
             map: "Lava Run".into(),
             commander_death: true,
+            options: Default::default(),
             ask: true,
             btm: "0.1.3 (a7e3c43)".into(),
             seats: vec![
@@ -1167,6 +1247,7 @@ mod tests {
                 seats: content().seats,
                 map: "Lava Run".into(),
                 commander_death: false,
+                options: Default::default(),
                 seq: 7,
                 invite: Some("INVITE-CODE".into()),
                 mods: Some(Vec::new()),
@@ -1181,6 +1262,7 @@ mod tests {
                 seats: vec![],
                 map: "Lava Run".into(),
                 commander_death: true,
+                options: Default::default(),
                 seq: 8,
                 invite: None,
                 mods: Some(Vec::new()),
@@ -1333,6 +1415,51 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn match_options_are_left_out_when_usual_and_kept_in_bounds() {
+        let mut c = content();
+        assert!(!c.to_json().contains("options"));
+        c.options = MatchOptions {
+            random_starts: true,
+            mapped: true,
+            sight: Sight::Permanent,
+            difficulty: Difficulty::Hard,
+            metal: 5000,
+            energy: 200,
+        };
+        let json: serde_json::Value = serde_json::from_str(&c.to_json()).unwrap();
+        let wire = serde_json::json!({
+            "random_starts": 1, "mapped": 1, "sight": "permanent", "difficulty": "hard",
+            "metal": 5000, "energy": 200
+        });
+        assert_eq!(json["options"], wire);
+        let keys = Keys::generate();
+        let event = c.to_event(&keys, G, Timestamp::now()).unwrap();
+        let read = Listing::from_event(&event, Timestamp::now().as_secs());
+        assert_eq!(read.unwrap().unwrap().content, c);
+
+        let room = |options: serde_json::Value| {
+            let json = serde_json::json!({
+                "v": 1, "game": G, "type": "room", "seats": [], "map": "m", "commander_death": 0,
+                "options": options
+            });
+            Message::from_json(&json.to_string())
+        };
+        let some = serde_json::json!({ "sight": "circular", "metal": 4_000_000_000u32 });
+        match room(some).unwrap().unwrap().body {
+            Body::Room { options, .. } => {
+                let kept = MatchOptions {
+                    sight: Sight::Circular,
+                    metal: RESOURCES_MAX,
+                    ..MatchOptions::default()
+                };
+                assert_eq!(options, kept);
+            }
+            b => panic!("{b:?}"),
+        }
+        assert!(room(serde_json::json!({ "sight": "xray" })).is_err());
     }
 
     #[test]
@@ -1768,6 +1895,7 @@ mod tests {
             seats,
             map: "Lava\u{00AD} Run".into(),
             commander_death: false,
+            options: Default::default(),
             seq: 1,
             invite: None,
             mods: Some(Vec::new()),
@@ -1794,6 +1922,7 @@ mod tests {
             seats: c.seats.clone(),
             map: "m".into(),
             commander_death: false,
+            options: Default::default(),
             seq: 1,
             invite: None,
             mods: Some(Vec::new()),
