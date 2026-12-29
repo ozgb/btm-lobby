@@ -116,6 +116,13 @@ impl Identity {
     }
 }
 
+impl From<Keys> for Identity {
+    /// Not stored.
+    fn from(keys: Keys) -> Self {
+        Self { keys }
+    }
+}
+
 impl fmt::Debug for Identity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Identity")

@@ -486,6 +486,7 @@ dependencies = [
  "iced_test",
  "lobby-core",
  "lobby-net",
+ "nostr-sdk",
  "notify-rust",
  "percent-encoding",
  "png",

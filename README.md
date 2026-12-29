@@ -18,6 +18,14 @@ Making a mod? [docs/MOD_AUTHORS.md](docs/MOD_AUTHORS.md) says how to get it read
 
 A local relay: `dev/relay.sh start` runs strfry in Docker on `ws://127.0.0.1:7777`; `dev/relay.sh stop` stops it.
 
+Fill it with made-up data, to have something on every page:
+
+```
+cargo run -p btm-lobby --example seed -- --me <your npub>
+```
+
+It publishes players, mods, mod packs, votes and comments, and stays to host rooms and to serve the mods' files until Ctrl+C. Run the app with `BTM_LOBBY_RELAYS=ws://127.0.0.1:7777` and `BTM_LOBBY_NET=loopback` beside it: you can join the rooms, whose hosts answer but never start a match, and install the mods. The rooms use a real btm release, which the lobby downloads when you join. With `--me` some of the players follow you and write to you; their messages are under Requests until you follow them. The mods are by people you don't follow either, so tick "Show mods from authors you don't follow". With `--once` it only publishes. Running it again adds nothing twice, it refuses relays that aren't on this machine, and `dev/relay.sh stop` forgets everything.
+
 Run the app: `cargo run -p btm-lobby`. Two lobbies on one machine: give each its own `BTM_LOBBY_CONFIG_DIR` (and `BTM_LOBBY_DATA_DIR`, where downloaded btm releases and the logs of btm are kept, and `BTM_MOD_STORE`, btm's mod store, if they shouldn't share them), and set `BTM_LOBBY_RELAYS=ws://127.0.0.1:7777` and `BTM_LOBBY_NET=loopback`.
 
 The end-to-end test plays a real match between two lobbies (skipped unless `BTM_LOBBY_E2E_BTM` is set):
