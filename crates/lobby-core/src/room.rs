@@ -10,8 +10,8 @@ use nostr::prelude::PublicKey;
 use crate::mods::{Digest, RoomMod, check_room_mods, is_computer_name};
 use crate::protocol::{
     Body, CHAT_MAX, ListingContent, ListingState, MAP_MAX, MAX_COLOR, MAX_SEATS, MAX_TEAM,
-    MIN_SEATS, Message, REJOIN_MAX, RefuseReason, Rgb, Seat, SeatComputer, SeatKind, SeatReady,
-    Side, Suggestion, TITLE_MAX, WATCH_DELAY_MAX,
+    MIN_SEATS, MatchOptions, Message, REJOIN_MAX, RefuseReason, Rgb, Seat, SeatComputer, SeatKind,
+    SeatReady, Side, Suggestion, TITLE_MAX, WATCH_DELAY_MAX,
 };
 use crate::settings::clean_name;
 use crate::text::clean_text;
@@ -242,6 +242,7 @@ pub struct LaunchPlan {
     pub game: String,
     pub map: String,
     pub commander_death: bool,
+    pub options: MatchOptions,
     pub mods: Vec<RoomMod>,
     pub players: Vec<PlanSlot>,
 }
@@ -290,6 +291,7 @@ pub struct Room {
     title: String,
     map: String,
     commander_death: bool,
+    options: MatchOptions,
     mods: Vec<RoomMod>,
     mods_rev: u64,
     /// The last `rev` that a seat's `ready` was given.
@@ -356,6 +358,7 @@ impl Room {
             title: clean_text(&setup.title, TITLE_MAX),
             map: clean_text(&setup.map, MAP_MAX),
             commander_death: setup.commander_death,
+            options: MatchOptions::default(),
             mods: setup.mods,
             mods_rev: 0,
             ready_rev: 0,
@@ -400,6 +403,10 @@ impl Room {
 
     pub fn commander_death(&self) -> bool {
         self.commander_death
+    }
+
+    pub fn options(&self) -> MatchOptions {
+        self.options
     }
 
     /// The mods, in load order.
@@ -701,6 +708,7 @@ impl Room {
             title: self.title.clone(),
             map: self.map.clone(),
             commander_death: self.commander_death,
+            options: self.options,
             ask: self.admit != Admit::Everyone,
             btm: self.btm.clone(),
             mods: Some(self.mods.clone()),
@@ -753,6 +761,17 @@ impl Room {
             self.commander_death = on;
             self.ask_ready_again();
         }
+        Ok(self.room_to_all())
+    }
+
+    pub fn set_options(&mut self, options: MatchOptions) -> Result<Vec<Outgoing>, RoomError> {
+        self.require_open()?;
+        let options = options.clamped();
+        if options == self.options {
+            return Ok(Vec::new());
+        }
+        self.options = options;
+        self.ask_ready_again();
         Ok(self.room_to_all())
     }
 
@@ -1086,6 +1105,7 @@ impl Room {
             game: self.game.clone(),
             map: self.map.clone(),
             commander_death: self.commander_death,
+            options: self.options,
             mods: self.mods.clone(),
             players,
         };
@@ -1647,6 +1667,7 @@ impl Room {
             seats: self.seats.clone(),
             map: self.map.clone(),
             commander_death: self.commander_death,
+            options: self.options,
             seq: self.seq,
             invite: Some(self.invite.clone()),
             mods: Some(self.mods.clone()),
@@ -1784,6 +1805,7 @@ pub struct GuestView {
     seats: Vec<Seat>,
     map: String,
     commander_death: bool,
+    options: MatchOptions,
     /// `None` when this lobby can't read them.
     mods: Option<Vec<RoomMod>>,
     mods_rev: u64,
@@ -1818,6 +1840,7 @@ impl GuestView {
             seats: Vec::new(),
             map: String::new(),
             commander_death: false,
+            options: MatchOptions::default(),
             mods: Some(Vec::new()),
             mods_rev: 0,
             mods_ready: None,
@@ -1899,6 +1922,7 @@ impl GuestView {
         view.seats = listing.content.seats.clone();
         view.map = listing.content.map.clone();
         view.commander_death = listing.content.commander_death;
+        view.options = listing.content.options;
         view.mods = listing.content.mods.clone();
         view.mods_rev = listing.content.mods_rev;
         view
@@ -1926,6 +1950,10 @@ impl GuestView {
 
     pub fn commander_death(&self) -> bool {
         self.commander_death
+    }
+
+    pub fn options(&self) -> MatchOptions {
+        self.options
     }
 
     /// The room's mods in load order, or `None` when this lobby can't read them.
@@ -2156,6 +2184,7 @@ impl GuestView {
                 seats,
                 map,
                 commander_death,
+                options,
                 seq,
                 invite,
                 mods,
@@ -2176,6 +2205,7 @@ impl GuestView {
                 self.seats = seats.clone();
                 self.map = map.clone();
                 self.commander_death = *commander_death;
+                self.options = *options;
                 self.mods.clone_from(mods);
                 self.mods_rev = *mods_rev;
                 self.started = *started;

@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use lobby_core::protocol::{
-    Body, Build, Listing, ListingContent, ListingState, Message, REJOIN_MAX,
+    Body, Build, Listing, ListingContent, ListingState, MatchOptions, Message, REJOIN_MAX,
 };
 use lobby_core::room::{GuestStatus, GuestView, Heard, Outgoing};
 use lobby_net::{Ended, Outcome, Outside, invite_addr, invite_code};
@@ -87,7 +87,13 @@ impl Lobby {
         self.with_room(|r| r.set_rejoin_secs(kept))
     }
 
-    pub(super) fn match_flags(&mut self, token: u64, rejoin: bool, watch: bool) -> Vec<Effect> {
+    pub(super) fn match_flags(
+        &mut self,
+        token: u64,
+        rejoin: bool,
+        watch: bool,
+        options: bool,
+    ) -> Vec<Effect> {
         let Session::Host(h) = &mut self.session else {
             return Vec::new();
         };
@@ -96,6 +102,7 @@ impl Lobby {
         }
         h.takes_rejoin = rejoin;
         h.takes_watch = watch;
+        h.takes_options = Some(options);
         let kept = rejoin.then_some(h.rejoin_secs);
         if h.room.is_none() {
             return Vec::new();
@@ -283,6 +290,7 @@ impl Lobby {
                 title: saved.title,
                 map: saved.map,
                 commander_death: false,
+                options: MatchOptions::default(),
                 ask: false,
                 btm: saved.btm,
                 mods: Some(Vec::new()),

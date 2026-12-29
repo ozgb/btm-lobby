@@ -21,7 +21,7 @@ use btm_lobby::lobby::mods::{ModMsg, PromptStage};
 use btm_lobby::lobby::{BtmChoice, Connection, GuestPhase, HostPhase, Lobby, Msg, Page, Session};
 use btm_lobby::services::{BtmFiles, Services, now};
 use btm_lobby::store::{Store, sha256};
-use lobby_core::protocol::{Rgb, SeatKind};
+use lobby_core::protocol::{Difficulty, MatchOptions, Rgb, SeatKind, Sight};
 use lobby_core::{Identity, Settings};
 use lobby_net::{Mode, Outcome};
 
@@ -389,6 +389,22 @@ fn two_lobbies_host_join_chat_and_play_a_match() {
             })
             .await;
             eprintln!("the guest plays in {green}");
+        }
+        if host.lobby().can_set_options() {
+            let options = MatchOptions {
+                random_starts: true,
+                mapped: true,
+                sight: Sight::Circular,
+                difficulty: Difficulty::Hard,
+                metal: 5000,
+                energy: 10_000,
+            };
+            host.send(Msg::MatchOptions(options));
+            until(&clock, &mut host, &mut guest, 30, "the match options", |h, g| {
+                [h, g].iter().all(|l| l.room_options() == options)
+            })
+            .await;
+            eprintln!("the match plays with {options:?}");
         }
         if let Ok(m) = std::env::var("BTM_LOBBY_E2E_MOD") {
             for (i, m) in m.split(',').enumerate() {

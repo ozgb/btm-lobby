@@ -44,8 +44,8 @@ use lobby_core::marks::{MarkChange, ModKey, ModMark, Subject, Vote, What};
 use lobby_core::mods::{Digest, ModDraft, ModListing, ModVersion, PartSources, RoomMod, Topic};
 use lobby_core::packs::{PackBody, PackKey, PublishedPack};
 use lobby_core::protocol::{
-    Body, Build, Incoming, Listing, ListingContent, ListingState, Message, Rgb, SeatComputer,
-    SeatKind, Side, Suggestion,
+    Body, Build, Incoming, Listing, ListingContent, ListingState, MatchOptions, Message, Rgb,
+    SeatComputer, SeatKind, Side, Sight, Suggestion,
 };
 use lobby_core::room::DECLINES_MAX;
 use lobby_core::settings::{BtmConfig, News};
@@ -1703,6 +1703,7 @@ fn friends_following_and_followers() {
             title: "t".into(),
             map: "m".into(),
             commander_death: true,
+            options: Default::default(),
             ask: false,
             btm: "0.1.0 (aaaaaaa)".into(),
             seats: vec![],
@@ -1763,6 +1764,7 @@ fn a_listing_whose_game_id_is_not_16_hex_digits_is_dropped() {
                 title: "t".into(),
                 map: "m".into(),
                 commander_death: true,
+                options: Default::default(),
                 ask: false,
                 btm: "0.1.0 (aaaaaaa)".into(),
                 seats: vec![],
@@ -2689,6 +2691,34 @@ fn ais_that_make_the_match_text_too_long_hold_the_start() {
     assert!(!kinds(&w.take(&hk)).contains(&"start-host"));
     w.send(hk, Msg::SeatComputer(2, None));
     assert_eq!(w.get(&hk).check_start(), Ok(()));
+
+    let token = match w.get(&hk).session() {
+        Session::Host(h) => h.token,
+        s => panic!("{s:?}"),
+    };
+    let flags = Msg::MatchFlags {
+        token,
+        rejoin: true,
+        watch: true,
+        options: true,
+    };
+    w.send(hk, flags);
+    // the options of three players: 21 bytes are left
+    let mapped = MatchOptions {
+        mapped: true,
+        ..Default::default()
+    };
+    w.send(hk, Msg::MatchOptions(mapped));
+    readies(&mut w, gk);
+    assert_eq!(w.get(&hk).check_start(), Ok(()));
+    let rich = MatchOptions {
+        metal: 5000,
+        ..Default::default()
+    };
+    w.send(hk, Msg::MatchOptions(rich));
+    readies(&mut w, gk);
+    let why = w.get(&hk).check_start().unwrap_err();
+    assert!(why.contains("set the match options back"), "{why}");
 }
 
 #[test]
@@ -3026,6 +3056,7 @@ fn a_guest_does_not_start_btm_with_an_invite_it_cannot_read() {
             seats,
             map: "m".into(),
             commander_death: false,
+            options: Default::default(),
             seq: 1000,
             invite: Some("not an invite".into()),
             mods: Some(Vec::new()),
@@ -3423,6 +3454,7 @@ fn a_listing_whose_build_cannot_be_read_cannot_be_joined() {
             title: "old".into(),
             map: "Painted Desert".into(),
             commander_death: true,
+            options: Default::default(),
             ask: false,
             btm: "0.1.3 (a7e3c43)".into(),
             seats: vec![
@@ -10140,6 +10172,7 @@ fn playing() -> (World, PublicKey, PublicKey) {
             token,
             rejoin: true,
             watch: true,
+            options: true,
         },
     );
     assert_eq!(w.get(&gk).rejoin_setting(), Some((300, false)));
@@ -10160,6 +10193,54 @@ fn playing() -> (World, PublicKey, PublicKey) {
     w.take(&hk);
     w.take(&gk);
     (w, hk, gk)
+}
+
+#[test]
+fn match_options_are_set_once_btm_knows_them_and_given_to_it() {
+    let options = MatchOptions {
+        mapped: true,
+        sight: Sight::Circular,
+        energy: 5000,
+        ..Default::default()
+    };
+    for knows in [true, false] {
+        let (mut w, hk, gk) = seated();
+        w.send(hk, Msg::MatchOptions(options));
+        assert!(w.get(&hk).room_options().is_default(), "btm hasn't said");
+        let token = match w.get(&hk).session() {
+            Session::Host(h) => h.token,
+            s => panic!("{s:?}"),
+        };
+        let flags = Msg::MatchFlags {
+            token,
+            rejoin: true,
+            watch: true,
+            options: knows,
+        };
+        w.send(hk, flags);
+        assert_eq!(w.get(&hk).can_set_options(), knows);
+        assert!(!w.get(&gk).can_set_options());
+        w.send(gk, Msg::MatchOptions(options));
+        assert!(w.get(&gk).room_options().is_default(), "a guest");
+        w.send(hk, Msg::MatchOptions(options));
+        let now = if knows { options } else { Default::default() };
+        assert_eq!(w.get(&hk).room_options(), now);
+        assert_eq!(w.get(&gk).room_options(), now);
+        assert_eq!(w.get(&gk).games()[0].content.options, now);
+        readies(&mut w, gk);
+        w.take(&hk);
+        w.send(hk, Msg::Start);
+        let launch = w.take(&hk).into_iter().find_map(|e| match e {
+            Effect::StartHost { launch, .. } => Some(launch),
+            _ => None,
+        });
+        let given = launch.expect("btm starts").options;
+        assert_eq!(given.is_some(), knows);
+        if let Some(o) = given {
+            assert!(o.mapped && !o.random_starts && o.sight == lobby_net::Sight::Circular);
+            assert_eq!((o.metal, o.energy), (1000, 5000));
+        }
+    }
 }
 
 /// The guest's way back, up to its btm starting.
@@ -10353,6 +10434,7 @@ fn asks_to_watch(who: JoinRule) -> (World, PublicKey, PublicKey) {
             token,
             rejoin: false,
             watch: true,
+            options: true,
         },
     );
     assert!(!w.get(&hk).watch_setting().unwrap().on, "off by default");

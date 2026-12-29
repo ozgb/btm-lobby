@@ -3,7 +3,7 @@
 use lobby_net::{
     EXTRA_ARGS_ENV, Error, GuestLaunch, HostLaunch, LOCKSTEP_FILE, LOGS_KEPT, ModArg, ModSet,
     Outcome, REJOIN_FILE, Seat, Secret, Side, btm_check_mods, btm_config_schema, btm_mods,
-    btm_takes_own_colors, btm_takes_rejoin, btm_version,
+    btm_takes_match_options, btm_takes_own_colors, btm_takes_rejoin, btm_takes_watch, btm_version,
 };
 use std::io::BufRead;
 use std::net::Ipv4Addr;
@@ -45,6 +45,14 @@ fn main() {
     }
     if args.first().is_some_and(|a| a == "--rejoin-secs") {
         eprintln!("btm-playtest: --rejoin-secs is for --host");
+        std::process::exit(1);
+    }
+    if args.first().is_some_and(|a| a == "--mapping") {
+        eprintln!("btm-playtest: --mapping is for --host --map");
+        std::process::exit(1);
+    }
+    if args.first().is_some_and(|a| a == "--watchers") {
+        eprintln!("btm-playtest: unknown argument --watchers");
         std::process::exit(1);
     }
     if let Some(at) = args.iter().position(|a| a == "--net-out") {
@@ -184,6 +192,7 @@ fn host(net_out: PathBuf) -> HostLaunch {
             },
         ],
         commander_death: false,
+        options: None,
         mods: Default::default(),
         name: "host".into(),
         net_out,
@@ -461,6 +470,8 @@ fn the_version_is_read_from_btm() {
     assert!(btm_mods(Path::new("/nonexistent/btm-playtest")).is_err());
     assert!(btm_takes_own_colors(&me()).unwrap());
     assert!(btm_takes_rejoin(&me()).unwrap());
+    assert!(btm_takes_match_options(&me()).unwrap());
+    assert!(!btm_takes_watch(&me()).unwrap());
     assert!(btm_takes_own_colors(Path::new("/nonexistent/btm-playtest")).is_err());
     let check = |store: &str| {
         let mods = vec![ModArg {

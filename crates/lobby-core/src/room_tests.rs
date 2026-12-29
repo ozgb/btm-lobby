@@ -320,6 +320,7 @@ fn host_only_messages_from_guests_are_dropped() {
             seats: vec![],
             map: "x".into(),
             commander_death: false,
+            options: Default::default(),
             seq: 99,
             invite: None,
             mods: Some(Vec::new()),
@@ -878,6 +879,38 @@ fn map_and_options_are_broadcast() {
     assert_eq!(r.listing().title, "New title");
 }
 
+fn mapped() -> MatchOptions {
+    MatchOptions {
+        mapped: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn match_options_reach_the_guests_the_listing_and_the_plan() {
+    let (mut r, _) = room(3);
+    let mut a = seat_view(&mut r, "alice");
+    assert!(a.options().is_default());
+    assert!(r.set_options(MatchOptions::default()).unwrap().is_empty());
+    let much = MatchOptions {
+        metal: 50_000,
+        energy: 0,
+        ..mapped()
+    };
+    let out = r.set_options(much).unwrap();
+    a.handle(r.host(), &out[0].message);
+    let kept = MatchOptions {
+        metal: 10_000,
+        energy: 200,
+        ..mapped()
+    };
+    assert_eq!((a.options(), r.listing().options), (kept, kept));
+    says(&mut r, &mut a, true);
+    let (plan, _) = r.start().unwrap();
+    assert_eq!(plan.options, kept);
+    assert!(r.set_options(mapped()).is_err(), "once started");
+}
+
 #[test]
 fn room_seq_counts_up() {
     let (mut r, _) = room(3);
@@ -1036,6 +1069,7 @@ fn guest_ignores_strangers_and_stale_rooms() {
             seats: vec![],
             map: map.into(),
             commander_death: false,
+            options: Default::default(),
             seq,
             invite: None,
             mods: Some(Vec::new()),
@@ -1342,6 +1376,7 @@ fn an_accept_that_a_room_overtook_keeps_the_newer_invite() {
         seats: vec![],
         map: "m".into(),
         commander_death: false,
+        options: Default::default(),
         seq: 3,
         invite: Some("NEWER".into()),
         mods: Some(Vec::new()),
@@ -1864,9 +1899,10 @@ fn everyone_sees_who_is_ready_but_the_listing_does_not() {
 #[test]
 fn a_changed_match_asks_everyone_to_be_ready_again() {
     type Change = fn(&mut Room) -> Vec<Outgoing>;
-    let changes: [(&str, Change); 3] = [
+    let changes: [(&str, Change); 4] = [
         ("map", |r| r.set_map("Two Rivers").unwrap()),
         ("rules", |r| r.set_commander_death(false).unwrap()),
+        ("options", |r| r.set_options(mapped()).unwrap()),
         ("mods", |r| r.set_mods(vec![a_mod(1)]).unwrap()),
     ];
     for (what, change) in changes {
@@ -1949,6 +1985,7 @@ fn a_guest_is_not_asked_by_an_older_host() {
         seats,
         map: "m".into(),
         commander_death: false,
+        options: Default::default(),
         seq: 1,
         invite: None,
         mods: Some(Vec::new()),

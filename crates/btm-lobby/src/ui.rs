@@ -49,7 +49,10 @@ use lobby_core::PublicKey;
 use lobby_core::marks::Subject;
 use lobby_core::mods::{TOPICS_MAX, Topic};
 use lobby_core::protocol::ListingState;
-use lobby_core::protocol::{Build, Listing, MAP_MAX, MAX_TEAM, SeatKind, Side};
+use lobby_core::protocol::{
+    Build, Difficulty, Listing, MAP_MAX, MAX_TEAM, MatchOptions, RESOURCES_MAX, RESOURCES_MIN,
+    SeatKind, Side, Sight,
+};
 use lobby_core::room::DECLINES_MAX;
 use lobby_core::settings::News;
 use lobby_net::{BtmLog, Outcome};
@@ -556,6 +559,7 @@ fn rules(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
         _ => text("You play on when you lose your commander").into(),
     };
     parts.push(theme::field("Commander", "", commander, narrow));
+    match_options(lobby, narrow, &mut parts);
     if let Some((secs, mine)) = lobby.rejoin_setting() {
         let kept: Element<'_, Msg> = if mine {
             pick_list(
@@ -591,6 +595,148 @@ fn rules(lobby: &Lobby, narrow: bool) -> Element<'_, Msg> {
     strip(theme::parts(parts), narrow)
         .padding([PAD, 0.0])
         .into()
+}
+
+/// The game's own match options, as the host picks them and guests read them.
+fn match_options<'a>(lobby: &'a Lobby, narrow: bool, parts: &mut Vec<Element<'a, Msg>>) {
+    fn choice<T: Copy + PartialEq + 'static>(
+        all: Vec<T>,
+        now: T,
+        says: fn(T) -> String,
+        mine: bool,
+        set: impl Fn(T) -> MatchOptions + 'static,
+    ) -> Element<'static, Msg> {
+        if !mine {
+            return text(says(now)).into();
+        }
+        let all: Vec<_> = all.into_iter().map(|v| Said(v, says)).collect();
+        pick_list(all, Some(Said(now, says)), move |s| {
+            Msg::MatchOptions(set(s.0))
+        })
+        .into()
+    }
+
+    let o = lobby.room_options();
+    let mine = lobby.can_set_options();
+    let starts = choice(
+        vec![false, true],
+        o.random_starts,
+        |random| match random {
+            false => "Fixed: each seat has its own".into(),
+            true => "Random".into(),
+        },
+        mine,
+        move |random_starts| MatchOptions { random_starts, ..o },
+    );
+    let mapping = choice(
+        vec![false, true],
+        o.mapped,
+        |mapped| match mapped {
+            false => "Unmapped: black until explored".into(),
+            true => "Mapped: visible from the start".into(),
+        },
+        mine,
+        move |mapped| MatchOptions { mapped, ..o },
+    );
+    let sight = choice(
+        vec![Sight::True, Sight::Circular, Sight::Permanent],
+        o.sight,
+        |sight| match sight {
+            Sight::True => "True: hills block the view".into(),
+            Sight::Circular => "Circular: hills don't block the view".into(),
+            Sight::Permanent => "Permanent: explored land stays in view".into(),
+        },
+        mine,
+        move |sight| MatchOptions { sight, ..o },
+    );
+    let metal = choice(
+        resource_choices(o.metal),
+        o.metal,
+        |n| format!("{n} metal"),
+        mine,
+        move |metal| MatchOptions { metal, ..o },
+    );
+    let energy = choice(
+        resource_choices(o.energy),
+        o.energy,
+        |n| format!("{n} energy"),
+        mine,
+        move |energy| MatchOptions { energy, ..o },
+    );
+    let difficulty = choice(
+        vec![Difficulty::Easy, Difficulty::Medium, Difficulty::Hard],
+        o.difficulty,
+        |d| match d {
+            Difficulty::Easy => "Easy".into(),
+            Difficulty::Medium => "Medium".into(),
+            Difficulty::Hard => "Hard".into(),
+        },
+        mine,
+        move |difficulty| MatchOptions { difficulty, ..o },
+    );
+    let resources = row![metal, energy].spacing(GAP * 2.0).wrap();
+    parts.extend([
+        theme::field("Start positions", "", starts, narrow),
+        theme::field("Mapping", "", mapping, narrow),
+        theme::field("Line of sight", "", sight, narrow),
+        theme::field("Everyone starts with", "", resources, narrow),
+        theme::field("Computer players", "", difficulty, narrow),
+    ]);
+    if matches!(lobby.session(), Session::Host(h) if h.takes_options == Some(false)) {
+        parts.push(
+            small("This room's btm is too old to change these: host with a newer one.").into(),
+        );
+    }
+}
+
+/// What a row of the games list says of options that aren't the game's usual ones.
+fn unusual_options(o: &MatchOptions) -> Vec<String> {
+    let usual = MatchOptions::default();
+    let mut says = Vec::new();
+    if o.random_starts {
+        says.push("random starts".to_string());
+    }
+    if o.mapped {
+        says.push("mapped".to_string());
+    }
+    match o.sight {
+        Sight::True => {}
+        Sight::Circular => says.push("circular line of sight".to_string()),
+        Sight::Permanent => says.push("permanent line of sight".to_string()),
+    }
+    if o.metal != usual.metal {
+        says.push(format!("{} metal", o.metal));
+    }
+    if o.energy != usual.energy {
+        says.push(format!("{} energy", o.energy));
+    }
+    says
+}
+
+/// The amounts btm's own skirmish screen offers, and the room's when it isn't one of them.
+fn resource_choices(now: u32) -> Vec<u32> {
+    let mut all = vec![RESOURCES_MIN];
+    all.extend((500..=RESOURCES_MAX).step_by(500));
+    if let Err(at) = all.binary_search(&now) {
+        all.insert(at, now);
+    }
+    all
+}
+
+/// A value of a list, with the words for it.
+#[derive(Clone, Copy)]
+struct Said<T>(T, fn(T) -> String);
+
+impl<T: PartialEq> PartialEq for Said<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<T: Copy> fmt::Display for Said<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&(self.1)(self.0))
+    }
 }
 
 /// "Let people watch", with who may and how far behind, as the host sets it and guests read it.
@@ -1860,6 +2006,7 @@ fn game_row(lobby: &Lobby, l: Listing, lit: bool, narrow: bool) -> Element<'_, M
     if l.content.commander_death {
         more.push("commander death".to_string());
     }
+    more.extend(unusual_options(&l.content.options));
     let (needs, get) = match lobby.listing_build(&l) {
         Some((Build::Release(_), true)) => (None, false),
         Some((Build::Release(id), false)) => (Some(format!("needs btm {id}")), true),

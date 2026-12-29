@@ -1157,17 +1157,19 @@ impl Services {
                 self.open_endpoint(token, Role::Guest, Some(port))
             }
             Effect::AskMatchFlags { token, program } => Box::pin(async move {
-                let (rejoin, watch) = blocking(move || {
+                let (rejoin, watch, options) = blocking(move || {
                     let rejoin = lobby_net::btm_takes_rejoin(&program).unwrap_or(false);
                     let watch = lobby_net::btm_takes_watch(&program).unwrap_or(false);
-                    Ok((rejoin, watch))
+                    let options = lobby_net::btm_takes_match_options(&program).unwrap_or(false);
+                    Ok((rejoin, watch, options))
                 })
                 .await
-                .unwrap_or((false, false));
+                .unwrap_or((false, false, false));
                 Some(Msg::MatchFlags {
                     token,
                     rejoin,
                     watch,
+                    options,
                 })
             }),
             Effect::TellBtm(lines) => {

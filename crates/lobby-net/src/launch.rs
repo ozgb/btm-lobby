@@ -126,6 +126,73 @@ impl ModSet {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sight {
+    True,
+    Circular,
+    Permanent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Difficulty {
+    Easy,
+    Medium,
+    Hard,
+}
+
+/// The game's own match options, beside the commander's death.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MatchOptions {
+    pub random_starts: bool,
+    pub mapped: bool,
+    pub sight: Sight,
+    pub difficulty: Difficulty,
+    /// What every player starts with, 200 to 10000 of each.
+    pub metal: u32,
+    pub energy: u32,
+}
+
+impl MatchOptions {
+    fn args(&self) -> Result<Vec<OsString>, Error> {
+        if [self.metal, self.energy]
+            .iter()
+            .any(|n| !(200..=10_000).contains(n))
+        {
+            return Err(bad("players start with 200 to 10000 metal and energy"));
+        }
+        let starts = if self.random_starts {
+            "random"
+        } else {
+            "fixed"
+        };
+        let mapping = if self.mapped { "mapped" } else { "unmapped" };
+        let sight = match self.sight {
+            Sight::True => "true",
+            Sight::Circular => "circular",
+            Sight::Permanent => "permanent",
+        };
+        let difficulty = match self.difficulty {
+            Difficulty::Easy => "easy",
+            Difficulty::Medium => "medium",
+            Difficulty::Hard => "hard",
+        };
+        Ok(vec![
+            "--start-positions".into(),
+            starts.into(),
+            "--mapping".into(),
+            mapping.into(),
+            "--line-of-sight".into(),
+            sight.into(),
+            "--difficulty".into(),
+            difficulty.into(),
+            "--start-metal".into(),
+            self.metal.to_string().into(),
+            "--start-energy".into(),
+            self.energy.to_string().into(),
+        ])
+    }
+}
+
 /// A host's btm (docs/DESIGN.md 3.1). The secret goes to btm's stdin, which stays open while btm runs.
 #[derive(Clone, Debug)]
 pub struct HostLaunch {
@@ -140,6 +207,8 @@ pub struct HostLaunch {
     /// Every slot, people and computers, in slot order: 2 to 10.
     pub seats: Vec<Seat>,
     pub commander_death: bool,
+    /// `None` for a btm that doesn't know the flags.
+    pub options: Option<MatchOptions>,
     pub mods: ModSet,
     pub name: String,
     pub net_out: PathBuf,
@@ -312,6 +381,9 @@ impl HostLaunch {
             "--net-out".into(),
             self.net_out.clone().into(),
         ]);
+        if let Some(o) = &self.options {
+            a.extend(o.args()?);
+        }
         if let Some(secs) = self.rejoin_secs {
             if secs > REJOIN_SECS_MAX {
                 return Err(bad(format!("a seat is kept at most {REJOIN_SECS_MAX} s")));
@@ -742,6 +814,7 @@ mod tests {
                 seat(Side::Arm, 0, 9, true),
             ],
             commander_death: true,
+            options: None,
             mods: ModSet::default(),
             name: "oscar".into(),
             net_out: "/runs/abc".into(),
@@ -874,6 +947,31 @@ mod tests {
         h.seats[3].computer = None;
         h.seats[1].computer = of("a", "hard");
         assert!(h.args().is_err(), "a person's seat");
+    }
+
+    #[test]
+    fn the_match_options_are_given_to_a_btm_that_knows_them() {
+        let mut h = host();
+        assert!(!strs(h.args().unwrap()).contains(&"--mapping".to_string()));
+        let options = MatchOptions {
+            random_starts: true,
+            mapped: true,
+            sight: Sight::Circular,
+            difficulty: Difficulty::Hard,
+            metal: 200,
+            energy: 10_000,
+        };
+        h.options = Some(options);
+        let a = strs(h.args().unwrap()).join(" ");
+        assert!(a.contains(
+            " --start-positions random --mapping mapped --line-of-sight circular \
+             --difficulty hard --start-metal 200 --start-energy 10000"
+        ));
+        h.options = Some(MatchOptions {
+            metal: 199,
+            ..options
+        });
+        assert!(h.args().is_err());
     }
 
     #[test]

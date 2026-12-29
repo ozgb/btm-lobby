@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use lobby_core::mods::{Digest, RoomMod};
-use lobby_core::protocol::{Rgb, SeatComputer};
+use lobby_core::protocol::{Difficulty, MatchOptions, Rgb, SeatComputer, SeatKind, Sight};
 use lobby_core::room::SeatChange;
 use lobby_core::text::clean_text;
 
@@ -23,6 +23,33 @@ const MATCH_TEXT_MAX: usize = 4096;
 /// start, but always has one digit.
 fn computer_line(place: usize, name: &str) -> String {
     format!("player0.computer {place} {name}\n")
+}
+
+/// btm's lines of the match text for the options that aren't its defaults, with this many players.
+/// It always writes the start positions, which are left out here.
+fn option_lines(o: &MatchOptions, players: usize) -> String {
+    let usual = MatchOptions::default();
+    let mut lines = String::new();
+    if o.mapped {
+        lines += "mapping 0\n";
+    }
+    lines += match o.sight {
+        Sight::True => "",
+        Sight::Circular => "los_type 0\n",
+        Sight::Permanent => "line_of_sight 0\n",
+    };
+    if o.difficulty != Difficulty::default() {
+        lines += "difficulty 0\n";
+    }
+    for (key, n, usual) in [
+        ("metal", o.metal, usual.metal),
+        ("energy", o.energy, usual.energy),
+    ] {
+        if n != usual {
+            lines += &format!("player0.{key} {n}\n").repeat(players);
+        }
+    }
+    lines
 }
 
 /// btm's lines of the match text for a set of mods (its spec 4.8), with zeros for the set's
@@ -179,9 +206,9 @@ impl Lobby {
             .collect()
     }
 
-    /// Why btm would find the match text too long with the AIs of the seats, which its check of
-    /// the mods alone doesn't see. The rest of the text isn't counted.
-    pub(super) fn computers_problem(&self) -> Option<String> {
+    /// Why btm would find the match text too long with the AIs of the seats and the match options,
+    /// which its check of the mods alone doesn't see. The rest of the text isn't counted.
+    pub(super) fn match_text_problem(&self) -> Option<String> {
         let mods = self.room_mods()?;
         let chosen = self.seats().iter().filter_map(|s| s.computer.as_ref());
         let computers: usize = chosen
@@ -190,19 +217,27 @@ impl Lobby {
                 Some(computer_line(at + 1, &c.name).len())
             })
             .sum();
-        if computers == 0 {
+        let seats = self.seats().iter();
+        let players = seats.filter(|s| s.kind != SeatKind::Open).count();
+        let options = option_lines(&self.room_options(), players).len();
+        if mods.is_empty() || computers + options == 0 {
             return None;
         }
         let installed = mods.iter().filter_map(|m| {
             let i = self.installed_mod(&m.digest)?;
             Some((m, &*i.manifest))
         });
-        let bytes = mod_lines(installed).len() + computers;
+        let bytes = mod_lines(installed).len() + computers + options;
         (bytes > MATCH_TEXT_MAX).then(|| {
-            "btm would refuse this match: the mods, their settings and the AIs of the computer \
-             players are too many for a match between people. Remove a mod, or give a computer \
-             player btm's own AI."
-                .into()
+            let less = match computers {
+                0 => "set the match options back to the usual ones",
+                _ => "give a computer player btm's own AI",
+            };
+            format!(
+                "btm would refuse this match: the mods, their settings, the match options and the \
+                 AIs of the computer players are too many for a match between people. Remove a \
+                 mod, or {less}."
+            )
         })
     }
 
