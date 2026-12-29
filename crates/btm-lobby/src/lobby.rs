@@ -1721,8 +1721,8 @@ impl Lobby {
                 (Some(_), HostPhase::Open) if self.room_mods_problem().is_some() => {
                     Err(self.room_mods_problem().unwrap_or_default())
                 }
-                (Some(_), HostPhase::Open) if self.computers_problem().is_some() => {
-                    Err(self.computers_problem().unwrap_or_default())
+                (Some(_), HostPhase::Open) if self.match_text_problem().is_some() => {
+                    Err(self.match_text_problem().unwrap_or_default())
                 }
                 (Some(r), HostPhase::Open) if self.map_problem(r.map()).is_some() => {
                     Err(self.map_problem(r.map()).unwrap_or_default())

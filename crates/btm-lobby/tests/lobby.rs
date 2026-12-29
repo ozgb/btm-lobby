@@ -2691,6 +2691,34 @@ fn ais_that_make_the_match_text_too_long_hold_the_start() {
     assert!(!kinds(&w.take(&hk)).contains(&"start-host"));
     w.send(hk, Msg::SeatComputer(2, None));
     assert_eq!(w.get(&hk).check_start(), Ok(()));
+
+    let token = match w.get(&hk).session() {
+        Session::Host(h) => h.token,
+        s => panic!("{s:?}"),
+    };
+    let flags = Msg::MatchFlags {
+        token,
+        rejoin: true,
+        watch: true,
+        options: true,
+    };
+    w.send(hk, flags);
+    // the options of three players: 21 bytes are left
+    let mapped = MatchOptions {
+        mapped: true,
+        ..Default::default()
+    };
+    w.send(hk, Msg::MatchOptions(mapped));
+    readies(&mut w, gk);
+    assert_eq!(w.get(&hk).check_start(), Ok(()));
+    let rich = MatchOptions {
+        metal: 5000,
+        ..Default::default()
+    };
+    w.send(hk, Msg::MatchOptions(rich));
+    readies(&mut w, gk);
+    let why = w.get(&hk).check_start().unwrap_err();
+    assert!(why.contains("set the match options back"), "{why}");
 }
 
 #[test]
