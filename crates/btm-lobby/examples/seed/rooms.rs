@@ -189,6 +189,18 @@ fn hears(room: &mut Room, from: PublicKey, message: &Message) -> Vec<Outgoing> {
     out
 }
 
+/// Of two listings within one second the relay may keep the older, so what it refuses is published
+/// again with a later date.
+async fn insist<F: Future<Output = lobby_core::Result<()>>>(
+    publish: impl Fn() -> F,
+) -> lobby_core::Result<()> {
+    if publish().await.is_ok() {
+        return Ok(());
+    }
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    publish().await
+}
+
 fn is_ready(room: &Room, guest: PublicKey) -> bool {
     let mut seats = room.seats().iter();
     seats.any(|s| s.pubkey == Some(guest) && s.is_ready() == Some(true))
@@ -240,13 +252,13 @@ async fn host(
         let soon = || tokio::time::Instant::now() + THINKS;
         thinks_until = (asked && has_seat).then(|| thinks_until.unwrap_or_else(soon));
         if room.listing() != before
-            && let Err(e) = listing.update(room.listing()).await
+            && let Err(e) = insist(|| listing.update(room.listing())).await
         {
             eprintln!("the listing of {} is out of date: {e}", before.title);
         }
     }
     send(&client, room.close()).await;
-    listing.close().await?;
+    insist(|| listing.close()).await?;
     client.shutdown().await;
     Ok(())
 }
