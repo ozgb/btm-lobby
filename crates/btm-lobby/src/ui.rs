@@ -987,7 +987,9 @@ fn header(lobby: &Lobby, width: f32) -> Element<'_, Msg> {
     }
     if lobby.profile().is_none() {
         match lobby.page_below() {
-            Page::Mods if let Some(f) = lobby.publish_form() => {
+            Page::Mods
+                if let Some(f) = lobby.publish_form().filter(|_| !lobby.publishes_game()) =>
+            {
                 let close =
                     (f.stage != PublishStage::Publishing).then(|| act(ModMsg::ClosePublish));
                 let mut actions = vec![quiet("Cancel").on_press_maybe(close).into()];
@@ -3187,11 +3189,11 @@ fn mod_author(lobby: &Lobby, l: &ModLabel) -> Element<'static, Msg> {
 
 /// Whether the mods page shows packs: a game's mods are chosen from the mods.
 fn lists_packs(lobby: &Lobby) -> bool {
-    lobby.shows_packs() && !lobby.can_edit_mods()
+    lobby.publishes_game() || (lobby.shows_packs() && !lobby.can_edit_mods())
 }
 
 fn mods(lobby: &Lobby, narrow: bool, height: f32) -> Element<'_, Msg> {
-    if let Some(f) = lobby.publish_form() {
+    if let Some(f) = lobby.publish_form().filter(|_| !lobby.publishes_game()) {
         return publish_form(lobby, f, narrow);
     }
     let choosing = lobby.can_edit_mods();

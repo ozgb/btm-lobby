@@ -783,7 +783,10 @@ pub fn bookmark<'a, M: Clone + 'a>(press: M) -> Element<'a, M> {
         .height(QUIET)
         .style(button::secondary)
         .on_press(press);
-    hint(button, "Keep these mods as a mod pack")
+    hint(
+        button,
+        "Save these mods for yourself, as a private mod pack",
+    )
 }
 
 /// Stands in place of [`bookmark`] for mods that have one.

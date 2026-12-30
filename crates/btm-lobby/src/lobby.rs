@@ -2055,6 +2055,7 @@ impl Lobby {
         if self.color_picker().is_none() {
             self.color_picker = None;
         }
+        self.drop_form_of_past_game();
         fx.extend(self.keep_game_page());
         fx.extend(self.load_mod_maps());
         fx

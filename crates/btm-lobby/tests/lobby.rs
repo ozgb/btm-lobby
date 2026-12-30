@@ -7664,16 +7664,18 @@ fn digests(l: &Lobby) -> Vec<Digest> {
 
 /// What the services would answer to the one change of the packs in `fx`.
 fn packs_after(fx: &[Effect]) -> Vec<Pack> {
-    match fx {
-        [Effect::Packs(PackEffect::Files(changes))] => {
-            let saved = changes.iter().map(|c| match c {
-                PackChange::Save { pack, .. } => (**pack).clone(),
-                other => panic!("{other:?}"),
-            });
-            saved.collect()
-        }
+    let mut files = fx.iter().filter_map(|e| match e {
+        Effect::Packs(PackEffect::Files(changes)) => Some(changes),
+        _ => None,
+    });
+    let (Some(changes), None) = (files.next(), files.next()) else {
+        panic!("{fx:?}")
+    };
+    let saved = changes.iter().map(|c| match c {
+        PackChange::Save { pack, .. } => (**pack).clone(),
         other => panic!("{other:?}"),
-    }
+    });
+    saved.collect()
 }
 
 #[test]
@@ -7689,7 +7691,7 @@ fn a_pack_is_saved_from_a_room_and_loaded_into_it() {
         w.send(hk, Msg::Mods(m));
     }
     w.take(&hk);
-    w.send(hk, Msg::Packs(PackMsg::SaveGame));
+    w.send(hk, Msg::Packs(PackMsg::PublishGame));
     w.send(hk, Msg::Packs(PackMsg::Save));
     assert!(w.take(&hk).is_empty(), "it has no name yet");
     w.send(hk, Msg::Packs(PackMsg::Name("Friday".into())));
@@ -7702,14 +7704,14 @@ fn a_pack_is_saved_from_a_room_and_loaded_into_it() {
     assert!(w.get(&hk).pack_to_save().is_none(), "the window closes");
 
     w.send(hk, Msg::Mods(ModMsg::Remove(1)));
-    w.send(hk, Msg::Packs(PackMsg::SaveGame));
+    w.send(hk, Msg::Packs(PackMsg::PublishGame));
     w.send(hk, Msg::Packs(PackMsg::Name("friday".into())));
     assert!(w.get(&hk).pack_of_that_name().is_some());
     w.take(&hk);
     w.send(hk, Msg::Packs(PackMsg::Save));
     let replaced = packs_after(&w.take(&hk));
     assert_eq!((&replaced[0].id, replaced[0].mods.len()), (&id, 1));
-    w.send(hk, Msg::Packs(PackMsg::SaveGame));
+    w.send(hk, Msg::Packs(PackMsg::PublishGame));
     w.send(hk, Msg::Packs(PackMsg::CloseSave));
     w.send(hk, Msg::Packs(PackMsg::Save));
     assert!(w.take(&hk).is_empty(), "nothing after Cancel");
@@ -8201,6 +8203,139 @@ fn a_pack_goes_public_and_private_again() {
     does(&mut l, PackMsg::Ask(Question::Delete(at)));
     does(&mut l, PackMsg::Answer(true));
     assert!(l.packs().is_empty());
+}
+
+/// The answer to the query for packs in `fx`.
+fn no_packs_published(l: &mut Lobby, fx: &[Effect]) {
+    let tokens = fx.iter().filter_map(|e| match e {
+        Effect::Packs(PackEffect::Catalog { token, .. }) => Some(*token),
+        _ => None,
+    });
+    let [token] = tokens.collect::<Vec<_>>()[..] else {
+        panic!("{fx:?}")
+    };
+    l.update(pack(PackMsg::Catalog {
+        token,
+        result: Ok(Vec::new()),
+    }));
+}
+
+#[test]
+fn a_games_mods_are_published_from_the_game() {
+    let (mut l, _) = ready("Me");
+    let keys = a_mod("Keys", "0.2");
+    l.update(scanned(&[&keys]));
+    l.update(Msg::OpenHostForm);
+    l.update(Msg::Mods(ModMsg::Add(keys.digest)));
+    does(&mut l, PackMsg::PublishGame);
+    assert_eq!(l.page(), Page::Games, "asks for a name first");
+    does(&mut l, PackMsg::Name("Friday".into()));
+    let packs = packs_after(&l.update(pack(PackMsg::Save)));
+    let fx = l.update(pack(PackMsg::Saved(packs, None)));
+    assert_eq!(l.page(), Page::Mods);
+    assert_eq!(l.pack_form().unwrap().name, "Friday");
+    assert!(l.packs()[0].created_at.is_none(), "private until published");
+    no_packs_published(&mut l, &fx);
+
+    let fx = l.update(pack(PackMsg::Publish));
+    let [Effect::Packs(PackEffect::Publish(what))] = &fx[..] else {
+        panic!("{fx:?}")
+    };
+    let mut sent = what.pack.clone();
+    sent.created_at = Some(NOW);
+    sent.published = Some(sent.contents());
+    l.update(pack(PackMsg::PublishGame));
+    assert!(l.pack_form().unwrap().is_publishing, "it isn't replaced");
+    let done = PublishAnswer::Done(Box::new(sent));
+    does(&mut l, PackMsg::Published(Ok(done)));
+    assert_eq!(l.page(), Page::Games);
+    assert!(l.pack_form().is_none() && l.host_form().is_some());
+    assert!(l.packs()[0].created_at.is_some());
+}
+
+#[test]
+fn publishing_bookmarked_mods_has_their_name_and_cancel_goes_back() {
+    let (mut l, _) = ready("Me");
+    let keys = a_mod("Keys", "0.2");
+    l.update(scanned(&[&keys]));
+    l.update(Msg::OpenHostForm);
+    l.update(Msg::Mods(ModMsg::Add(keys.digest)));
+    l.update(pack(PackMsg::Bookmark(ModsOf::Game)));
+    let fx = does(&mut l, PackMsg::Save);
+    assert_eq!(kinds(&fx).len(), 1, "a bookmark is only saved");
+    assert_eq!(l.page(), Page::Games);
+
+    does(&mut l, PackMsg::PublishGame);
+    assert_eq!(l.pack_to_save().unwrap().name, l.packs()[0].name);
+    does(&mut l, PackMsg::Save);
+    assert_eq!((l.page(), l.packs().len()), (Page::Mods, 1));
+    does(&mut l, PackMsg::CloseForm);
+    assert_eq!(l.page(), Page::Games);
+    assert!(l.pack_form().is_none());
+
+    does(&mut l, PackMsg::PublishGame);
+    does(&mut l, PackMsg::Save);
+    l.update(Msg::Tab(Tab::Settings));
+    does(&mut l, PackMsg::CloseForm);
+    assert_eq!(l.page(), Page::Settings, "the player went elsewhere");
+}
+
+#[test]
+fn the_publish_form_opens_only_for_a_saved_pack_and_goes_with_its_game() {
+    let (mut l, _) = ready("Me");
+    let (keys, cobs) = (a_mod("Keys", "0.2"), a_mod("Cobs", "1"));
+    l.update(scanned(&[&keys, &cobs]));
+    let old = Pack::named("Friday", vec![RoomMod::new(cobs.digest)], &[]).unwrap();
+    let twin = Pack::named("Twin", vec![RoomMod::new(keys.digest)], &[]).unwrap();
+    let all = vec![old, twin];
+    l.update(pack(PackMsg::Saved(all.clone(), None)));
+    l.update(Msg::OpenHostForm);
+    l.update(Msg::Mods(ModMsg::Add(keys.digest)));
+
+    l.update(pack(PackMsg::PublishGame));
+    l.update(pack(PackMsg::Name("Friday".into())));
+    l.update(pack(PackMsg::Save));
+    l.update(pack(PackMsg::Saved(all.clone(), None)));
+    assert!(l.pack_form().is_none(), "it still has the old mods");
+    l.update(pack(PackMsg::Saved(all, Some("disk full".into()))));
+    assert!(l.pack_form().is_none());
+
+    l.update(pack(PackMsg::PublishGame));
+    l.update(pack(PackMsg::Name("Friday".into())));
+    does(&mut l, PackMsg::Save);
+    assert_eq!(l.pack_form().unwrap().id, "friday");
+    assert!(l.publishes_game());
+    l.update(Msg::Tab(Tab::Games));
+    assert!(l.pack_form().is_some());
+    l.update(Msg::CloseHostForm);
+    assert!(l.pack_form().is_none());
+}
+
+#[test]
+fn a_pack_named_after_the_match_started_is_saved_and_says_so() {
+    let (mut w, hk, gk) = seated();
+    let keys = a_mod("Keys", "0.2");
+    w.send(hk, scanned(&[&keys]));
+    w.send(hk, Msg::Mods(ModMsg::Add(keys.digest)));
+    for pk in [hk, gk] {
+        w.send(pk, plays_mods());
+        w.send(pk, scanned(&[&keys]));
+    }
+    takes_mods(&mut w, hk);
+    takes_mods(&mut w, gk);
+    readies(&mut w, gk);
+    w.send(gk, pack(PackMsg::PublishGame));
+    w.send(gk, pack(PackMsg::Name("Friday".into())));
+    w.send(hk, Msg::Start);
+    w.send(hk, Msg::BtmStarted(Ok(())));
+    assert_eq!(w.get(&hk).notice(), None);
+    let guest = w.lobbies.get_mut(&gk).unwrap();
+    assert_eq!(guest.notice(), None);
+    assert_eq!(guest.page(), Page::Match);
+    does(guest, PackMsg::Save);
+    assert_eq!((guest.page(), guest.packs().len()), (Page::Match, 1));
+    assert!(guest.pack_form().is_none());
+    assert!(guest.notice().unwrap().contains("not published"));
 }
 
 #[test]
