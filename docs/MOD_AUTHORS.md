@@ -1,6 +1,6 @@
 # Publishing a mod
 
-This guide takes a mod that works on your computer and makes it one that other players can find and download in btm-lobby. To make the mod itself, start with [Making a mod](https://github.com/ozgb/btm/blob/v0.2.0/USER_GUIDE.md#making-a-mod) in btm's user guide. You need btm 0.2.0 or later.
+This guide takes a mod that works on your computer and makes it one that other players can find and download in btm-lobby. To make the mod itself, start with [Making mods](https://github.com/ozgb/btm/blob/main/docs/modding.md) in btm's docs. You need btm 0.2.0 or later.
 
 btm-lobby doesn't host files. You put the mod on the web, for example in a GitHub repository, and the lobby publishes a signed note that says where it is.
 
@@ -52,7 +52,7 @@ Don't use Git LFS for the mod's files: the raw link of such a file gives a point
 python3 -I tools/mod_store.py --fix ~/.local/share/btm/store path/to/my-mod
 ```
 
-The store's path here is for Linux; the user guide has [the others](https://github.com/ozgb/btm/blob/v0.2.0/USER_GUIDE.md#the-mod-store).
+The store's path here is for Linux; btm's modding guide has [the others](https://github.com/ozgb/btm/blob/main/docs/modding.md#5-put-it-in-the-mod-store).
 
 Then ask btm whether it takes the mod:
 
@@ -185,6 +185,6 @@ Players see the new text the next time their lobby lists mods. The mod keeps its
 - **The release has no file with the digest of a part**: attach the exact file that `mod_store.py --fix` read, and look up again.
 - **Can't find the link's branch, tag or commit**: check that the repository is public. GitHub also answers only 60 questions an hour from one address; the message then says HTTP 403 or 429, so try again later.
 - **The URL must name a commit by its 40 digits**: a URL entered by hand has a branch or a tag. Use the link instead, or the output of `git rev-parse HEAD`.
-- **A key or path in the manifest is refused**: the message names it. The rules are in [mods.md](https://github.com/ozgb/btm/blob/v0.2.0/specs/mods.md), section 2.
+- **A key or path in the manifest is refused**: the message names it. The rules are in [mods.md](https://github.com/ozgb/btm/blob/main/specs/mods.md), section 2.
 - **Its README can't be published**: the message says why. Check that the file is where `readme` says, with the same upper and lower case, and pushed or attached; that it is saved as UTF-8; and that it is within the limits of step 4.
 - **Not connected to a relay**: check the relays in the lobby's settings.
