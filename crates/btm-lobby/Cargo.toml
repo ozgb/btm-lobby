@@ -42,4 +42,10 @@ winresource = { version = "0.1.34", default-features = false }
 [dev-dependencies]
 btm-files = { git = "https://github.com/ozgb/btm", tag = "v0.2.0", features = ["write"] }
 iced_test = "0.14"
+nostr-sdk = "0.45.7"
 tempfile = "3"
+tokio = { version = "1", features = ["signal"] }
+
+[[example]]
+name = "seed"
+test = true
